@@ -6,7 +6,7 @@ web_fetch_tool: WebFetch
 shell_tool: Bash
 agent_kind: claude
 session_id_var: $CLAUDE_CODE_SESSION_ID
-repo_instructions: CLAUDE.md
+repo_instructions: `CLAUDE.md` or `AGENTS.md`
 id_shared_clause: , and your subagents share it
 ---
 # You are in a sandbox

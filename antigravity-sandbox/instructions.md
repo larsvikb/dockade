@@ -6,7 +6,7 @@ web_fetch_tool: curl
 shell_tool: run_command
 agent_kind: agy
 session_id_var: $DOCKADE_SESSION_ID
-repo_instructions: AGENTS.md
+repo_instructions: `AGENTS.md` or `CLAUDE.md`
 id_shared_clause: , and your subagents and a chat started with `/new` share it; a new `agy` process gets a new one
 ---
 # You are in a sandbox

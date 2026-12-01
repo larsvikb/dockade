@@ -91,7 +91,9 @@ only the invariants and conventions for working in the repo.
 - In the main session, before handing a commit over for push, run the
   `review-before-push` skill.
 - Test what the container can, and let the commit body say what ran and what did not —
-  never what the maintainer should run. Host checks:
+  never what the maintainer should run. `make lint`, `make consistency` and `make test`
+  run in the container; `make verify-build`, `make check-boundary` and any target
+  that drives Docker, such as `make up`, need the host. Host checks:
   `.claude/skills/review-before-push/SKILL.md`, "Host checks, when one earns it".
 
 ### Where writing goes

@@ -145,6 +145,29 @@ class VocabularyTests(unittest.TestCase):
                                      "placeholder each tier's source fills")
 
 
+class RepoNeutralTests(unittest.TestCase):
+    """A sandbox works on any repo, so its baked instructions name no repo's commands: a
+    `make` target there reads as the command of whichever repo the agent is in, and one
+    that has no such target, or no Makefile, gets told to run it. A make command is read
+    in backticks with any arguments, or at a line's start as in a fenced or indented
+    block; a bare "make" mid-sentence is an English verb, and passes."""
+
+    MAKE = (re.compile(r"`make [^`]+`"), re.compile(r"(?m)^\s*make\s"))
+
+    def test_no_output_names_a_make_target(self):
+        outputs = {render.parse(path).output for path in render.sources()}
+        # Both cloud tiers' outputs are read, so an empty or narrowed glob cannot pass.
+        self.assertLessEqual({"claude-sandbox/user-CLAUDE.md",
+                              "antigravity-sandbox/user-AGENTS.md"}, outputs)
+        for output in sorted(outputs):
+            with self.subTest(output=output):
+                text = (ROOT / output).read_text()
+                self.assertEqual([m for p in self.MAKE for m in p.findall(text)], [],
+                                 f"{output} names a make target: say what the sandbox "
+                                 "can do, and leave a repo's commands to its own "
+                                 "instructions")
+
+
 class StrictnessTests(unittest.TestCase):
     """The renderer refuses what would otherwise reach an agent half-rendered."""
 

@@ -319,18 +319,22 @@ name that cannot be a path segment is refused, not rewritten (`sc_workspace_moun
 `sandbox-lib.sh`). `/workspace` itself is the image's, so anything written beside the
 checkout is lost at exit.
 
-### User settings — image-owned config, materialized each boot
+### User settings — baked by the image, merged with the operator's, materialized each boot
 
-`/config/settings.json` is **declarative configuration owned by the image**, not
-mutable state in the volume. The entrypoint **overwrites it authoritatively on
+`/config/settings.json` is **declarative configuration derived from the image**,
+not mutable state in the volume. The entrypoint **overwrites it authoritatively on
 every boot** from a baked template (`/etc/claude-code/user-settings.json`, via
-`install`). Consequences: the effective config always matches the repo and is
-reviewable; wiping the config volume for a clean slate never loses it (only
-credentials and runtime state — `.credentials.json`, `.claude.json` — live in the
-volume); and any in-session edits the yolo agent makes are transient by design.
-This is **not** an enforcement layer — no client settings file is one here (see
-"Managed settings are NOT an enforcement lever here"); `settings.json` holds only
-enablement defaults and mistake-prevention steering. **File permissions are a
+`install`), then merges the operator's own settings for this machine over it, when
+there are any (see "Operator customization"). Consequences: the effective config
+always matches the repo and the host's config home, and is reviewable; wiping the
+config volume for a clean slate never loses it (only credentials and runtime
+state — `.credentials.json`, `.claude.json` — live in the volume); and any
+in-session edits the yolo agent makes are transient by design. This is **not** an
+enforcement layer — no client settings file is one here (see "Managed settings are
+NOT an enforcement lever here"); the template holds only enablement defaults and
+mistake-prevention steering, and what the operator merges over it, their own `env`
+values included, is their preference, steering again and never containment.
+**File permissions are a
 non-goal here:** the file is owned by `sandbox` and `/config` is agent-writable, so
 a read-only `chmod` is theater — the owner can re-`chmod` it, or replace it via the
 writable directory. There is no client-side immutability against the agent;
@@ -487,12 +491,12 @@ Five decisions worth keeping:
   per-container: user scope is the shared volume, project scope the workspace.
   Deriving the whole set from what is mounted, every boot, also means removing a
   checkout on the host removes it here, with no stale state to clean up.
-- **Not a general host-supplied settings overlay**, tempting though one is (a
-  single channel, a schema we do not own, room for every future user-scope knob).
-  It would reopen precisely what "user settings are image-owned" closes: a host
-  file could quietly undo a paved-road default. The second file is root-installed
-  and holds two narrow keys, `extraKnownMarketplaces` and `enabledPlugins`,
-  derived only from what is mounted and allowlisted.
+- **Not the host's general settings channel.** That is the operator's own settings
+  file (see "Operator customization"), merged into the shared user settings, and
+  the merge drops these two keys with a warning: they are per launch, and the
+  allowlist and the mounted checkouts are their one source. The second file stays
+  root-installed and holds two narrow keys, `extraKnownMarketplaces` and
+  `enabledPlugins`, derived only from what is mounted and allowlisted.
 
 Enabling is a **separate** decision from availability: a registered marketplace
 only makes plugins installable, and a plugin loads only if it is in
@@ -558,7 +562,9 @@ of the boundary — provided what is mounted is only files.
   allows that one permission under `/refs/**`, and agy's `read_file(/refs)` in
   `antigravity-sandbox/settings.json` allows reads under `/refs`. Each covers the
   whole of `/refs`, statically, so it is the same for every sibling and needs no
-  launch file.
+  launch file. The operator's settings, merged over each tier's at boot, cannot
+  drop Claude's or agy's grant, since those lists only grow; opencode's is one key
+  of a map, which the operator's file can set like any other.
   Claude's allow is at user scope rather than on the command line, because the flag form
   loads skills, agents and commands from the named directory's `.claude/`, and the
   settings form loads nothing from a ref — measured, with each run's hooks, in
@@ -569,9 +575,11 @@ of the boundary — provided what is mounted is only files.
   may not start with a dot (`sc_refs`). `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`
   is what would turn the refs' `CLAUDE.md` files into instructions, and
   `tests/test_refs_note.py` keeps it, the flag and any second allow out of the
-  tree. In agy's tier it is unmeasured: agy loads a directory's `AGENTS.md`,
-  `GEMINI.md` and skills when the command line adds it, and whether one it may only
-  read through a settings rule loads them too is open (`NOTES.md`). If it does,
+  tree. The operator's own settings can still add the variable as an `env` entry,
+  or a second allow: their choice, on their machine, outside the tree. In agy's
+  tier it is unmeasured: agy loads a directory's `AGENTS.md`, `GEMINI.md` and
+  skills when the command line adds it, and whether one it may only read through a
+  settings rule loads them too is open (`NOTES.md`). If it does,
   agy's allow goes. Its content is still untrusted input — a ref can steer the agent
   the way any file it reads can — and is bounded by the same egress and tool
   governance as everything else.
@@ -594,57 +602,77 @@ alternative it replaces is editing the repo, which ships the change to everyone.
     wrong about the container.
   - **image tooling**: the operator's own layer built from the tier's image, registry
     task 427.
-  - **user settings**: merged over the tier's baked ones, registry task 429. It
-    revises the argument under "Plugin marketplaces" against a host-supplied
-    settings overlay, which stands until then.
+  - **user settings**: `settings.json`, or `opencode.json` for opencode, merged at
+    each boot over the tier's baked settings (`sandbox-common/operator-settings.sh`,
+    with each tier's rules in its `tier-setup.sh`). Objects merge key by key and
+    the operator's value wins, but the lists a tier names (Claude's permission
+    lists, `additionalDirectories` and each hook event's list; agy's permission
+    lists and `trustedWorkspaces`) grow instead of being replaced, so the file
+    cannot silently drop a baked deny or the `/refs` grant. Claude's plugin keys
+    are dropped with a warning, since the allowlist and the marketplaces are their
+    route. Plain JSON on every tier, opencode's included though its CLI reads
+    comments: one merge, and no parser per image. A file it cannot use, or one
+    that would replace a list with something else, is refused with a warning, and
+    the baked settings stay. An operator value can undo a paved-road default; that
+    is the operator's to choose, and none of it is containment.
 - **Fixed, whatever the operator's config says**: the firewall, the entrypoint, the
   non-root user, the mounts, and egress policy, which has its own surface in the
   control plane. The operator is trusted; the point is that a *mistake* in local
   config cannot switch containment off, because the boundary is capability, not
   configuration.
-- **Not duplicated**: skills, agents and hooks already reach a session from the
-  host through plugin marketplaces, and a user's own MCP servers run as compose
-  projects of their own (see "A server outside the catalogue is a compose project of
-  its own"). This layer adds no second route for either.
+- **Not duplicated**: skills and agents already reach a session from the host
+  through plugin marketplaces, and a user's own MCP servers run as compose projects
+  of their own (see "A server outside the catalogue is a compose project of its
+  own"). This layer adds no second route for either. Two keys are the exceptions,
+  carried because a settings file is where they live: hooks, which a plugin can
+  also bring, and opencode's `mcp`, kept because no gateway reaches that tier, so
+  it duplicates no route there.
 - **Each file mounted alone, read-only, at `/operator/<name>`** (`sc_operator_config`),
   never the folder, so the sandbox gets no host path it does not need. It is refused
   as every read-only mount refuses, and when the workspace could write it or a link
   on the way to it, whatever `ALLOW_UNSAFE_WORKSPACE` says, since a later launch
-  would append what the agent wrote. The workspace guard walks every tier's folder
-  and what is in it, a sibling tier's included (`_sc_config_home_reason`). The
+  would append or merge what the agent wrote. The workspace guard walks every
+  tier's folder and what is in it, a sibling tier's included
+  (`_sc_config_home_reason`). The
   sibling cases "Plugin marketplaces" leaves open stay open here: a sibling launched
   with the override, from an older checkout or under another config home can write
   a tier file linked into its workspace. Read-only is asserted twice, as for
   `/refs`. The sandbox user reads the file at boot, never root, and `/operator` is
-  nowhere any tier's CLI looks on its own, so the text loads once, from the
-  appended copy.
+  nowhere any tier's CLI looks on its own, so each file takes effect once, from the
+  appended or merged copy.
 - **Shown at launch**: the banner's `Custom:` line names each active customization,
   and a launch with none prints what it did before, so a session that behaves
   differently from stock is explainable from its launch output. It says what was
   mounted, not what took effect: an image older than the append (built only when
   missing, until `--rebuild`) mounts the file and appends nothing, as does a file of
-  only whitespace.
-- **Materialized where the tier's baked instructions are.** For Claude and opencode
-  that is the shared config volume, which is consistent because these files are per
-  machine rather than per launch, so every sibling of a tier writes the same text,
-  unlike a launch's refs or plugins, which stay in its own `/etc`. agy installs its
-  instructions per container, in `~/.gemini`, so its append is per container too and
-  none of what follows applies to it. Two exceptions: launches
-  under different `DOCKADE_CONFIG_HOME` or `XDG_CONFIG_HOME` read different folders,
-  and a sibling booting from an older image rewrites the file without the append;
-  either way the volume holds the last boot's. Two siblings booting at the same
-  moment can interleave one's install with the other's append, leaving the
+  only whitespace. The settings merge says what took effect itself, in the same
+  launch output: its boot line, `Operator settings -> merged:`, names the top-level
+  keys it kept, and an older image or a refused file prints none.
+- **Materialized where the tier's baked file is.** For every tier's settings, and
+  Claude's and opencode's instructions, that is the shared config volume, which is
+  consistent because these files are per machine rather than per launch, so every
+  sibling of a tier writes the same result, unlike a launch's refs or plugins, which
+  stay in its own `/etc`. agy installs its instructions per container, in
+  `~/.gemini`, so its append is per container too. Two exceptions: launches under
+  different `DOCKADE_CONFIG_HOME` or `XDG_CONFIG_HOME` read different folders, and a
+  sibling booting from an older image rewrites the file without the operator's
+  part; either way the volume holds the last boot's. Two siblings booting at the
+  same moment can interleave one's install with the other's append, leaving the
   operator's text in the file twice until the next boot: a repeat, harmless, and
-  not worth a lock.
+  not worth a lock. The merge needs none either: it renames its result into place,
+  merging over a merged file changes nothing, and one that reads a sibling's
+  install half done refuses and leaves the merge to that sibling.
 - **Credential-shaped values warn, never refuse.** Where the operator's config
-  carries a value into the sandbox (an `ENV` or `ARG` in the image layer, the `env`
-  key in the settings), a name that looks like a credential draws a warning naming
-  it, from one shared name list that registry task 429 brings. A warning, because a name
-  heuristic cannot be trusted to block a launch. The invariant it points at stands:
+  carries a value into the sandbox (an `ENV` or `ARG` in the image layer, an `env`
+  or `environment` object in the settings), a name that looks like a credential
+  draws a warning naming it, from one shared name list
+  (`sandbox-common/credential-names.sh`). A warning, because a name heuristic
+  cannot be trusted to block a launch. The invariant it points at stands:
   write-capable credentials never live in the sandbox (`CLAUDE.md`).
 - **Readable by the agent, and paid for in context.** Instructions exist to be read,
-  so nothing secret belongs in them; and on opencode's 24k window every line of an
-  `AGENTS.md` comes out of what the session has left.
+  and the settings are a file in the sandbox too, so nothing secret belongs in
+  either; and on opencode's 24k window every line of an `AGENTS.md` comes out of
+  what the session has left.
 
 ### Git identity — from the host at launch, not the tree
 
@@ -716,9 +744,10 @@ single-container image and launcher centered on this design. Notable properties:
   Dockerfile `ENV`. Does **not** force yolo — starting in yolo is a conscious
   opt-in via the `claude-yolo` alias.
 - **Baseline user settings** (`claude-sandbox/user-settings.json`) baked in and
-  materialized to `/config/settings.json` authoritatively on each boot — the
-  default status line ships this way; config is image-owned, the volume holds
-  only credentials/runtime state.
+  materialized to `/config/settings.json` authoritatively on each boot, with the
+  operator's own merged over them — the default status line ships this way;
+  config is derived from the image and the host, the volume holds only
+  credentials/runtime state.
 - **Base image `debian:13-slim`** (Debian 13 "trixie") — chosen over `ubuntu:24.04`
   for a leaner base with no default uid-1000 user to evict (dropping a `userdel`
   step) and archive utilities as fresh or fresher; the firewall (iptables-nft on
@@ -2765,7 +2794,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | tier-1 Antigravity sandbox — `run-antigravity-sandbox.sh` | **done** |
 | — | operator customization from `~/.config/dockade/<tier>/` — instructions appended at boot, the banner's `Custom:` line | **done** |
 | — | operator customization — the operator's own image layer | planned |
-| — | operator customization — user settings merged over the baked ones | planned |
+| — | operator customization — user settings merged over the baked ones | **done** |
 | 0 | egress proxy, compose infra | **done** |
 | 1 | proxy is the sole egress (`sandbox-net` internal) | **done** |
 | 2a | control plane: policy store + audit | **done** |

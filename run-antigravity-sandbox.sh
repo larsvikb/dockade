@@ -13,9 +13,11 @@
 # SANDBOX_REFS, a comma-separated list of host directories, mounts each one
 # READ-ONLY at /refs/<name> as reference material (see sandbox-lib.sh, sc_refs).
 #
-# ~/.config/dockade/agy/AGENTS.md, when it exists, is mounted READ-ONLY at
-# /operator/AGENTS.md and appended to the baked ~/.gemini/AGENTS.md at boot
-# (sandbox-lib.sh, sc_operator_config; sandbox-common/operator-instructions.sh).
+# ~/.config/dockade/agy/AGENTS.md and settings.json, each when it exists, are
+# mounted READ-ONLY at /operator/<name>; at boot the first is appended to the baked
+# ~/.gemini/AGENTS.md and the second merged over agy's baked settings.json
+# (sandbox-lib.sh, sc_operator_config; sandbox-common/operator-instructions.sh and
+# operator-settings.sh).
 #
 # The flags are run-claude-sandbox.sh's, and that file's comments say what each does
 # and why --boundary-check runs the check as the container's command.
@@ -78,7 +80,7 @@ sc_guard_workspace "$WORKSPACE"
 WORKSPACE="$SC_WORKSPACE"
 sc_workspace_mount "$WORKSPACE"
 sc_refs
-sc_operator_config agy "$WORKSPACE" AGENTS.md
+sc_operator_config agy "$WORKSPACE" AGENTS.md settings.json
 
 if [[ "$REBUILD" == "true" ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     sc_build_image "$IMAGE_NAME" "$IMAGE_DIR" "$CACHE_FLAG"

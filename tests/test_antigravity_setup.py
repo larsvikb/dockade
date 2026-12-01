@@ -30,6 +30,8 @@ WRAPPER = (TIER / "agy-wrapper.sh").read_text()
 IMAGE_DIR = "IMAGE_DIR=/etc/antigravity\n"
 _HELPER_PATH = "/usr/local/lib/dockade/operator-instructions.sh"
 _OPERATOR_PATH = "/operator/AGENTS.md"
+_SETTINGS_HELPER_PATH = "/usr/local/lib/dockade/operator-settings.sh"
+_OPERATOR_SETTINGS_PATH = "/operator/settings.json"
 
 _BASH = shutil.which("bash")
 _SH = shutil.which("sh")
@@ -56,13 +58,17 @@ class _Boot(unittest.TestCase):
         shutil.copy(TIER / "settings.json", self.etc / "settings.json")
         shutil.copy(TIER / "user-AGENTS.md", self.etc / "AGENTS.md.template")
         self.assertEqual(HOOK.count(IMAGE_DIR), 1, "the hook no longer names its image dir")
-        # The operator-instructions helper from the repo, where the image has it in
-        # /usr/local/lib, and the operator's file at a temp path for /operator.
+        # The operator helpers from the repo, where the image has them in
+        # /usr/local/lib, and the operator's files at temp paths for /operator.
         self.operator = self.tmp / "operator" / "AGENTS.md"
         self.operator.parent.mkdir()
+        self.operator_settings = self.tmp / "operator" / "settings.json"
         hook = HOOK.replace(IMAGE_DIR, f"IMAGE_DIR={self.etc}\n")
-        for baked, here in ((_HELPER_PATH, str(ROOT / "sandbox-common" / "operator-instructions.sh")),
-                            (_OPERATOR_PATH, str(self.operator))):
+        common = ROOT / "sandbox-common"
+        for baked, here in ((_HELPER_PATH, str(common / "operator-instructions.sh")),
+                            (_OPERATOR_PATH, str(self.operator)),
+                            (_SETTINGS_HELPER_PATH, str(common / "operator-settings.sh")),
+                            (_OPERATOR_SETTINGS_PATH, str(self.operator_settings))):
             self.assertEqual(hook.count(baked), 1, f"the hook no longer names {baked} once")
             hook = hook.replace(baked, here)
         self.hook = self.tmp / "tier-setup.sh"
@@ -127,6 +133,27 @@ class HookTests(_Boot):
         self.assertEqual(rules.read_bytes(), (TIER / "user-AGENTS.md").read_bytes())
         self.assertEqual(stat.S_IMODE(rules.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(rules.parent.stat().st_mode), 0o700)
+
+    def test_the_operators_settings_merge_over_the_images_every_boot(self):
+        # The boot's file: the merge itself is tests/test_operator_settings.py's.
+        settings = self.config / "antigravity-cli" / "settings.json"
+        self.operator_settings.write_text(json.dumps(
+            {"permissions": {"allow": ["read_file(/data)"]}, "agentMode": "auto"}))
+        for _ in range(2):
+            proc = self.boot()
+            self.assertIn("Operator settings -> merged: permissions, agentMode\n", proc.stdout)
+            doc = json.loads(settings.read_text())
+            self.assertEqual(doc["permissions"]["allow"],
+                             ["read_file(/refs)", "read_file(/data)"])
+            self.assertEqual(doc["agentMode"], "auto")
+            self.assertIn("statusLine", doc)
+            self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+            self.assertEqual(sorted(p.name for p in settings.parent.iterdir()),
+                             ["settings.json"])
+        self.operator_settings.unlink()
+        proc = self.boot()
+        self.assertNotIn("Operator settings", proc.stdout)
+        self.assertEqual(settings.read_bytes(), (TIER / "settings.json").read_bytes())
 
     def test_the_operators_instructions_follow_the_images_every_boot(self):
         # Once per boot, onto the freshly installed template, never onto the last

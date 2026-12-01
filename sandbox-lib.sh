@@ -187,10 +187,10 @@ _sc_walk_path() {
 
 # dockade's config home holds what every later launch reads from the host: the
 # plugins allowlist and the marketplace checkouts, which load into the agent, each
-# tier's operator files (sc_operator_config), which become its instructions, and the
-# MCP secrets and backups. A workspace that can write any of them is a channel out
-# of its own session — even when they do not exist yet, because a workspace of
-# ~/.config can create dockade/plugins on a fresh host. So each of those paths is
+# tier's operator files (sc_operator_config), which become its instructions and
+# settings, and the MCP secrets and backups. A workspace that can write any of them
+# is a channel out of its own session — even when they do not exist yet, because a
+# workspace of ~/.config can create dockade/plugins on a fresh host. So each of those paths is
 # walked rather than resolved: the home, its four fixed entries, every tier's
 # folder, a sibling tier's included, and every entry already in one. A tier file
 # that does not exist yet needs a write to its folder, which the folder's walk
@@ -373,7 +373,7 @@ sc_config_home() {
 # Every tier's name, which is its folder in the config home (sc_tier_config_dir).
 # One list, because the workspace guard walks every tier's folder, not only the
 # launching tier's: a workspace that can write a sibling tier's file injects
-# instructions into that tier's next launch. tests/test_sandbox_wiring.py holds each
+# instructions or settings into that tier's next launch. tests/test_sandbox_wiring.py holds each
 # launcher's tier to it.
 _SC_TIERS=(claude opencode agy)
 
@@ -686,8 +686,9 @@ sc_refs() {
 # The operator's own additions to a tier, per machine, from the tier's folder in the
 # config home (sc_tier_config_dir): each <file> is a name in the format of the tier
 # CLI's own file, such as CLAUDE.md, which the tier's boot appends to its baked
-# instructions. DESIGN.md, "Operator customization", says what may be extended and
-# what stays fixed.
+# instructions, or settings.json, which it merges over its baked settings.
+# DESIGN.md, "Operator customization", says what may be extended and what stays
+# fixed.
 #
 # Each named file that is present is mounted ALONE, read-only, at /operator/<file>,
 # not the folder: the sandbox gets no host path it does not need, as for the plugin

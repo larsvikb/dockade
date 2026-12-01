@@ -113,6 +113,8 @@ class RefsReadAllowTests(unittest.TestCase):
     allowed read directory loads nothing from it"); the environment variable exists to
     load the allowed directories' CLAUDE.md files. So each tier's allow is held to
     exactly /refs, in the one file that carries it, and the other two to nowhere.
+    Claude's key is named once more, in its hook's merge spec, which keeps the
+    operator's settings from replacing that list (tests/test_operator_settings.py).
     Every tracked file outside tests/ is scanned for them but a DESIGN.md, NOTES.md or
     README.md outside any dot directory."""
 
@@ -169,7 +171,8 @@ class RefsReadAllowTests(unittest.TestCase):
         instructions |= fragments
         self.assertEqual(instructions - set(files), set(),
                          "instruction files the guard no longer scans")
-        allowed = {"additionalDirectories": {"claude-sandbox/user-settings.json"},
+        allowed = {"additionalDirectories": {"claude-sandbox/user-settings.json",
+                                             "claude-sandbox/tier-setup.sh"},
                    "external_directory": {"opencode-sandbox/opencode.json"},
                    "read_file(": {"antigravity-sandbox/settings.json"},
                    "--add-dir": set(),
@@ -183,6 +186,9 @@ class RefsReadAllowTests(unittest.TestCase):
             for needle, holders in found.items():
                 if needle.encode() in data:
                     holders.add(name)
+        # The spec's one entry, and no comment or second use beside it.
+        self.assertEqual(CLAUDE_HOOK.count("additionalDirectories"), 1)
+        self.assertIn('["permissions", "additionalDirectories"]', CLAUDE_HOOK)
         for needle, holders in found.items():
             with self.subTest(needle=needle):
                 self.assertEqual(

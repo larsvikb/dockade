@@ -152,6 +152,10 @@ COPY sandbox-common/boundary-check.sh /usr/local/bin/boundary-check.sh
 # Sourced by tier-setup.sh, not run, so not on PATH: appends the operator's own
 # instructions, when the launcher mounted them, after the baked AGENTS.md.
 COPY sandbox-common/operator-instructions.sh /usr/local/lib/dockade/operator-instructions.sh
+# Sourced the same way: merges the operator's own settings, when the launcher
+# mounted them, over the baked ones; it sources the credential names beside it.
+COPY sandbox-common/operator-settings.sh /usr/local/lib/dockade/operator-settings.sh
+COPY sandbox-common/credential-names.sh /usr/local/lib/dockade/credential-names.sh
 # Dotfiles: the tier-agnostic ones shared with every tier, plus this tier's hook
 # (the `oc` alias and a prompt that tells this tier's sandbox from the others).
 COPY sandbox-common/dotfiles/.bashrc sandbox-common/dotfiles/.vimrc \
@@ -159,6 +163,8 @@ COPY sandbox-common/dotfiles/.bashrc sandbox-common/dotfiles/.vimrc \
 COPY opencode-sandbox/dotfiles/.bashrc.tier /home/$USERNAME/.bashrc.tier
 RUN chmod 0644 /etc/opencode/opencode.json /etc/opencode/AGENTS.md.template \
                /usr/local/lib/dockade/operator-instructions.sh \
+               /usr/local/lib/dockade/operator-settings.sh \
+               /usr/local/lib/dockade/credential-names.sh \
     && chmod 0755 /usr/local/bin/init-firewall.sh /usr/local/bin/entrypoint.sh \
                   /usr/local/bin/boundary-check.sh /usr/local/bin/tier-setup.sh \
     && chown $USERNAME:$USERNAME /home/$USERNAME/.bashrc /home/$USERNAME/.bashrc.tier \

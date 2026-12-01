@@ -403,12 +403,17 @@ class AntigravityWiringTests(unittest.TestCase):
 
     def test_the_shared_settings_are_renamed_into_place(self):
         # The volume is every sibling's: a write in place could be read half-done.
+        # The operator's merge follows the rename and renames its own result into
+        # place (tests/test_operator_settings.py).
         lines = [ln.strip() for ln in self.HOOK.splitlines()
                  if "settings" in ln and not ln.lstrip().startswith("#")]
         self.assertEqual(lines, [
             'settings="$CONFIG_DIR/antigravity-cli/settings.json"',
             'install -m 0600 "$IMAGE_DIR/settings.json" "$settings.tmp.$$"',
-            'mv -f "$settings.tmp.$$" "$settings"'])
+            'mv -f "$settings.tmp.$$" "$settings"',
+            'source /usr/local/lib/dockade/operator-settings.sh',
+            'merge_operator_settings "/operator/settings.json" "$settings" '
+            '"$OPERATOR_SETTINGS_SPEC"'])
 
 
 class StatusLineWiringTests(unittest.TestCase):
@@ -597,14 +602,17 @@ class TierHookPrivilegeTests(unittest.TestCase):
         self.assertLess(rendered, written)
 
     def test_the_user_phase_writes_no_launch_state_into_the_volume(self):
-        # settings.json in the volume is the image's template and nothing more, and
-        # CLAUDE.md the template with the operator's per-machine text after it; the
-        # launch's plugins and their note are root's, in /etc.
+        # settings.json in the volume is the image's template with the operator's
+        # per-machine settings merged over it, and CLAUDE.md the template with the
+        # operator's per-machine text after it; the launch's plugins and their note
+        # are root's, in /etc.
         user_phase = TIER_SETUP.split(self.REEXEC, 1)[1]
         code = self._code(user_phase)
         self.assertEqual(
             [line for line in code if "settings.json" in line and "launch-settings" not in line],
-            ['install -m 0644 /etc/claude-code/user-settings.json "$CONFIG_DIR/settings.json"'])
+            ['install -m 0644 /etc/claude-code/user-settings.json "$CONFIG_DIR/settings.json"',
+             'merge_operator_settings "/operator/settings.json" "$CONFIG_DIR/settings.json" '
+             '"$OPERATOR_SETTINGS_SPEC"'])
         self.assertEqual(
             [line for line in code if "CLAUDE.md" in line],
             ['install -m 0644 /etc/claude-code/CLAUDE.md.template "$CONFIG_DIR/CLAUDE.md"',
@@ -620,12 +628,13 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
     tests/test_launcher_lib.py runs ``sc_operator_config`` and
     tests/test_operator_instructions.py the append; a launcher that dropped the flags,
     named a file its hook does not read, or a hook that wrote the file anywhere else,
-    would pass both."""
+    would pass both. Each launcher names its instructions file, then its settings
+    file, whose merge OperatorSettingsWiringTests holds."""
 
     HELPER = "/usr/local/lib/dockade/operator-instructions.sh"
     GUARD = ('sc_guard_workspace "$WORKSPACE"\nWORKSPACE="$SC_WORKSPACE"\n'
              'sc_workspace_mount "$WORKSPACE"\n')
-    CALL = re.compile(r'^sc_operator_config (\S+) "\$WORKSPACE" (\S+)$', re.M)
+    CALL = re.compile(r'^sc_operator_config (\S+) "\$WORKSPACE" (\S+) (\S+)$', re.M)
 
     def tiers(self) -> list[str]:
         found = re.findall(r"^_SC_TIERS=\((.*)\)$", LIB, re.M)
@@ -633,17 +642,18 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
         return found[0].split()
 
     def wiring(self):
-        """(launcher name, its text, tier, file, image dir) for each launcher."""
+        """(launcher name, its text, tier, instructions file, settings file, image dir)
+        for each launcher."""
         for path in launchers(ROOT):
             text = path.read_text()
             calls = self.CALL.findall(text)
             self.assertEqual(len(calls), 1, f"{path.name}: {calls}")
             image_dir = re.findall(r'^IMAGE_DIR="([^"]+)"$', text, re.M)
             self.assertEqual(len(image_dir), 1, path.name)
-            yield path.name, text, calls[0][0], calls[0][1], image_dir[0]
+            yield path.name, text, *calls[0], image_dir[0]
 
     def test_each_launcher_names_a_known_tier_once_and_tiers_are_not_shared(self):
-        seen = [tier for _, _, tier, _, _ in self.wiring()]
+        seen = [tier for _, _, tier, _, _, _ in self.wiring()]
         self.assertTrue(seen)
         self.assertEqual(sorted(seen), sorted(set(seen)))
         for tier in seen:
@@ -651,7 +661,7 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
                 self.assertIn(tier, self.tiers())
 
     def test_each_launcher_passes_its_workspace_after_the_guard_set_it(self):
-        for name, text, _, _, _ in self.wiring():
+        for name, text, _, _, _, _ in self.wiring():
             with self.subTest(launcher=name):
                 guard = text.index(self.GUARD)
                 call = self.CALL.search(text).start()
@@ -661,7 +671,7 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
                 self.assertLess(call, text.index("\ndocker run "))
 
     def test_each_launcher_mounts_the_flags_and_prints_the_custom_line(self):
-        for name, text, _, _, _ in self.wiring():
+        for name, text, _, _, _, _ in self.wiring():
             with self.subTest(launcher=name):
                 run = text[text.index("\ndocker run "):]
                 self.assertEqual(text.count("SC_OPERATOR_ARGS"), 2)
@@ -681,7 +691,7 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
                     self.assertFalse(target.startswith(("/etc/", "/config/", "/home/")), target)
 
     def test_each_dockerfile_copies_the_helper_where_its_hook_sources_it(self):
-        for _, _, _, _, image_dir in self.wiring():
+        for _, _, _, _, _, image_dir in self.wiring():
             with self.subTest(image=image_dir):
                 dockerfile = (ROOT / image_dir / "Dockerfile").read_text()
                 self.assertEqual(dockerfile.count(
@@ -689,7 +699,7 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
                 self.assertIn(f"               {self.HELPER} \\\n", dockerfile)
 
     def test_each_hook_appends_the_launchers_file_onto_its_install_and_nothing_else(self):
-        for _, _, _, file, image_dir in self.wiring():
+        for _, _, _, file, settings, image_dir in self.wiring():
             with self.subTest(image=image_dir):
                 hook = (ROOT / image_dir / "tier-setup.sh").read_text()
                 root_phase, user_phase = hook.split(TierHookPrivilegeTests.REEXEC, 1)
@@ -710,8 +720,76 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
                 sources = [line for line in code if self.HELPER in line]
                 self.assertEqual(sources, [f"source {self.HELPER}"])
                 self.assertLess(code.index(sources[0]), code.index(named[1]))
-                self.assertEqual([line for line in code if "/operator/" in line], [named[1]])
+                # And the settings merge, the hook's one other operator file.
+                dest = OperatorSettingsWiringTests.SETTINGS_INSTALL[image_dir][1]
+                self.assertCountEqual([line for line in code if "/operator/" in line],
+                                      [named[1], f'merge_operator_settings "/operator/{settings}" '
+                                                 f'{dest} "$OPERATOR_SETTINGS_SPEC"'])
                 self.assertNotIn(">>", "\n".join(code))
+
+
+class OperatorSettingsWiringTests(unittest.TestCase):
+    """The operator's settings file, from each launcher's mount to its tier's merge.
+
+    tests/test_operator_settings.py runs the merge on each tier's template with the
+    spec lifted from its hook; a launcher that named another file, a hook that merged
+    before its install or onto another file, or an image without the helper or the
+    credential names it sources, would pass it."""
+
+    CALL = OperatorInstructionsWiringTests.CALL
+    wiring = OperatorInstructionsWiringTests.wiring
+    HELPERS = ("/usr/local/lib/dockade/operator-settings.sh",
+               "/usr/local/lib/dockade/credential-names.sh")
+    # Each hook's install of its settings, which the merge must follow, and where
+    # it lands. agy's is installed beside its place and renamed over it.
+    SETTINGS_INSTALL: ClassVar[dict[str, tuple[str, str]]] = {
+        "claude-sandbox": ('install -m 0644 /etc/claude-code/user-settings.json '
+                           '"$CONFIG_DIR/settings.json"', '"$CONFIG_DIR/settings.json"'),
+        "opencode-sandbox": ('install -m 0644 /etc/opencode/opencode.json '
+                             '"$CONFIG_DIR/opencode/opencode.json"',
+                             '"$CONFIG_DIR/opencode/opencode.json"'),
+        "antigravity-sandbox": ('mv -f "$settings.tmp.$$" "$settings"', '"$settings"'),
+    }
+
+    def test_each_launcher_names_its_tiers_settings_file(self):
+        self.assertEqual({image_dir: settings for *_, settings, image_dir in self.wiring()},
+                         {"claude-sandbox": "settings.json",
+                          "opencode-sandbox": "opencode.json",
+                          "antigravity-sandbox": "settings.json"})
+
+    def test_each_dockerfile_copies_both_helpers_side_by_side_and_chmods_them(self):
+        for *_, image_dir in self.wiring():
+            dockerfile = (ROOT / image_dir / "Dockerfile").read_text()
+            for helper in self.HELPERS:
+                with self.subTest(image=image_dir, helper=helper):
+                    source = "sandbox-common/" + helper.rsplit("/", 1)[1]
+                    self.assertEqual(dockerfile.count(f"COPY {source} {helper}\n"), 1)
+                    self.assertIn(f"               {helper} \\\n", dockerfile)
+        # operator-settings.sh finds the names beside itself.
+        self.assertIn('source "$(dirname -- "${BASH_SOURCE[0]}")/credential-names.sh"\n',
+                      (ROOT / "sandbox-common" / "operator-settings.sh").read_text())
+
+    def test_each_hook_merges_once_after_its_install_and_nowhere_as_root(self):
+        for *_, settings, image_dir in self.wiring():
+            with self.subTest(image=image_dir):
+                hook = (ROOT / image_dir / "tier-setup.sh").read_text()
+                root_phase, user_phase = hook.split(TierHookPrivilegeTests.REEXEC, 1)
+                self.assertNotIn("merge_operator_settings", root_phase)
+                self.assertNotIn("OPERATOR_SETTINGS_SPEC", root_phase)
+                code = TierHookPrivilegeTests._code(user_phase)
+                install, dest = self.SETTINGS_INSTALL[image_dir]
+                merge = (f'merge_operator_settings "/operator/{settings}" {dest} '
+                         '"$OPERATOR_SETTINGS_SPEC"')
+                self.assertEqual([line for line in code if "merge_operator_settings" in line],
+                                 [merge])
+                sources = [line for line in code if self.HELPERS[0] in line]
+                self.assertEqual(sources, [f"source {self.HELPERS[0]}"])
+                self.assertEqual(code.count(install), 1)
+                self.assertLess(code.index(install), code.index(sources[0]))
+                self.assertLess(code.index(sources[0]), code.index(merge))
+                spec = [line for line in code if line.startswith("OPERATOR_SETTINGS_SPEC=")]
+                self.assertEqual(len(spec), 1, spec)
+                self.assertLess(code.index(spec[0]), code.index(merge))
 
 
 if __name__ == "__main__":

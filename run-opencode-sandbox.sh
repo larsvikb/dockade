@@ -12,9 +12,9 @@
 #   governed or direct — so no proxy env, no upstream DNS. No route to the
 #   control plane. The workspace bind mount is the only writable host coupling;
 #   SANDBOX_REFS adds read-only ones at /refs/<name> (sandbox-lib.sh, sc_refs),
-#   and ~/.config/dockade/opencode/AGENTS.md, when it exists, one at
-#   /operator/AGENTS.md, appended to the baked AGENTS.md at boot
-#   (sc_operator_config).
+#   and ~/.config/dockade/opencode/AGENTS.md and opencode.json, each when it
+#   exists, one at /operator/<name>, appended to the baked AGENTS.md and merged
+#   over the baked opencode.json at boot (sc_operator_config).
 #
 # That makes this the strongest available test of the containment boundary: run
 # boundary-check.sh inside it and everything should fail except the inference
@@ -78,7 +78,7 @@ sc_guard_workspace "$WORKSPACE"
 WORKSPACE="$SC_WORKSPACE"
 sc_workspace_mount "$WORKSPACE"
 sc_refs
-sc_operator_config opencode "$WORKSPACE" AGENTS.md
+sc_operator_config opencode "$WORKSPACE" AGENTS.md opencode.json
 
 if [[ "$REBUILD" == "true" ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     sc_build_image "$IMAGE_NAME" "$IMAGE_DIR" "$CACHE_FLAG"

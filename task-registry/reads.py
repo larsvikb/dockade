@@ -107,12 +107,15 @@ def _known(revision: object, mark: object) -> tuple[int, str] | None:
     return int(found["latest"]), found["digest"]
 
 
-def search_tasks(text: str, repo: str | None = None) -> dict:
+def search_tasks(text: str, repo: str | None = None, state: str | None = None) -> dict:
     """Tasks whose title, body or a visible note holds ``text``, as written but for
-    case, in one repo or all; newest first, up to ``SEARCH_MAX``, with the total. Each
-    names the latest of its notes that matched, as many as a read of a task carries,
-    with their total."""
+    case, in one repo or all, in ``state`` (every state for ``None``); newest first, up
+    to ``SEARCH_MAX``, with the total. The state filters before the cap, so the total
+    counts that state alone. Each names the latest of its notes that matched, as many
+    as a read of a task carries, with their total."""
     tasks.check_text(text, SEARCH_TEXT_MAX, "a search", required=True)
+    if state is not None:
+        tasks.check_state(state)
     with taskdb.reading() as conn:
         conn.create_function("casefold", 1, str.casefold)
         query = ("SELECT t.*, r.name AS repo FROM tasks t JOIN repos r ON r.id = t.repo_id "  # noqa: S608
@@ -122,9 +125,18 @@ def search_tasks(text: str, repo: str | None = None) -> dict:
         if repo is not None:
             query += " AND t.repo_id = :repo"
             args["repo"] = tasks.repo_id(conn, repo)
+        if state is not None:
+            query += " AND t.state = :state"
+            args["state"] = state
         found = conn.execute(query + " ORDER BY t.id DESC", args).fetchall()
         return {"tasks": [_hit(conn, row, args["text"]) for row in found[:SEARCH_MAX]],
                 "total": len(found)}
+
+
+def search_every_state(text: str, repo: str | None = None) -> dict:
+    """The agents' search: ``search_tasks`` over every state, always, since it exists to
+    find a task before one is filed, closed duplicates included."""
+    return search_tasks(text, repo)
 
 
 def _hit(conn: sqlite3.Connection, row: sqlite3.Row, text: str) -> dict:

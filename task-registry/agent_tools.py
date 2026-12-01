@@ -195,7 +195,7 @@ TOOLS: dict[str, Tool] = {
         Param("before", "integer", "A note id: the notes before it. Not given, the "
               "latest.", nullable=True)), read_only=True),
 
-    "search_tasks": Tool(reads.search_tasks, (
+    "search_tasks": Tool(reads.search_every_state, (
         f"Find tasks whose title, body or notes contain a phrase, ignoring case, in one "
         f"repo or all and in every state, newest first, up to {reads.SEARCH_MAX} with "
         f"the total. Search before you `propose`, by more than one phrase since a phrase "

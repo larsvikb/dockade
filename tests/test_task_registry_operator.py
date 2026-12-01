@@ -744,6 +744,10 @@ class RouteTests(_Store):
         _, found = self.call(api.search_tasks, "Later", "widgets")
         self.assertEqual(found, reads.search_tasks("Later", "widgets"))
         self.assertEqual(found["total"], 1)
+        _, deferred = self.call(api.search_tasks, "Later", None, "deferred")
+        self.assertEqual(deferred, reads.search_tasks("Later", state="deferred"))
+        self.assertEqual(deferred["total"], 1)
+        self.assertEqual(self.call(api.search_tasks, "Later", None, api.EVERY_STATE)[0], 400)
         self.assertEqual(self.call(api.get_task, self.task)[1], reads.get_task(self.task))
         notes = [self.note(f"N{i}", for_operator=True) for i in range(3)]
         op.handle_note(notes[0])

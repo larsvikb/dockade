@@ -1483,3 +1483,48 @@ test("leaving an open edit leaves the list no scroll padding", TIMEOUT, async t 
   assert.equal((await p.state()).list, true);
   assert.equal(await padding(), "auto");
 });
+
+// ── a search under a state ──────────────────────────────────────────────────
+
+// All tasks' search, filtered by the state select: "one" is in the titles of tasks 1
+// (proposed), 5 (landing), 6, 9 and 18 (refined) and 7 (deferred), and of no closed one.
+test("a search under a state lists that state's tasks alone", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "dockade");
+  await p.settle();
+  const shown = async () => ({
+    rows: await p.page.locator("#tasks button[data-task]").evaluateAll(
+      bs => bs.map(b => b.dataset.task)),
+    count: await text(p.page.locator("#taskcount")),
+    empty: await p.page.locator("#tasks-empty").evaluate(
+      e => (e.hidden ? null : e.textContent.trim())),
+  });
+  const search = async words => {
+    await p.page.fill("#tasks-search", words);
+    await p.page.press("#tasks-search", "Enter");
+    await p.settle();
+  };
+  const state = async s => {
+    await p.page.selectOption("#tasks-state", s);
+    await p.settle();
+  };
+  await state("refined");
+  await search("one");
+  assert.deepEqual(await shown(), { rows: ["18", "9", "6"], count: "· 3 found", empty: null });
+  await state("proposed");
+  assert.deepEqual(await shown(), { rows: ["1"], count: "· 1 found", empty: null });
+  await state("all");
+  assert.deepEqual(await shown(), { rows: ["18", "9", "7", "6", "5", "1"],
+                                    count: "· 6 found", empty: null });
+  // Nothing found names the state searched, which a task in another may match.
+  await state("closed");
+  assert.deepEqual(await shown(), { rows: [], count: "· 0 found",
+                                    empty: "No closed task matches that search." });
+  await state("all");
+  await search("nothing like it");
+  assert.deepEqual(await shown(), { rows: [], count: "· 0 found",
+                                    empty: "No task matches that search." });
+  assert.deepEqual(p.dialogs, []);
+  assert.deepEqual(p.errors, []);
+});

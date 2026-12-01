@@ -359,16 +359,17 @@ export function hashFor(view, task) {
 
 // What a list says about itself, as every polled list does (list-status.js). Its own
 // sentence when a search found nothing, since that is a question's answer and not an
-// empty backlog.
+// empty backlog; naming the state it searched, if one, since a task in another may match.
 const TASKS_STATUS_TEXT = {
   stale: "Could not refresh — these are the last tasks loaded and may be out of date.",
   cold: "Could not load the tasks.",
   empty: "No tasks here.",
 };
-export function tasksStatus(rowCount, failed, loaded, searching) {
+export function tasksStatus(rowCount, failed, loaded, searching, state) {
   const s = pollStatus(TASKS_STATUS_TEXT, rowCount, failed, loaded);
   if (searching && !failed && loaded && rowCount === 0) {
-    return { ...s, text: "No task matches that search." };
+    return { ...s, text: state ? `No ${state} task matches that search.`
+                                : "No task matches that search." };
   }
   return s;
 }
@@ -1111,7 +1112,7 @@ function cell(tr, value, cls) {
   return td;
 }
 
-function renderTasks(rows, total) {
+function renderTasks(rows, total, state) {
   tasksBody.replaceChildren();
   for (const t of rows) {
     const tr = document.createElement("tr");
@@ -1136,17 +1137,22 @@ function renderTasks(rows, total) {
     : `· ${total} ${searching ? "found" : "in all"}`;
   markOpen();
   renderListStatus(tasksEmpty,
-                   tasksStatus(rows.length, listFailed, listLoaded, Boolean(searching)));
+                   tasksStatus(rows.length, listFailed, listLoaded, Boolean(searching),
+                               state));
 }
 
 export async function refreshTasks() {
   if (!registryIsRunning() || (!tasksRepo.value && !searching)) return;
   const before = listPages[listPages.length - 1];
+  // The state a search is filtered by; null is every state, which `/api/search` takes
+  // as no state at all.
+  const state = tasksState.value === EVERY_STATE ? null : tasksState.value;
   try {
     let page;
     if (searching) {
       const q = new URLSearchParams({ text: searching });
       if (tasksRepo.value) q.set("repo", tasksRepo.value);
+      if (state !== null) q.set("state", state);
       page = await registryJson(await fetch(`/api/search?${q}`));
     } else {
       const q = new URLSearchParams({ repo: tasksRepo.value, state: tasksState.value });
@@ -1160,7 +1166,7 @@ export async function refreshTasks() {
   } catch (e) {
     listFailed = true;
   }
-  renderTasks(lastTasks, lastTotal);
+  renderTasks(lastTasks, lastTotal, state);
   const older = searching ? null
     : olderCursor(lastTasks, "newest-first", listSeen, lastTotal);
   tasksOlder.hidden = older === null;

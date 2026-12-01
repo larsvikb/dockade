@@ -666,6 +666,16 @@ class CallTests(_Store):
         self.assertEqual(self.ok("get_task", task=task)["body"], "Every 30 days.")
         self.assertEqual(self.ok("repos")[0]["name"], "gadgets")
 
+    def test_the_search_tool_finds_every_state_and_takes_none(self):
+        closed = op.create("widgets", "Rotate keys", "B", "closed")["task"]
+        proposed = op.create("widgets", "Rotate certs", "B", "proposed")["task"]
+        hits = self.ok("search_tasks", text="rotate")
+        self.assertEqual(([t["id"] for t in hits["tasks"]], hits["total"]),
+                         ([proposed, closed], 2))
+        self.assertIn("no argument 'state'",
+                      " ".join(self.refused("search_tasks",
+                                            {"text": "rotate", "state": "proposed"})))
+
     def test_a_proposal_planned_approved_and_done(self):
         task = self.ok("propose", agent=ALICE, repo="widgets", title="Rotate keys",
                        body="Every 90 days.")["task"]

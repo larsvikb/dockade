@@ -427,9 +427,9 @@ sends its writes, draws agent text and decisions, and fills the line atop the de
 posted it. `make ui-test` runs `tests/ui-harness/tasks.test.js` in a browser against
 expected values, beside the approval page's: opening a task, each way back, a task URL
 loaded or reloaded, a hash naming no task, leaving with an edit open, agent
-markdown drawn and shown as typed, and the spec editor: its field's height against its
-mirror's, the mirror drawn as text, the caret kept out from under the bands atop the
-page, and the save row. Unlike the approval page's, these read layout boxes
+markdown drawn and shown as typed, a search under a state filter, and the spec editor:
+its field's height against its mirror's, the mirror drawn as text, the caret kept out
+from under the bands atop the page, and the save row. Unlike the approval page's, these read layout boxes
 and scroll offsets, since where the list and the task are is what they hold; still never
 pixels.
 `make ui-diff UI_DIFF_PAGE=tasks` runs `tests/ui-harness/tasks-scenario.js` on the base

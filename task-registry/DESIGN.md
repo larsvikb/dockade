@@ -323,10 +323,13 @@ added to a read must be one of the three: moved by the revision, covered by the 
 live; one the caller keeps a copy of that neither moves would make "unchanged" a lie.
 
 **Search carries a note past its task.** `reads.search_tasks` matches titles, bodies and
-visible notes in every state and repo, so an agent finds an existing task before
-proposing one, and what earlier sessions said about the same problem. That brings a note
-to sessions on unrelated work, which is why a note being information, never an
-instruction, matters more here. A hidden note does not even match.
+visible notes in every state unless given one, and in every repo unless given one, so an
+agent finds an existing task before proposing one, and what earlier sessions said about
+the same problem. That brings a note to sessions on unrelated work, which is why a note
+being information, never an instruction, matters more here. A hidden note does not even
+match. The agents' tool searches every state, always (`reads.search_every_state`), so it
+finds a closed duplicate; the operator's page may filter a search by state, before the
+cap.
 
 ## The operator API
 

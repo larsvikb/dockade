@@ -37,6 +37,7 @@ COPY discovery.py ./discovery.py
 COPY execute.py ./execute.py
 COPY protocol.py ./protocol.py
 COPY surface.py ./surface.py
+COPY sessions.py ./sessions.py
 
 # The outcome audit's directory, created in the IMAGE so that a fresh named volume
 # mounted here inherits these permissions — Docker copies an empty volume's ownership

@@ -332,12 +332,16 @@ def load_discovery(env: dict[str, str] | None = None) -> types.ModuleType:
     Separate from ``load_tool_gateway`` because the two read different environments
     and a test that varies one must not have to satisfy the other's bind guard. Same
     fresh-name-per-call rule, and for the same reason: these constants resolve at
-    module scope. Its sibling ``outcomes`` resolves by plain name, as in the container."""
+    module scope. Its siblings ``outcomes`` and ``sessions`` resolve by plain name, as
+    in the container."""
     pkg_dir = str(ROOT / "tool-gateway")
     if pkg_dir not in sys.path:
         sys.path.insert(0, pkg_dir)
     previous = {k: os.environ.get(k) for k in (env or {})}
     os.environ.update(env or {})
+    # Its sibling ``sessions`` holds which servers need a session, so a cached one
+    # would carry one test's marks into the next: dropped, each load starts with none.
+    sys.modules.pop("sessions", None)
     try:
         name = f"dockade_discovery_{len(sys.modules)}"
         return _load(name, "tool-gateway/discovery.py")

@@ -59,6 +59,14 @@ eventually be wrong. The failure direction is the one that matters: an unreachab
 control plane refuses the call rather than running it, so an outage cannot become a
 default-allow wearing a disguise.
 
+**The gateway declares no client capabilities upstream, so dockade's ask or deny is the
+only confirmation a call gets.** The `initialize` it sends a server that needs a session
+(`tool-gateway/sessions.py`) offers none, and no other request declares any. A server
+that confirms its own destructive tools by elicitation only for a client declaring that
+capability skips the confirmation, and one that elicits anyway is refused
+(`discovery._answer_to`). Either way no server's own "are you sure?" reaches a human:
+the rule an operator wrote is what stands between the agent and the tool.
+
 **Every decision reaches the agent as a RESULT, not a protocol error**, generalising what
 `DESIGN.md` already required of the pending answer. Only a malformed request — no tool
 name, or arguments that are not an object — gets a JSON-RPC error, since nothing decided

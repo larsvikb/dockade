@@ -715,6 +715,21 @@ requestor reusing an id within a session.
 **The SDK's SSE replies ping every 15 s**, so a call whose response never comes keeps
 its stream busy, and a per-read timeout never fires on it.
 
+## A stateful MCP server refuses a request without its session
+
+Measured 2026-11-21 in the tier-1 sandbox, against the reference Python SDK (PyPI `mcp`
+2.3.0, `MCPServer`, streamable HTTP, on loopback).
+
+- **Stateful**, `tools/list` with no `Mcp-Session-Id` got **400**, JSON-RPC -32600
+  "Bad Request: Missing session ID". `initialize` got 200 with an `mcp-session-id`
+  header, and `notifications/initialized` under it 202. A request under an unknown or
+  DELETEd session got **404**, "Session not found".
+- **Stateless** (`stateless_http=True`), `tools/list` answered 200 with no session, and
+  `initialize` returned no session id.
+
+The spec says a server SHOULD answer a sessionless request with a 400, not that it
+must, so another server may refuse it another way.
+
 ## What one tool reply costs the tool gateway in memory, by shape
 
 The figures behind the tool gateway's settable memory cap (DESIGN.md, "Resource limits —

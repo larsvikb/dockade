@@ -516,6 +516,7 @@ dockade/
     surface.py              #   which tools the agent is shown, and under what name
     execute.py              #   authorize, then run: the only thing here that calls a server
     discovery.py            #   dials each server, reconciles against policy, pushes the inventory
+    sessions.py             #   which servers need an MCP session, and discovery's session with each
     outcomes.py             #   how each call ended — the gateway's own audit stream
     DESIGN.md               #   what the agent is shown, and what runs
     requirements.txt        #   pinned deps and their resolved closure, held equal to the control plane's

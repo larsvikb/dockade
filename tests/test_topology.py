@@ -14,7 +14,7 @@ relay-allowlist guard in ``test_control_plane_ui_js.py``.
 
 Read as text rather than through PyYAML, on purpose: the unit suite installs no
 packages (see ``tests/_loader.py``), and PyYAML is not in the stdlib. ``ComposeFormTests``
-holds both files to a subset of YAML, and ``_compose_tree`` reads that subset into a
+holds both files, and the example of a server outside the catalogue, to a subset of YAML, and ``_compose_tree`` reads that subset into a
 tree, refusing anything outside it; ``ComposeTreeParityTests`` holds the tree equal to
 PyYAML's wherever PyYAML is installed. Every rule reads the tree, so a key is read at
 its own depth. A field Compose takes in more than one shape is read in each, or its
@@ -61,6 +61,10 @@ COMPOSE_FILES = ("docker-compose.yml", "mcp-servers.yml")
 #: NOT declared — blind in exactly the place new services get added. Every reader
 #: builds its tree from here, so a mutant harness patches this one mapping.
 COMPOSE_TEXTS = {name: (ROOT / name).read_text() for name in COMPOSE_FILES}
+#: The example of a server outside the catalogue: a compose project of its own, which
+#: the Makefile never merges, so no rule over COMPOSE_FILES reads it.
+#: ``OutOfCatalogueServerTests`` holds its shape.
+EXAMPLE = "mcp-local.example.yml"
 ADDON = (ROOT / "proxies" / "egress" / "addon.py").read_text()
 HOLDS = (ROOT / "control-plane" / "holds.py").read_text()
 BOUNDARY = (ROOT / "sandbox-common" / "boundary-check.sh").read_text()
@@ -86,7 +90,8 @@ CONTROL_NETWORK_PORTS = {"control-net": MANAGE_PORT,
 #: mcp-servers.yml would be merged over docker-compose.yml's and read by no rule; an
 #: ``x-`` key exists to hold an anchor.
 _TOP_LEVEL_KEYS = {"docker-compose.yml": ("name", "networks", "volumes", "services"),
-                   "mcp-servers.yml": ("services",)}
+                   "mcp-servers.yml": ("services",),
+                   EXAMPLE: ("name", "services", "networks")}
 _KEY_LINE = re.compile(r"(?P<key>[A-Za-z0-9_.-]+):(?: +(?P<value>.*))?")
 _QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"' r"|'(?:[^']|'')*'")
 _BLOCK_HEADER = re.compile(r"[|>]-?")
@@ -825,6 +830,139 @@ class McpServerPlacementTests(unittest.TestCase):
                 ipaddress.ip_network("172.16.0.0/12")))
 
 
+#: The block of ``mcp-net`` reserved for servers outside the catalogue. Stated here and
+#: held equal to mcp-servers.yml's allocation header, so the two cannot drift.
+RESERVED_BLOCK = ipaddress.ip_network("172.28.0.128/25")
+#: The header's line for it: ``#``, the block as a CIDR, then exactly this label.
+_RESERVED_LINE = re.compile(r"^#\s+(\S+)\s+servers outside the catalogue \(reserved\)$",
+                            re.M)
+
+
+class OutOfCatalogueServerTests(unittest.TestCase):
+    """A server outside the catalogue runs as a compose project of its own on
+    ``mcp-net`` (DESIGN.md, "A server outside the catalogue is a compose project of its
+    own"), and pins an address in a block reserved for it, because the egress proxy
+    knows a caller only by its address.
+
+    The block is ``RESERVED_BLOCK``, held equal to the one line of mcp-servers.yml's
+    header that reads ``#  <cidr>  servers outside the catalogue (reserved)``. No
+    service in either compose file pins inside it, infrastructure included, so a pin
+    in another project never collides with dockade's own. ``EXAMPLE`` is held to the
+    shape a copy should keep. A copy someone runs is outside the repo, and nothing
+    here sees it: the launchers' gate (``sc_refuse_dual_homed``) is what checks it."""
+
+    def test_the_block_is_the_one_the_header_states(self):
+        found = _RESERVED_LINE.findall(COMPOSE_TEXTS["mcp-servers.yml"])
+        self.assertEqual(found, [str(RESERVED_BLOCK)],
+                         "mcp-servers.yml's allocation header states the reserved block "
+                         "once, in the form this class's docstring gives")
+
+    def test_the_block_is_inside_mcp_net(self):
+        self.assertTrue(RESERVED_BLOCK.subnet_of(ipaddress.ip_network(_subnet_of("mcp-net"))))
+
+    def test_no_compose_service_pins_inside_the_block(self):
+        checked = 0
+        for svc in _service_names():
+            if "mcp-net" not in _raw_networks(svc):
+                continue
+            pinned = _pin(svc, "mcp-net")
+            if pinned is None:
+                continue        # every mcp-net member pins: McpServerPlacementTests
+            checked += 1
+            with self.subTest(service=svc):
+                self.assertNotIn(ipaddress.ip_address(pinned), RESERVED_BLOCK,
+                                 f"{svc} pins {pinned}, inside the block reserved for "
+                                 "servers outside the catalogue")
+        self.assertGreater(checked, 0, "no mcp-net pin was read")
+
+    @staticmethod
+    def _example() -> dict:
+        return _compose_tree(EXAMPLE, (ROOT / EXAMPLE).read_text())
+
+    def _services(self) -> dict[str, dict]:
+        services = _mapping(self._example().get("services", {}), f"{EXAMPLE}'s services")
+        self.assertTrue(services, f"no services in {EXAMPLE}: every rule would pass")
+        return {name: _mapping(body, f"{EXAMPLE}'s {name}")
+                for name, body in services.items()}
+
+    def test_the_example_is_a_project_of_its_own(self):
+        # Without a `name:`, compose names a project after the file's folder, which for
+        # a copy in a folder named like the checkout is dockade's own project.
+        name = _scalar(self._example(), "name")
+        self.assertIsNotNone(name, f"{EXAMPLE} names no project")
+        self.assertNotEqual(name, _scalar(_tree("docker-compose.yml"), "name"))
+
+    def test_the_example_only_joins_mcp_net(self):
+        networks = _mapping(self._example().get("networks", {}), f"{EXAMPLE}'s networks")
+        self.assertEqual(set(networks), {"mcp-net"})
+        net = _mapping(networks["mcp-net"], f"{EXAMPLE}'s mcp-net")
+        self.assertEqual(_scalar(net, "external"), "true")
+        self.assertEqual(_scalar(net, "name"), "mcp-net")
+
+    def test_each_example_service_is_placed_as_a_catalogue_server(self):
+        for name, body in self._services().items():
+            with self.subTest(service=name):
+                self.assertEqual(_scalar(body, "container_name"), name)
+                self.assertEqual(_scalar(body, "hostname"), name)
+                self.assertNotIn("network_mode", body)
+                legs = _mapping(body.get("networks", {}), f"{name}'s networks")
+                self.assertEqual(set(legs), {"mcp-net"})
+                leg = _mapping(legs["mcp-net"], f"{name}'s mcp-net leg")
+                # An alias answers on mcp-net as the name does, so one spelled like a
+                # catalogue server would be dialled, credential and all, in its place.
+                self.assertNotIn("aliases", leg)
+                pinned = _scalar(leg, "ipv4_address")
+                self.assertIsNotNone(pinned, f"{name} does not pin an mcp-net address")
+                self.assertIn(ipaddress.ip_address(pinned), RESERVED_BLOCK)
+                self.assertNotIn("ports", body)
+                env = _key_values(body.get("environment", {}), f"{name}'s environment")
+                for var in ("HTTP_PROXY", "HTTPS_PROXY"):
+                    self.assertIn("egress-proxy", env.get(var, ""), var)
+
+    def test_each_example_service_starts_without_dockade_s_services(self):
+        # depends_on cannot name another project's service; restart covers the order.
+        for name, body in self._services().items():
+            with self.subTest(service=name):
+                self.assertNotIn("depends_on", body)
+                self.assertEqual(_scalar(body, "restart"), "unless-stopped")
+
+    def test_each_example_service_is_confined_as_a_catalogue_server(self):
+        # `read_only` is in the example and not asserted: a real image may need a
+        # writable root.
+        for name, body in self._services().items():
+            with self.subTest(service=name):
+                self.assertEqual(_strings_of(body.get("cap_drop", []), f"{name}'s cap_drop"),
+                                 ["ALL"])
+                self.assertNotIn("cap_add", body)
+                self.assertNotIn("privileged", body)
+                self.assertIn("no-new-privileges:true",
+                              _strings_of(body.get("security_opt", []),
+                                          f"{name}'s security_opt"))
+                self.assertIsNotNone(_scalar(body, "pids_limit"), f"{name}: no pids_limit")
+                mem = _scalar(body, "mem_limit")
+                self.assertIsNotNone(mem, f"{name}: no mem_limit")
+                self.assertEqual(_scalar(body, "memswap_limit"), mem)
+                # The two rules every compose service is held to that read the
+                # COMPOSE_FILES alone: no shared namespace, no runtime socket.
+                keys = NoServiceSharesAnotherNamespaceTests.KEYS
+                self.assertEqual([k for k in keys if k in body], [])
+                sockets = NoServiceHoldsTheRuntimeSocketTests.SOCKETS
+                self.assertEqual([v for v in _strings(body)
+                                  if any(s in v for s in sockets)], [])
+                for item in _sequence(body.get("volumes", []), f"{name}'s volumes"):
+                    # Read as _host_sources reads a compose service's.
+                    if isinstance(item, dict):
+                        if "source" not in item:
+                            continue    # a tmpfs, or an anonymous volume
+                        source = _plain_value(_scalar(item, "source"))
+                    elif len(fields := _plain_value(item).split(":")) > 1:
+                        source = fields[0]
+                    else:
+                        continue    # an anonymous volume's target
+                    with self.subTest(service=name, source=source):
+                        self.assertIsNone(_host_path_refusal(source))
+
+
 class AddressAllocationTests(unittest.TestCase):
     """Per network: pin every member's address, or pin none of them.
 
@@ -1326,7 +1464,7 @@ class GatewayPlacementTests(unittest.TestCase):
         self.assertNotIn(_subnet_of("sandbox-net"), _gateway_forbidden_default())
 
     def test_the_gateway_does_not_take_an_address_from_the_catalogue_range(self):
-        # mcp-servers.yml allocates .11+ to servers and grows; the gateway is not a
+        # mcp-servers.yml allocates .11-.127 to servers and grows; the gateway is not a
         # tenant of that catalogue. Overlap would not fail at boot — it would fail the
         # NEXT time a server was added and took an address already held.
         addr = ipaddress.ip_address(
@@ -3336,8 +3474,8 @@ class ComposeFormTests(unittest.TestCase):
     """``_compose_tree`` reads a subset of YAML; Compose reads all of it. Where the
     two would differ a rule reads one service and Compose runs another: ``networks:
     !reset`` makes Compose drop the block every placement rule still reads, and
-    ``"privileged": true`` is a key a reader of plain keys does not see. So both files
-    are held to the subset, and a form outside it fails here rather than every rule
+    ``"privileged": true`` is a key a reader of plain keys does not see. So both files,
+    and ``EXAMPLE``, are held to the subset, and a form outside it fails here rather than every rule
     having to consider it:
 
     - one document, its top-level keys from ``_TOP_LEVEL_KEYS``, each once;
@@ -3872,7 +4010,7 @@ class ComposeFormTests(unittest.TestCase):
     ]
 
     def test_each_compose_file_is_in_the_form_the_readers_read(self):
-        for name in COMPOSE_FILES:
+        for name in (*COMPOSE_FILES, EXAMPLE):
             with self.subTest(file=name):
                 self.assertEqual(_form_violations(name, (ROOT / name).read_text()), [])
 
@@ -4062,7 +4200,7 @@ class ComposeTreeParityTests(unittest.TestCase):
 
     def test_the_real_files(self):
         self.assert_parity([(name, name, (ROOT / name).read_text())
-                            for name in COMPOSE_FILES])
+                            for name in (*COMPOSE_FILES, EXAMPLE)])
 
     def test_every_edit_the_gate_accepts(self):
         tables = ComposeFormTests

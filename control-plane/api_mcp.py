@@ -116,8 +116,9 @@ def api_mcp_servers() -> list[dict]:
 def create_mcp_server(req: ServerCreateRequest, request: Request) -> JSONResponse:
     """Register a server so policy can be written about it. Starts nothing.
 
-    The operator names the server, matching `mcp-servers.yml`, because enumerating
-    what runs would need a docker socket on this container. So only the name's SHAPE
+    The operator names the server by its container name, as `mcp-servers.yml` or, for a
+    server outside the catalogue, a compose project of the operator's own declares it,
+    because enumerating what runs would need a docker socket on this container. So only the name's SHAPE
     is checked (``policy._server_name_error``). A typo registers a server with nothing
     behind it, which the inventory reports as unreachable once it is enabled: visible,
     and granting nothing.

@@ -216,6 +216,13 @@ report.
   path into the control plane if you disagree with it. Pinning the transitives has a
   cost too: a security fix in one of them arrives only with a reviewed bump, not
   with a rebuild.
+- **A server outside the catalogue calling a catalogue server directly.** An MCP
+  server run as a compose project of its own sits on the same flat `mcp-net` as the
+  catalogue, so it can dial each catalogue server; one holding its own credential
+  answers with no gateway policy and no gateway audit row. Running such a server is
+  trusting it as a neighbour, and it shares the catalogue's egress class. The gateway's
+  policy covers the calls that go through the gateway, which this one does not. See "A
+  server outside the catalogue is a compose project of its own" in `DESIGN.md`.
 - **Infra containers reaching the egress proxy.** The tool gateway and
   the llm share sandbox-net with the agent, and the proxy accepts on it. Their
   requests are not the agent's: they fall outside the sandbox pool, so they are

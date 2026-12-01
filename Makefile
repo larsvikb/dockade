@@ -32,6 +32,8 @@ SHELL := bash
 # second project so `depends_on: egress-proxy / condition: service_healthy` still
 # works and `mcp-net` needs no `external: true`. Every target inherits this, so a
 # bare `docker compose ...` typed by hand is the only way to get a partial view.
+# A server outside the catalogue is that second project, never a third -f here:
+# mcp-local.example.yml.
 COMPOSE := docker compose -f docker-compose.yml -f mcp-servers.yml
 # Where MCP client credentials live: one JSON file per server, OUTSIDE this repo,
 # because a sandbox launched with dockade as its workspace bind-mounts this tree
@@ -121,8 +123,8 @@ DOCKERFILES := claude-sandbox/Dockerfile opencode-sandbox/Dockerfile \
                tool-gateway/Dockerfile task-registry/Dockerfile
 # A GLOB for the workflows, not a list, so a second workflow is linted without
 # anyone remembering to register it — same reasoning as LAUNCHERS above.
-YAMLFILES := docker-compose.yml mcp-servers.yml .hadolint.yaml .yamllint \
-             $(wildcard .github/workflows/*.yml)
+YAMLFILES := docker-compose.yml mcp-servers.yml mcp-local.example.yml \
+             .hadolint.yaml .yamllint $(wildcard .github/workflows/*.yml)
 JSONFILES := $(shell git ls-files '*.json' 2>/dev/null)
 # Every non-test module, for make lint and make consistency. A GLOB per directory,
 # untracked files included, as LAUNCHERS, YAMLFILES and TESTFILES: a new module is
@@ -532,6 +534,7 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	if git rev-parse --git-dir >/dev/null 2>&1; then
 	  spdx_files=$$(git ls-files '*.py' '*.sh' '*.js' '*.html' \
 	                             'Makefile' 'docker-compose.yml' 'mcp-servers.yml' \
+	                             'mcp-local.example.yml' \
 	                             '*Dockerfile' '.github/workflows/*.yml')
 	  if [ -z "$$spdx_files" ]; then
 	    echo "  FAIL: the SPDX glob matched nothing — it would check silently. Renamed?"

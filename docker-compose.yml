@@ -118,7 +118,10 @@ networks:
   # Its tenants live in `mcp-servers.yml`, merged in by the Makefile's COMPOSE with
   # `-f`: this file owns the topology, that one owns a catalogue that grows. Both
   # are read by tests/test_topology.py, so a server added there still cannot join
-  # sandbox-net or take an egress leg.
+  # sandbox-net or take an egress leg. A server outside the catalogue joins from a
+  # project of its own (mcp-local.example.yml), at an address in the block
+  # mcp-servers.yml reserves for it; the tests cannot see one, and the launchers'
+  # gate refuses one with a sandbox-net leg (sandbox-lib.sh, sc_refuse_dual_homed).
   mcp-net:
     name: mcp-net
     driver: bridge
@@ -609,7 +612,7 @@ services:
       # container holds a write-capable credential, so one that could call the
       # gateway's agent-facing endpoint would drive approved tool calls laterally.
       #
-      # .2 rather than the .11+ range, which mcp-servers.yml allocates to servers:
+      # .2 rather than the .11-.127 range, which mcp-servers.yml allocates to servers:
       # the gateway is not a tenant of the catalogue and should not consume an
       # address from the block that grows.
       mcp-net:
@@ -737,7 +740,7 @@ services:
     restart: unless-stopped
     networks:
       # The agent listener, which the gateway dials by name. .3, below the catalogue's
-      # .11+ block, as the gateway's .2 is: not a tenant of mcp-servers.yml.
+      # .11-.127 range, as the gateway's .2 is: not a tenant of mcp-servers.yml.
       mcp-net:
         ipv4_address: 172.28.0.3
       # The operator listener, for the tasks UI.

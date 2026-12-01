@@ -187,6 +187,7 @@ REFFILES := $(SCRIPTS) \
             tool-gateway/execute.py \
             tool-gateway/protocol.py \
             tool-gateway/surface.py \
+            tool-gateway/sessions.py \
             tool-gateway/requirements.txt \
             control-plane-ui/app.py \
             ui-common/guards.py \
@@ -991,6 +992,8 @@ mcp-tools: ## List one server's tools and read-only hints: make mcp-tools SERVER
 	# Three details are measured rather than guessed (NOTES.md): the Authorization
 	# header is mandatory and format-checked, the server is stateless so `tools/list`
 	# needs no `initialize` handshake and no session header, and the reply is SSE.
+	# A sessionless probe on purpose: a server that issues sessions answers it with a
+	# 400, where the gateway goes on to open one (tool-gateway/sessions.py).
 	docker run --rm --network mcp-net $(CURL_IMAGE) \
 	  -sS -X POST 'http://mcp-$(SERVER):$(MCP_PORT)$(MCP_PATH)' \
 	  -H 'Authorization: Bearer $(MCP_PROBE_TOKEN)' \

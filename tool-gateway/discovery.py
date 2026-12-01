@@ -26,10 +26,12 @@ wrong. Execution policy is decided per call against rules an operator wrote, and
 tool absent from every list below is still denied by default if it is ever called.
 
 Three protocol facts, MEASURED rather than assumed (NOTES.md, "Driving the server by
-hand"; `make mcp-tools` is the same request by hand):
+hand"; `make mcp-tools` is the sessionless request by hand):
 
-  - `tools/list` needs NO `initialize` handshake and no session header. The server
-    is stateless, so enumeration is one POST.
+  - A stateless server answers `tools/list` with NO `initialize` handshake and no
+    session header, so enumerating one is one POST. One that issues sessions refuses
+    that with a 400, and is enumerated under a session (``sessions``; NOTES.md, "A
+    stateful MCP server refuses a request without its session").
   - The reply is SSE — `data: ` lines — not a bare JSON body.
   - The `Authorization` header is mandatory and FORMAT-checked, but enumeration
     never calls GitHub, so reading a tool surface does not spend a real credential.
@@ -58,6 +60,7 @@ import urllib.request
 from collections.abc import Iterable, Iterator
 
 import outcomes
+import sessions
 
 #: Where each request's id comes from: one per request for the gateway's lifetime, so
 #: no two requests in a session share one. The spec forbids a reused id, and a server
@@ -181,11 +184,17 @@ class DiscoveryError(Exception):
     between "it did not happen" and "it might have". The third kind, ``too-large``, is
     a reply refused for size (``_Reply``): the server answered, and the call most
     likely ran. Reading any of that back out of the message text would be the same
-    prose-parsing the audit columns exist to avoid."""
+    prose-parsing the audit columns exist to avoid.
 
-    def __init__(self, message: str, kind: str = "transport-error"):
+    ``status`` is the HTTP status a server refused the request with, and None for every
+    other failure, for the same reason: ``sessions`` tells a 400 (a session is needed)
+    and a 404 (the session expired) from the rest by it, never by the text."""
+
+    def __init__(self, message: str, kind: str = "transport-error",
+                 status: int | None = None):
         super().__init__(message)
         self.kind = kind
+        self.status = status
 
 
 #: What the control plane can do wrong on a call this module makes: no answer
@@ -501,9 +510,9 @@ def read_reply(stream, content_type: str | None, request_id: int, on_request) ->
     stream open after the response (NOTES.md, "A stateful MCP server talks back on a
     call's stream"). Any other type is read whole (``response_message``).
 
-    Bounds are the stream's, not this reader's: ``post`` hands it a ``_Reply``, whose
-    reads stop at ``REPLY_MAX`` bytes and at the request's deadline, so each event
-    before the cap is still parsed as it arrives."""
+    Bounds are the stream's, not this reader's: ``_exchange`` hands it a ``_Reply``,
+    whose reads stop at ``REPLY_MAX`` bytes and at the request's deadline, so each
+    event before the cap is still parsed as it arrives."""
     media = (content_type or "").partition(";")[0].strip().lower()
     if media == "text/event-stream":
         return _response(_events(stream), request_id, on_request)
@@ -518,7 +527,7 @@ def response_message(raw: bytes, request_id: int) -> dict:
     be framed as SSE, and a bare JSON body is legal for this transport: a reader that
     silently failed on either would be worse than one that kept working. A request in
     such a body goes unanswered, since the server ended the reply before it was read.
-    ``raw`` is already bounded: ``post`` reads it whole only to ``REPLY_MAX`` bytes
+    ``raw`` is already bounded: ``_exchange`` reads it whole only to ``REPLY_MAX`` bytes
     (``_Reply.read``)."""
     if re.search(rb"(?m)^data:", raw):
         return _response(_events(io.BytesIO(raw)), request_id, _unanswered)
@@ -544,7 +553,7 @@ def parse_tools(message: dict) -> list[dict]:
 
 class Deadline:
     """When a request, or a sequence of them, must have its reply: ``seconds`` from
-    now, on the monotonic clock. One is handed to every ``post`` on a path that shares
+    now, on the monotonic clock. One is handed to every request on a path that shares
     a bound, so each gets what the others left."""
 
     def __init__(self, seconds: float):
@@ -777,27 +786,42 @@ def _next_id() -> int:
 
 def post(entry: dict, message: dict, deadline: Deadline | None = None) -> dict:
     """One MCP request to the server a roster entry names, returning the JSON-RPC
-    response to it.
-
-    THE ONLY PLACE ANYTHING DIALS A SERVER, which is what makes the properties below
-    hold for enumeration and execution alike rather than for whichever one was written
-    first. Both send the same headers, resolve the same derived secret path and get the
-    same errors turned into `DiscoveryError`; the difference between them is the
-    message and the deadline, which is exactly what the two arguments are. ``_dial`` is
-    the dial itself, and nothing but this function and the answers it sends uses it.
+    response to it: ``_exchange`` with no headers of the caller's, its session id left
+    unread. Enumeration and execution both send through here, so both send the same
+    headers, resolve the same derived secret path and get the same errors turned into
+    `DiscoveryError`; the difference between them is the message and the deadline,
+    which is exactly what the arguments are.
 
     ``deadline`` bounds the whole request, its reply read to the response and every
-    answer sent on the way included (``_dial``); None is a fresh ``TIMEOUT``, which
-    bounds a ``tools/list``. A caller with several requests on one path passes each the
-    same one, so each gets what the others left. The reply is read to ``REPLY_MAX``
-    bytes and no further (``_Reply``).
+    answer sent on the way included (``_dial``); None is a fresh ``TIMEOUT``. A caller
+    with several requests on one path, as ``list_tools`` with a server that needs a
+    session, passes each the same one, so each gets what the others left."""
+    return _exchange(entry, message, deadline)[0]
+
+
+def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
+              extra: dict[str, str] | None = None,
+              notification: bool = False) -> tuple[dict | None, str | None]:
+    """One MCP message to the server a roster entry names: the JSON-RPC response to it
+    and the reply's ``Mcp-Session-Id``, or None for either.
+
+    THE ONLY PLACE ANYTHING DIALS A SERVER, which is what makes the properties below
+    hold for enumeration, execution and a session's handshake alike rather than for
+    whichever one was written first. ``post`` is this with nothing extra; ``sessions``
+    adds ``extra``, the session's headers, and sends ``notifications/initialized`` as a
+    ``notification``. ``_dial`` is the dial itself, and nothing but this function and
+    the answers it sends uses it.
+
+    ``deadline`` as ``post``'s. The reply is read to ``REPLY_MAX`` bytes and no further
+    (``_Reply``).
 
     The id is stamped here, on a copy of ``message``, and is new for every request
     (``_IDS``), so no caller can send a constant or a reused one; the response is the
-    one that carries it (``read_reply``). A request the server sends on the call's
-    stream is answered as it arrives (``_answer``), at the address and with the
-    headers the call went with, and at most ``_REFUSALS_LOGGED`` lines are logged of
-    them (``_capped_log``).
+    one that carries it (``read_reply``). A ``notification`` is sent without it and
+    has no response: any 2xx accepts it, its body unread. A request the server sends on
+    the call's stream is answered as it arrives (``_answer``), at the address and with
+    the headers the call went with, ``extra`` included, and at most
+    ``_REFUSALS_LOGGED`` lines are logged of them (``_capped_log``).
 
     The URL is built from what is checked here and from nothing else (``_dial``).
     ``check_name`` and ``check_endpoint`` run on every call, so neither the name nor
@@ -810,7 +834,7 @@ def post(entry: dict, message: dict, deadline: Deadline | None = None) -> dict:
     if deadline is None:
         deadline = Deadline(TIMEOUT)
     request_id = _next_id()
-    data = _body({**message, "id": request_id})
+    data = _body(message if notification else {**message, "id": request_id})
     server = entry.get("server")
     port, path = check_endpoint(entry.get("endpoint"))
     address = _placed(server, port)
@@ -821,12 +845,17 @@ def post(entry: dict, message: dict, deadline: Deadline | None = None) -> dict:
                "Host": f"{server}:{port}"}
     headers.update(auth_header(entry.get("auth") or {}, read_secret(server),
                                secret_path(server)))
+    headers.update(extra or {})
     target = (address, port, path)
     log = _capped_log(server)
     with _dial(server, target, data, headers, deadline) as response:
+        session = response.headers.get("Mcp-Session-Id")
+        if notification:
+            return None, session
         return read_reply(
             response, response.headers.get("Content-Type"), request_id,
-            lambda request: _answer(server, target, headers, request, deadline, log))
+            lambda request: _answer(server, target, headers, request, deadline,
+                                    log)), session
 
 
 def _capped_log(server: str):
@@ -897,10 +926,10 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
 @contextlib.contextmanager
 def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
           deadline: Deadline):
-    """``data`` POSTed to ``target``, an address, port and path ``post`` checked,
+    """``data`` POSTed to ``target``, an address, port and path ``_exchange`` checked,
     through ``_OPENER``, the response yielded open as a ``_Reply``, and every way that
-    can fail, its reading included, turned into a ``DiscoveryError``. ``post``'s alone,
-    for its request and the answers it sends.
+    can fail, its reading included, turned into a ``DiscoveryError``. ``_exchange``'s
+    alone, for its request and the answers it sends.
 
     Bound by ``deadline`` from the connect until this function exits, below
     http.client: the connect waits only what remains, and the watchdog shuts the
@@ -942,8 +971,9 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
             raise DiscoveryError(
                 f"HTTP {exc.code} from {server}, a redirect, not followed: its "
                 f"credential goes only to the address it was dialled on; it pointed "
-                f"{where}") from exc
-        raise DiscoveryError(f"HTTP {exc.code} from {server} — {exc.reason!r}") from exc
+                f"{where}", status=exc.code) from exc
+        raise DiscoveryError(f"HTTP {exc.code} from {server} — {exc.reason!r}",
+                             status=exc.code) from exc
     except (urllib.error.URLError, OSError) as exc:
         # TIMEOUT SEPARATED FIRST: a timeout here is the connect's, since one after it
         # is the overrun above. Nothing was received, so it keeps the wording it always
@@ -998,8 +1028,10 @@ def list_tools(entry: dict) -> tuple[list[dict], dict[str, int]]:
     """The tools a server exposes, TRIMMED, by asking it, and how many of its entries
     were malformed: ``{"entries": n, "dropped": m}``.
 
-    One POST, no handshake — see the module docstring for why that is enough, and for
-    where it was measured.
+    One POST without a session, as to any server, and for one that refuses it with a
+    400, the same request under a session (``sessions.request``): every request of
+    the round under one ``TIMEOUT``. The module docstring says where each was
+    measured.
 
     TWO READERS, one trim. What comes back is kept to the union of what the reconcile
     report and the agent-facing surface actually read, and nothing wider: the report
@@ -1007,7 +1039,13 @@ def list_tools(entry: dict) -> tuple[list[dict], dict[str, int]]:
     description and the schema, because an agent cannot call a tool whose arguments it
     cannot see. Trimming to only the first pair is what this did first, and it made the
     served tool list uncallable."""
-    response = post(entry, {"jsonrpc": "2.0", "method": "tools/list", "params": {}})
+    message = {"jsonrpc": "2.0", "method": "tools/list", "params": {}}
+    deadline = Deadline(TIMEOUT)
+    response = sessions.request(
+        entry.get("server"), message, lambda: post(entry, message, deadline),
+        lambda sent, headers, notification: _exchange(entry, sent, deadline, headers,
+                                                      notification),
+        DiscoveryError)
     # Trimmed HERE, at the point of reading, rather than downstream. A real reply
     # carries inline base64 `icons` as well — measured, see the byte split
     # `make mcp-tools` prints — and nothing reads them. The narrowing that crosses to
@@ -1180,8 +1218,9 @@ def reconcile_all(roster: list[dict]) -> list[dict]:
     """Dial every server on the roster and compare it with policy.
 
     The expensive half. Each entry is one request to a container holding a
-    write-capable credential, which is why the caller runs this on change rather than
-    on a short timer.
+    write-capable credential, or up to five to one that needs a session
+    (``sessions.request``), which is why the caller runs this on change rather than on
+    a short timer.
 
     Each server under its own guard, so one that raises something ``reconcile`` did
     not foresee reads NOT ENUMERATED, as a failed dial does, and the rest are still

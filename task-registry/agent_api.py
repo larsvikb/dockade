@@ -3,7 +3,8 @@
 
 Stateless, as the gateway is toward its own agents: one JSON-RPC message per POST and no
 session, so ``tools/list`` and ``tools/call`` each stand alone, which is how the gateway
-dials a server (``tool-gateway/discovery.py``). What is served is decided in
+dials a server that issues no session (``tool-gateway/discovery.py``; one that does is
+enumerated under a session, ``tool-gateway/sessions.py``). What is served is decided in
 ``handle`` and ``agent_tools``; the app only reads the request. ``build`` makes the
 app, and nothing here binds it.
 

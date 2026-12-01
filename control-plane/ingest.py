@@ -359,7 +359,8 @@ def _describe_tool(row: dict) -> str:
 #: ``outcomes.STATUSES`` by tests/test_control_plane_ingest.py — a word added there and
 #: not here is dropped silently at the door, which is the fail-safe direction but still
 #: a gap worth a test rather than a habit.
-TOOL_STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "timeout")
+TOOL_STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large",
+                 "timeout")
 
 #: The two streams, by name for the handlers that owe them lines
 #: (``api_authorize.authorize``, ``api_tool.tool_authorize`` and ``tool_claim``).

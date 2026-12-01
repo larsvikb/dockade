@@ -103,10 +103,13 @@ CONTENT_RECORD_MAX = int(os.environ.get("GATEWAY_CONTENT_RECORD_MAX", str(256 <<
 #:                    request was rejected, as opposed to the tool having run and failed
 #:   transport-error  no MCP answer at all — refused, HTTP error, unparseable — or
 #:                    one the gateway could not pass on
+#:   too-large        the server sent, or announced, more than GATEWAY_REPLY_MAX bytes
+#:                    on the reply, and the gateway stopped reading. The request was
+#:                    sent and most likely ran; nothing of the reply reached the agent.
 #:   timeout          no answer IN TIME, which is not the same thing: the call may have
 #:                    landed upstream. For an approved write that distinction is the
 #:                    whole question, and it is why the grant is spent either way.
-STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "timeout")
+STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large", "timeout")
 
 logger = logging.getLogger("tool-gateway.audit")
 content_logger = logging.getLogger("tool-gateway.content")

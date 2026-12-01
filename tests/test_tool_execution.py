@@ -1212,7 +1212,8 @@ class OutcomeRecordTests(ExecutionTestCase):
         # might have" — and the grant is spent either way, so the record is the only
         # place that distinction can live.
         for kind, expected in (("transport-error", "transport-error"),
-                               ("timeout", "timeout")):
+                               ("timeout", "timeout"),
+                               ("too-large", "too-large")):
             with self.subTest(kind=kind):
                 self.rows.clear()
 
@@ -1758,8 +1759,10 @@ class OutcomeRecordTests(ExecutionTestCase):
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 b"Connection: close\r\n\r\n" + b" " * 1001)
         self.assertTrue(result["isError"])
+        self.assertIn("the request was sent and may have run",
+                      result["content"][0]["text"])
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
-                         [("transport-error", "the reply from mcp-github passed 1000 "
+                         [("too-large", "the reply from mcp-github passed 1000 "
                            "bytes and was not read further; the request was sent and "
                            "may have run")])
 

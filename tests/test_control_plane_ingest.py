@@ -886,6 +886,30 @@ class ToolOutcomeDrainTests(IngestTestCase):
              "tool": "get_me", "approval_id": None, "status": "tool-error",
              "reason": "Resource not accessible by personal access token"}])
 
+    def test_an_over_cap_line_the_gateway_writes_reaches_the_store_and_its_card(self):
+        # The gateway's own writer, so the over-cap line is the one the gateway writes,
+        # and it reaches the store through the resume path (the equality test holds the
+        # rest of the vocabulary).
+        self._ask("op-id-big", "b" * 32)
+        reason = ("the reply from mcp-github passed 16777216 bytes and was not read "
+                  "further; the request was sent and may have run")
+        outcomes = load_outcomes({"GATEWAY_AUDIT_LOG": self.tool_path})
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcomes.setup()
+            try:
+                outcomes.record("too-large", "mcp-github", "get_me", reason,
+                                resume_token="b" * 32, client="172.30.0.130")
+            finally:
+                for handler in list(outcomes.logger.handlers):
+                    outcomes.logger.removeHandler(handler)
+                    handler.close()
+        cp.ingest._drain(self.tool)
+        with cp.store._connect() as conn:
+            stored = [tuple(r) for r in conn.execute(
+                "SELECT status, reason, approval_id, settled_by FROM audit "
+                "ORDER BY id")]
+        self.assertEqual(stored, [("too-large", reason, "op-id-big", "resume")])
+
     def test_the_result_facts_reach_the_store(self):
         sha = "ab" * 32
         self.write({"bytes": 42, "sha256": sha, "duration": 1.5},

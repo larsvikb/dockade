@@ -20,10 +20,11 @@ from taskdb import Refused, quoted_names
 TEXTS = {"approach": 4000, "tests": 2000, "out_of_scope": 1500, "risks": 1500,
          "review_verdict": 1000}
 
-#: The most review rounds a refiner runs before handing a plan in: the operator's cap,
-#: which `claim_plan`'s description states. The store does not apply it: the count is
-#: the agent's own word, so a refusal would only push one that ran over into reporting
-#: a false number. `REVIEW_ROUNDS_MAX` is a bound on what the store keeps.
+#: The most review rounds a refiner runs before handing a plan in when its repo's
+#: instructions set none: the default `claim_plan`'s description states, which a repo's
+#: instructions may change. The store does not apply it: the count is the agent's own
+#: word, so a refusal would only push one that ran over into reporting a false number.
+#: `REVIEW_ROUNDS_MAX` is a bound on what the store keeps.
 REVIEW_ROUNDS_CAP = 5
 REVIEW_ROUNDS_MAX = 20
 

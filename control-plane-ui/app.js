@@ -75,6 +75,31 @@ function shouldRetire(lastHeard, now, outstanding) {
   return outstanding && now - lastHeard >= STREAM_SILENT_MS;
 }
 
+// How long the stream may stay down before the page raises a desktop notice saying it
+// cannot see approvals. Counted from a 502 (the relay while the backend restarts),
+// backoffDelay retries at 1, 3, 7, 15 and 31 s and then at 61 s: a restart the 31 s
+// retry rides out never notifies, and an outage still standing after it is reported
+// 16 s before the 61 s retry could end it.
+const STREAM_DOWN_DWELL_MS = 45 * 1000;
+// The notice. Its tag is no approval id (those are hex), so it and a hold's notice
+// never replace each other.
+const STREAM_DOWN_NOTICE = {
+  title: "Dockade cannot see approvals",
+  body: "The approvals stream is down, so a hold raised meanwhile default-denies "
+      + "unseen.",
+  tag: "stream-down",
+};
+// Whether the stream-down notice is due: notifications granted, the stream down since
+// `downSince` for the dwell, and none raised in this outage yet (`raised`), so a
+// dismissed notice is not raised again until the stream has been heard. On any view,
+// visible or not: a visible console can be an unwatched one, and an outage has no card
+// on screen to spare it, as an arrival on the Approvals view has. Times are monotonic
+// milliseconds.
+function streamDownNoticeDue(permission, streamUp, downSince, now, raised) {
+  return permission === "granted" && !streamUp && !raised
+    && now - downSince >= STREAM_DOWN_DWELL_MS;
+}
+
 // ── the page ────────────────────────────────────────────────────────────────
 
 function start() {
@@ -205,7 +230,8 @@ function start() {
   // ── desktop notifications ─────────────────────────────────────────────────
   // The one indicator that reaches OUTSIDE the tab. Everything above it needs the
   // page to be looked at; see `approvalNotices` for why this one exists and
-  // `shouldNotify` for when it fires.
+  // `shouldNotify` for when it fires, and `streamDownNoticeDue` for the second notice,
+  // on the stream being down.
   const notifyEl = document.getElementById("notify");
   // tag (an approval id) -> the live Notification, so a hold that leaves the queue
   // takes its notice with it.
@@ -237,32 +263,38 @@ function start() {
     syncNotifyButton();
   });
 
+  // A notice raised, or null, with notifications latched off, if the constructor threw.
+  function raiseNotice(n) {
+    let note;
+    try {
+      // Deliberately NOT `requireInteraction`. Pinning the toast on screen until it is
+      // dealt with reads like the right call for a hold with a ~120s fuse, but Chrome
+      // answers a persistent notification with a Close button of its own — unlabelable
+      // from here, and a second way to dismiss next to the one the toast already has.
+      // An ordinary notification fades after a few seconds into the OS notification
+      // centre, which is where an operator who was away from the desk looks anyway;
+      // `closeNotice` and `heard` take it back out of there once what it says is over.
+      note = new Notification(n.title, { body: n.body, tag: n.tag || undefined });
+    } catch (e) {
+      notifyBroken = true;
+      syncNotifyButton();
+      return null;
+    }
+    note.onclick = () => {
+      // Bring the console forward AND land on the queue: a notification that raises
+      // the window on whatever view was last open has done half its job.
+      window.focus();
+      location.hash = "approvals";
+      note.close();
+    };
+    return note;
+  }
+
   function notifyArrivals(added, total) {
     if (!shouldNotify(notifyState(), notifyPrimed, visible(), current)) return;
     for (const n of approvalNotices(added, total)) {
-      let note;
-      try {
-        // Deliberately NOT `requireInteraction`. Pinning the toast on screen until it
-        // is dealt with reads like the right call for a hold with a ~120s fuse, but
-        // Chrome answers a persistent notification with a Close button of its own —
-        // unlabelable from here, and a second way to dismiss next to the one the
-        // toast already has. An ordinary notification fades after a few seconds into
-        // the OS notification centre, which is where an operator who was away from
-        // the desk looks anyway; `closeNotice` takes it back out of there when the
-        // hold is gone.
-        note = new Notification(n.title, { body: n.body, tag: n.tag || undefined });
-      } catch (e) {
-        notifyBroken = true;
-        syncNotifyButton();
-        return;
-      }
-      note.onclick = () => {
-        // Bring the console forward AND land on the queue: a notification that
-        // raises the window on whatever view was last open has done half its job.
-        window.focus();
-        location.hash = "approvals";
-        note.close();
-      };
+      const note = raiseNotice(n);
+      if (!note) return;
       // Kept until the HOLD departs rather than until the toast does. Dropping the
       // reference on the notification's own `close` event looks tidier and is wrong:
       // a toast that has merely faded into the notification centre is still there to
@@ -284,6 +316,36 @@ function start() {
     if (!note) return;
     notices.delete(id);
     note.close();
+  }
+
+  // The stream-down notice (`streamDownNoticeDue`), kept out of `notices` so that no
+  // hold's leaving closes it. `downSince` is when the stream last went down, set on the
+  // edge only, so an error repeated while down does not restart the dwell; the stream
+  // starts down, so a page that never reaches it notifies too. `downRaised` holds until
+  // the stream is heard: one notice per outage. A stream heard for a moment at least
+  // once a dwell never notifies, each hearing ending the outage.
+  let downSince = performance.now();
+  let downNotice = null;
+  let downRaised = false;
+
+  function streamLost() {
+    if (streamUp) downSince = performance.now();
+    streamUp = false;
+    updateIndicators();
+  }
+
+  function notifyStreamDown() {
+    if (!streamDownNoticeDue(notifyState(), streamUp, downSince, performance.now(),
+                             downRaised)) return;
+    downRaised = true;
+    downNotice = raiseNotice(STREAM_DOWN_NOTICE);
+  }
+
+  function closeStreamDownNotice() {
+    downRaised = false;
+    if (!downNotice) return;
+    downNotice.close();
+    downNotice = null;
   }
 
   // ── pending approvals, keyed by approval id ───────────────────────────────
@@ -1303,6 +1365,7 @@ function start() {
       attempt = 0;
       setConn("live", "up");
       updateIndicators();
+      closeStreamDownNotice();
     }
   }
 
@@ -1346,8 +1409,7 @@ function start() {
       // The feed is the only thing that tells us about pending approvals, so losing
       // it means we are blind, not idle — say so in the light rather than sitting on
       // a stale green.
-      streamUp = false;
-      updateIndicators();
+      streamLost();
       // The distinction the old code missed: EventSource retries BY ITSELF only from
       // CONNECTING. A non-200 response or a wrong MIME type puts it in CLOSED for
       // good — and that is reachable in ordinary operation, because the relay answers
@@ -1365,12 +1427,13 @@ function start() {
   // payload build sends nothing at all, so silence is the only sign of either; it gets
   // the same reconnect as an error. Not gated on visibility, as the stream is not.
   // Only a connection still outstanding is retired: a closed one has its retry
-  // pending already.
+  // pending already. Its tick raises the stream-down notice too, ahead of that early
+  // return, which an outage mostly takes, its connection closed with a retry pending.
   setInterval(() => {
+    notifyStreamDown();
     const outstanding = es !== null && es.readyState !== EventSource.CLOSED;
     if (!shouldRetire(lastHeard, performance.now(), outstanding)) return;
-    streamUp = false;
-    updateIndicators();
+    streamLost();
     retry("stream silent");
   }, HEARTBEAT_MS);
 
@@ -1464,4 +1527,5 @@ function start() {
 // nothing — see the header comment on why importing this file must be side-effect free.
 if (typeof document !== "undefined") { start(); }
 export { lampState, backoffDelay, RECONNECT_MIN_MS, RECONNECT_MAX_MS, shouldRetire,
-         HEARTBEAT_MS, STREAM_SILENT_MS };
+         HEARTBEAT_MS, STREAM_SILENT_MS, streamDownNoticeDue, STREAM_DOWN_DWELL_MS,
+         STREAM_DOWN_NOTICE };

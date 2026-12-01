@@ -9,13 +9,15 @@
 // "Empty vs. stale, on both polled lists"), the decisions' outage line and rows, for a
 // proxy failing closed (DESIGN.md, "Telling an outage denial from a policy denial"),
 // and the desktop notification: when an arrival raises one, when its hold's leaving
-// closes it, and the button that asks for it. Every expected value is worked out by
-// hand from that spec, app.js's comments on lampState, backoffDelay and
+// closes it, the button that asks for it, and the notice the stream raises once it has
+// been down past a dwell, closed when it is heard again. Every expected value is worked
+// out by hand from that spec, app.js's comments on lampState, backoffDelay and
 // STREAM_SILENT_MS, saturation.js's saturationState and ackCount with renderSaturation
 // and the Dismiss handler in app.js, status.js's sentences, audit.js's outageSummary,
 // renderGrouped, renderEvents and renderOutage, holds.js's approvalNotices,
-// shouldNotify and notifyButton with app.js's notifyArrivals and closeNotice, and
-// backend.js's fixture; none is copied from a run.
+// shouldNotify and notifyButton with app.js's notifyArrivals and closeNotice, app.js's
+// streamDownNoticeDue and STREAM_DOWN_DWELL_MS, and backend.js's fixture; none is
+// copied from a run.
 //
 //   node failing-state.test.js <served dir>
 //
@@ -47,9 +49,10 @@ if (!existsSync(BROWSER)) {
   process.exit(2);
 }
 
-// Long enough for a page load and twenty seconds of fake time; short enough that a
-// wedged page fails the run rather than hanging it.
-const TIMEOUT = { timeout: 60000 };
+// Long enough for a page load and a hundred and fifty seconds of fake time, the most a
+// stream-down notice case runs; short enough that a wedged page fails the run rather
+// than hanging it.
+const TIMEOUT = { timeout: 120000 };
 
 let browser;
 before(async () => { browser = await launch(); });
@@ -1067,4 +1070,144 @@ test("a constructor that throws is tried once for a push of two arrivals, the bu
 
   await act(() => helpers.push([...backend.HOLDS, backend.STALE_HOLD]));
   assert.deepEqual(await notices(page), { ...QUIET, raised: [EGRESS_NOTICE] });
+});
+
+// ── the stream-down notice ──────────────────────────────────────────────────
+
+// The second desktop notice (control-plane-ui/DESIGN.md, "Tabbed views + traffic-light
+// favicon"): app.js's streamDownNoticeDue, checked on the watchdog's tick, due once the
+// stream has been down STREAM_DOWN_DWELL_MS, 45 s, from the edge that took it down, on
+// any view whatever the visibility, and closed by the stream being heard again. Each case
+// silences the stream first, so no reconnect is heard unless it says so, and the stream
+// is heard, so up, at the load. After a drop at 0 the page reconnects at 1 s, and then
+// each silent stream is retired 15 s after it was made and the next made backoffDelay
+// later: at 16 and 18 s, 33 and 37 s, 52 and 60 s, 75 and 91 s, and 106 s.
+const STREAM_DOWN = {
+  title: "Dockade cannot see approvals",
+  body: "The approvals stream is down, so a hold raised meanwhile default-denies unseen.",
+  tag: "stream-down",
+};
+
+// A page loaded with `notify` at `hash`, its stream silenced and dropped at 0.
+async function droppedAtLoad(t, notify = {}, hash = "#policy") {
+  const p = await notifyPage(t, notify, hash);
+  await p.silence(true);
+  await p.act(p.helpers.drop);
+  return p;
+}
+
+test("a stream dropped with the page hidden raises the notice 45 s after the drop and "
+     + "not a second sooner, and the stream heard again closes it", TIMEOUT, async t => {
+  const { page, helpers, silence, tick, act } = await notifyPage(t);
+  await act(() => hide(page, true));
+  await silence(true);
+  await act(helpers.drop);
+  await tick(44000);
+  assert.deepEqual(await notices(page), QUIET);
+  await tick(1000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+
+  // The stream made at 37 s hears its next heartbeat at 46 s.
+  await silence(false);
+  await tick(1000);
+  assert.deepEqual(await notices(page),
+                   { ...QUIET, raised: [STREAM_DOWN], closed: ["stream-down"] });
+});
+
+// An outage over at 30 s: the stream made at 18 s is heard on its next heartbeat, at
+// 31 s, and so is every one after it.
+test("a drop the reconnects ride out raises no notice, well past 45 s", TIMEOUT,
+     async t => {
+  const { page, silence, tick } = await droppedAtLoad(t);
+  await tick(30000);
+  await silence(false);
+  await tick(70000);
+  assert.deepEqual(await notices(page), QUIET);
+});
+
+// A fault leaves the stream CONNECTING, which the watchdog retires at 15 s and remakes
+// at 16 s: the second fault, at 20 s, is on that stream, while the first still stands.
+test("a second fault while the stream is down does not move the notice from 45 s",
+     TIMEOUT, async t => {
+  const { page, helpers, silence, tick, act } = await notifyPage(t);
+  await silence(true);
+  await act(helpers.fault);
+  await tick(20000);
+  await act(helpers.fault);
+  await tick(24000);
+  assert.deepEqual(await notices(page), QUIET);
+  await tick(1000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+});
+
+// Silent from 0, the opening beat its last event, the stream is dropped by the
+// watchdog at 15 s, so the notice is due at 60 s.
+test("a silent stream raises the notice 45 s after the watchdog drops it, not after its "
+     + "last event", TIMEOUT, async t => {
+  const { page, silence, tick } = await notifyPage(t);
+  await silence(true);
+  await tick(59000);
+  assert.deepEqual(await notices(page), QUIET);
+  await tick(1000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+});
+
+test("a page whose stream is never heard raises the notice 45 s after the load",
+     TIMEOUT, async t => {
+  const { page, tick } = await approvalPage(t, { silent: true, hash: "#policy",
+                                                 notify: {} });
+  await tick(44000);
+  assert.deepEqual(await notices(page), QUIET);
+  await tick(1000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+});
+
+// Heard again at 101 s, on the stream made at 91 s, and dropped there: the next notice
+// is due at 146 s.
+test("an outage raises one notice however long it lasts; the next outage raises its "
+     + "own", TIMEOUT, async t => {
+  const { page, helpers, silence, tick, act } = await droppedAtLoad(t);
+  await tick(100000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+
+  await silence(false);
+  await tick(1000);
+  const once = { ...QUIET, raised: [STREAM_DOWN], closed: ["stream-down"] };
+  assert.deepEqual(await notices(page), once);
+  await silence(true);
+  await act(helpers.drop);
+  await tick(44000);
+  assert.deepEqual(await notices(page), once);
+  await tick(1000);
+  assert.deepEqual(await notices(page), { ...once, raised: [STREAM_DOWN, STREAM_DOWN] });
+});
+
+test("with permission not yet asked nothing is raised at 45 s; granted by the button at "
+     + "50 s, the notice comes on the next tick", TIMEOUT, async t => {
+  const { page, tick, act } = await droppedAtLoad(t, { permission: "default",
+                                                       answer: "granted" });
+  await tick(50000);
+  assert.deepEqual(await notices(page), QUIET);
+  await act(() => page.click("#notify"));
+  assert.deepEqual(await notices(page), { ...QUIET, asked: 1 });
+  await tick(1000);
+  assert.deepEqual(await notices(page), { ...QUIET, asked: 1, raised: [STREAM_DOWN] });
+});
+
+// Unlike an arrival, which its card on screen spares there (shouldNotify).
+test("on the Approvals view, visible, the notice is raised at 45 s", TIMEOUT,
+     async t => {
+  const { page, tick } = await droppedAtLoad(t, {}, "");
+  await tick(45000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+});
+
+test("a constructor that throws at 45 s is tried once, and the button then reads "
+     + "\"notifications unavailable\"", TIMEOUT, async t => {
+  const { page, tick } = await droppedAtLoad(t, { throws: true });
+  await tick(45000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+  assert.deepEqual(await notifyButtonShown(page), UNAVAILABLE_BUTTON);
+  await tick(10000);
+  assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
 });

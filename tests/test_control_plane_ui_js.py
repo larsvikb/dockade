@@ -4684,6 +4684,78 @@ class StreamWatchdogTests(unittest.TestCase):
         self.assertGreater(self.probe["silent_ms"], 1000 * (tick + 2 * busy))
 
 
+_STREAM_DOWN_PROBE = r"""
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/app.js`).href);
+const D = m.STREAM_DOWN_DWELL_MS;
+const due = (permission, up, raised, now) =>
+  m.streamDownNoticeDue(permission, up, 5000, now, raised);
+// The instant of each reconnect after a 502, counted from it: the sums of the delays.
+const retries = [];
+for (let i = 0, at = 0; i < 6; i++) retries.push(at += m.backoffDelay(i));
+console.log(JSON.stringify({
+  helper: typeof m.streamDownNoticeDue,
+  dwell_ms: D,
+  retries,
+  // Down since 5000, granted, none raised yet.
+  short: due("granted", false, false, 5000 + D - 1),
+  at: due("granted", false, false, 5000 + D),
+  long_after: due("granted", false, false, 5000 + 10 * D),
+  up: [D, 10 * D].map(t => due("granted", true, false, 5000 + t)),
+  raised: [D, 10 * D].map(t => due("granted", false, true, 5000 + t)),
+  not_granted: ["default", "denied", "unavailable"]
+    .map(p => due(p, false, false, 5000 + D)),
+}));
+"""
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping the stream-down notice tests")
+class StreamDownNoticeTests(unittest.TestCase):
+    """`streamDownNoticeDue`, whether the page raises its notice that it cannot see
+    approvals: granted, the stream down for `STREAM_DOWN_DWELL_MS`, and none raised in
+    this outage yet. The dwell is what keeps a backend restart from notifying."""
+
+    probe: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not _NODE:
+            raise AssertionError("node is not installed and DOCKADE_REQUIRE_TOOLS is set")
+        proc = subprocess.run(  # noqa: S603 (absolute path, fixed args)
+            [_NODE, "--input-type=module", "-e", _STREAM_DOWN_PROBE],
+            env={**os.environ, "DOCKADE_UI_DIR": str(_served_dir())},
+            capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"node could not run the stream-down probe:\n{proc.stderr}")
+        cls.probe = json.loads(proc.stdout)
+
+    def test_the_helper_is_exported(self):
+        self.assertEqual(self.probe["helper"], "function")
+
+    def test_due_at_the_dwell_and_not_a_millisecond_short(self):
+        self.assertFalse(self.probe["short"])
+        self.assertTrue(self.probe["at"])
+        self.assertTrue(self.probe["long_after"])
+
+    def test_never_while_the_stream_is_up(self):
+        self.assertEqual(self.probe["up"], [False] * 2)
+
+    def test_never_twice_in_one_outage(self):
+        self.assertEqual(self.probe["raised"], [False] * 2)
+
+    def test_only_with_notifications_granted(self):
+        self.assertEqual(self.probe["not_granted"], [False] * 3)
+
+    def test_the_dwell_falls_between_the_fifth_and_sixth_reconnect(self):
+        # Past the fifth, so a restart that reconnect rides out never notifies; short of
+        # the sixth, so an outage that outlasts the fifth is reported before the sixth
+        # could end it, rather than a moment before the reconnect that withdraws it.
+        retries = self.probe["retries"]
+        self.assertLess(retries[4], self.probe["dwell_ms"])
+        self.assertLess(self.probe["dwell_ms"], retries[5])
+
+
 _API_APPROVALS = ROOT / "control-plane" / "api_approvals.py"
 _STORE = ROOT / "control-plane" / "store.py"
 
@@ -4784,14 +4856,15 @@ class StreamWatchdogSourceTests(unittest.TestCase):
 
 class NotificationWiringSourceTests(unittest.TestCase):
     """The notification plumbing lives inside `start()`, so what the pure helpers
-    cannot cover is asserted against the source.
+    cannot cover is asserted against the source, for the hold notices; the stream-down
+    notice's wiring has its tests in a browser, `failing-state.test.js`.
 
     All three failures here are silent ones. A permission requested outside a click is
     refused by Firefox and Safari and never asked again — with no error, and a button
-    that has already hidden itself. A notice raised from anything but `diffPending`'s
-    arrivals would re-fire for holds already on screen on every push. And a notice that
-    is never closed keeps asking for a decision that has already default-denied, which
-    is worse than the notification not existing."""
+    that has already hidden itself. A hold's notice raised from anything but
+    `diffPending`'s arrivals would re-fire for holds already on screen on every push.
+    And a hold's notice that is never closed keeps asking for a decision that has
+    already default-denied, which is worse than the notification not existing."""
 
     def setUp(self):
         self.src = APP_JS.read_text()

@@ -55,12 +55,17 @@ export function toolRemaining(deadline, nowMs) {
 // unknown. "Allowed" is NOT "ran": the gateway executes on resumption, when the agent
 // comes back and claims the approval, so a message reading like a completed action
 // would misreport the one property that keeps an approved side effect from happening
-// with nobody to receive it.
-export function toolOutcomeMessage(d) {
+// with nobody to receive it. `ranFirst` words it for a card whose call was made before
+// it was raised, which shows the held result Allow releases.
+export function toolOutcomeMessage(d, ranFirst = false) {
   if (!d || d.outcome !== "allow") {
-    return { text: "✕ denied · the call will not run", tone: "bad" };
+    return { text: ranFirst ? "✕ denied · the call ran first; its result is discarded"
+                            : "✕ denied · the call will not run",
+             tone: "bad" };
   }
-  return { text: `✓ allowed${pinClause(d.pin)} · runs when the agent returns for it`,
+  return { text: `✓ allowed${pinClause(d.pin)} · `
+             + (ranFirst ? "its result is released when the agent returns for it"
+                         : "runs when the agent returns for it"),
            tone: "ok" };
 }
 
@@ -111,8 +116,9 @@ function pinClause(pin) {
 //   leftS    seconds to the card's deadline;
 //   live     whether the stream is delivering (app.js's `streamUp`), since a kept
 //            entry is only current while it is;
-//   card     { id, pin }: the approval id the record files the call under, and the
-//            pin the allow's answer reported, if any.
+//   card     { id, pin, ranFirst }: the approval id the record files the call under,
+//            the pin the allow's answer reported, if any, and whether the call ran
+//            before the card, so what the agent comes back for is its held result.
 //
 // Returns { state, final, text, tone, dwellMs, pinned }. `dwellMs` is null while the
 // card should stay, else how long it stays once it may go: a final state at once, for
@@ -148,8 +154,9 @@ export function grantedStep(prev, g, leftS, live, card) {
     return say("withdrawn", true, " · withdrawn by the agent", "", DWELL_MS.expired);
   }
   if (g && g.state === "lapsed") {
-    return say("lapsed", true, " · not claimed in time; it will not run", "bad",
-               DWELL_MS.expired);
+    return say("lapsed", true, card.ranFirst
+      ? " · not claimed in time; its result is discarded"
+      : " · not claimed in time; it will not run", "bad", DWELL_MS.expired);
   }
   if (g && g.state === "refused") {
     return say("refused", true, ` · claim refused by policy · ${record}`, "bad",

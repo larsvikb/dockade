@@ -194,7 +194,9 @@ volumes:
     name: dockade-tool-audit
   # What each tool call RETURNED, the bodies, written by the gateway and mounted by
   # nothing else (tool-gateway/outcomes.py). Not `tool-audit`, which the control plane
-  # mounts: response bodies must not reach the crown jewel's container.
+  # mounts: response bodies must not reach the crown jewel's container. The exception
+  # is no mount: a call run first sends a cut view of its result over the tool bridge
+  # for its card, kept until the ask closes (DESIGN.md, "Run then ask").
   # Size-bounded, and outside `make backup`.
   tool-content:
     name: dockade-tool-content

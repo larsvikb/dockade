@@ -170,7 +170,14 @@ reordering this rule forbids, performed by the renderer (`payloadHazards` in
 `control-plane-ui/payload.js`). Any other non-ASCII is only noted. The
 limit worth stating rather than engineering around: an operator cannot judge an
 opaque identifier, and resolving one would mean the control plane making its own MCP
-calls — new capability on the crown-jewel container and a fine SSRF surface.
+calls — new capability on the crown-jewel container and a fine SSRF surface. Where the
+operator sets a tool to run first, the gateway resolves it instead, by making the call
+(`DESIGN.md`, "Run then ask"): the card then shows a cut of the result under the
+arguments, labelled as the server's reply, set as text and escaped first where a hidden
+character could reorder it, as the arguments are (`buildHeldResult` in
+`control-plane-ui/app.js`, `payloadHazards` with `result`). In a result a line break
+and a tab are layout and are left as they are; every other control is still a hazard.
+It adds information, not trust: a subject line is written by whoever sent the mail.
 
 **A pin is shown stricter than a payload.** The same rule applies — the stored form,
 never a parsed copy — and one level further: every non-ASCII character in a pin is

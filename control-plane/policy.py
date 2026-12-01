@@ -972,6 +972,19 @@ def _tool_ruling(server: str, tool: str, args: object = None,
             None)
 
 
+def _run_first_rule(server: str, tool: str) -> bool:
+    """Whether the operator set ``tool`` on ``server`` to run first: its rule is `ask`
+    and its ``run_first`` is exactly 1. The operator's half of the question only; the
+    caller adds the server's half (``api_tool._runs_first``), which can only take the
+    option away. Any other stored value reads as off, since a call made before its card
+    is an effect a hand-edited row must not cause."""
+    with store._connect() as conn:
+        row = conn.execute(
+            "SELECT action, run_first FROM tool_rules WHERE server = ? AND tool = ?",
+            ((server or "").strip(), (tool or "").strip())).fetchone()
+    return row is not None and row["action"] == "ask" and row["run_first"] == 1
+
+
 # ── repo policy: what a `repo_rules` row means ───────────────────────────────
 # The governed git service's surface, keyed on (pattern, client_class) as egress is,
 # over repos rather than hosts (control-plane/DESIGN.md, "The repo surface"). Written

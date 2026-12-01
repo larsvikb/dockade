@@ -644,8 +644,8 @@ class ToolOutcomeRowTests(unittest.TestCase):
              "client": "172.30.0.130", "client_class": "sandbox", "reason": None,
              "server": "mcp-github", "tool": "get_me", "approval_id": None,
              "settled_by": None,
-             "resume_token": None, "call_token": None, "status": "ok",
-             "result_bytes": None,
+             "resume_token": None, "call_token": None, "disposition": None,
+             "status": "ok", "result_bytes": None,
              "result_sha256": None, "duration": None})
 
     SHA = "0123456789abcdef" * 4
@@ -693,9 +693,10 @@ class ToolOutcomeRowTests(unittest.TestCase):
     def test_the_row_fills_exactly_the_columns_it_is_inserted_under(self):
         # A name the INSERT does not list is silently dropped by `r.get(c)`, so a field
         # added to the mapper alone would vanish without failing anything. The extra
-        # keys are the tokens, which the settle pass takes out before the insert.
+        # keys are the tokens and the disposition, which the settle pass takes out
+        # before the insert.
         row = cp.ingest._tool_row(self.line(resume_token="c" * 32))
-        self.assertEqual(set(row) - {"resume_token", "call_token"},
+        self.assertEqual(set(row) - {"resume_token", "call_token", "disposition"},
                          set(cp.ingest._TOOL_COLUMNS))
         with cp.store._connect() as conn:
             cp.ingest._settle_tool_row(conn, row)
@@ -755,6 +756,11 @@ class ToolOutcomeRowTests(unittest.TestCase):
         # invisible, so it is held by a test rather than by a habit.
         outcomes = load_outcomes()
         self.assertEqual(set(cp.ingest.TOOL_STATUSES), set(outcomes.STATUSES))
+
+    def test_the_dispositions_match_the_gateways(self):
+        outcomes = load_outcomes()
+        self.assertEqual(cp.ingest.DISPOSITIONS, outcomes.DISPOSITIONS)
+        self.assertEqual(set(cp.ingest._SETTLED_BY), set(cp.ingest.DISPOSITIONS))
 
     def test_the_unsettled_server_matches_the_gateways(self):
         # holds._list_granted keeps a card `running` past a row on this server, since
@@ -1048,6 +1054,65 @@ class ToolOutcomeDrainTests(IngestTestCase):
                 "SELECT approval_id, settled_by FROM audit ORDER BY id")]
         self.assertEqual(marked, [("op-id-own", "resume"), ("op-id-own", None),
                                   (None, None), (None, None), (None, None)])
+
+    def test_a_call_run_first_is_settled_by_its_disposition(self):
+        # The held run, a release and a discard name the same card. Only the release
+        # is the card's ending (`resume`), so the held run never ends it.
+        self._ask("op-id-first", "a" * 32)
+        self.write({"resume_token": "a" * 32, "disposition": "held"},
+                   {"resume_token": "a" * 32, "disposition": "released"},
+                   {"resume_token": "a" * 32, "disposition": "discarded"},
+                   {"resume_token": "a" * 32},
+                   {"resume_token": "f" * 32, "disposition": "held"},
+                   {"call_token": self._mint(card="op-id-first"),
+                    "disposition": "held"})
+        cp.ingest._drain(self.tool)
+        with cp.store._connect() as conn:
+            marked = [tuple(r) for r in conn.execute(
+                "SELECT approval_id, settled_by FROM audit ORDER BY id")]
+        self.assertEqual(marked, [("op-id-first", "held"), ("op-id-first", "resume"),
+                                  ("op-id-first", "discarded"),
+                                  ("op-id-first", "resume"), (None, None),
+                                  ("op-id-first", None)])
+
+    def test_a_held_line_keeps_no_reason_and_a_release_does(self):
+        self._ask("op-id-why", "a" * 32)
+        self.write({"resume_token": "a" * 32, "disposition": "held",
+                    "status": "tool-error", "reason": "the server's own words"},
+                   {"resume_token": "a" * 32, "disposition": "released",
+                    "status": "tool-error", "reason": "the server's own words"})
+        cp.ingest._drain(self.tool)
+        self.assertEqual([r["reason"] for r in self.rows()],
+                         [None, "the server's own words"])
+
+    def test_a_line_with_an_unknown_disposition_is_dropped(self):
+        self._ask("op-id-odd", "a" * 32)
+        self.write(*({"resume_token": "a" * 32, "disposition": value}
+                     for value in ("released ", "Held", "", 1, True, ["held"])))
+        cp.ingest._drain(self.tool)
+        self.assertEqual(self.rows(), [])
+
+    def test_the_held_run_leaves_a_granted_card_open_and_the_release_ends_it(self):
+        self._ask("op-id-card", "a" * 32)
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET status='allowed', resolved_at=?, "
+                         "resolved_by='operator', claimed_at=? WHERE id='op-id-card'",
+                         (time.time(), time.time()))
+            conn.commit()
+        self.write({"resume_token": "a" * 32, "disposition": "held"})
+        cp.ingest._drain(self.tool)
+        [entry] = cp.holds._list_granted()
+        self.assertEqual(entry["state"], "running")
+        self.write({"resume_token": "a" * 32, "disposition": "discarded",
+                    "status": "ok"})
+        cp.ingest._drain(self.tool)
+        self.assertEqual(cp.holds._list_granted()[0]["state"], "running")
+        self.write({"resume_token": "a" * 32, "disposition": "released",
+                    "status": "tool-error", "reason": "released"})
+        cp.ingest._drain(self.tool)
+        [entry] = cp.holds._list_granted()
+        self.assertEqual((entry["state"], entry["status"], entry["reason"]),
+                         ("ended", "tool-error", "released"))
 
     def test_a_drain_that_rolls_back_leaves_the_token_unspent(self):
         # Exactly-once with the drain: the spend is on its connection and inside its

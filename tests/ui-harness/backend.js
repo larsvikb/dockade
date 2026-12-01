@@ -191,6 +191,18 @@ export const STALE_HOLD = {
               revoke_refused: null }],
   } };
 
+// A tool ask whose call ran before its card (run then ask), with the result the
+// gateway holds: cut, and carrying a U+202E, so the card escapes it first.
+export const RUN_FIRST_HOLD = {
+  id: "tool-3", kind: "tool", server: "mcp-mail", tool: "get_message",
+  ts: NOW + 30, deadline: NOW + 150, client: "172.28.0.5", sandbox_prefix: SANDBOX,
+  args_json: '{"message_id": "1a20e3bd370bf235"}',
+  pin_options: { fields: [{ field: "message_id", value: "1a20e3bd370bf235" }],
+                 unpinnable: [], refused: null, stale: [], timed_refused: null },
+  result: { view: "From: acme\nSubject: safe\u202eevil", cut: true, bytes: 2048,
+            sha256: "ab".repeat(32) },
+};
+
 // The record view, two pages of it: the first says there is an older one, and the
 // second, asked for with that cursor, says there is not. Only the first carries a
 // fail-closed denial, so paging to the second shows the outage line going away: it

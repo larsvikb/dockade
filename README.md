@@ -515,7 +515,7 @@ dockade/
     mcp.js                  #   the MCP surface from the form: what a server registration
                             #   records, the tool picker, what a tool rule will do — and
                             #   the MCP tab itself, which start() mounts
-    payload.js              #   a tool ask's payload as the operator sees it — imported by app.js
+    payload.js              #   a tool ask's payload and held result as the operator sees them — imported by app.js
     provenance.js           #   who acted, cut to what a table cell can hold
     saturation.js           #   hold-cap pressure: when requests are being refused unheard,
                             #   the banner, and what dismissing it acknowledges
@@ -555,6 +555,7 @@ dockade/
     protocol.py             #   the MCP wire: JSON-RPC in, JSON-RPC out, no I/O
     surface.py              #   which tools the agent is shown, and under what name
     execute.py              #   authorize, then run: the only thing here that calls a server
+    held.py                 #   results of calls run before their card, held until a human answers
     discovery.py            #   dials each server, reconciles against policy, pushes the inventory
     sessions.py             #   which servers need an MCP session, and discovery's session with each
     outcomes.py             #   how each call ended — the gateway's own audit stream

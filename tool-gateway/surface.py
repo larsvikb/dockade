@@ -111,7 +111,9 @@ ASK_NOTICE = ("Approval required: calling this returns a resume token rather tha
 #: A CATEGORY WITH ITS OWN RULE, and the rule is that a native tool must not cause an
 #: ungoverned side effect. Resumption sits precisely on that line — it does cause one —
 #: and is admissible only because the effect is bound to an ask a human explicitly
-#: approved, with arguments they read. Withdrawal meets it the other way: its only
+#: approved, with arguments they read: the call, or, for a call run before its card,
+#: the release of the result the human read, bound by its hash. Withdrawal meets it the
+#: other way: its only
 #: effect is to retire an ask, which takes capability away and never adds any. The
 #: next native tool will inherit neither property, which is why the criterion is
 #: written down rather than left to be inferred from these two being safe.
@@ -134,9 +136,9 @@ _RESUME_TOKEN = {"type": "string",
 NATIVE_TOOLS = [{
     "name": RESUME_TOOL,
     # Blunt about the two things a model would otherwise get wrong: that this RUNS the
-    # call rather than collecting a result that already exists, and that it is
-    # single-use. A name like `get_result` would have implied both incorrectly, which
-    # is why it is not called that.
+    # call, unless the operator set it to run before asking, and that it is single-use.
+    # A name like `get_result` would have implied both incorrectly, which is why it is
+    # not called that.
     # Every MCP client puts this text in front of the model, which makes it the one
     # channel that reaches an agent whatever harness it is running in. Anything an
     # agent MUST know to use this correctly belongs here rather than in a per-harness
@@ -144,10 +146,11 @@ NATIVE_TOOLS = [{
     # the sandbox's CLAUDE.md / AGENTS.md.
     "description": (
         "Finish a tool call that was held for human approval. Pass the resume_token "
-        "from the pending result. If the approval was granted this RUNS the call and returns "
-        "its result, and it can only be done once. If it is still pending it says so "
-        "and nothing runs; if it was denied, expired or withdrawn it says that, and "
-        "retrying will not change it. Asking again while it is pending is free. Set "
+        "from the pending result. If the approval was granted this RUNS the call and "
+        "returns its result, or, where the pending result said the call was already "
+        "made, returns the result held from it; either can only be done once. If it is "
+        "still pending it says so and nothing runs; if it was denied, expired or "
+        "withdrawn it says that, and retrying will not change it. Asking again while it is pending is free. Set "
         "wait_seconds to have this call block until the answer arrives instead of "
         "returning immediately — useful when you have nothing else to do, while a "
         "zero wait lets you go and do other work and come back."),
@@ -202,8 +205,9 @@ def curate(roster: list[dict], enumerated: dict[str, list[dict]]
     ``annotations`` stays behind: `readOnlyHint` is server-supplied, therefore
     untrusted, and a client that treats it as a reason to skip its own prompt would be
     taking a third party's word for how dangerous a call is. It has a legitimate home —
-    labelling the operator's picker, where a human reads it as a claim — and the agent
-    is not it. The same reasoning drops icons and any other field a server volunteers:
+    labelling the operator's picker, where a human reads it as a claim, and taking run
+    first away from a tool the server does not call read-only — and the agent is not
+    it. The same reasoning drops icons and any other field a server volunteers:
     everything served here is third-party text entering the agent's context, so the
     list of fields that cross is a decision rather than a passthrough.
 

@@ -446,7 +446,8 @@ def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,
 
     Nothing is blocked, so there is no event, group or waiter; the decision lands on
     the row for the agent to collect. Nothing executes here either: the gateway runs
-    the call only when the agent comes back and claims it (``api_tool.tool_claim``).
+    the call only when the agent comes back and claims it (``api_tool.tool_claim``),
+    or, for a call it ran first, releases the result it holds then.
 
     Unlike the egress half, this writes its own audit row. There, the released
     waiter writes it; here there is no waiter, so without this row a human would
@@ -494,15 +495,33 @@ def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,
                  client=ask["client"],
                  client_class=policy._client_class(ask["client"]),
                  actor=actor, server=ask["server"], tool=ask["tool"],
-                 approval_id=approval_id,
+                 approval_id=approval_id, **_held_facts(ask),
                  reason=f"tool ask {action}ed; {ask['tool']} on "
-                        f"{ask['server']} — the call runs only if the agent returns "
-                        f"for it" if action == "allow" else
-                        f"tool ask denied; {ask['tool']} on "
-                        f"{ask['server']} will not run")
+                        f"{ask['server']} — {_after_allow(ask)}"
+                        if action == "allow" else
+                        f"tool ask denied; {ask['tool']} on {ask['server']} "
+                        + ("ran first, and its held result is discarded"
+                           if ask["result_sha256"] is not None else "will not run"))
     return JSONResponse({"ok": True, "kind": "tool", "outcome": action,
                          "status": status, "server": ask["server"],
                          "tool": ask["tool"]})
+
+
+def _held_facts(ask: dict) -> dict:
+    """The size and hash of the result an ask's call ran first for, as audit fields: a
+    resolve row carries what it released or discarded, never the view. Empty for an ask
+    whose call did not run first."""
+    if ask["result_sha256"] is None:
+        return {}
+    return {"result_bytes": ask["result_bytes"], "result_sha256": ask["result_sha256"]}
+
+
+def _after_allow(ask: dict) -> str:
+    """What an allow sets going, for its audit row."""
+    if ask["result_sha256"] is not None:
+        return ("the call ran first, and its held result is released only if the agent "
+                "returns for it")
+    return "the call runs only if the agent returns for it"
 
 
 def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
@@ -575,10 +594,10 @@ def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
     where = dict(client=ask["client"], client_class=policy._client_class(ask["client"]),
                  actor=actor, server=ask["server"], tool=ask["tool"],
                  approval_id=approval_id)
-    store._audit("allow", stage="tool-ask", **where,
+    store._audit("allow", stage="tool-ask", **where, **_held_facts(ask),
                  reason=f"tool ask allowed and pinned on {named} (pin "
                         f"{answer.pin_id}{in_place}); {ask['tool']} on {ask['server']} "
-                        f"— the call runs only if the agent returns for it")
+                        f"— {_after_allow(ask)}")
     # Standing policy, recorded as policy is: a new pin gets the word a rule's creation
     # gets, a pin that now lasts longer the word a rule's edit gets, and the pin's
     # revoke is the counterpart of both. Each says which sandboxes the pin answers.

@@ -33,7 +33,10 @@ exact bytes the agent was sent (``protocol.encode``), and how long the dial took
 body itself goes to a second file, the CONTENT stream, on a volume only this
 container mounts: what entered the agent's context stays answerable for as long as
 the file holds it, while the control plane gets the facts and never the
-attacker-authored text (DESIGN.md, "Only the gateway can say how a call ended").
+attacker-authored text (DESIGN.md, "Only the gateway can say how a call ended"). The
+one exception is not this stream's: a call run first sends its card a cut view of its
+result until the ask closes (DESIGN.md, "Run then ask"), and its held line here carries
+no reason, so the server's text reaches the store only with an approved release.
 That file's window is BYTES, not time: it rotates at a size, and how many calls it
 covers depends on how large their results were. It is not drained, not backed up,
 and never printed: `make tool-content SHA=<hash>` reads it, inside this container.
@@ -110,6 +113,13 @@ CONTENT_RECORD_MAX = int(os.environ.get("GATEWAY_CONTENT_RECORD_MAX", str(256 <<
 #:                    landed upstream. For an approved write that distinction is the
 #:                    whole question, and it is why the grant is spent either way.
 STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large", "timeout")
+
+#: What became of the result of a call run before its card (``held.py``), on the lines
+#: about one: ``held`` on the line the call itself writes, then ``released`` when an
+#: approval hands it to the agent, or ``discarded`` when nothing will. Every other line
+#: carries none. The control plane files each under its own word, so the run is never
+#: taken for the card's ending (``ingest.DISPOSITIONS``, held equal by a test).
+DISPOSITIONS = ("held", "released", "discarded")
 
 logger = logging.getLogger("tool-gateway.audit")
 content_logger = logging.getLogger("tool-gateway.content")
@@ -311,7 +321,7 @@ def _keep(ts: float, server: str, tool: str, client: str | None, body: bytes,
 def record(status: str, server: str, tool: str, reason: str | None = None,
            resume_token: str | None = None, client: str | None = None,
            result: dict | None = None, duration: float | None = None,
-           call_token: str | None = None) -> None:
+           call_token: str | None = None, disposition: str | None = None) -> None:
     """Write one outcome. Returns nothing and RAISES NOTHING.
 
     The swallow is deliberate and is the one place in this file worth arguing about. By
@@ -337,14 +347,15 @@ def record(status: str, server: str, tool: str, reason: str | None = None,
     ``resume_token`` names the ask a resumed call spent, and ``call_token`` the pin's
     answer to an allowed one; the control plane maps either to its card. Both keys are
     on every line, null when absent, so the ingest never has to tell "none" from a
-    line written before the key existed."""
+    line written before the key existed. ``disposition``, one of ``DISPOSITIONS`` or
+    None, is on every line the same way."""
     ts = round(time.time(), 3)
     body = _wire(result)
     digest = None if body is None else hashlib.sha256(body).hexdigest()
     entry = {"ts": ts, "stage": "tool-result",
              "status": status, "server": _field(server), "tool": _field(tool),
              "resume_token": _field(resume_token), "call_token": _field(call_token),
-             "client": _field(client),
+             "disposition": disposition, "client": _field(client),
              "reason": _field(reason),
              "bytes": None if body is None else len(body), "sha256": digest,
              "duration": None if duration is None else round(duration, 3)}
@@ -362,6 +373,7 @@ def record(status: str, server: str, tool: str, reason: str | None = None,
     print(f"OUTCOME {status} {_printable(server)}__{_printable(tool)}"
           + (f" resume_token={_printable(resume_token)}" if resume_token else "")
           + (f" call_token={_printable(call_token)}" if call_token else "")
+          + (f" result={_printable(disposition)}" if disposition else "")
           + (f" client={_printable(client)}" if client else "")
           + (f" sha256={digest}" if digest else "")
           + (f" :: {_printable(reason)}" if reason else ""), flush=True)

@@ -639,6 +639,23 @@ if not math.isfinite(TOOL_OUTCOME_WAIT) or TOOL_OUTCOME_WAIT <= 0:
 # as the thing they are approving, and the hidden tail is where anything worth hiding
 # would go.
 TOOL_ARGS_MAX = 8192
+# How long an ask whose call runs first may wait for the gateway's report of the held
+# result (``api_tool.tool_result``) before it expires with no card. Counted from the
+# ask's ``ts``. It must outlast the gateway's call timeout plus two control-plane
+# answers (the decision, then the report), or a slow call that did run has its report
+# refused; tests/test_topology.py holds it above compose's values. An env var like the
+# bounds above: too short fails closed, a result discarded and nothing released.
+TOOL_PREPARE_TIMEOUT = float(os.environ.get("CONTROL_TOOL_PREPARE_TIMEOUT", "120"))
+# NaN would never fall due and infinity never expire a report that is not coming, so
+# either is refused at import, as a bound of zero or less is.
+if not math.isfinite(TOOL_PREPARE_TIMEOUT) or TOOL_PREPARE_TIMEOUT <= 0:
+    raise ValueError(f"CONTROL_TOOL_PREPARE_TIMEOUT must be a finite number of seconds "
+                     f"above zero, not {TOOL_PREPARE_TIMEOUT!r}")
+# The most of a held result's text a card shows, in characters. The gateway cuts first,
+# at its own limit; this one is the store's, since the view is a third party's text
+# held in the crown-jewel store until the ask closes. A display bound, not a hold
+# bound: the hash and size always describe the whole result.
+TOOL_VIEW_MAX = 4096
 
 
 def _canonical_args(args: object) -> str:
@@ -675,7 +692,9 @@ def _args_digest(server: str, tool: str, args_json: str) -> str:
 class ToolAsk(NamedTuple):
     """Outcome of registering an ask. Either ``refused`` is set, or ``approval_id`` and
     ``resume_token`` both are; ``joined`` means an identical ask was already pending
-    and this attached to it rather than raising a second card.
+    and this attached to it rather than raising a second card. ``run_first`` means the
+    ask's call runs, or ran, before its card: a new ask registered to run first, or a
+    joined one that was.
 
     Two handles on one ask, for two parties: ``approval_id`` is the operator's, and
     never leaves the control plane; ``resume_token`` is the agent's, and is the only
@@ -685,14 +704,18 @@ class ToolAsk(NamedTuple):
     refused: str | None
     deadline: float
     resume_token: str | None = None
+    run_first: bool = False
 
 
 def _expire_tool_asks() -> int:
     """Retire every ask whose window has run out. Returns how many.
 
-    TWO windows, because an ask waits twice. A `pending` row waits for a human and
-    falls due at its ``deadline``; an `allowed` row nobody has claimed waits for a
-    GATEWAY, and falls due ``TOOL_GRANT_TIMEOUT`` after the human answered.
+    THREE windows, because an ask can wait three times. A `preparing` row waits for the
+    gateway's report of the result it holds, and falls due ``TOOL_PREPARE_TIMEOUT``
+    after it was raised; a `pending` row waits for a human and falls due at its
+    ``deadline``; an `allowed` row nobody has claimed waits for a GATEWAY, and falls
+    due ``TOOL_GRANT_TIMEOUT`` after the human answered. Each closing write clears the
+    held result's view, keeping its hash and size.
 
     LAZY, and called wherever an ask is read: nothing blocks on a tool ask, so there
     is no waiter whose timeout could enforce the window, and a row can simply be read
@@ -717,31 +740,46 @@ def _expire_tool_asks() -> int:
     row audited is exactly the row this call changed."""
     now = time.time()
     grant_cutoff = now - TOOL_GRANT_TIMEOUT
+    prepare_cutoff = now - TOOL_PREPARE_TIMEOUT
     with store._connect() as conn:
-        # One probe for both windows, so the nothing-to-do case stays a single read.
+        # One probe for every window, so the nothing-to-do case stays a single read.
         due = conn.execute(
-            "SELECT id, server, tool, client, status FROM tool_approvals "
+            "SELECT id, server, tool, client, status, result_sha256, result_bytes "
+            "FROM tool_approvals "
             "WHERE (status='pending' AND deadline <= ?) "
+            "OR (status='preparing' AND ts <= ?) "
             "OR (status='allowed' AND claimed_at IS NULL "
             "    AND resolved_at IS NOT NULL AND resolved_at <= ?)",
-            (now, grant_cutoff)).fetchall()
+            (now, prepare_cutoff, grant_cutoff)).fetchall()
         if not due:
             return 0
         retired = []
         for row in due:
             if row["status"] == "pending":
                 changed = conn.execute(
-                    "UPDATE tool_approvals SET status='expired', resolved_at=? "
+                    "UPDATE tool_approvals SET status='expired', resolved_at=?, "
+                    "result_view=NULL "
                     "WHERE id=? AND status='pending' AND deadline <= ?",
                     (now, row["id"], now)).rowcount
                 why = (f"no decision within the tool hold window "
                        f"({policy._short_duration(TOOL_HOLD_TIMEOUT)}) — default-deny; "
-                       f"{row['tool']} on {row['server']} will not run")
+                       f"{row['tool']} on {row['server']} will not run"
+                       + ("; the result of the call it ran first is not released"
+                          if row["result_sha256"] is not None else ""))
+            elif row["status"] == "preparing":
+                changed = conn.execute(
+                    "UPDATE tool_approvals SET status='expired', resolved_at=? "
+                    "WHERE id=? AND status='preparing' AND ts <= ?",
+                    (now, row["id"], prepare_cutoff)).rowcount
+                why = (f"the call to {row['tool']} on {row['server']} was to run "
+                       f"first, and the gateway reported no held result within "
+                       f"{policy._short_duration(TOOL_PREPARE_TIMEOUT)}; no card was "
+                       f"raised, and nothing will be released")
             else:
                 # Separate statement rather than one OR'd UPDATE, because the SET
                 # clauses differ: see the ``resolved_at`` paragraph above.
                 changed = conn.execute(
-                    "UPDATE tool_approvals SET status='expired' "
+                    "UPDATE tool_approvals SET status='expired', result_view=NULL "
                     "WHERE id=? AND status='allowed' AND claimed_at IS NULL "
                     "AND resolved_at IS NOT NULL AND resolved_at <= ?",
                     (row["id"], grant_cutoff)).rowcount
@@ -755,15 +793,23 @@ def _expire_tool_asks() -> int:
         store._audit("deny", stage="tool-ask", client=row["client"],
                      client_class=policy._client_class(row["client"]),
                      server=row["server"], tool=row["tool"], approval_id=row["id"],
-                     reason=why)
+                     result_bytes=row["result_bytes"],
+                     result_sha256=row["result_sha256"], reason=why)
     return len(retired)
 
 
 def _register_tool_ask(server: str, tool: str, args: object,
                        client: str | None = None,
                        schema_digest: str | None = None,
-                       sandbox: str | None = None) -> ToolAsk:
+                       sandbox: str | None = None,
+                       run_first: bool = False) -> ToolAsk:
     """Raise a card for a tool call, or attach to the identical one already pending.
+
+    With ``run_first`` a new ask is `preparing` rather than pending: its call is made
+    before the card, and the card appears only once the gateway reports the result it
+    holds (``_held_result``). An identical call joins a `preparing` ask as it joins a
+    pending one, runs nothing, and is told whether the ask it joined ran first, which
+    is that ask's own state, not this call's rule.
 
     ``schema_digest`` is the digest of the tool's arguments the gateway served, which
     a pin from this card is bound to. It is in the join key, so a card raised under one
@@ -800,9 +846,12 @@ def _register_tool_ask(server: str, tool: str, args: object,
     digest = _args_digest(server, tool, args_json)
     now = time.time()
     with _LOCK, store._connect() as conn:
+        # `preparing` counts as pending throughout: it is joined, and it is a card the
+        # caps must leave room for, since it becomes one.
         pending = conn.execute(
             "SELECT id, client, deadline, args_digest, schema_digest, resume_token, "
-            "sandbox FROM tool_approvals WHERE status='pending' ORDER BY ts").fetchall()
+            "sandbox, status, result_sha256 FROM tool_approvals "
+            "WHERE status IN ('pending', 'preparing') ORDER BY ts").fetchall()
         # The client is in the join key for the reason it is in ``_group_key``: a card
         # names one caller, and answering one sandbox's question must not silently
         # answer another's.
@@ -813,7 +862,9 @@ def _register_tool_ask(server: str, tool: str, args: object,
                 # The pending row's OWN token, so every agent sharing an ask holds
                 # one handle on it.
                 return ToolAsk(row["id"], True, None, row["deadline"],
-                               row["resume_token"])
+                               row["resume_token"],
+                               row["status"] == "preparing"
+                               or row["result_sha256"] is not None)
 
         if len(pending) >= MAX_TOOL_PENDING:
             return _refuse_tool("global tool asks")
@@ -848,11 +899,12 @@ def _register_tool_ask(server: str, tool: str, args: object,
         conn.execute(
             "INSERT INTO tool_approvals(id, ts, server, tool, args_json, "
             "args_digest, client, status, deadline, schema_digest, resume_token, "
-            "sandbox) VALUES (?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?)",
-            (approval_id, now, server, tool, args_json, digest, client, deadline,
+            "sandbox) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (approval_id, now, server, tool, args_json, digest, client,
+             "preparing" if run_first else "pending", deadline,
              schema_digest, resume_token, sandbox))
         conn.commit()
-        return ToolAsk(approval_id, False, None, deadline, resume_token)
+        return ToolAsk(approval_id, False, None, deadline, resume_token, run_first)
 
 
 def _refuse_tool(scope: str, detail: str = "") -> ToolAsk:
@@ -872,10 +924,11 @@ def _refuse_tool(scope: str, detail: str = "") -> ToolAsk:
 
 # What either ask lookup returns. Of the sandbox id only whether there is one, which a
 # timed pin needs (``api_approvals._allow_pinned``), so the id is in no dict built from
-# a lookup.
+# a lookup. Of a held result its size and hash, never its view: what a lookup returns
+# reaches audit rows and the gateway's answers, and the view is for the card alone.
 _ASK_COLUMNS = ("id, ts, server, tool, args_json, client, status, deadline, "
                 "resolved_at, claimed_at, schema_digest, "
-                "sandbox IS NOT NULL AS has_sandbox")
+                "sandbox IS NOT NULL AS has_sandbox, result_bytes, result_sha256")
 
 
 def _get_tool_ask(approval_id: str) -> dict | None:
@@ -938,8 +991,8 @@ def _resolve_tool_ask(approval_id: str, decision: str, actor: str) -> str | None
         return None
     with store._connect() as conn:
         changed = conn.execute(
-            "UPDATE tool_approvals SET status=?, resolved_at=?, resolved_by=? "
-            "WHERE id=? AND status='pending'",
+            "UPDATE tool_approvals SET status=?, resolved_at=?, resolved_by=?, "
+            "result_view=NULL WHERE id=? AND status='pending'",
             (decision, time.time(), actor, approval_id)).rowcount
         conn.commit()
     return decision if changed else None
@@ -1110,7 +1163,7 @@ def _resolve_tool_ask_pinned(approval_id: str, actor: str, pins_json: str,
                 return PinnedAnswer(None, refused, None, None, None, None)
             conn.execute(
                 "UPDATE tool_approvals SET status='allowed', resolved_at=?, "
-                "resolved_by=? WHERE id=? AND status='pending'",
+                "resolved_by=?, result_view=NULL WHERE id=? AND status='pending'",
                 (now, actor, approval_id))
             if revoke is not None:
                 conn.execute("DELETE FROM tool_pins WHERE id=?", (revoke["id"],))
@@ -1161,7 +1214,8 @@ def _claim_tool_ask(approval_id: str) -> dict | None:
     Returns the ask if this caller now owns it, None if it is not claimable.
 
     The gateway executes on RESUMPTION rather than at the human's click, so an approved
-    call never runs with nobody left to receive it — and an agent can resume twice.
+    call never runs with nobody left to receive it — and an agent can resume twice. For
+    a call run first the claim releases the held result instead, once, the same way.
     The claim is the conditional UPDATE below, so exactly one resumption performs the
     side effect; a second gets None and can be told the ask is spent.
 
@@ -1183,8 +1237,9 @@ def _claim_tool_ask(approval_id: str) -> dict | None:
 def _withdraw_tool_ask(approval_id: str) -> bool:
     """Retire an ask its own agent no longer wants. True if this call retired it.
 
-    Only ever REDUCES: a pending ask stops waiting on a human, and an approved one
-    nobody has claimed becomes unclaimable. Withdrawing the second is allowed because
+    Only ever REDUCES: a pending ask stops waiting on a human, a `preparing` one stops
+    waiting for its result, so the gateway's report of it is refused, and an approved
+    one nobody has claimed becomes unclaimable. Withdrawing the second is allowed because
     an agent declining capability it was granted is strictly safe, and the alternative
     is a grant that sits redeemable until ``TOOL_GRANT_TIMEOUT``.
 
@@ -1197,8 +1252,8 @@ def _withdraw_tool_ask(approval_id: str) -> bool:
     with store._connect() as conn:
         changed = conn.execute(
             "UPDATE tool_approvals SET status='withdrawn', "
-            "resolved_at=COALESCE(resolved_at, ?) "
-            "WHERE id=? AND (status='pending' "
+            "resolved_at=COALESCE(resolved_at, ?), result_view=NULL "
+            "WHERE id=? AND (status IN ('pending', 'preparing') "
             "OR (status='allowed' AND claimed_at IS NULL "
             "AND resolved_at IS NOT NULL AND resolved_at > ?))",
             (now, approval_id, now - TOOL_GRANT_TIMEOUT)).rowcount
@@ -1207,22 +1262,46 @@ def _withdraw_tool_ask(approval_id: str) -> bool:
 
 
 def _retire_tool_ask(approval_id: str) -> bool:
-    """Close a pending ask unanswered, because policy now denies the call it asks for.
-    True if this call closed it. Only ``api_tool.tool_claim`` calls it, once its own
-    agent has been told the ask is final.
+    """Close a pending or `preparing` ask unanswered, because policy now denies the
+    call it asks for or no longer lets it run first, or because its call ran first and
+    the gateway holds no result of it. True if this call closed it.
+    ``api_tool.tool_claim`` calls it once its own agent has been told the ask is
+    final, and ``api_tool.tool_result`` in place of raising a card.
 
     `expired`, the status of an ask closed with nobody's answer, and ``resolved_by``
     stays NULL, so ``_grant_lapsed`` reads false. `withdrawn` would charge the
     withdraw cooldown and read as the agent's own act; `denied` would read as a
     human's refusal.
 
-    Conditional on ``status='pending'`` inside the UPDATE, as ``_resolve_tool_ask`` is,
-    so a human answer landing first is kept and this changes nothing."""
+    Conditional on the status inside the UPDATE, as ``_resolve_tool_ask`` is, so a
+    human answer landing first is kept and this changes nothing."""
     with store._connect() as conn:
         changed = conn.execute(
-            "UPDATE tool_approvals SET status='expired', resolved_at=? "
-            "WHERE id=? AND status='pending'",
+            "UPDATE tool_approvals SET status='expired', resolved_at=?, "
+            "result_view=NULL WHERE id=? AND status IN ('pending', 'preparing')",
             (time.time(), approval_id)).rowcount
+        conn.commit()
+    return bool(changed)
+
+
+def _held_result(approval_id: str, view: str, cut: bool, size: int,
+                 sha256: str) -> bool:
+    """Make a `preparing` ask pending, with what the gateway reported of the result it
+    holds: the card appears now, and never before. True if this call did it.
+
+    ONE conditional UPDATE, on `preparing` and inside its window, so a second report,
+    a report for a plain ask, and one for an ask withdrawn, retired or expired in the
+    meantime all change nothing and leave any view and hash in place. ``view`` is
+    already escaped and cut by the caller. Nothing here grants: only a human resolves
+    what this makes pending."""
+    now = time.time()
+    with store._connect() as conn:
+        changed = conn.execute(
+            "UPDATE tool_approvals SET status='pending', result_view=?, "
+            "result_view_cut=?, result_bytes=?, result_sha256=? "
+            "WHERE id=? AND status='preparing' AND ts > ?",
+            (view, 1 if cut else 0, size, sha256, approval_id,
+             now - TOOL_PREPARE_TIMEOUT)).rowcount
         conn.commit()
     return bool(changed)
 
@@ -1251,6 +1330,10 @@ def _list_tool_asks() -> list[dict]:
     the call met under another digest (``_stale_pins``), which pinning their fields
     again rebinds.
 
+    A `preparing` ask is not listed: its card appears once the result it ran first for
+    is held. ``result`` is that held result as the card shows it (``view``, ``cut``,
+    ``bytes``, ``sha256``), None on an ask whose call did not run first.
+
     ``sandbox_prefix`` is the first ``policy.SANDBOX_PREFIX`` characters of the id the
     ask came from, or None. Named for what it holds, so nothing mistakes it for the id
     itself. The whole id is read only to find the pins that answer its sandbox, and
@@ -1260,13 +1343,19 @@ def _list_tool_asks() -> list[dict]:
     with store._connect() as conn:
         rows = conn.execute(
             "SELECT id, ts, server, tool, args_json, client, deadline, schema_digest, "
-            "sandbox FROM tool_approvals WHERE status='pending' ORDER BY ts").fetchall()
+            "sandbox, result_view, result_view_cut, result_bytes, result_sha256 "
+            "FROM tool_approvals WHERE status='pending' ORDER BY ts").fetchall()
     cards = []
     for r in rows:
         card = dict(r)
         sandbox = card.pop("sandbox")
+        held = {key: card.pop(f"result_{key}")
+                for key in ("view", "view_cut", "bytes", "sha256")}
         cards.append(dict(
             card, kind="tool",
+            result=None if held["sha256"] is None else {
+                "view": held["view"] or "", "cut": held["view_cut"] == 1,
+                "bytes": held["bytes"], "sha256": held["sha256"]},
             sandbox_prefix=sandbox[:policy.SANDBOX_PREFIX] if sandbox else None,
             pin_options={**policy._pin_candidates(r["args_json"], r["schema_digest"]),
                          "stale": _stale_pins(r),
@@ -1322,7 +1411,9 @@ def _list_granted() -> list[dict]:
 
     Absolute values only, never an age, so the payload is byte-identical between
     events and the stream stays quiet. Store fields only: the gateway's content file
-    and the result's hash stay off the page.
+    stays off the page. An ask whose call ran first ends on the line that released its
+    held result, or said it could not: the line that held it, settled as `held`, is not
+    its ending.
 
     Expiry is NOT applied here: ``_pending_payload`` calls this after
     ``_list_tool_asks``, whose pass has run."""

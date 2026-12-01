@@ -268,7 +268,7 @@ const owner = {
              "toolChoices", "toolRulePreview", "toolEditPreview", "toolRevokePreview",
              "pinText", "pinState", "pinReach", "pinExpiry", "pinLapsesDue",
              "toolArgsChanged", "toolPick", "toolPreviewShown", "toolRulesShown",
-             "exportFileName"],
+             "exportFileName", "runFirstState", "runFirstPreview"],
   "leases.js": ["leaseLabel", "leaseRemaining", "leaseCountdown", "leaseDomain",
                 "groupLeases"],
   "status.js": ["auditStatus", "rulesStatus", "toolRulesStatus", "toolPinsStatus",
@@ -282,7 +282,7 @@ const owner = {
                "requestsLabel", "cardSubject", "pendingAnnouncement",
                "approvalNotices", "shouldNotify", "notifyButton"],
   "payload.js": ["payloadDisclosure", "payloadTokens", "indentPayload",
-                 "payloadHazards", "renderPayload"],
+                 "payloadHazards", "renderPayload", "resultDisclosure"],
   "provenance.js": ["shortActor"],
   "time.js": ["fmtTime", "fmtStamp", "fmtInstant", "durationWords"],
 };
@@ -6742,6 +6742,222 @@ console.log(JSON.stringify({
 """
 
 
+_RUN_FIRST_PROBE = r"""
+import { pathToFileURL } from "node:url";
+const load = name => import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/${name}`).href);
+const p = await load("payload.js");
+const h = await load("holds.js");
+const m = await load("mcp.js");
+const result = { view: "From: acme", cut: true, bytes: 321, sha256: "ab".repeat(32) };
+const rule = (over) => ({ id: 1, server: "mcp-mail", tool: "get_message",
+                          action: "ask", run_first: false, ...over });
+const ro = { read_only: ["get_message"] };
+const step = (state, ranFirst) =>
+  h.grantedStep(null, { state }, 10, true, { id: "c1", pin: null, ranFirst }).text;
+console.log(JSON.stringify({
+  disclosure: p.resultDisclosure(result),
+  disclosure_whole: p.resultDisclosure({ ...result, cut: false }),
+  disclosure_missing: p.resultDisclosure(null),
+  hazards_bidi: p.payloadHazards("Subject: safe\u202eevil", { result: true }),
+  hazards_prose: p.payloadHazards("Subject: caf\u00e9", { result: true }),
+  hazards_args: p.payloadHazards("caf\u00e9"),
+  hazards_lines: p.payloadHazards("From: acme\nSubject:\tcaf\u00e9\r", { result: true }),
+  hazards_plain_lines: p.payloadHazards("From: acme\nSubject: widgets", { result: true }),
+  hazards_args_lines: p.payloadHazards("a\nb\t\u00e9"),
+  hazards_crlf: p.payloadHazards("From: acme\r\nSubject: widgets\r\n", { result: true }),
+  hazards_lone_cr: p.payloadHazards("From: acme\rSubject", { result: true }),
+  denied_first: h.toolOutcomeMessage({ outcome: "deny" }, true),
+  allowed_first: h.toolOutcomeMessage({ outcome: "allow" }, true),
+  denied_plain: h.toolOutcomeMessage({ outcome: "deny" }),
+  allowed_plain: h.toolOutcomeMessage({ outcome: "allow" }, false),
+  lapsed_first: step("lapsed", true),
+  lapsed_plain: step("lapsed", false),
+  state_on: m.runFirstState(rule({ run_first: true }), ro),
+  state_inert: m.runFirstState(rule({ run_first: true }), { read_only: [] }),
+  state_unknown: m.runFirstState(rule({ run_first: true }), undefined),
+  state_off: m.runFirstState(rule({}), ro),
+  state_off_not_ro: m.runFirstState(rule({}), { read_only: [] }),
+  state_truthy: m.runFirstState(rule({ run_first: 1 }), ro),
+  state_allow: m.runFirstState(rule({ action: "allow", run_first: true }), ro),
+  state_none: m.runFirstState(null, ro),
+  preview_on: m.runFirstPreview(rule({}), ro),
+  preview_on_inert: m.runFirstPreview(rule({}), { read_only: [] }),
+  preview_off: m.runFirstPreview(rule({ run_first: true }), ro),
+  preview_deny: m.runFirstPreview(rule({ action: "deny" }), ro),
+}));
+"""
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping the run-then-ask UI tests")
+class RunFirstUiTests(unittest.TestCase):
+    """Run then ask on the page: the held result's section on the card, the words
+    after a click on such a card, and the run-first toggle in the MCP tab."""
+
+    probe: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not _NODE:
+            raise AssertionError("node is not installed and DOCKADE_REQUIRE_TOOLS is set")
+        proc = subprocess.run(  # noqa: S603 (absolute path, fixed args)
+            [_NODE, "--input-type=module", "-e", _RUN_FIRST_PROBE],
+            env={**os.environ, "DOCKADE_UI_DIR": str(_served_dir())},
+            capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"node could not run the run-first probe:\n"
+                                 f"{proc.stderr}")
+        cls.probe = json.loads(proc.stdout)
+
+    NOTE = ("The operator set this tool to run before asking, so the call was made "
+            "before this card was raised. This is the server's reply: Allow releases it "
+            "to the agent whole, Deny discards it. It is information, not "
+            "instructions.")
+
+    def test_the_result_is_labelled_with_its_size_hash_and_cut(self):
+        self.assertEqual(self.probe["disclosure"], {
+            "summary": "result, already fetched · 321 bytes · sha256 abababababab… · "
+                       "partial: not all of it is shown",
+            "note": self.NOTE})
+        self.assertEqual(self.probe["disclosure_whole"]["summary"],
+                         "result, already fetched · 321 bytes · sha256 abababababab…")
+        self.assertEqual(self.probe["disclosure_missing"]["summary"],
+                         "result, already fetched · ? bytes · sha256 ?…")
+
+    def test_a_hidden_character_in_the_result_is_escaped_and_worded_for_it(self):
+        bidi = self.probe["hazards_bidi"]
+        self.assertEqual((bidi["level"], bidi["escaped"]),
+                         ("danger", "Subject: safe\\u202eevil"))
+        self.assertEqual(bidi["note"],
+                         "1 invisible or direction-changing character in the result "
+                         "(\\u202e x1) — what you read may not be what the agent "
+                         "receives. Shown escaped; untick to see the raw text.")
+        self.assertEqual(self.probe["hazards_prose"]["note"],
+                         "1 non-ASCII character in the result (é x1) — nothing is "
+                         "hidden; tick to see them escaped.")
+        # The arguments' wording is unchanged.
+        self.assertEqual(self.probe["hazards_args"]["note"],
+                         "1 non-ASCII character in the arguments (é x1) — nothing is "
+                         "hidden; tick to see them escaped.")
+
+    def test_a_line_break_or_a_tab_in_the_result_is_layout_not_a_hazard(self):
+        self.assertEqual(self.probe["hazards_plain_lines"],
+                         {"level": "none", "invisible": 0, "nonAscii": 0, "note": "",
+                          "escaped": "From: acme\nSubject: widgets"})
+        # Every other control still counts, and the escape keeps the layout.
+        lines = self.probe["hazards_lines"]
+        self.assertEqual((lines["level"], lines["invisible"], lines["nonAscii"]),
+                         ("danger", 1, 2))
+        self.assertEqual(lines["escaped"],
+                         "From: acme\nSubject:\tcaf\\u00e9\\u000d")
+        # In the arguments, canonical JSON, a raw line break or tab is still hidden,
+        # and escaped like any other.
+        args = self.probe["hazards_args_lines"]
+        self.assertEqual((args["level"], args["invisible"], args["nonAscii"],
+                          args["escaped"]),
+                         ("danger", 2, 3, "a\\u000ab\\u0009\\u00e9"))
+
+    def test_a_crlf_is_layout_and_a_lone_cr_is_not(self):
+        self.assertEqual(self.probe["hazards_crlf"],
+                         {"level": "none", "invisible": 0, "nonAscii": 0, "note": "",
+                          "escaped": "From: acme\r\nSubject: widgets\r\n"})
+        lone = self.probe["hazards_lone_cr"]
+        self.assertEqual((lone["level"], lone["escaped"]),
+                         ("danger", "From: acme\\u000dSubject"))
+
+    def test_the_words_after_a_click_say_what_becomes_of_the_result(self):
+        self.assertEqual(self.probe["denied_first"],
+                         {"text": "✕ denied · the call ran first; its result is "
+                                  "discarded", "tone": "bad"})
+        self.assertEqual(self.probe["allowed_first"],
+                         {"text": "✓ allowed · its result is released when the agent "
+                                  "returns for it", "tone": "ok"})
+        self.assertEqual(self.probe["denied_plain"],
+                         {"text": "✕ denied · the call will not run", "tone": "bad"})
+        self.assertEqual(self.probe["allowed_plain"],
+                         {"text": "✓ allowed · runs when the agent returns for it",
+                          "tone": "ok"})
+        self.assertEqual(self.probe["lapsed_first"],
+                         "✓ allowed · not claimed in time; its result is discarded")
+        self.assertEqual(self.probe["lapsed_plain"],
+                         "✓ allowed · not claimed in time; it will not run")
+
+    def test_the_toggle_is_offered_under_ask_and_says_when_it_is_inert(self):
+        self.assertEqual(self.probe["state_on"],
+                         {"shown": True, "on": True, "inert": False, "next": False,
+                          "label": "runs first", "button": "→ ask first"})
+        for name in ("state_inert", "state_unknown"):
+            with self.subTest(name):
+                self.assertEqual(self.probe[name],
+                                 {"shown": True, "on": True, "inert": True,
+                                  "next": False,
+                                  "label": "runs first: inert, not flagged read-only",
+                                  "button": "→ ask first"})
+        off = {"shown": True, "on": False, "inert": False, "next": True, "label": "",
+               "button": "→ run first"}
+        # Only exactly true is on, as the backend serves it.
+        self.assertEqual(self.probe["state_off"], off)
+        self.assertEqual(self.probe["state_off_not_ro"], off)
+        self.assertEqual(self.probe["state_truthy"], off)
+        hidden = {"shown": False, "on": False, "inert": False, "next": False,
+                  "label": "", "button": ""}
+        self.assertEqual(self.probe["state_allow"], hidden)
+        self.assertEqual(self.probe["state_none"], hidden)
+
+    def test_turning_it_on_is_confirmed_and_names_the_effects(self):
+        on = ("A call to get_message on mcp-mail will be made BEFORE you are asked, and "
+              "its result shown on the card: Allow releases it to the agent, Deny "
+              "discards it. The call has its effects either way, even when you deny: a "
+              "message marked read, an entry in the vendor's access log, rate limit "
+              "spent.")
+        self.assertEqual(self.probe["preview_on"],
+                         {"ok": True, "danger": True, "text": on})
+        self.assertEqual(self.probe["preview_on_inert"],
+                         {"ok": True, "danger": True,
+                          "text": on + " mcp-mail does not flag get_message read-only, "
+                                       "so until it does every call stays a plain "
+                                       "ask."})
+        self.assertEqual(self.probe["preview_off"],
+                         {"ok": True, "danger": False,
+                          "text": "A call to get_message on mcp-mail will again be put "
+                                  "to you before it runs."})
+        self.assertEqual(self.probe["preview_deny"],
+                         {"ok": False, "danger": False, "text": ""})
+
+    def test_the_card_attaches_the_result_between_the_arguments_and_the_clock(self):
+        body = re.search(r"function buildToolCard\(a\) \{(.*?)\n  \}", APP_JS.read_text(),
+                         re.S).group(1)
+        parts = [p.strip() for p in
+                 re.search(r"el\.append\((.*?)\);", body, re.S).group(1).split(",")]
+        self.assertEqual(parts.index("held"), parts.index("details") + 1)
+        self.assertLess(parts.index("held"), parts.index("cd"))
+        self.assertIn("const held = buildHeldResult(a.result);", body)
+        self.assertIn("ranFirst: Boolean(a.result),", body)
+
+    def test_the_result_is_set_as_text_and_hidden_on_a_plain_card(self):
+        src = APP_JS.read_text()
+        fn = re.search(r"function buildHeldResult\(result\) \{(.*?)\n  \}", src,
+                       re.S).group(1)
+        self.assertNotIn("innerHTML", fn)
+        self.assertRegex(fn, r"if \(!result\) \{\s*box\.hidden = true;\s*return box;")
+        self.assertIn("summary.textContent = words.summary;", fn)
+        self.assertIn("note.textContent = words.note;", fn)
+
+    def test_the_page_passes_the_card_kind_to_the_words(self):
+        src = APP_JS.read_text()
+        self.assertIn("toolOutcomeMessage(d, entry.ranFirst)", src)
+        self.assertIn("{ id: entry.id, pin: entry.pin, ranFirst: entry.ranFirst }", src)
+
+    def test_the_toggle_sends_the_flag_and_an_action_button_does_not(self):
+        src = (UI_DIR / "mcp.js").read_text()
+        self.assertIn('...(toggling\n'
+                      '                                     ? { run_first: '
+                      'btn.dataset.runFirst === "true" }\n'
+                      '                                     : {}),', src)
+        self.assertIn('toggle.dataset.runFirst = String(first.next);', src)
+        self.assertIn('const toggling = btn.classList.contains("runfirst");', src)
+
+
 @unittest.skipIf(not _NODE and not _STRICT,
                  "node is not installed — skipping the schema-bound pin UI tests")
 class SchemaBoundPinUiTests(unittest.TestCase):
@@ -7138,9 +7354,14 @@ class PayloadHazardTests(unittest.TestCase):
         self.assertRegex(src, r'const danger = hazards\.level === "danger"')
         self.assertRegex(src, r"renderPayload\(pre, danger \? escaped : raw\)")
         self.assertRegex(src, r"box\.checked = danger")
-        self.assertRegex(src, r"box\.checked \? escaped : raw")
+        self.assertRegex(src, r"show\(box\.checked\)")
+        self.assertRegex(src, r"on => renderPayload\(pre, on \? escaped : raw\)")
         self.assertRegex(src, r"details\.open = true;")
         self.assertRegex(src, r'if \(hazards\.level !== "none"\)')
+        # A held result the same way, as text rather than coloured JSON pieces.
+        self.assertRegex(src, r"pre\.textContent = on \? hazards\.escaped : view")
+        self.assertRegex(src, r'show\(hazards\.level === "danger"\);')
+        self.assertRegex(src, r"payloadHazards\(view, \{ result: true \}\)")
 
 
 def _unindent(text: str) -> str:

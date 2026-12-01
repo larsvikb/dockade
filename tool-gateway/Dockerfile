@@ -35,6 +35,7 @@ COPY app.py ./app.py
 COPY outcomes.py ./outcomes.py
 COPY discovery.py ./discovery.py
 COPY execute.py ./execute.py
+COPY held.py ./held.py
 COPY protocol.py ./protocol.py
 COPY surface.py ./surface.py
 COPY sessions.py ./sessions.py

@@ -301,7 +301,8 @@ def _bootstrap() -> None:
           f"pending counts for {holds.TOOL_WITHDRAW_COOLDOWN:g}s more), ask window "
           f"{holds.TOOL_HOLD_TIMEOUT:g}s, grant window "
           f"{holds.TOOL_GRANT_TIMEOUT:g}s, payload ceiling {holds.TOOL_ARGS_MAX}B, "
-          f"an approved card waits {holds.TOOL_OUTCOME_WAIT:g}s for its outcome",
+          f"an approved card waits {holds.TOOL_OUTCOME_WAIT:g}s for its outcome, "
+          f"a call run first has {holds.TOOL_PREPARE_TIMEOUT:g}s to report its result",
           flush=True)
     _warn_on_dead_caps()
 

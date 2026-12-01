@@ -797,6 +797,38 @@ taken before the step. The restore brings the dropped pins back (every pin befor
 v12; before v16, the timed pins whose card recorded no sandbox), and the next forward
 boot drops and audits them again, so the operator pins from cards a second time.
 
+**Run first is a flag under `ask`, and its card waits for the result.** A fourth action
+would make every reader of `ask` (the pins, the roster's presentation, the claim's
+re-read) learn a new word for what is still an ask; a flag beside `action`, read only
+while the action is `ask` and only as exactly 1 (`policy._run_first_rule`), leaves them
+as they are. An edit that moves the rule off `ask` clears it, so ask, then allow, then
+ask again does not quietly run calls first. An answering pin still makes a plain
+`allow`. The flag is half the question: `api_tool._runs_first` adds the server's
+`readOnlyHint` from the inventory, so the one input from `inventory.py` read at a call
+can only take run first away (root `DESIGN.md`, "Run then ask").
+
+The ask is registered before its call, as `preparing`: counted by the caps, joined, its
+`hold` row written, and the call's outcome line owed, but in no listing and not
+resolvable. `api_tool.tool_result` makes it pending with what the gateway reports of the
+held result, in one UPDATE conditional on `preparing` (`holds._held_result`), so a second
+report, one for a plain ask, and one for an ask withdrawn or expired first all change
+nothing. It re-reads policy first, as the claim does: a rule moved off `ask`, a flag
+cleared, a hint dropped or a server disabled retires the ask instead. A claim answers a
+`preparing` ask as pending, and every answer to the agent side says whether the ask ran
+first, so the gateway never tells an agent nothing has run of one that did.
+`CONTROL_TOOL_PREPARE_TIMEOUT` bounds the wait for the report, a hold bound like the
+others.
+
+**What the store keeps of a held result: a view until the ask closes, its hash and size
+after.** The whole result stays in the gateway. The card's view is a third party's text,
+escaped and cut at `holds.TOOL_VIEW_MAX`, in `tool_approvals.result_view`; every write
+that closes the ask (a resolve, a pinned resolve, an expiry, a withdrawal, a retire)
+clears it, and the size and hash stay, which the resolve, withdrawal and expiry rows
+carry and the release is checked against. No audit row holds the view. So a backup taken
+while such a card is pending holds that view, possibly a third party's secret, and one
+taken after does not. Going back past v19 is an older image and `make restore`, as for
+every step.
+
 **`approvals` splits the same way; the operator's queue does not.** The approvals
 table is egress-shaped exactly as `rules` is — `host`, `port`, `proto`, `client`,
 `client_class`, `method`, `url`, against a tool ask's server, tool and arguments — so

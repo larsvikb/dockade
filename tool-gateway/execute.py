@@ -5,8 +5,16 @@
 The executing half of the gateway. Every call the agent makes arrives here, and the
 shape of the module is the shape of the rule: NOTHING RUNS BEFORE THE CONTROL PLANE
 HAS ANSWERED. There is exactly one function that dials a server (`_run`), it is
-reached from exactly two places, and both of them have an answer in hand — an `allow`
-from `/tool/authorize`, or a successful claim on an ask a human approved.
+reached from exactly three places, and each of them has an answer in hand — an `allow`
+or a `run_first` from `/tool/authorize`, or a successful claim on an ask a human
+approved.
+
+NOTHING A CALL RUN FIRST RETURNS REACHES THE AGENT BEFORE A HUMAN APPROVES. A
+`run_first` answer, for a tool the operator set to run before asking, makes the call
+now and holds the result (``held.py``), and the agent gets a pending answer, as for any
+ask; the card shows a cut view, and the resumption a human approved releases the held
+result, checked against the hash the card showed, without dialling again
+(DESIGN.md, "Run then ask").
 
 THE ANSWER IS NEVER CACHED. A `deny` an operator sets that waits for a TTL is not a
 deny, so every call asks, and the roster this reads for auth descriptors is the only
@@ -14,9 +22,10 @@ thing here that is polled (DESIGN.md, "The gateway pulls, and what it may cache 
 uniform"). The cost is one request to a sibling per tool call, against a tool call that
 is about to cross the internet.
 
-THREE ANSWERS, not two, and the third is what makes this different from the egress
+FOUR ANSWERS, not two, and the third is what makes this different from the egress
 proxy. `allow` runs; `deny` refuses; `ask` registers a question with the control plane
-and answers the AGENT immediately with a resume token. Nothing is held open — not the
+and answers the AGENT immediately with a resume token; `run_first` is an ask whose call
+is made first, its result held (below). Nothing is held open — not the
 agent's call, not a control-plane worker — so the human's window is free to be an hour
 and there is no caller to strand (DESIGN.md, "An `ask` answers immediately").
 
@@ -35,6 +44,8 @@ each goes and why).
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import http.client
 import json
 import math
@@ -45,6 +56,7 @@ import urllib.error
 import urllib.request
 
 import discovery
+import held
 import outcomes
 import protocol
 import surface
@@ -131,6 +143,22 @@ MAX_RESUME_WAIT = float(os.environ.get("GATEWAY_MAX_RESUME_WAIT", "45"))
 #: is a cheap indexed select against a sibling — a second is far below what a human's
 #: click latency makes worth optimising.
 RESUME_POLL_INTERVAL = float(os.environ.get("GATEWAY_RESUME_POLL_INTERVAL", "1"))
+
+#: The most of a held result's text the gateway reports for its card, in characters.
+#: The control plane cuts again at its own limit; the hash and size it is sent are
+#: always of the whole result.
+HELD_VIEW_MAX = 8192
+
+#: What the gateway can say of a run-first ask it holds no result for, on the control
+#: plane's word alone (its `run_first` marker): an ask whose report has not landed may
+#: be one the gateway refused before dialling, for want of room in ``held``. Where it
+#: holds the result, it says plainly that the call was made.
+MADE_OR_REFUSED = ("The call was made when it was raised, or refused before it was "
+                   "made for want of room to hold its result")
+
+#: How long a held result is kept when the control plane's answer gave no usable
+#: deadline or grant window to drop it at: the default ask window plus grant window.
+HELD_FALLBACK_KEEP = 3600.0 + 900.0
 
 
 def text_result(text: str, is_error: bool = False) -> dict:
@@ -317,15 +345,16 @@ def _unsendable(status: str, why: str,
 
 
 def _run(server: str, tool: str, arguments: object, client: str | None = None,
-         resume_token: str | None = None, call_token: str | None = None) -> dict:
+         resume_token: str | None = None, call_token: str | None = None,
+         disposition: str | None = None) -> tuple[dict, str]:
     """Dial the server, make the call, and RECORD HOW IT ENDED. The only side effect
-    in this file.
+    in this file. Returns the result and the status it was recorded under.
 
-    Deliberately reachable from two places and no others, both of which hold a decision
-    — ``call`` on an `allow`, and ``resume`` on a claim the control plane granted. It
-    takes no policy argument and performs no check of its own, which is the point: a
-    function that decided as well as ran would have two reasons to be called, and one
-    of them would eventually be wrong.
+    Deliberately reachable from three places and no others, each of which holds a
+    decision — ``call`` on an `allow` or a `run_first`, and ``resume`` on a claim the
+    control plane granted. It takes no policy argument and performs no check of its
+    own, which is the point: a function that decided as well as ran would have two
+    reasons to be called, and one of them would eventually be wrong.
 
     The outcome audit lives HERE for the same reason, and it is what makes the record
     complete rather than best-effort: every path that dials a server passes through this
@@ -335,10 +364,12 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
     that goes unrecorded. (``resume`` records the third such path, where the claim
     succeeded and the approved arguments would not parse.)
 
-    ``client``, ``resume_token`` and ``call_token`` are carried only for that record —
-    nothing about the call itself reads them. A ``resume_token`` marks a row as having
-    come through a human's card, and a ``call_token`` as answered by a pin a human
-    made from one; a row with neither is a call policy allowed outright.
+    ``client``, ``resume_token``, ``call_token`` and ``disposition`` are carried only for
+    that record — nothing about the call itself reads them. A ``resume_token`` marks a
+    row as having come through a human's card, and a ``call_token`` as answered by a pin
+    a human made from one; a row with neither is a call policy allowed outright. A
+    ``disposition`` of `held` marks a call run before its card, whose result the
+    caller holds rather than returns.
 
     The ARGUMENTS are the caller's to get right, and are sent as given: a default
     substituted here would run something other than what the approval card showed. On
@@ -366,11 +397,16 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
             except Exception as exc:  # noqa: BLE001 — must reach the record below
                 result, reason = _unsendable(status, _unencodable(exc))
                 status = "transport-error"
-        outcomes.record(status, server, tool, reason=reason, resume_token=resume_token,
+        # A held line carries no reason: on a failure it is the server's text, a
+        # result no human has approved, and the line reaches the store for good. The
+        # release line carries it, as an allowed call's does.
+        outcomes.record(status, server, tool,
+                        reason=None if disposition == "held" else reason,
+                        resume_token=resume_token,
                         call_token=call_token, client=client, result=result,
                         duration=None if started is None
-                        else time.monotonic() - started)
-        return result
+                        else time.monotonic() - started, disposition=disposition)
+        return result, status
 
     entry = surface.server_entry(server)
     if entry is None:
@@ -503,8 +539,8 @@ def call(name: str, arguments: object, client: str | None,
         call_token = answer.get("call_token")
         if not isinstance(call_token, str) or not _TOKEN_RE.match(call_token):
             call_token = None
-        return _run(server, tool, arguments, client=client, call_token=call_token)
-    if decision == "ask":
+        return _run(server, tool, arguments, client=client, call_token=call_token)[0]
+    if decision in ("ask", "run_first"):
         # The token and nothing else: an answer's ``approval_id`` is never read, so a
         # control plane older than resume tokens cannot hand the agent the operator's
         # id through here. It gets this refusal instead, and nothing runs.
@@ -514,31 +550,232 @@ def call(name: str, arguments: object, client: str | None,
                 f"Held for human approval: {tool} on {server}, but governance gave "
                 f"no usable resume token for it, so it cannot be finished from here. "
                 f"Nothing has run.", is_error=True)
+        if decision == "run_first":
+            return _run_first(server, tool, arguments, client, resume_token, answer)
         # A RESULT, not an error, and the instruction travels inside it — where it
         # cannot be forgotten mid-session and cannot drift from the gateway that
-        # emitted it.
-        return text_result(
-            f"Held for human approval: {tool} on {server}. Nothing has run.\n"
-            f"resume_token: {resume_token}\n"
-            f"Call {surface.RESUME_TOOL} with that token to finish this call. It is "
-            f"waiting on a person, so do other work and come back rather than "
-            f"retrying immediately; calling this tool again cannot finish it, and "
-            f"with any change in the arguments it opens a second question for the "
-            f"same human. If you no longer want the call, {surface.WITHDRAW_TOOL} "
-            f"with the same token takes the question back."
-            + _answer_window(answer.get("deadline"), time.time())
-            + _grant_window(answer.get("grant_window"))
-            + ("\nAn identical request was already waiting, and this joined it."
-               if answer.get("joined") else ""))
+        # emitted it. A joined ask that ran first says its call was made.
+        ran = answer.get("run_first") is True
+        return _pending_text(
+            tool, server, resume_token, answer,
+            ("An identical request was already waiting, and this joined it: the "
+             "operator set this tool to run before a human is asked, so that call "
+             "is made first (or refused before it is made, if the gateway has no "
+             "room to hold its result), and none of its result reaches you unless "
+             "a human approves. This call made no other."
+             if ran else "Nothing has run."),
+            ran,
+            joined_note=bool(answer.get("joined")) and not ran)
     # Every other answer is a deny, INCLUDING one this code does not recognise. The
     # control plane already refuses that way; repeating it here means a bridge that
     # answered something new could not turn into a grant on the way through.
     return text_result(f"Denied: {why}. This will not succeed on retry.", is_error=True)
 
 
-def _answer_window(deadline: object, now: float) -> str:
+def _pending_text(tool: str, server: str, resume_token: str, answer: dict,
+                  what: str, ran: bool, joined_note: bool = False) -> dict:
+    """The pending result for an ask: what has happened (``what``), the token, how to
+    finish or withdraw it, and the windows. ``ran`` words it for a call made before
+    its card, whose result a resumption collects rather than runs."""
+    return text_result(
+        f"Held for human approval: {tool} on {server}. {what}\n"
+        f"resume_token: {resume_token}\n"
+        + (f"Call {surface.RESUME_TOOL} with that token to collect the result once a "
+           f"human approves. "
+           if ran else
+           f"Call {surface.RESUME_TOOL} with that token to finish this call. ")
+        + "It is waiting on a person, so do other work and come back rather than "
+          "retrying immediately; calling this tool again cannot finish it, and "
+          "with any change in the arguments it "
+        + ("makes the call again and " if ran else "")
+        + f"opens a second question for the same human. If you no longer want the "
+          f"{'result' if ran else 'call'}, {surface.WITHDRAW_TOOL} with the same token "
+          f"takes the question back."
+        + _answer_window(answer.get("deadline"), time.time(), ran)
+        + _grant_window(answer.get("grant_window"), ran)
+        + ("\nAn identical request was already waiting, and this joined it."
+           if joined_note else ""))
+
+
+def _run_first(server: str, tool: str, arguments: object, client: str | None,
+               resume_token: str, answer: dict) -> dict:
+    """Make a call the operator set to run before its card, hold its result, and tell
+    governance what is held, so the card can show it. The agent gets a pending answer
+    and NONE OF THE RESULT, whatever happens here.
+
+    Every result is held, a failure as much as a success: what the operator reads on
+    the card is what the call returned, an unknown id included. What follows the call
+    is the report (``/tool/asks/{token}/result``):
+
+    - accepted: the card is up, and the agent is told to collect the result later;
+    - refused, or never delivered: no card, so the result is discarded and the agent
+      is told the call was made and nothing will come of it;
+    - delivered and not answered: the card may be up, so the result is kept and the
+      agent told to come back, as for a lost claim; an ask that never got its card
+      expires in the control plane, and its result is dropped here at the deadline.
+
+    A map already full refuses before the call, so nothing is spent upstream; a result
+    that still does not fit ``held``'s bounds is not held, and is reported as such,
+    which retires the ask: the call was made, and there is nothing to show for it."""
+    _drop_due()
+    if not held.room():
+        # Reported, so the ask retires rather than waits out its bound, and a line
+        # written, since the decision owed one.
+        why = "the gateway had no room to hold a result, so it did not make the call"
+        outcomes.record("transport-error", server, tool, resume_token=resume_token,
+                        client=client, disposition="discarded", reason=why)
+        # Its answer changes nothing here: unanswered, the ask expires on its bound.
+        with contextlib.suppress(discovery.DiscoveryError):
+            _ask_control(f"/tool/asks/{resume_token}/result",
+                         {"client": client, "held": False, "reason": why})
+        return text_result(
+            f"Refused: {tool} on {server} is set to run before a human is asked, but "
+            f"{why}. Nothing ran; try again later.", is_error=True)
+    result, status = _run(server, tool, arguments, client=client,
+                          resume_token=resume_token, disposition="held")
+    # `_run` returns only what the agent could be sent, so the encode cannot fail.
+    wire = protocol.encode(result)
+    digest = hashlib.sha256(wire).hexdigest()
+    kept = held.put(resume_token, held.Held(
+        result, wire, digest, status, server, tool, client,
+        _drop_at(answer.get("deadline"), answer.get("grant_window"))))
+    if kept:
+        view, cut = _view(result)
+        report = {"client": client, "held": True, "view": view, "cut": cut,
+                  "size": len(wire), "sha256": digest}
+    else:
+        report = {"client": client, "held": False,
+                  "reason": "the gateway had no room to hold it"}
+    try:
+        reply = _ask_control(f"/tool/asks/{resume_token}/result", report)
+    except Unanswered as exc:
+        if kept:
+            return _pending_text(
+                tool, server, resume_token, answer,
+                f"The operator set this tool to run before a human is asked, so the "
+                f"call has been made and its result is held, none of it reaching you "
+                f"unless a human approves. Governance received the gateway's report "
+                f"of it but gave no usable answer ({exc}), so the question may not "
+                f"be up; if it is not, the token says so when you come back.",
+                True)
+        why = f"governance gave no usable answer to the gateway's report ({exc})"
+    except discovery.DiscoveryError as exc:
+        why = f"governance could not be told what it returned ({exc})"
+    else:
+        if reply.get("ok") is True and kept:
+            return _pending_text(
+                tool, server, resume_token, answer,
+                "The operator set this tool to run before a human is asked, so the "
+                "call has been made and its result is held, none of it reaching you "
+                "unless a human approves.", True)
+        why = (reply.get("detail") if isinstance(reply.get("detail"), str)
+               else "governance raised no question for it")
+    if kept:
+        _discard(resume_token, client, f"no question was raised for it: {why}")
+    else:
+        outcomes.record(status, server, tool, resume_token=resume_token, client=client,
+                        disposition="discarded",
+                        reason="the result of the call run first was not held: the "
+                               "gateway had no room for it")
+        why = f"the gateway had no room to hold its result; {why}"
+    return text_result(
+        f"Refused: {tool} on {server} is set to run before a human is asked, and the "
+        f"call has been made, but its result will not reach you: {why}. Do not "
+        f"assume the call did not happen.", is_error=True)
+
+
+#: The keys of a ``CallToolResult`` a view shows all of: the text of ``content``, and
+#: ``isError``, which the outcome's status carries. Anything else a result holds
+#: (``structuredContent``, ``_meta``) is released with it and not shown.
+_VIEW_SHOWN = ("content", "isError")
+
+
+def _resource_view(resource: object) -> tuple[str, bool]:
+    """An embedded resource as the view shows it, and whether anything of it went
+    unshown. Its ``text`` under a one-line header naming its ``uri`` and
+    ``mimeType``, since a server may return what the call read there rather than in a
+    text block (mcp-github's ``get_file_contents`` returns the file so); a ``blob`` as a
+    placeholder naming the same and its length, unshown. Anything else a resource
+    carries is unshown too."""
+    if not isinstance(resource, dict):
+        return "[a resource block with no resource in it]", True
+    uri = resource.get("uri")
+    mime = resource.get("mimeType")
+    named = ((uri if isinstance(uri, str) else "(no uri)")
+             + (f" ({mime})" if isinstance(mime, str) else ""))
+    extra = not set(resource) <= {"uri", "mimeType", "text", "blob"}
+    if isinstance(resource.get("text"), str):
+        return f"[resource {named}]\n{resource['text']}", extra or "blob" in resource
+    if isinstance(resource.get("blob"), str):
+        return (f"[a binary resource {named}, {len(resource['blob'])} characters of "
+                f"base64, not shown]"), True
+    return f"[a resource {named} with neither text nor a blob]", True
+
+
+def _view(result: dict) -> tuple[str, bool]:
+    """A held result as its card shows it: the text of its blocks and of its embedded
+    resources, one after another, and a named placeholder for anything else, cut at
+    ``HELD_VIEW_MAX`` characters; and whether it is PARTIAL — cut, or holding anything
+    the view does not show (an image, a binary resource, a key beside ``content``), all
+    of which Allow releases too. Plain text, never interpreted: the card sets it as
+    text, and it is a third party's words."""
+    parts = []
+    unshown = any(key not in _VIEW_SHOWN for key in result)
+    for block in result.get("content") or []:
+        if isinstance(block, dict) and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+            # A text block's own annotations or _meta are released, not shown.
+            unshown = unshown or not set(block) <= {"type", "text"}
+        elif isinstance(block, dict) and block.get("type") == "resource":
+            shown, partly = _resource_view(block.get("resource"))
+            parts.append(shown)
+            unshown = unshown or partly or not set(block) <= {"type", "resource"}
+        else:
+            unshown = True
+            kind = block.get("type") if isinstance(block, dict) else None
+            parts.append(f"[a {kind if isinstance(kind, str) else 'non-text'} block]")
+    text = "\n".join(parts)
+    return text[:HELD_VIEW_MAX], unshown or len(text) > HELD_VIEW_MAX
+
+
+def _drop_at(deadline: object, grant_window: object) -> float:
+    """When a held result nobody collected is dropped: the ask's deadline plus its
+    grant window, past which no claim can release it; ``HELD_FALLBACK_KEEP`` from now
+    when either is unusable."""
+    usable = [value for value in (deadline, grant_window)
+              if not isinstance(value, bool) and isinstance(value, (int, float))
+              and math.isfinite(value)]
+    if len(usable) == 2:
+        return float(deadline) + float(grant_window)  # type: ignore[arg-type]
+    return time.time() + HELD_FALLBACK_KEEP
+
+
+def _discard(resume_token: str, client: str | None, why: str) -> bool:
+    """Drop what ``resume_token`` holds for ``client``, if anything, and write the line
+    saying so. True if something was held."""
+    entry = held.take(resume_token, client)
+    if entry is None:
+        return False
+    outcomes.record(entry.status, entry.server, entry.tool, resume_token=resume_token,
+                    client=entry.client, disposition="discarded",
+                    reason=f"the result of the call run first was discarded: {why}")
+    return True
+
+
+def _drop_due() -> None:
+    """Discard every held result nobody collected in time. Run at each call that runs
+    first, each resumption and each withdrawal, the only times the gateway touches what
+    it holds."""
+    for token, entry in held.due(time.time()):
+        outcomes.record(entry.status, entry.server, entry.tool, resume_token=token,
+                        client=entry.client, disposition="discarded",
+                        reason="the result of the call run first was discarded: "
+                               "nobody collected it before its approval could lapse")
+
+
+def _answer_window(deadline: object, now: float, ran: bool = False) -> str:
     """The sentence saying until when a human may answer, or "" if ``deadline`` is
-    not an instant.
+    not an instant. ``ran`` words its end for a call run first.
 
     BOTH FORMS, because each covers the other's weakness: the UTC instant does not go
     stale in the agent's context, and the time left needs no clock arithmetic. Both
@@ -565,10 +802,11 @@ def _answer_window(deadline: object, now: float) -> str:
     else:
         left = " ".join(parts) + " from now"
     return (f"\nA human can answer until {instant} ({left}); if none has by then, the "
-            f"question expires and the call is refused.")
+            f"question expires and "
+            + ("its result is discarded." if ran else "the call is refused."))
 
 
-def _grant_window(seconds: object) -> str:
+def _grant_window(seconds: object, ran: bool = False) -> str:
     """The sentence saying how long an approval stays redeemable, or "" if ``seconds``
     is not a usable duration.
 
@@ -585,7 +823,8 @@ def _grant_window(seconds: object) -> str:
         + ([_count(minutes, "minute")] if minutes else [])
     within = " ".join(parts) if parts else _count(int(seconds), "second")
     return (f"\nOnce a human approves, resume within {within}; an approval not "
-            f"resumed by then lapses, and nothing runs under it.")
+            f"resumed by then lapses, and "
+            + ("its result is discarded." if ran else "nothing runs under it."))
 
 
 def _lapsed(answer: dict) -> bool:
@@ -687,16 +926,22 @@ def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
     claim's to supply and it supplied nothing; the token is what joins the row to the
     ask."""
     _UNSETTLED.add(resume_token)
+    ran = held.holds(resume_token, client)
     outcomes.record("transport-error", "(unknown)", "(unknown)",
                     reason=f"the claim reached the control plane but got no usable "
-                           f"answer ({why}), so the call was never made; the approval "
-                           f"may be spent",
+                           f"answer ({why}), so "
+                           + ("its held result was not released"
+                              if ran else "the call was never made")
+                           + "; the approval may be spent",
                     resume_token=resume_token, client=client)
     return text_result(
         f"governance received the claim for {resume_token} but gave no usable answer "
-        f"({why}). Nothing ran. The claim may have gone through anyway, so try again "
-        f"with the same token; if that says it was already claimed, the call needs a "
-        f"new approval.", is_error=True)
+        f"({why}). "
+        + ("The call was made when it was raised, and its result is still held; none "
+           "of it was released. " if ran else "Nothing ran. ")
+        + "The claim may have gone through anyway, so try again with the same token; "
+          "if that says it was already claimed, the call needs a new approval.",
+        is_error=True)
 
 
 def resume(arguments: object, client: str | None) -> dict:
@@ -710,6 +955,11 @@ def resume(arguments: object, client: str | None) -> dict:
     agent sends here contributes to the call beyond the token, which is what closes the
     gap between what was approved and what runs.
 
+    A CALL RUN FIRST IS NOT RUN AGAIN. When the claim says the ask ran first, or this
+    gateway holds a result for the token, the claim releases the held result if its
+    hash is the one the card showed, and otherwise nothing: ``_run`` is never reached
+    for such an ask. Every closed answer discards what is held.
+
     MAY WAIT, if the agent asks it to (``wait_seconds``). Re-asking is the whole
     mechanism — a claim answered as pending was free and changed nothing — so waiting
     here is the same question the agent would ask by calling again, asked on its
@@ -719,6 +969,7 @@ def resume(arguments: object, client: str | None) -> dict:
     resume_token = _resume_token(arguments)
     if resume_token is None:
         return _bad_token(surface.RESUME_TOOL)
+    _drop_due()
 
     wait = _resume_wait(arguments)
     deadline = time.monotonic() + wait
@@ -758,6 +1009,11 @@ def resume(arguments: object, client: str | None) -> dict:
                     "spent by that claim without its call running."
                     if answer.get("spent") and resume_token in _UNSETTLED else "")
             _UNSETTLED.discard(resume_token)
+            if _discard(resume_token, client, f"the ask is closed ({detail})"):
+                lost += (" The call was made when it was raised; its held result is "
+                         "discarded, and none of it will reach you.")
+            elif answer.get("run_first") is True:
+                lost += f" {MADE_OR_REFUSED}; none of it will reach you."
             # A lapsed approval may have left a pin, which lets the same call through
             # again with no question: the tail must not promise one.
             again = ("policy decides it afresh, and it may need a new approval"
@@ -772,10 +1028,16 @@ def resume(arguments: object, client: str | None) -> dict:
             # a human is still deciding; it is the same unknown as a lost answer.
             return _unsettled(resume_token, client, "a reply with no verdict in it")
         # STILL PENDING, and therefore not an error. Nobody has answered yet, nothing
-        # has run, and the token is still good.
+        # has run, and the token is still good. A call run first has run, and says so.
         waited = (f" Waited {wait:g}s for it." if wait else "")
+        state = ("The call was made when it was raised, and its result is held; none "
+                 "of it has reached you."
+                 if held.holds(resume_token, client)
+                 else f"{MADE_OR_REFUSED}; none of it has reached you."
+                 if answer.get("run_first") is True
+                 else "Nothing has run.")
         return text_result(
-            f"Still waiting on a human for {resume_token}. Nothing has run.{waited} "
+            f"Still waiting on a human for {resume_token}. {state}{waited} "
             f"Come back with the same token later — do not call the tool again, which "
             f"cannot finish this one and, with any change in the arguments, raises a "
             f"second question for the same person. Pass "
@@ -787,6 +1049,8 @@ def resume(arguments: object, client: str | None) -> dict:
     # Claimed. From here the call is authorised and the arguments are the approved
     # ones, parsed from the canonical form the digest covers and the human was shown.
     _UNSETTLED.discard(resume_token)
+    if answer.get("run_first") is True or held.holds(resume_token, client):
+        return _release(resume_token, answer, client)
     try:
         approved_args = json.loads(answer.get("args_json") or "null")
     except (ValueError, RecursionError):
@@ -809,27 +1073,76 @@ def resume(arguments: object, client: str | None) -> dict:
     # human approved rather than under anything the agent named — and the token ties this
     # row to the hold, the click and the release the control plane already recorded.
     return _run(answer["server"], answer["tool"], approved_args,
-                client=client, resume_token=resume_token)
+                client=client, resume_token=resume_token)[0]
+
+
+def _release(resume_token: str, answer: dict, client: str | None) -> dict:
+    """Hand the agent the result a human approved, for a call run first: the one held
+    under ``resume_token``, and only if its hash is the one the claim names, which is
+    the one the card showed. Never dials. The claim spent the approval either way, so
+    a result missing (the gateway restarted, or dropped it) or not matching releases
+    nothing and writes the line that ends the card on it."""
+    entry = held.take(resume_token, client)
+    want = answer.get("result_sha256")
+    server = answer.get("server") or (entry.server if entry else "(unknown)")
+    tool = answer.get("tool") or (entry.tool if entry else "(unknown)")
+    if entry is None or entry.sha256 != want:
+        why = ("the gateway no longer holds it: it restarted, or dropped the result"
+               if entry is None else
+               "the result the gateway holds is not the one the approval names")
+        outcomes.record("transport-error", server, tool, resume_token=resume_token,
+                        client=client,
+                        reason=f"the call was made when it was raised, and nothing is "
+                               f"released: {why}")
+        return text_result(
+            f"A human approved releasing the result of {resume_token}, but {why}, so "
+            f"nothing is released. The call was made when it was raised. The approval "
+            f"is spent; call the tool again if you still need the result, which makes "
+            f"the call again.", is_error=True)
+    outcomes.record(entry.status, entry.server, entry.tool, resume_token=resume_token,
+                    client=client, result=entry.result, disposition="released",
+                    reason=None if entry.status == "ok" else _first_text(entry.result))
+    return entry.result
 
 
 def withdraw(arguments: object, client: str | None) -> dict:
     """Take back an ask the agent no longer wants: ``withdraw_tool_call``.
 
-    Nothing runs here and no outcome is recorded, because no grant is spent: the
+    Nothing runs here, because no grant is spent: the
     control plane retires the ask or answers that it was already closed. Repeating a
     withdrawal is harmless, which is why every failure to get an answer, delivered or
-    not, says the same thing — try again."""
+    not, says the same thing — try again. The only outcome lines it writes are
+    `discarded` ones: for a held result a confirmed withdrawal ends, and for any that
+    fell due (``_discard``, ``_drop_due``)."""
     resume_token = _resume_token(arguments)
     if resume_token is None:
         return _bad_token(surface.WITHDRAW_TOOL)
+    _drop_due()
     try:
         answer = _ask_control(f"/tool/asks/{resume_token}/withdraw", {"client": client})
     except discovery.DiscoveryError as exc:
         return text_result(
             f"could not get an answer from governance to withdraw {resume_token} "
-            f"({exc}). Nothing ran; try again — withdrawing twice is harmless.",
+            f"({exc}). "
+            + ("The call was made when it was raised, and its result is still held; "
+               if held.holds(resume_token, client) else "Nothing ran; ")
+            + "try again — withdrawing twice is harmless.",
             is_error=True)
+    # Only a withdrawal the control plane confirmed ends what is held; any other
+    # answer leaves it to the claim's answer or the drop. An unknown token's answer
+    # carries no marker, so a foreign caller learns nothing here.
+    discarded = (answer.get("ok") is True
+                 and _discard(resume_token, client, "the agent withdrew the ask"))
+    ran = discarded or answer.get("run_first") is True
     if answer.get("ok"):
+        if discarded:
+            return text_result(
+                f"Withdrawn: {resume_token}. The call was made when it was raised; its "
+                f"held result is discarded, and none of it will reach you.")
+        if ran:
+            return text_result(
+                f"Withdrawn: {resume_token}. {MADE_OR_REFUSED}; none of it will reach "
+                f"you.")
         if answer.get("was") == "allowed":
             # The human had already answered: what was dropped is their approval.
             return text_result(
@@ -849,6 +1162,8 @@ def withdraw(arguments: object, client: str | None) -> dict:
         # Closed already, which is what the agent wanted: not an error.
         return text_result(
             f"{closed}, so there was nothing left to withdraw. "
-            f"Nothing will run under {resume_token}.")
+            + (f"{MADE_OR_REFUSED}; nothing more will run or be released under "
+               f"{resume_token}." if ran else
+               f"Nothing will run under {resume_token}."))
     return text_result(
         f"{answer.get('detail') or 'not withdrawable'}: {resume_token}.", is_error=True)

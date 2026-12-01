@@ -60,12 +60,20 @@ class ToolRuleCreateRequest(BaseModel):
     server: str
     tool: str
     action: str                    # allow | deny | ask
+    # Run then ask: make the call before its card and show its held result there
+    # (``api_tool._runs_first``). Only under `ask`; refused with any other action.
+    run_first: bool = False
 
 
 class ToolRuleEditRequest(BaseModel):
-    # ACTION only. A tool rule's identity is (server, tool): changing either retires
-    # one rule and writes another, which is two changes under one audit row.
+    # ACTION and run first only. A tool rule's identity is (server, tool): changing
+    # either retires one rule and writes another, which is two changes under one audit
+    # row.
     action: str
+    # The target state of run first. None keeps it while the action stays `ask`; an
+    # action that leaves `ask` clears it either way, so moving a rule to allow and
+    # back to ask does not quietly start running calls first again.
+    run_first: bool | None = None
     # The rule as the caller last saw it, as on ``api_egress.RuleEditRequest``.
     expected_server: str
     expected_tool: str
@@ -299,13 +307,27 @@ def api_mcp_rules() -> list[dict]:
 
     Tools with no rule are absent. They are denied, and they are the ones most in
     need of a decision; the caller finds them by joining against
-    ``/api/mcp/inventory``."""
+    ``/api/mcp/inventory``. ``run_first`` is the operator's flag as stored, true only as
+    exactly 1, as ``policy._run_first_rule`` reads it; whether it takes effect also
+    needs the server's read-only hint, which the inventory carries."""
     with store._connect() as conn:
         rows = conn.execute(
-            "SELECT id, server, tool, action, source, created_at FROM tool_rules "
+            "SELECT id, server, tool, action, source, created_at, run_first "
+            "FROM tool_rules "
             "ORDER BY server, CASE action WHEN 'allow' THEN 0 WHEN 'ask' THEN 1 "
             "ELSE 2 END, tool").fetchall()
-    return [dict(r) for r in rows]
+    return [dict(r, run_first=r["run_first"] == 1) for r in rows]
+
+
+def _run_first_error(action: str, run_first: object) -> str | None:
+    """Why ``run_first`` cannot be set beside ``action``, or None if it can."""
+    if run_first is not None and not isinstance(run_first, bool):
+        return "run_first must be true or false"
+    if run_first and action != "ask":
+        return (f"run first applies only to a rule that asks: a call is made before "
+                f"its card and released on approval, and a rule that is {action!r} "
+                f"raises no card")
+    return None
 
 
 @router.post("/api/mcp/rules")
@@ -319,10 +341,12 @@ def create_mcp_rule(req: ToolRuleCreateRequest, request: Request) -> JSONRespons
     server = (getattr(req, "server", "") or "").strip().lower()
     tool = (getattr(req, "tool", "") or "").strip()
     action = (getattr(req, "action", "") or "").strip().lower()
+    run_first = getattr(req, "run_first", False)
 
-    error = policy._tool_rule_error(tool, action)
+    error = policy._tool_rule_error(tool, action) or _run_first_error(action, run_first)
     if error is not None:
         return JSONResponse({"ok": False, "detail": error}, status_code=400)
+    run_first = bool(run_first)
 
     with store._connect() as conn:
         if conn.execute("SELECT 1 FROM mcp_servers WHERE server=?",
@@ -336,34 +360,44 @@ def create_mcp_rule(req: ToolRuleCreateRequest, request: Request) -> JSONRespons
                            f"it before writing policy about its tools"},
                 status_code=400)
         existing = conn.execute(
-            "SELECT id, action FROM tool_rules WHERE server=? AND tool=?",
+            "SELECT id, action, run_first FROM tool_rules WHERE server=? AND tool=?",
             (server, tool)).fetchone()
-        if existing is not None and existing["action"] != action:
+        if existing is not None and (existing["action"] != action
+                                     or (existing["run_first"] == 1) != run_first):
             return JSONResponse(
                 {"ok": False,
                  "detail": f"a rule for {tool!r} on {server!r} already exists and "
-                           f"{existing['action']}s it; nothing here replaces a rule. "
-                           f"Edit it, or revoke it first.",
+                           f"{_rule_words(existing['action'], existing['run_first'])}; "
+                           f"nothing here replaces a rule. Edit it, or revoke it "
+                           f"first.",
                  "conflict": {"id": existing["id"], "server": server, "tool": tool,
-                              "action": existing["action"]}},
+                              "action": existing["action"],
+                              "run_first": existing["run_first"] == 1}},
                 status_code=409)
         if existing is not None:
             return JSONResponse({"ok": True, "created": False, "already_present": True,
                                  "id": existing["id"], "server": server, "tool": tool,
-                                 "action": action})
+                                 "action": action, "run_first": run_first})
         rule_id = conn.execute(
-            "INSERT INTO tool_rules(server, tool, action, source, created_at) "
-            "VALUES (?,?,?, 'operator', ?)",
-            (server, tool, action, time.time())).lastrowid
+            "INSERT INTO tool_rules(server, tool, action, source, created_at, "
+            "run_first) VALUES (?,?,?, 'operator', ?, ?)",
+            (server, tool, action, time.time(), 1 if run_first else 0)).lastrowid
         conn.commit()
 
     store._audit("create", stage="tool-policy", server=server, tool=tool,
                  actor=actor,
                  reason=f"tool rule created; {tool} on {server} now "
-                        f"{action}s")
+                        f"{_rule_words(action, run_first)}")
     return JSONResponse({"ok": True, "created": True, "already_present": False,
                          "id": rule_id, "server": server, "tool": tool,
-                         "action": action, "source": "operator"}, status_code=201)
+                         "action": action, "run_first": run_first,
+                         "source": "operator"}, status_code=201)
+
+
+def _rule_words(action: str, run_first: object) -> str:
+    """A rule's action as its audit reason says it: "asks", or "asks, running the call
+    first" where the flag is exactly 1 or True."""
+    return f"{action}s" + (", running the call first" if run_first == 1 else "")
 
 
 def _tool_rule_changed(rule_id: int, row) -> JSONResponse:
@@ -387,13 +421,14 @@ def edit_mcp_rule(rule_id: int, req: ToolRuleEditRequest,
     ``api_egress.edit_rule`` refuses one."""
     actor = provenance._actor(request)
     action = (getattr(req, "action", "") or "").strip().lower()
+    wanted = getattr(req, "run_first", None)
     if not store._bindable(rule_id):
         return JSONResponse({"ok": False, "detail": "unknown rule"},
                             status_code=404)
 
     with store._connect() as conn:
         row = conn.execute(
-            "SELECT server, tool, action FROM tool_rules WHERE id=?",
+            "SELECT server, tool, action, run_first FROM tool_rules WHERE id=?",
             (rule_id,)).fetchone()
         if row is None:
             return JSONResponse({"ok": False, "detail": "unknown rule"},
@@ -403,18 +438,25 @@ def edit_mcp_rule(rule_id: int, req: ToolRuleEditRequest,
                        getattr(req, "expected_tool", None),
                        getattr(req, "expected_action", None)):
             return _tool_rule_changed(rule_id, row)
-        error = policy._tool_rule_error(row["tool"], action)
+        error = (policy._tool_rule_error(row["tool"], action)
+                 or _run_first_error(action, wanted))
         if error is not None:
             return JSONResponse({"ok": False, "detail": error}, status_code=400)
-        if row["action"] == action:
+        was_first = row["run_first"] == 1
+        # Kept while the rule keeps asking and nothing says otherwise; cleared when it
+        # leaves `ask`.
+        run_first = (action == "ask" and (was_first if wanted is None else wanted))
+        if row["action"] == action and was_first == run_first:
             return JSONResponse({"ok": True, "changed": False, "id": rule_id,
                                  "server": row["server"], "tool": row["tool"],
-                                 "action": action})
-        # Conditioned on the row as checked, as ``api_egress._stale`` explains.
+                                 "action": action, "run_first": run_first})
+        # Conditioned on the row as checked, as ``api_egress._stale`` explains, the
+        # flag included.
         if not conn.execute(
-                "UPDATE tool_rules SET action=? "
-                "WHERE id=? AND server=? AND tool=? AND action=?",
-                (action, rule_id, *current)).rowcount:
+                "UPDATE tool_rules SET action=?, run_first=? "
+                "WHERE id=? AND server=? AND tool=? AND action=? AND run_first IS ?",
+                (action, 1 if run_first else 0, rule_id, *current,
+                 row["run_first"])).rowcount:
             moved = conn.execute(
                 "SELECT server, tool, action FROM tool_rules WHERE id=?",
                 (rule_id,)).fetchone()
@@ -427,10 +469,13 @@ def edit_mcp_rule(rule_id: int, req: ToolRuleEditRequest,
     store._audit("edit", stage="tool-policy", server=row["server"], tool=row["tool"],
                  actor=actor,
                  reason=f"tool rule edited; {row['tool']} on "
-                        f"{row['server']} was {row['action']}, now {action}")
+                        f"{row['server']} was {_rule_words(row['action'], was_first)}, "
+                        f"now {_rule_words(action, run_first)}")
     return JSONResponse({"ok": True, "changed": True, "id": rule_id,
                          "server": row["server"], "tool": row["tool"],
-                         "action": action, "previous": {"action": row["action"]}})
+                         "action": action, "run_first": run_first,
+                         "previous": {"action": row["action"],
+                                      "run_first": was_first}})
 
 
 @router.post("/api/mcp/rules/{rule_id}/revoke")
@@ -602,7 +647,8 @@ def revoke_mcp_pin(pin_id: int, request: Request) -> JSONResponse:
 # be exported; the reasons for withholding at all are there.
 
 _EXPORT_FORMAT = "dockade-policy"
-_EXPORT_VERSION = 1
+# 2: each tool rule carries `run_first`.
+_EXPORT_VERSION = 2
 
 # A word of a header name or a path: ASCII letters only, at most 16. Long enough for
 # `Authorization` (13) and `Subscription` (12); a run of 17 letters, or any digit, is
@@ -664,14 +710,15 @@ def _policy_export(conn) -> dict:
             "SELECT server, enabled, auth_type, auth_header, auth_template, "
             "created_at, port, path FROM mcp_servers ORDER BY server").fetchall()
         rules = conn.execute(
-            "SELECT server, tool, action, source, created_at FROM tool_rules "
-            "ORDER BY server, tool").fetchall()
+            "SELECT server, tool, action, source, created_at, run_first "
+            "FROM tool_rules ORDER BY server, tool").fetchall()
     finally:
         conn.rollback()
     return {"format": _EXPORT_FORMAT, "format_version": _EXPORT_VERSION,
             "mcp_servers": [_export_server(r) for r in servers],
             "tool_rules": [{"server": r["server"], "tool": r["tool"],
-                            "action": r["action"], "source": r["source"],
+                            "action": r["action"], "run_first": r["run_first"] == 1,
+                            "source": r["source"],
                             "created_at": r["created_at"]} for r in rules]}
 
 

@@ -15,6 +15,7 @@ in the root, and this file does not repeat it:
   pulls";
 - how a held call comes back — the pending result, resumption by token, and executing on
   resumption rather than on approval — `DESIGN.md` → "An `ask` answers immediately";
+  and the exception, a call made before its card, `DESIGN.md` → "Run then ask";
 - how the sandbox is told it exists, `DESIGN.md` → "Telling the sandbox it exists".
 - why a call's outcome and what it returned are recorded here, and where each goes,
   `DESIGN.md` → "Only the gateway can say how a call ended".
@@ -28,6 +29,20 @@ large results shorten it for everything before them. Nothing prunes it by age, a
 is outside `make backup`: the record that outlives it is the audit row's size and hash,
 which say what came back without keeping it. `make tool-content SHA=<hash>` reads it
 from inside this container, the one place it is mounted.
+
+**A held result is in memory, bounded, and gone on a restart.** The result of a call run
+before its card waits in `held.py` for the human's answer, not in the content file,
+which keeps every body but releases none, and not in the control plane, which gets a
+cut view for the card (the text of its text blocks and of its embedded resources,
+`execute._view`) and the hash it releases by. The map is capped in entries and in
+bytes (`GATEWAY_HELD_MAX_ENTRIES`, `GATEWAY_HELD_MAX_BYTES`), and a result that does not
+fit is not held: its call has been made, so the agent is told that and that nothing
+will come of it; a map already full refuses before the call is made. An entry nobody
+collects is dropped lazily, at the next call that runs first, resumption or withdrawal
+after its grant could no longer be claimed, since nothing in the gateway runs on a
+timer for it. An entry is taken only for the client it was held for, so a leaked token
+can neither discard it nor learn that it exists. A restart loses every entry, and the agent hears that nothing is released
+rather than a call made twice.
 
 ## What is shown, and what runs
 
@@ -52,8 +67,10 @@ launcher.
 
 **Nothing runs before the control plane has answered, and that is structural rather
 than asserted.** There is exactly one function in the gateway that dials a server, it
-takes no policy argument, and it is reached from exactly two places — an `allow` from
-`/tool/authorize`, and a successful claim on an ask a human approved. A function that
+takes no policy argument, and it is reached from exactly three places — an `allow` or a
+`run_first` from `/tool/authorize`, and a successful claim on an ask a human approved.
+A `run_first` call's result is held rather than returned, and the claim that follows
+releases it instead of dialling again. A function that
 both decided and ran would have two reasons to be called and one of them would
 eventually be wrong. The failure direction is the one that matters: an unreachable
 control plane refuses the call rather than running it, so an outage cannot become a
@@ -95,7 +112,9 @@ operator's picker, where a human reads it as a claim, and it is not forwarded to
 agent. This is `DESIGN.md`'s "server-supplied and therefore untrusted" rule, applied to
 the one place it would otherwise leak: a client that treats the hint as grounds to skip
 its own prompt would be taking a third party's word for how dangerous a call is. Nothing
-is lost, because the hint decides nothing on either side of the boundary.
+is lost, because the hint decides no call on either side of the boundary: the one place
+the control plane reads it at a call, it can only take run first away (`DESIGN.md` →
+"Run then ask").
 
 **Gateway-native tools are a category, and need their own rule.** Resume and withdraw
 are proxied from no MCP server; they are the gateway's own, permanently `allow`, and
@@ -103,7 +122,8 @@ therefore outside the per-tool policy governing everything else on the surface. 
 rule that keeps the category honest: **a native tool must not cause an ungoverned side
 effect.** Resume sits precisely on that line, because it does cause one — admissible
 only because the effect is bound to an ask a human explicitly approved, with arguments
-they read. Withdraw meets it from the other side: its only effect is to retire an ask
+they read. For a call run first, the effect is the release of its held result into the
+agent's context, bound by its hash to the view the human read; it never dials. Withdraw meets it from the other side: its only effect is to retire an ask
 the same client raised, which removes capability and never adds any. Resume may retire
 a pending ask too, when policy now denies its call, admissible for withdraw's reason:
 it only takes capability away. The next native

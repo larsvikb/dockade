@@ -34,7 +34,8 @@ import {
   COUNTDOWN_URGENT_S, persistPreview, pinPreview, requestsLabel,
   pendingAnnouncement, approvalNotices, shouldNotify, notifyButton,
 } from "./holds.js";
-import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload }
+import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload,
+         resultDisclosure }
   from "./payload.js";
 import { saturationState, ackCount } from "./saturation.js";
 import { fmtTime } from "./time.js";
@@ -370,23 +371,13 @@ function start() {
     renderPayload(pre, danger ? escaped : raw);
     details.append(summary);
     if (hazards.level !== "none") {
-      // Escaped FIRST, raw on request — see payloadHazards for why not the reverse.
-      const hazard = document.createElement("div");
-      hazard.className = danger ? "hazard" : "hazard quiet";
-      const note = document.createElement("span");
-      note.textContent = hazards.note;
-      const toggle = document.createElement("label");
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.checked = danger;
-      box.addEventListener("change", () => {
-        renderPayload(pre, box.checked ? escaped : raw);
-      });
-      toggle.append(box, document.createTextNode(" escaped"));
-      hazard.append(note, toggle);
-      details.append(hazard);
+      details.append(hazardRow(hazards,
+                               on => renderPayload(pre, on ? escaped : raw)));
     }
     details.append(pre);
+
+    // The result, when the call ran before the card: what Allow releases.
+    const held = buildHeldResult(a.result);
 
     const cd = document.createElement("div");
     cd.className = "countdown";
@@ -409,6 +400,9 @@ function start() {
     const entry = {
       el, actions, msg, cd, cdText, fill,
       kind: "tool",
+      // Whether the call ran before this card, so the words after a click say what
+      // becomes of its held result rather than of a call still to run.
+      ranFirst: Boolean(a.result),
       state: "pending", staleAt: null, dwell: 0,
       ts: a.ts,
       deadline: Number(a.deadline),
@@ -437,8 +431,59 @@ function start() {
     }
 
     buildPinConfirm(entry, a, pinOptions);
-    el.append(title, meta, details, cd, actions, entry.confirm, msg);
+    el.append(title, meta, details, held, cd, actions, entry.confirm, msg);
     return entry;
+  }
+
+  // The note on a payload or a held result that carries characters the eye misses,
+  // and the toggle between its escaped and raw forms: `show(true)` renders the escaped
+  // one. Escaped FIRST when the level is `danger` — see payloadHazards for why not the
+  // reverse.
+  function hazardRow(hazards, show) {
+    const danger = hazards.level === "danger";
+    const hazard = document.createElement("div");
+    hazard.className = danger ? "hazard" : "hazard quiet";
+    const note = document.createElement("span");
+    note.textContent = hazards.note;
+    const toggle = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = danger;
+    box.addEventListener("change", () => show(box.checked));
+    toggle.append(box, document.createTextNode(" escaped"));
+    hazard.append(note, toggle);
+    return hazard;
+  }
+
+  // The result of a call run before its card (run then ask), or an empty hidden
+  // element on a card whose call did not run first. A third party's text, which may
+  // address the operator: set as text and never as markup, escaped first where a
+  // hidden character could reorder it, and labelled as the server's reply. It adds
+  // information, not trust (control-plane-ui/DESIGN.md, "Presenting a payload for
+  // approval").
+  function buildHeldResult(result) {
+    const box = document.createElement("details");
+    box.className = "payload result";
+    box.open = true;
+    if (!result) {
+      box.hidden = true;
+      return box;
+    }
+    const view = typeof result.view === "string" ? result.view : "";
+    const words = resultDisclosure(result);
+    const hazards = payloadHazards(view, { result: true });
+    const summary = document.createElement("summary");
+    summary.textContent = words.summary;
+    const note = document.createElement("div");
+    note.className = "resultnote";
+    note.textContent = words.note;
+    const pre = document.createElement("pre");
+    const show = on => { pre.textContent = on ? hazards.escaped : view; };
+    show(hazards.level === "danger");
+    box.append(summary, note);
+    if (hazards.level !== "none") box.append(hazardRow(hazards, show));
+    box.append(pre);
+    return box;
   }
 
   // ── the confirm step for "Allow + pin" ────────────────────────────────────
@@ -857,7 +902,7 @@ function start() {
     const was = entry.grant;
     const g = grantedStep(was, granted.get(entry.id),
                           (entry.grantDeadline - now) / 1000, streamUp,
-                          { id: entry.id, pin: entry.pin });
+                          { id: entry.id, pin: entry.pin, ranFirst: entry.ranFirst });
     entry.grant = g;
     setMessage(entry, g.text, g.tone);
     // The sweep's clock starts once the card may go, and again on reaching a final
@@ -926,7 +971,7 @@ function start() {
             entry.staleAt = null;
             enterGranted(entry, a.id, d.pin);
           } else {
-            const m = toolOutcomeMessage(d);
+            const m = toolOutcomeMessage(d, entry.ranFirst);
             setMessage(entry, m.text, m.tone);
           }
           refreshAudit();

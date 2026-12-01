@@ -424,6 +424,49 @@ export function toolEditPreview(rule, action) {
                + `${verb} instead.` };
 }
 
+// Run then ask on an `ask` rule's row: whether the row offers it (`shown`, only under
+// `ask`), whether the operator's flag is on, and whether it is INERT — on, but the
+// server does not flag the tool readOnlyHint, or nobody has asked it yet, so every call
+// is a plain ask (the control plane reads the hint at each call: api_tool._runs_first).
+// `label` is what the action cell adds, `button` the toggle's text, `next` the flag the
+// toggle sends.
+export function runFirstState(rule, entry) {
+  if (!rule || rule.action !== "ask") {
+    return { shown: false, on: false, inert: false, next: false, label: "", button: "" };
+  }
+  const on = rule.run_first === true;
+  const readOnly = Boolean(entry && (entry.read_only || []).includes(rule.tool));
+  const inert = on && !readOnly;
+  return { shown: true, on, inert, next: !on,
+           label: !on ? "" : inert ? "runs first: inert, not flagged read-only"
+                                   : "runs first",
+           button: on ? "→ ask first" : "→ run first" };
+}
+
+// What the toggle is about to do, for its confirm. Turning it ON is the widening
+// direction: a call is then made before anyone is asked, and has its effects whatever
+// the answer, so the text says so; `danger` asks for the confirm. Turning it off only
+// stops that.
+export function runFirstPreview(rule, entry) {
+  const state = runFirstState(rule, entry);
+  const t = (rule && rule.tool) || "";
+  const s = (rule && rule.server) || "";
+  if (!state.shown) return { ok: false, danger: false, text: "" };
+  if (!state.next) {
+    return { ok: true, danger: false,
+             text: `A call to ${t} on ${s} will again be put to you before it runs.` };
+  }
+  const readOnly = Boolean(entry && (entry.read_only || []).includes(t));
+  return { ok: true, danger: true,
+           text: `A call to ${t} on ${s} will be made BEFORE you are asked, and its `
+             + `result shown on the card: Allow releases it to the agent, Deny discards `
+             + `it. The call has its effects either way, even when you deny: a message `
+             + `marked read, an entry in the vendor's access log, rate limit spent.`
+             + (readOnly ? ""
+                : ` ${s} does not flag ${t} read-only, so until it does every call `
+                  + `stays a plain ask.`) };
+}
+
 // What revoking a tool rule does — which is narrow, always, whatever the rule said.
 //
 // That is the one place this differs from revoking an egress rule, and the difference
@@ -1029,6 +1072,13 @@ function renderToolRules() {
     tag.className = `tag ${row.action}`;
     tag.textContent = row.action;
     actionCell.appendChild(tag);
+    const first = runFirstState(row, inventory[row.server]);
+    if (first.label) {
+      const note = document.createElement("span");
+      note.className = first.inert ? "ts" : "runfirst";
+      note.textContent = ` ${first.label}`;
+      actionCell.appendChild(note);
+    }
     tr.appendChild(actionCell);
     // Whether the server still OFFERS this tool. A rule naming one it does not is
     // inert while reading here exactly like policy in force — the confusion the
@@ -1056,6 +1106,16 @@ function renderToolRules() {
       button.dataset.action = target;
       button.textContent = `→ ${target}`;
       actions.appendChild(button);
+    }
+    if (first.shown) {
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "edit runfirst";
+      toggle.dataset.rule = String(row.id);
+      toggle.dataset.action = row.action;
+      toggle.dataset.runFirst = String(first.next);
+      toggle.textContent = first.button;
+      actions.appendChild(toggle);
     }
     const revoke = document.createElement("button");
     revoke.type = "button";
@@ -1200,7 +1260,12 @@ function mountToolPolicy() {
     const row = toolRulesById.get(btn.dataset.rule);
     if (!row) return;
     const revoking = btn.classList.contains("revoke");
-    const p = revoking ? toolRevokePreview(row) : toolEditPreview(row, btn.dataset.action);
+    // The run-first toggle keeps the action and sends the flag; an action button sends
+    // no flag, and the backend clears it when the rule leaves `ask`.
+    const toggling = btn.classList.contains("runfirst");
+    const p = revoking ? toolRevokePreview(row)
+      : toggling ? runFirstPreview(row, inventory[row.server])
+      : toolEditPreview(row, btn.dataset.action);
     if (!revoking && !p.ok) return;
     // CONFIRMED ONLY WHEN THE CLICK WIDENS, which `toolEditPreview` already computes as
     // `danger` — `toolRank(to) > toolRank(from)`, so deny→ask counts as well as anything
@@ -1231,6 +1296,9 @@ function mountToolPolicy() {
             // The row this button was rendered with, so a table older than the rule
             // now holding this id is refused (409) rather than edits that rule.
             body: JSON.stringify({ action: btn.dataset.action,
+                                   ...(toggling
+                                     ? { run_first: btn.dataset.runFirst === "true" }
+                                     : {}),
                                    expected_server: row.server, expected_tool: row.tool,
                                    expected_action: row.action }) });
       const body = await res.json().catch(() => ({}));

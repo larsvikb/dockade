@@ -76,7 +76,10 @@ Anything that **crosses a boundary the design claims to hold**:
   from the control plane, a tool the curated list does not offer, an approved call
   re-run or run with arguments other than the ones the human read, a
   `resume_tool_call` that redeems another client's ask, a `withdraw_tool_call` that
-  releases anything rather than only retiring an ask, an ask's approval id (the
+  releases anything rather than only retiring an ask, a held result (from a call run
+  before its card) released without an approval, released, discarded or revealed to
+  another client, or released under a hash other than the one its card showed, a call run first for a tool its server does not
+  flag `readOnlyHint`, an ask's approval id (the
   operator's, which `resolve` takes) reaching anything the sandbox or the gateway
   receives, a route from a sandbox to
   the gateway's bridge (`tool-authorize-net`) or to an MCP server container on
@@ -230,6 +233,14 @@ report.
   approved only once — never as a rule or lease, and never by the lifeline. The
   control plane's authorize-net leg, which the proxy also accepts on, is the same
   case. See "Policy is scoped to a client class" in `DESIGN.md`.
+- **A call run first having its effects before anyone approves it.** For a tool the
+  operator sets to run first, the call is made before its card is raised, so a message
+  marked read, an access-log entry or spent rate limit happens on a denial too. It is
+  per tool and off unless set. See "Run then ask" in `DESIGN.md`.
+- **A server lying about `readOnlyHint`.** Run first needs the operator's flag and the
+  server's hint; the hint guards against an operator setting the flag on a tool that
+  writes, not against a server that flags a writing tool read-only. The operator's flag
+  is the decision. See "Run then ask" in `DESIGN.md`.
 - **The standalone (proxy-less) fallback being weaker than governed mode.** It
   keeps a narrow, allowlisted, *unaudited* direct path by design, for hosts that
   cannot run the infrastructure. Governed mode is the default and the one the

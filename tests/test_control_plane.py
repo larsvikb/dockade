@@ -833,6 +833,15 @@ class GrantSecondsTests(unittest.TestCase):
                 self._import_fresh("holds", {"CONTROL_TOOL_OUTCOME_WAIT": value})
         self._import_fresh("holds", {"CONTROL_TOOL_OUTCOME_WAIT": "0.5"})
 
+    def test_the_prepare_bound_refuses_a_value_that_never_falls_due(self):
+        # A `preparing` ask waits for a report on this bound: NaN never falls due and
+        # infinity never expires one that is not coming.
+        for value in ("0", "-1", "nan", "inf"):
+            with self.subTest(value=value), \
+                    self.assertRaisesRegex(ValueError, "CONTROL_TOOL_PREPARE_TIMEOUT"):
+                self._import_fresh("holds", {"CONTROL_TOOL_PREPARE_TIMEOUT": value})
+        self._import_fresh("holds", {"CONTROL_TOOL_PREPARE_TIMEOUT": "0.5"})
+
 
 class ShortDurationTests(unittest.TestCase):
     """``_short_duration`` reads in hours from an hour up, where a timed pin runs."""

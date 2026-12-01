@@ -710,9 +710,10 @@ function reparent(t, body, history) {
   return { status: 200, json: { ok: true, task: t.id, revision: t.revision } };
 }
 
-// A repo's tasks in every state, newest first, a page of them, as `reads.list_tasks`.
-function everyState(repo) {
-  const all = Object.values({ ...READ, ...WRITTEN }).filter(t => t.repo === repo)
+// The tasks `keep` keeps, newest first, a page of them with the total, each as a
+// listing summarizes it.
+function summaries(keep) {
+  const all = Object.values({ ...READ, ...WRITTEN }).filter(keep)
     .sort((a, b) => b.id - a.id);
   return { tasks: all.slice(0, PAGE).map(t => ({
              id: t.id, repo: t.repo, title: t.title, state: t.state,
@@ -720,6 +721,22 @@ function everyState(repo) {
              ready: Boolean(t.ready), blocked: Boolean(t.blocked),
              notes_total: t.notes_total ?? 0 })),
            total: all.length };
+}
+
+// A repo's tasks in every state, as `reads.list_tasks`.
+function everyState(repo) {
+  return summaries(t => t.repo === repo);
+}
+
+// The tasks whose title holds the text, ignoring case, in the repo and the state if
+// sent, as `reads.search_tasks` finds them; bodies and notes are not searched here.
+function search(params) {
+  const text = (params.get("text") || "").toLowerCase();
+  const repo = params.get("repo");
+  const state = params.get("state");
+  return summaries(t => t.title.toLowerCase().includes(text)
+                        && (repo === null || t.repo === repo)
+                        && (state === null || t.state === state));
 }
 
 // A repo write, as `operator_moves` makes it: an add, a rename, a remote set or removed,
@@ -870,11 +887,7 @@ export function respond(method, path, body, params) {
       ? TASKS : [];
     return { status: 200, json: { tasks: rows, total: rows.length } };
   }
-  if (path === "/api/search") {
-    const rows = TASKS.filter(t => t.title.toLowerCase().includes(
-      (params.get("text") || "").toLowerCase()));
-    return { status: 200, json: { tasks: rows, total: rows.length } };
-  }
+  if (path === "/api/search") return { status: 200, json: search(params) };
   if (path === "/api/inbox") return { status: 200, json: inboxNow() };
   if (path === "/api/notes/flagged") return { status: 200, json: flaggedPage(params) };
   return null;

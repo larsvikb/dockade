@@ -244,8 +244,9 @@ def list_tasks(repo: str, state: str = "open", holder: str | None = None,
 
 
 @app.get("/api/search")
-def search_tasks(text: str, repo: str | None = None) -> JSONResponse:
-    return _reply(read(reads.search_tasks, text, repo))
+def search_tasks(text: str, repo: str | None = None,
+                 state: str | None = None) -> JSONResponse:
+    return _reply(read(reads.search_tasks, text, repo, state))
 
 
 @app.get("/api/tasks/{task}")

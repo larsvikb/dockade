@@ -172,6 +172,7 @@ class HidingTests(_Store):
                  "task_notes": lambda: reads.task_notes(self.task),
                  "task_plans": lambda: reads.task_plans(self.task),
                  "search_tasks": lambda: reads.search_tasks("SECRET"),
+                 "search_every_state": lambda: reads.search_every_state("SECRET"),
                  "repos": reads.repos, "detail": self.detail}
         defined = {name for name, value in inspect.getmembers(reads, callable)
                    if not name.startswith("_") and not inspect.ismodule(value)}

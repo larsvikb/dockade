@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The task registry's search (``reads.search_tasks``): what it matches, that a hidden
-note never matches, and its bounds. Each test gets a store of its own."""
+"""The task registry's search (``reads.search_tasks``): what it matches, by state or in
+every state, that a hidden note never matches, and its bounds. Each test gets a store of
+its own."""
 from __future__ import annotations
 
 import os
@@ -75,6 +76,36 @@ class SearchTests(unittest.TestCase):
         op.retire_repo("gadgets")
         self.assertEqual(self.found("fix", repo="gadgets"), [elsewhere])
         self.refused(reads.search_tasks, "fix", "gizmos")
+
+    def test_a_state_finds_only_its_tasks_and_counts_them_alone(self):
+        closed = self.task(title="Old fix", state="closed")
+        proposed = self.task(title="New fix", state="proposed")
+        opened = self.task(title="Open fix")
+        got = reads.search_tasks("fix")
+        self.assertEqual(([t["id"] for t in got["tasks"]], got["total"]),
+                         ([opened, proposed, closed], 3))
+        for state, task in (("closed", closed), ("proposed", proposed), ("open", opened)):
+            with self.subTest(state=state):
+                got = reads.search_tasks("fix", state=state)
+                self.assertEqual(([t["id"] for t in got["tasks"]], got["total"]),
+                                 ([task], 1))
+        self.assertEqual(self.found("fix", repo="gadgets", state="open"), [])
+
+    def test_the_state_filters_before_the_cap(self):
+        older = [self.task(title=f"Widget {i}", state="closed")
+                 for i in range(reads.SEARCH_MAX + 3)]
+        proposed = self.task(title="Widget new", state="proposed")
+        got = reads.search_tasks("widget", state="proposed")
+        self.assertEqual(([t["id"] for t in got["tasks"]], got["total"]), ([proposed], 1))
+        got = reads.search_tasks("widget", state="closed")
+        self.assertEqual(([t["id"] for t in got["tasks"]], got["total"]),
+                         (older[3:][::-1], reads.SEARCH_MAX + 3))
+
+    def test_an_unknown_state_is_refused(self):
+        self.task(title="A fix")
+        for bad in ("all", "Open", "", "done", 7):
+            with self.subTest(state=bad):
+                self.refused(reads.search_tasks, "fix", state=bad)
 
     def test_a_hidden_note_never_matches(self):
         only_hidden = self.task()

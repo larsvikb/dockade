@@ -213,6 +213,10 @@ console.log(JSON.stringify({
     empty: t.tasksStatus(0, false, true, false),
     search_empty: t.tasksStatus(0, false, true, true),
     search_failed: t.tasksStatus(0, true, true, true),
+    search_in_state: t.tasksStatus(0, false, true, true, "proposed"),
+    search_every_state: t.tasksStatus(0, false, true, true, null),
+    search_failed_in_state: t.tasksStatus(0, true, true, true, "proposed"),
+    empty_in_state: t.tasksStatus(0, false, true, false, "proposed"),
     stale: t.tasksStatus(4, true, true, false),
     cold: t.tasksStatus(0, true, false, false),
     quiet: t.tasksStatus(4, false, true, false),
@@ -509,6 +513,13 @@ class TaskViewTests(unittest.TestCase):
         # A failed search is a failure, not an empty answer.
         self.assertEqual(status["search_failed"]["level"], "warn")
         self.assertIn("Could not", status["search_failed"]["text"])
+        # A search under a state says which, since a task in another may match.
+        self.assertEqual(status["search_in_state"]["text"],
+                         "No proposed task matches that search.")
+        self.assertEqual(status["search_every_state"]["text"],
+                         "No task matches that search.")
+        self.assertEqual(status["search_failed_in_state"], status["search_failed"])
+        self.assertEqual(status["empty_in_state"]["text"], "No tasks here.")
         self.assertIn("may be out of date", status["stale"]["text"])
         self.assertEqual(status["cold"]["text"], "Could not load the tasks.")
         self.assertFalse(status["quiet"]["show"])

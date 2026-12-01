@@ -585,7 +585,11 @@ dockade/
     user-AGENTS.md          # tier-2 capability facts, rendered; materialized to the config dir
     DESIGN.md, NOTES.md     # tier 2 and the local LLM service: rationale, evidence
     dotfiles/               # .bashrc.tier — tier-2 shell hook (oc alias, distinct prompt)
+  metrics/                  # make metrics: where size and complexity sit, ranked; a map, not a gate
+    report.py               #   the report: per component, file and function (scc and lizard)
+    tools.lock              #   lizard and its closure, pinned with hashes; scc is pinned in the Makefile
   tests/                    # dependency-free unit tests for the governance logic (make check)
+  .metrics-tools/           # make metrics's installed tools (gitignored)
   models/                   # GGUF weights for the local LLM (gitignored)
 ```
 

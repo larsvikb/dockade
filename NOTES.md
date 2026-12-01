@@ -715,6 +715,32 @@ requestor reusing an id within a session.
 **The SDK's SSE replies ping every 15 s**, so a call whose response never comes keeps
 its stream busy, and a per-read timeout never fires on it.
 
+## What one tool reply costs the tool gateway in memory, by shape
+
+The figures behind the tool gateway's settable memory cap (DESIGN.md, "Resource limits —
+blast radius, not boundary"): its servers' replies decide what it holds, and the same
+size costs very different amounts depending on what the reply is made of. Measured
+2026-11-25, while the reply size cap was being planned.
+
+**Over the gateway's whole path, with tracemalloc in the container.** The path measured
+is a call's reply from the read to the answer: the raw read, `response_message`,
+`parse_call`, the encode in `execute._run`, the encode in `outcomes._wire`, and the reply
+`app.py` sends. At the 16 MiB reply cap (`GATEWAY_REPLY_MAX`'s default):
+
+- 16 MiB of base64 text peaked at about **73 MiB**, plus the 16 MiB raw read;
+- 16 MiB of small JSON values (lists, objects, numbers) peaked at **420–440 MiB**, past
+  the default 256m cap.
+
+**`json.loads` alone, by shape,** as a multiple of the reply's size: about **2x** for
+long strings such as base64, **5–9x** for numbers in a list, **21–25x** for small
+objects or empty lists and objects. At most about 90 bytes of parse per structural
+character (`{ [ , :`).
+
+**Under docker stats, one large result.** The gateway sat at **47 MiB** idle, and after
+brokering a 19.5 MB attachment result (19.5 MB left it, by docker stats' net I/O) it
+stood at **86.6 MiB** and stayed there: about 2x the result. That was before the 16 MiB
+cap, which now refuses a reply that size.
+
 ## What a sandbox session and a cold build actually cost
 
 Two sets of figures DESIGN.md used to carry inline, where they were both evidence for a

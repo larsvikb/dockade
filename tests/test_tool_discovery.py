@@ -1112,14 +1112,14 @@ class ReplyCapTests(_LoopbackCase):
             with self.subTest(reply=label):
                 error, _took = self.refused(self.answering(head, body))
                 self.assertEqual((str(error), error.kind),
-                                 (self.over(), "transport-error"))
+                                 (self.over(), "too-large"))
 
     def test_a_content_length_over_the_cap_is_refused_before_reading(self):
         # A few bytes, then the close: read up to the cap, this would be a body cut
         # short, not one too large.
         head = _head("application/json", f"Content-Length: {self.CAP + 1}")
         error, _took = self.refused(self.answering(head, lambda ident: b"{ " * 5))
-        self.assertEqual((str(error), error.kind), (self.over(), "transport-error"))
+        self.assertEqual((str(error), error.kind), (self.over(), "too-large"))
 
     def test_a_body_short_of_its_content_length_is_still_refused(self):
         # A whole response under a length it does not reach. A read to the cap

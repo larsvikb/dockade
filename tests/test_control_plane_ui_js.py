@@ -7399,7 +7399,7 @@ const finalOk = step(ended("ok"));
 const pinnedWaiting = step({ ...waiting, pinned: true });
 console.log(JSON.stringify({
   statuses: Object.fromEntries(
-    ["ok", "tool-error", "rpc-error", "transport-error", "timeout"].map(s =>
+    ["ok", "tool-error", "rpc-error", "transport-error", "too-large", "timeout"].map(s =>
       [s, step(ended(s, { reason: "why", result_bytes: 1234, duration: 0.5 }))])),
   null_facts: step(ended("tool-error")),
   markup: step(ended("tool-error", { reason: "<b>x</b>" })),

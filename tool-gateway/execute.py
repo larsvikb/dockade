@@ -401,10 +401,10 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
             deadline=discovery.Deadline(CALL_TIMEOUT))
         result, status = parse_call(response)
     except discovery.DiscoveryError as exc:
-        # A failure to REACH the server, told apart from a failure reported BY it. The
-        # distinction matters to whoever reads the transcript: one is an infrastructure
-        # problem and the other is about the call. `exc.kind` carries the sharper half
-        # of it — a timeout may have landed upstream where a refusal cannot have.
+        # No usable reply FROM the server (unreached, an answer that is not an MCP
+        # reply, timed out, or too large), told apart from a failure reported BY it.
+        # `exc.kind` carries what the record needs: a `timeout` or `too-large` call may
+        # have landed upstream, where a refused connection cannot have.
         return recorded(
             text_result(f"could not call {tool} on {server}: {exc}", is_error=True),
             exc.kind, str(exc))

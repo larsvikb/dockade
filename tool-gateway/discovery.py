@@ -175,11 +175,13 @@ class DiscoveryError(Exception):
 
     ``kind`` exists for the OUTCOME audit and for nothing else. Every caller here does
     the same thing with this exception — report it and move on — so it does not need
-    subclasses; what the record needs is one bit the message cannot be trusted to
+    subclasses; what the record needs is one fact the message cannot be trusted to
     carry. A timeout and a refused connection are both "no answer", but only one of
     them may have LANDED upstream, and for an approved write that is the difference
-    between "it did not happen" and "it might have". Reading that back out of the
-    message text would be the same prose-parsing the audit columns exist to avoid."""
+    between "it did not happen" and "it might have". The third kind, ``too-large``, is
+    a reply refused for size (``_Reply``): the server answered, and the call most
+    likely ran. Reading any of that back out of the message text would be the same
+    prose-parsing the audit columns exist to avoid."""
 
     def __init__(self, message: str, kind: str = "transport-error"):
         super().__init__(message)
@@ -695,7 +697,7 @@ class _Reply:
     def _over(self) -> DiscoveryError:
         return DiscoveryError(
             f"the reply from {self._server} passed {REPLY_MAX} bytes and was not read "
-            f"further; the request was sent and may have run")
+            f"further; the request was sent and may have run", kind="too-large")
 
     def _took(self, data: bytes) -> bytes:
         self._watch_of.check()

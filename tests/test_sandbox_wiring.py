@@ -35,7 +35,14 @@ from typing import ClassVar
 
 from _loader import load_protocol, load_tool_gateway
 from test_launcher_run_flags import launchers
-from test_topology import _environment_of, _raw_networks, _service, _service_names, _top
+from test_topology import (
+    _dockerfile_instructions,
+    _environment_of,
+    _raw_networks,
+    _service,
+    _service_names,
+    _top,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 FIREWALL = (ROOT / "sandbox-common" / "init-firewall.sh").read_text()
@@ -387,19 +394,56 @@ class AntigravityWiringTests(unittest.TestCase):
         self.assertLess(self.DOCKERFILE.index('sha="$(jq -er \'.sha512\''), check)
         self.assertLess(check, self.DOCKERFILE.index("&& tar -xzf /tmp/agy.tar.gz"))
 
+    def binary_dir(self) -> str:
+        return re.search(r'^REAL="(/[^"]+)/[^/"]+"$', self.WRAPPER, re.M).group(1)
+
+    def chowns_of_the_binary_dir(self, dockerfile: str) -> list[str]:
+        """Each chown instruction, a RUN's or a COPY's --chown=, naming the binary's
+        directory or /opt anywhere in it. Read whole and joined as the builder joins
+        it, so a target continued onto a line of its own is still the chown's."""
+        directory = self.binary_dir()
+        return [instruction for _, instruction in _dockerfile_instructions(dockerfile)
+                if "chown" in instruction
+                and (directory in instruction or "/opt" in instruction)]
+
     def test_the_binary_dir_stays_root_owned(self):
         # A sandbox-owned dir would let the agent, or agy's updater, replace the binary.
-        directory = re.search(r'^REAL="(/[^"]+)/[^/"]+"$', self.WRAPPER, re.M).group(1)
-        chowns = [line for line in self.DOCKERFILE.splitlines() if "chown" in line]
-        self.assertTrue(chowns)
-        for line in chowns:
-            with self.subTest(line=line):
-                self.assertNotIn(directory, line)
-                self.assertNotIn("/opt", line)
+        directory = self.binary_dir()
+        self.assertTrue([instruction for _, instruction
+                         in _dockerfile_instructions(self.DOCKERFILE)
+                         if "chown" in instruction])
+        self.assertEqual(self.chowns_of_the_binary_dir(self.DOCKERFILE), [])
         self.assertIn(f"install -d -m 0755 {directory} ", self.DOCKERFILE)
         # The chown that follows its creation names its targets, none of them it.
-        chown = re.search(r"chown -R \$USERNAME:\$USERNAME ([^\n]+)", self.DOCKERFILE)
-        self.assertEqual(chown.group(1), "/workspace /config /home/$USERNAME")
+        chown = next(match for _, instruction in _dockerfile_instructions(self.DOCKERFILE)
+                     if (match := re.search(r"chown -R \$USERNAME:\$USERNAME (.*)",
+                                            instruction)))
+        self.assertEqual(chown.group(1).split(), ["/workspace", "/config", "/home/$USERNAME"])
+
+    def test_a_continued_chown_target_is_read_as_the_chowns(self):
+        # A line with no "chown" of its own, inserted inside the chmod/chown RUN's
+        # chown after its .bashrc.tier line.
+        # The second splits "/opt" unindented, which only a join with no separator,
+        # the builder's, reads as "/opt"; it names no directory, so it alone holds
+        # the "/opt" clause. The first is caught by either clause.
+        anchor = "/home/$USERNAME/.bashrc.tier \\\n"
+        self.assertEqual(self.DOCKERFILE.count(anchor), 1, "the fixture edit's anchor moved")
+        for inserted in (f"       {self.binary_dir()} \\\n", "/op\\\nt \\\n"):
+            with self.subTest(inserted=inserted):
+                mutant = self.DOCKERFILE.replace(anchor, anchor + inserted)
+                found = self.chowns_of_the_binary_dir(mutant)
+                self.assertEqual(len(found), 1)
+                self.assertIn("/home/$USERNAME/.bashrc.tier", found[0])
+
+    def test_a_chown_of_the_binary_dir_outside_opt_is_reported(self):
+        # The "/opt" clause catches today's directory too; this holds the other one.
+        self.WRAPPER = self.WRAPPER.replace(f'REAL="{self.binary_dir()}/',
+                                            'REAL="/usr/lib/widgets/', 1)
+        self.assertEqual(self.binary_dir(), "/usr/lib/widgets")
+        anchor = " /home/$USERNAME/.gitconfig\n"
+        self.assertEqual(self.DOCKERFILE.count(anchor), 1, "the fixture edit's anchor moved")
+        mutant = self.DOCKERFILE.replace(anchor, " /home/$USERNAME/.gitconfig /usr/lib/widgets\n")
+        self.assertEqual(len(self.chowns_of_the_binary_dir(mutant)), 1)
 
     def test_the_shared_settings_are_renamed_into_place(self):
         # The volume is every sibling's: a write in place could be read half-done.

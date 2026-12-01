@@ -294,7 +294,10 @@ revoke to trigger one. The same file drives the desktop notification against a f
 `Notification`: none for the holds the first push delivers or while the Approvals view
 is on screen, one per arrival after it, a notice closed when its hold leaves however it
 left, the button's label for each permission and outside a secure context, and a
-constructor that throws latching it off.
+constructor that throws latching it off; and the stream-down notice: raised at the
+dwell from the edge that took the stream down, after a drop, a fault or the watchdog's
+silence, or from the load, on any view and hidden or not, once per outage, and closed
+by the stream being heard.
 In `make test` `start()`'s DOM path has only the guards above and the free-name check
 below. Mutation testing is what showed the gap: every mutation in a pure helper was caught and every one inside `start()` survived.
 
@@ -385,6 +388,9 @@ needs a user gesture to ask, so a header button asks and the browser's own permi
 the setting. It notifies per ARRIVAL and only past the first push (a reload delivers the
 whole queue as arrivals), stays quiet while the approvals view is on screen, and closes
 a notice when its hold leaves the queue however it left. The rules are `approvalNotices`
-/ `shouldNotify` in `holds.js`. Its one environmental dependency: a secure context, which
-`127.0.0.1` satisfies over plain HTTP and another origin would not — so the button says
-so rather than going quiet.
+/ `shouldNotify` in `holds.js`. A second notice fires on the stream being down past a
+dwell, on any view whatever the visibility, since an outage has no card on screen and a
+visible console can be an unwatched one, and withdraws itself when the stream is heard
+again; its rule is `streamDownNoticeDue` in `app.js`. The notifications' one
+environmental dependency: a secure context, which `127.0.0.1` satisfies over plain HTTP
+and another origin would not — so the button says so rather than going quiet.

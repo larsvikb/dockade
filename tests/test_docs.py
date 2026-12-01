@@ -910,5 +910,332 @@ class TierFolderListTests(unittest.TestCase):
                 self.assertEqual(self._names(spot), tiers, spot)
 
 
+#: README.md's tree: two spaces a nesting level, as every line of it is written.
+_TREE_INDENT = 2
+#: An entry the tree may hold in place of names it leaves out.
+_TREE_PLACEHOLDERS = ("…", "...")
+
+
+def _layout_block(text: str, doc: str = "README.md") -> list[tuple[int, str]]:
+    """(line number, line) for each line inside the first fence under ``## Layout``.
+
+    No section, no fence before the next heading, or a fence left open is an error
+    naming the doc, so a reshaped README fails instead of handing back nothing."""
+    lines = text.splitlines()
+    head = next((i for i, line in enumerate(lines) if re.fullmatch(r"## Layout\s*", line)), None)
+    if head is None:
+        raise ValueError(f"{doc} has no '## Layout' section")
+    fence = "`" * 3
+    start = next((i for i in range(head + 1, len(lines))
+                  if lines[i].startswith(fence) or re.match(r"#{1,2} ", lines[i])), None)
+    if start is None or not lines[start].startswith(fence):
+        raise ValueError(f"{doc}:{head + 1}: the Layout section has no fenced block")
+    end = next((j for j in range(start + 1, len(lines)) if lines[j].startswith(fence)), None)
+    if end is None:
+        raise ValueError(f"{doc}:{start + 1}: the Layout block's fence is never closed")
+    return [(n + 1, lines[n]) for n in range(start + 1, end)]
+
+
+def _layout_entries(text: str, doc: str = "README.md") -> list[tuple[int, str, bool]]:
+    """(doc line, path from the repo root, is a directory) for each entry of the tree.
+
+    An entry is a line's text before the first ``#`` that follows whitespace; a line
+    with none is a comment wrapped onto its own line. Names a comma separates share
+    the line's level and open no directory for the next one. A name ending in ``/``
+    is a directory, and may have several segments. The first entry is the root,
+    named for the operator's checkout, so it yields nothing; a placeholder yields
+    nothing either. A line that cannot be read as a tree is an error naming it."""
+    entries: list[tuple[int, str, bool]] = []
+    # open_dirs[d] is the path an entry at depth d + 1 sits under, or None where the
+    # entry at depth d is a file or a comma line, which nothing may nest under.
+    open_dirs: list[str | None] = []
+    for n, line in _layout_block(text, doc):
+        body = line.lstrip(" ")
+        if body.startswith("#"):
+            continue
+        entry = re.split(r"\s#", body, maxsplit=1)[0].rstrip()
+        if not entry or entry in _TREE_PLACEHOLDERS:
+            continue
+        where = f"{doc}:{n}"
+        if body[0].isspace():
+            raise ValueError(f"{where}: indented with something other than spaces")
+        indent = len(line) - len(body)
+        if indent % _TREE_INDENT:
+            raise ValueError(f"{where}: an indent of {indent}, not a multiple of {_TREE_INDENT}")
+        depth = indent // _TREE_INDENT
+        names = [name.strip() for name in entry.split(",")]
+        if not all(names):
+            raise ValueError(f"{where}: an empty name in {entry!r}")
+        if not open_dirs:
+            if depth or len(names) > 1 or not entry.endswith("/"):
+                raise ValueError(f"{where}: the tree's first entry is not one directory "
+                                 f"at the left margin: {entry!r}")
+            open_dirs.append("")
+            continue
+        if depth == 0:
+            raise ValueError(f"{where}: a second entry at the root's level: {entry!r}")
+        if depth > len(open_dirs):
+            raise ValueError(f"{where}: {entry!r} skips a level")
+        del open_dirs[depth:]
+        parent = open_dirs[depth - 1]
+        if parent is None:
+            raise ValueError(f"{where}: {entry!r} is nested under a file or a comma line")
+        entries += [(n, parent + name.rstrip("/"), name.endswith("/")) for name in names]
+        opens = len(names) == 1 and entry.endswith("/")
+        open_dirs.append(parent + entry if opens else None)
+    return entries
+
+
+def _ignored_by_tracked_gitignore(dirs: list[str], tracked: set[str],
+                                  root: Path = ROOT) -> set[str]:
+    """The directories of ``dirs`` a pattern in a tracked ``.gitignore`` ignores.
+
+    Each is asked with its trailing slash, so the answer does not depend on the
+    directory being on disk. A match from .git/info/exclude, a global excludes file
+    or an untracked .gitignore does not count, so a checkout and CI agree; nor does
+    a ``!`` pattern, which re-includes rather than ignores."""
+    out = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+        [_GIT, "-C", str(root), "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin"],
+        input="".join(f"{d}/\0" for d in dirs), capture_output=True,
+        encoding="utf-8", errors="surrogateescape", check=False)
+    if out.returncode not in (0, 1):
+        raise AssertionError(f"git check-ignore exited {out.returncode}: {out.stderr}")
+    fields = out.stdout.split("\0")
+    ignored = set()
+    for i in range(0, len(fields) - 1, 4):
+        source, _, pattern, path = fields[i:i + 4]
+        if (source in tracked and Path(source).name == ".gitignore"
+                and not pattern.startswith("!")):
+            ignored.add(path.rstrip("/"))
+    return ignored
+
+
+def _layout_failures(entries: list[tuple[int, str, bool]],
+                     root: Path = ROOT) -> list[tuple[int, str, str]]:
+    """(doc line, path, why) for each entry with nothing at the path its nesting gives.
+
+    A file entry must be a tracked file. A directory entry must have a tracked file
+    under it or, with none, be ignored by a tracked .gitignore (``models/``)."""
+    tracked = set(_tracked(root))
+    under = {"/".join(f.split("/")[:k]) for f in tracked for k in range(1, f.count("/") + 1)}
+    failures = [(n, path, "is not a tracked file") for n, path, is_dir in entries
+                if not is_dir and path not in tracked]
+    empty = [(n, path) for n, path, is_dir in entries if is_dir and path not in under]
+    if empty:
+        ignored = _ignored_by_tracked_gitignore(sorted({p for _, p in empty}), tracked, root)
+        failures += [(n, path, "has no tracked file under it and no tracked .gitignore "
+                               "ignores it") for n, path in empty if path not in ignored]
+    return sorted(failures)
+
+
+class LayoutTreeTests(_NeedsGit):
+    """Every entry of README.md's file tree, under ``## Layout``, exists at the path its
+    nesting gives: a file is tracked, and a directory has a tracked file under it or is
+    ignored by a tracked .gitignore. A file moved without the tree following it leaves
+    the tree teaching a layout the repo does not have, with nothing failing.
+
+    One direction only, tree to repo: the tree is a curated selection (``tests/`` is
+    listed without its children, ``.claude/`` not at all), so a tracked file it leaves
+    out is not a failure. Only the entries are read; what each comment says is prose.
+    Only README.md's tree: DESIGN.md's Layout block lists planned additions, which by
+    design do not exist yet. A line the parser cannot read as a tree fails rather than
+    skips, so a reshaped tree cannot pass on nothing."""
+
+    @staticmethod
+    def _readme(*tree: str) -> str:
+        """A README holding ``tree`` as its Layout block, built at run time so that no
+        guard reading this file takes the planted tree for a real one. Its first tree
+        line is line 6."""
+        fence = "`" * 3
+        return "\n".join(["# x", "", "## Layout", "", fence, *tree, fence, "", "## Next", ""])
+
+    def _entries(self, *tree: str) -> list[tuple[int, str, bool]]:
+        return _layout_entries(self._readme(*tree))
+
+    def _format_error(self, line: int, reason: str, *tree: str) -> None:
+        """``tree`` raises on README line ``line``, for the reason ``reason`` matches,
+        so a test fails if another check catches its line first."""
+        with self.assertRaisesRegex(ValueError, rf"^README\.md:{line}: {reason}"):
+            self._entries(*tree)
+
+    def test_every_entry_in_the_readme_tree_exists(self):
+        entries = _layout_entries((ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertGreater(len(entries), 0, "the Layout tree yielded no entries")
+        for n, path, why in _layout_failures(entries):
+            with self.subTest(line=n, path=path):
+                self.fail(f"README.md:{n} lists {path}, which {why}: renamed, moved, "
+                          f"or nested under the wrong directory in the Layout tree")
+
+    # The parser.
+
+    def test_a_wrapped_comment_yields_nothing(self):
+        self.assertEqual(self._entries("r/", "  a.py   # one", "         # two"),
+                         [(7, "a.py", False)])
+
+    def test_a_comma_line_yields_each_name_and_its_directories(self):
+        self.assertEqual(self._entries("r/", "  a.md, b/, c.md   # x"),
+                         [(7, "a.md", False), (7, "b", True), (7, "c.md", False)])
+
+    def test_a_multi_segment_directory_nests_its_children_under_the_whole_path(self):
+        self.assertEqual(self._entries("r/", "  a/b/   # x", "    c.yml"),
+                         [(7, "a/b", True), (8, "a/b/c.yml", False)])
+
+    def test_three_levels_resolve_the_deepest_path(self):
+        self.assertEqual(self._entries("r/", "  a/", "    b/", "      c.py"),
+                         [(7, "a", True), (8, "a/b", True), (9, "a/b/c.py", False)])
+
+    def test_a_shallower_entry_returns_to_its_own_directory(self):
+        self.assertEqual(self._entries("r/", "  a/", "    sub/", "      c.py", "    b.sh",
+                                       "  d.md"),
+                         [(7, "a", True), (8, "a/sub", True), (9, "a/sub/c.py", False),
+                          (10, "a/b.sh", False), (11, "d.md", False)])
+
+    def test_a_blank_line_yields_nothing(self):
+        self.assertEqual(self._entries("r/", "  a/", "", "    ", "    b.sh"),
+                         [(7, "a", True), (10, "a/b.sh", False)])
+
+    def test_a_placeholder_yields_nothing(self):
+        for placeholder in ("…", "..."):
+            with self.subTest(placeholder=placeholder):
+                self.assertEqual(self._entries("r/", "  a/", f"    {placeholder}  # more"),
+                                 [(7, "a", True)])
+
+    def test_an_odd_indent_is_a_format_error(self):
+        self._format_error(7, "an indent of 3,", "r/", "   a.py")
+
+    def test_a_tab_in_the_indent_is_a_format_error(self):
+        # Even widths, so the odd-indent check cannot catch the line in its place.
+        for line in ("\t\ta.py", "  \t\ta.py"):
+            with self.subTest(line=line):
+                self._format_error(7, "indented with something other than spaces", "r/", line)
+
+    def test_an_entry_under_a_file_is_a_format_error(self):
+        self._format_error(8, "'b.py' is nested under a file", "r/", "  a.py", "    b.py")
+
+    def test_an_entry_under_a_comma_line_of_directories_is_a_format_error(self):
+        self._format_error(8, "'c.py' is nested under a file or a comma line", "r/", "  a/, b/",
+                           "    c.py")
+
+    def test_a_skipped_level_is_a_format_error(self):
+        self._format_error(8, "'c.py' skips a level", "r/", "  a/", "      c.py")
+
+    def test_a_second_entry_at_the_root_level_is_a_format_error(self):
+        self._format_error(8, "a second entry at the root's level", "r/", "  a.py", "other/",
+                           "  b.py")
+
+    def test_an_empty_name_in_a_comma_line_is_a_format_error(self):
+        self._format_error(7, "an empty name", "r/", "  a.md, , b.md")
+
+    def test_a_first_entry_that_is_not_one_root_directory_is_a_format_error(self):
+        for first in ("r.md", "  r/", "r/, s/"):
+            with self.subTest(first=first):
+                self._format_error(6, "the tree's first entry is not one directory", first, "  a.py")
+
+    def test_no_section_no_fence_or_an_open_fence_is_a_format_error(self):
+        fence = "`" * 3
+        for text, pattern in (
+                ("# x\n\n## Other\n", r"^README\.md has no '## Layout' section"),
+                (f"## Layout\n\nprose\n\n## Next\n{fence}\nr/\n{fence}\n",
+                 r"^README\.md:1: the Layout section has no fenced block"),
+                ("## Layout\n\nprose\n", r"^README\.md:1: the Layout section has no fenced block"),
+                (f"## Layout\n{fence}\nr/\n", r"^README\.md:2: .* never closed")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, pattern):
+                _layout_entries(text)
+
+    # Resolution, against a planted repository.
+
+    def _failures(self, *tree: str, ignore: str = "", exclude: str = "", nested: str = "",
+                  on_disk: tuple[str, ...] = ()) -> list[tuple[int, str]]:
+        """The (line, path) failures of ``tree`` over a temp repo tracking ``a/b.sh``,
+        ``a/sub/c.py``, ``top.md`` and a .gitignore holding ``ignore``. ``exclude`` goes
+        to .git/info/exclude and ``nested`` to an untracked .gitignore in ``a/``;
+        ``on_disk`` are directories made there, untracked."""
+        # GIT_* stripped, as in TrackedListingTests: a hook's GIT_DIR would point
+        # these commands at the real repository.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        files = {"a/b.sh": "", "a/sub/c.py": "", "top.md": "", ".gitignore": ignore}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, clean, clear=True):
+            root = Path(tmp)
+            git = [_GIT, "-C", tmp]
+            subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
+            for name, body in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(body)
+            subprocess.run([*git, "add", "-f", "--", *files], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
+            (root / ".git" / "info").mkdir(exist_ok=True)
+            (root / ".git" / "info" / "exclude").write_text(exclude)
+            if nested:
+                (root / "a" / ".gitignore").write_text(nested)
+            for d in on_disk:
+                (root / d).mkdir(parents=True)
+            entries = self._entries("r/", *tree)
+            return [(n, path) for n, path, _ in _layout_failures(entries, root)]
+
+    def test_a_correct_tree_passes(self):
+        self.assertEqual(self._failures("  top.md", "  a/", "    b.sh", "    sub/",
+                                        "      c.py", "  .gitignore"), [])
+
+    def test_a_directory_listed_without_children_passes_without_asking_git(self):
+        with mock.patch(f"{__name__}._ignored_by_tracked_gitignore") as ask:
+            self.assertEqual(self._failures("  a/", "    sub/"), [])
+        ask.assert_not_called()
+
+    def test_a_renamed_entry_fails(self):
+        self.assertEqual(self._failures("  a/", "    x.sh"), [(8, "a/x.sh")])
+
+    def test_a_misplaced_entry_fails(self):
+        self.assertEqual(self._failures("  a/", "    b.sh", "    sub/", "      b.sh"),
+                         [(10, "a/sub/b.sh")])
+
+    def test_each_name_of_a_comma_line_is_checked(self):
+        self.assertEqual(self._failures("  top.md, .gitignore"), [])
+        self.assertEqual(self._failures("  top.md, gone.md"), [(7, "gone.md")])
+
+    def test_a_file_entry_naming_a_directory_fails(self):
+        self.assertEqual(self._failures("  a/", "    sub"), [(8, "a/sub")])
+        self.assertEqual(self._failures("  a/", "    sub/"), [])
+
+    def test_a_directory_entry_naming_a_file_fails(self):
+        self.assertEqual(self._failures("  top.md/"), [(7, "top.md")])
+
+    def test_a_directory_ignored_by_a_tracked_gitignore_passes_absent_from_disk(self):
+        self.assertEqual(self._failures("  cache/", ignore="cache/\n"), [])
+
+    def test_a_directory_neither_tracked_nor_ignored_fails(self):
+        self.assertEqual(self._failures("  cache/"), [(7, "cache")])
+
+    def test_a_directory_ignored_only_by_info_exclude_fails(self):
+        self.assertEqual(self._failures("  cache/", exclude="cache/\n"), [(7, "cache")])
+
+    def test_a_directory_ignored_only_by_an_untracked_gitignore_fails(self):
+        self.assertEqual(self._failures("  a/", "    gen/", nested="gen/\n"), [(8, "a/gen")])
+        self.assertEqual(self._failures("  a/", "    gen/", ignore="a/gen/\n"), [])
+
+    def test_a_directory_re_included_by_a_negation_fails(self):
+        self.assertEqual(self._failures("  re/", ignore="re/\n!re/\n", on_disk=("re",)),
+                         [(7, "re")])
+
+    def test_a_negation_git_reports_as_the_match_does_not_count(self):
+        # Asked with the trailing slash, git 2.47 reports a re-included directory as
+        # unmatched, so the case above passes on that alone; this holds the explicit
+        # rule for a git that reports the `!` pattern instead.
+        reply = subprocess.CompletedProcess([], 0, ".gitignore\0" "2\0" "!re/\0" "re/\0", "")
+        with mock.patch(f"{__name__}.subprocess.run", return_value=reply):
+            self.assertEqual(_ignored_by_tracked_gitignore(["re"], {".gitignore"}), set())
+        reply.stdout = ".gitignore\0" "1\0" "re/\0" "re/\0"
+        with mock.patch(f"{__name__}.subprocess.run", return_value=reply):
+            self.assertEqual(_ignored_by_tracked_gitignore(["re"], {".gitignore"}), {"re"})
+
+    def test_a_check_ignore_that_errors_raises(self):
+        # Outside any repository, so git exits 128: the ceiling stops its search
+        # from finding one above the temp directory.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            clean["GIT_CEILING_DIRECTORIES"] = str(Path(tmp).parent)
+            with mock.patch.dict(os.environ, clean, clear=True), \
+                    self.assertRaisesRegex(AssertionError, r"^git check-ignore exited 128"):
+                _ignored_by_tracked_gitignore(["cache"], set(), Path(tmp))
+
+
 if __name__ == "__main__":
     unittest.main()

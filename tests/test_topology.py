@@ -1715,6 +1715,32 @@ class OutcomeStreamWiringTests(unittest.TestCase):
         self.assertGreaterEqual(namespace["TOOL_STALL_GRACE"],
                                 timeout + namespace["STALL_GRACE"])
 
+    def _seconds(self, module: str, name: str, variable: str, service: str) -> float:
+        """``name``'s default in ``module``, or compose's value for ``service``."""
+        source = (ROOT / module).read_text()
+        found = re.search(rf'^{name} = float\(os\.environ\.get\("{variable}", '
+                          rf'"([0-9.]+)"\)\)', source, re.M)
+        self.assertIsNotNone(found, f"{module}'s {name} moved or changed form")
+        value = float(found.group(1))
+        override = _environment_of(service).get(variable)
+        if override is not None:
+            default = re.fullmatch(r"\$\{[A-Z_]+:-([^}]*)\}", override)
+            value = float(default.group(1) if default else override)
+        return value
+
+    def test_a_run_first_ask_outlasts_its_call_and_both_reports(self):
+        # A call run before its card is made after the decision and reported after the
+        # call, so a `preparing` ask waits for one decision, the whole call and the
+        # report: a bound only above the call refuses the report of a slow call that
+        # did run, and its result is discarded. Two images, no compiler.
+        call = self._seconds("tool-gateway/execute.py", "CALL_TIMEOUT",
+                             "GATEWAY_CALL_TIMEOUT", "tool-gateway")
+        decide = self._seconds("tool-gateway/execute.py", "DECIDE_TIMEOUT",
+                               "GATEWAY_DECIDE_TIMEOUT", "tool-gateway")
+        prepare = self._seconds("control-plane/holds.py", "TOOL_PREPARE_TIMEOUT",
+                                "CONTROL_TOOL_PREPARE_TIMEOUT", "control-plane")
+        self.assertGreater(prepare, call + 2 * decide)
+
     def test_the_gateways_image_creates_the_directory(self):
         # A fresh named volume inherits ownership and mode from the image path it
         # covers. Without this the volume is root-owned, and compose runs this service
@@ -1731,7 +1757,9 @@ class ContentVolumeWiringTests(unittest.TestCase):
     The bodies are third-party text that entered the agent's context. The control plane
     gets their size and hash through the outcome stream and must never be able to read
     the text itself, so the property is the absence of every other mount, the control
-    plane's above all (DESIGN.md, "Only the gateway can say how a call ended")."""
+    plane's above all (DESIGN.md, "Only the gateway can say how a call ended"). The one
+    body text it does get comes over the bridge, not a mount: the cut view a call run
+    first puts on its card until the ask closes (DESIGN.md, "Run then ask")."""
 
     MOUNT = "/var/log/tool-content"
 

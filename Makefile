@@ -187,6 +187,7 @@ REFFILES := $(SCRIPTS) \
             tool-gateway/outcomes.py \
             tool-gateway/discovery.py \
             tool-gateway/execute.py \
+            tool-gateway/held.py \
             tool-gateway/protocol.py \
             tool-gateway/surface.py \
             tool-gateway/sessions.py \

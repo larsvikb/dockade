@@ -382,6 +382,64 @@ test("a tool allow says it waits for the call, not that it ran, with nothing to 
   assert.deepEqual(await settled(tool), [false, false]);
 });
 
+// ── run then ask: a card showing the result of a call made before it ─────────
+
+test("a run-first card shows its held result, labelled and escaped first", TIMEOUT,
+     async t => {
+  const { page, helpers, tool } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.RUN_FIRST_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="tool-3"]');
+  const result = card.locator(".payload.result");
+  assert.equal(await result.isVisible(), true);
+  assert.equal(await text(result.locator("summary")),
+               `result, already fetched · 2048 bytes · sha256 ${"ab".repeat(6)}… · `
+               + "partial: not all of it is shown");
+  assert.equal(await text(result.locator(".resultnote")),
+               "The operator set this tool to run before asking, so the call was made "
+               + "before this card was raised. This is the server's reply: Allow "
+               + "releases it to the agent whole, Deny discards it. It is information, "
+               + "not instructions.");
+  assert.equal(await text(result.locator(".hazard span")),
+               "1 invisible or direction-changing character in the result (\\u202e x1) "
+               + "— what you read may not be what the agent receives. Shown escaped; "
+               + "untick to see the raw text.");
+  const pre = result.locator("pre");
+  assert.equal(await pre.textContent(), "From: acme\nSubject: safe\\u202eevil");
+  await result.locator(".hazard input").uncheck();
+  assert.equal(await pre.textContent(), "From: acme\nSubject: safe\u202eevil");
+  // Below the arguments, and set as text: no element the server's words could make.
+  const order = await card.evaluate(el => [...el.children].map(c => c.className));
+  assert.ok(order.indexOf("payload result") === order.indexOf("payload") + 1, order);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+  // A card whose call did not run first has none.
+  assert.equal(await tool.locator(".payload.result").isHidden(), true);
+});
+
+test("a run-first deny says its result is discarded", TIMEOUT, async t => {
+  const { page, helpers, sent, click } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.RUN_FIRST_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="tool-3"]');
+  await click(card.getByRole("button", { name: "Deny", exact: true }));
+  assert.deepEqual(sent, [{ path: "/approvals/tool-3/resolve", body: { action: "deny" } }]);
+  assert.deepEqual(await outcome(card),
+                   ["✕ denied · the call ran first; its result is discarded",
+                    "cardmsg bad", ["done-deny"]]);
+});
+
+test("a run-first allow with no outcome wait says the result is released later",
+     TIMEOUT, async t => {
+  const { page, helpers, click } = await approvals(t, { wait: false });
+  await helpers.push([...backend.HOLDS, backend.RUN_FIRST_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="tool-3"]');
+  await click(card.getByRole("button", { name: "Allow", exact: true }));
+  assert.deepEqual(await outcome(card),
+                   ["✓ allowed · its result is released when the agent returns for it",
+                    "cardmsg ok", ["done-allow"]]);
+});
+
 test("a pin reports the fields the backend pinned, not the boxes ticked", TIMEOUT,
      async t => {
   const { tool, sent, click, helpers } = await approvals(t);
@@ -760,4 +818,62 @@ test("rules that arrive before the servers show once the servers do", TIMEOUT,
             + answered.join(", "));
   assert.deepEqual(await rows(), GITHUB_ROWS);
   assert.equal(await text(page.locator("#toolrulecount")), "· 2 rules of 4");
+});
+
+// ── run then ask in the MCP tab ─────────────────────────────────────────────
+
+test("an ask rule offers run first, confirms it with its effects, and sends the flag",
+     TIMEOUT, async t => {
+  const { page, helpers, sent, rows } = await mcpView(t);
+  // Only the ask rule offers it.
+  assert.deepEqual(await page.locator("#toolrules button.runfirst").evaluateAll(
+    bs => bs.map(b => [b.dataset.rule, b.textContent])), [["2", "→ run first"]]);
+  assert.deepEqual(await rows(), GITHUB_ROWS);
+  // page.js answers the dialog, accepting it once asked to; this only reads it.
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  helpers.accept();
+  await page.click('#toolrules button.runfirst[data-rule="2"]');
+  await helpers.settle();
+  assert.deepEqual(asked, [
+    "A call to create_pull_request on mcp-github will be made BEFORE you are asked, "
+    + "and its result shown on the card: Allow releases it to the agent, Deny discards "
+    + "it. The call has its effects either way, even when you deny: a message marked "
+    + "read, an entry in the vendor's access log, rate limit spent. mcp-github does "
+    + "not flag create_pull_request read-only, so until it does every call stays a "
+    + "plain ask.\n\nSave this rule?"]);
+  assert.deepEqual(sent, [{ path: "/api/mcp/rules/2/edit",
+                            body: { action: "ask", run_first: true,
+                                    expected_server: "mcp-github",
+                                    expected_tool: "create_pull_request",
+                                    expected_action: "ask" } }]);
+});
+
+test("a rule set to run first says so, and inert where the server gives no hint",
+     TIMEOUT, async t => {
+  const at = backend.NOW_MS / 1000 - 3600;
+  const rules = [{ id: 1, server: "mcp-github", tool: "list_commits", action: "ask",
+                   run_first: true, created_at: at },
+                 { id: 2, server: "mcp-github", tool: "create_pull_request",
+                   action: "ask", run_first: true, created_at: at }];
+  const { page, helpers, sent, rows } = await mcpView(t, { gets: { "/api/mcp/rules": rules } });
+  assert.deepEqual(await rows(), [
+    ["mcp-github", "list_commits", "ask runs first"],
+    ["mcp-github", "create_pull_request", "ask runs first: inert, not flagged read-only"]]);
+  // Turning it off narrows, so it asks nothing first.
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  await page.click('#toolrules button.runfirst[data-rule="1"]');
+  await helpers.settle();
+  assert.deepEqual(asked, []);
+  assert.deepEqual(sent, [{ path: "/api/mcp/rules/1/edit",
+                            body: { action: "ask", run_first: false,
+                                    expected_server: "mcp-github",
+                                    expected_tool: "list_commits",
+                                    expected_action: "ask" } }]);
+  // An action button sends no flag: the backend clears it when the rule leaves ask.
+  await page.click('#toolrules button.edit:not(.runfirst)[data-rule="1"][data-action="deny"]');
+  await helpers.settle();
+  assert.deepEqual(sent[1].body, { action: "deny", expected_server: "mcp-github",
+                                   expected_tool: "list_commits", expected_action: "ask" });
 });

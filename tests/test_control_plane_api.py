@@ -5227,19 +5227,20 @@ class McpPolicyExportTests(_CPTestCase):
         ("mcp-hexheader", 1, "header", _HEX_KEY, "{secret}", 8082, "/v1/mcp",
          1767225602.0),
     ]
-    #: (server, tool, action, source, created_at), inserted out of order. By tool,
-    #: not allow-ask-deny as `/api/mcp/rules` sorts them.
+    #: (server, tool, action, source, created_at, run_first), inserted out of order.
+    #: By tool, not allow-ask-deny as `/api/mcp/rules` sorts them. A `run_first` of 2,
+    #: which no write makes, is exported as false, as policy reads it.
     RULES: ClassVar[list] = [
-        ("mcp-github", "list_commits", "deny", "operator", 1767225700.0),
-        ("mcp-azure", "query", "ask", "operator", 1767225701.0),
-        ("mcp-github", "get_me", "allow", "operator", 1767225702.25),
-        ("mcp-github", "create_pull_request", "ask", "operator", 1767225703.0),
+        ("mcp-github", "list_commits", "deny", "operator", 1767225700.0, 0),
+        ("mcp-azure", "query", "ask", "operator", 1767225701.0, 1),
+        ("mcp-github", "get_me", "allow", "operator", 1767225702.25, 0),
+        ("mcp-github", "create_pull_request", "ask", "operator", 1767225703.0, 2),
     ]
 
     EXPECTED = """\
 {
   "format": "dockade-policy",
-  "format_version": 1,
+  "format_version": 2,
   "mcp_servers": [
     {
       "server": "mcp-azure",
@@ -5332,6 +5333,7 @@ class McpPolicyExportTests(_CPTestCase):
       "server": "mcp-azure",
       "tool": "query",
       "action": "ask",
+      "run_first": true,
       "source": "operator",
       "created_at": 1767225701.0
     },
@@ -5339,6 +5341,7 @@ class McpPolicyExportTests(_CPTestCase):
       "server": "mcp-github",
       "tool": "create_pull_request",
       "action": "ask",
+      "run_first": false,
       "source": "operator",
       "created_at": 1767225703.0
     },
@@ -5346,6 +5349,7 @@ class McpPolicyExportTests(_CPTestCase):
       "server": "mcp-github",
       "tool": "get_me",
       "action": "allow",
+      "run_first": false,
       "source": "operator",
       "created_at": 1767225702.25
     },
@@ -5353,6 +5357,7 @@ class McpPolicyExportTests(_CPTestCase):
       "server": "mcp-github",
       "tool": "list_commits",
       "action": "deny",
+      "run_first": false,
       "source": "operator",
       "created_at": 1767225700.0
     }
@@ -5368,7 +5373,7 @@ class McpPolicyExportTests(_CPTestCase):
         "server": {"server", "enabled", "auth", "endpoint", "created_at"},
         "auth": {"type", "header", "header_withheld", "template", "template_withheld"},
         "endpoint": {"port", "path", "path_withheld"},
-        "rule": {"server", "tool", "action", "source", "created_at"},
+        "rule": {"server", "tool", "action", "run_first", "source", "created_at"},
     }
 
     def _store(self):
@@ -5378,8 +5383,8 @@ class McpPolicyExportTests(_CPTestCase):
                 "auth_template, port, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
                 self.SERVERS)
             conn.executemany(
-                "INSERT INTO tool_rules(server, tool, action, source, created_at) "
-                "VALUES (?,?,?,?,?)", self.RULES)
+                "INSERT INTO tool_rules(server, tool, action, source, created_at, "
+                "run_first) VALUES (?,?,?,?,?,?)", self.RULES)
             conn.commit()
 
     def _export(self) -> bytes:
@@ -5444,7 +5449,7 @@ class McpPolicyExportTests(_CPTestCase):
 
     def test_an_empty_store_exports_both_sections_empty(self):
         self.assertEqual(self._export(),
-                         b'{\n  "format": "dockade-policy",\n  "format_version": 1,\n'
+                         b'{\n  "format": "dockade-policy",\n  "format_version": 2,\n'
                          b'  "mcp_servers": [],\n  "tool_rules": []\n}\n')
 
     def test_the_same_store_gives_the_same_bytes(self):
@@ -9024,7 +9029,7 @@ class FreshSchemaTests(_FreshStoreTestCase):
             cols = {r["name"] for r in
                     conn.execute("PRAGMA table_info(tool_rules)")}
         self.assertEqual(cols, {"id", "server", "tool", "action", "source",
-                                "created_at"})
+                                "created_at", "run_first"})
 
     def test_new_store_has_the_leases_table(self):
         # An EXACT set, like the two below it. What the exactness asserts here is that
@@ -9143,7 +9148,8 @@ class FreshSchemaTests(_FreshStoreTestCase):
                                 "args_digest", "client", "status", "deadline",
                                 "resolved_at", "resolved_by", "claimed_at",
                                 "schema_digest", "resume_token", "sandbox",
-                            "refused_at"})
+                                "refused_at", "result_view", "result_view_cut",
+                                "result_bytes", "result_sha256"})
 
     def test_new_store_has_the_mcp_server_table_and_no_secret_reference(self):
         # Asserted as an EXACT set, and the exactness is the assertion: a column
@@ -10763,9 +10769,9 @@ class CardOutcomeMigrationTests(_FreshStoreTestCase):
         self._use_store("card-outcome-agree-fresh.db")
         cp.store._init_db()
         self.assertEqual(migrated, self._shape())
-        # Then v18's `repo`, after it.
+        # Then v18's `repo` after it, and v19's held result after `refused_at`.
         self.assertEqual(migrated["audit"][0][-2][1:3], ("settled_by", "TEXT"))
-        self.assertEqual(migrated["tool_approvals"][0][-1][1:3], ("refused_at", "REAL"))
+        self.assertEqual(migrated["tool_approvals"][0][-5][1:3], ("refused_at", "REAL"))
         self.assertIn(("audit_settled", 0, "c", 1), migrated["audit"][1])
 
     def test_v17_leaves_a_store_that_has_the_columns_alone(self):
@@ -11019,23 +11025,25 @@ class ApiSurfaceSplitTests(unittest.TestCase):
                                        ("GET", "/healthz")}
     #: Everything the gateway-facing listener may serve: decide a call, read the
     #: roster, claim an ask a human approved, withdraw one the agent no longer wants,
-    #: report what the servers expose. Five rather than one, and the criterion that
-    #: keeps that width honest is unchanged — none of them GRANTS. The claim releases
-    #: only what was already decided elsewhere, a withdrawal only retires an ask, and
-    #: the inventory records a server's claim about itself, in memory, that
-    #: `_decide_tool` never reads. A tool that arrives on it is denied exactly as it
-    #: was before, until a human writes a rule naming it.
+    #: report what the servers expose, report the result of a call run before its
+    #: card. Six rather than one, and the criterion that keeps that width honest is
+    #: unchanged — none of them GRANTS. The claim releases only what was already
+    #: decided elsewhere, a withdrawal only retires an ask, the result report only
+    #: puts a card in front of a human, and the inventory records a server's claim
+    #: about itself, in memory, that `_decide_tool` never reads. A tool that arrives
+    #: on it is denied exactly as it was before, until a human writes a rule naming it.
     TOOL_ROUTES: ClassVar[set] = {("POST", "/tool/authorize"),
                                   ("GET", "/tool/roster"),
                                   ("POST", "/tool/asks/{resume_token}/claim"),
                                   ("POST", "/tool/asks/{resume_token}/withdraw"),
+                                  ("POST", "/tool/asks/{resume_token}/result"),
                                   ("POST", "/tool/inventory"),
                                   ("GET", "/healthz")}
 
     def test_the_authorize_listener_serves_exactly_two_routes(self):
         self.assertEqual(_routes(cp.authorize_app), self.AUTHORIZE_ROUTES)
 
-    def test_the_tool_listener_serves_exactly_its_five_routes(self):
+    def test_the_tool_listener_serves_exactly_its_six_routes(self):
         self.assertEqual(_routes(cp.tool_app), self.TOOL_ROUTES)
 
     def test_the_two_enforcer_bridges_share_nothing_but_healthz(self):
@@ -11422,6 +11430,753 @@ def _repo_card_status(approval_id):
         return dict(conn.execute(
             "SELECT status, mode, pattern, resolved_by FROM repo_approvals WHERE id=?",
             (approval_id,)).fetchone())
+
+
+_HELD_SHA = "ab" * 32
+
+
+def _read_only(*tools, server="mcp-github"):
+    """The gateway's report that ``server`` flags ``tools`` readOnlyHint, as
+    ``inventory.record`` takes it, with one more tool that carries no hint."""
+    cp.inventory.record({"servers": {server: {"tools": [
+        *({"name": tool, "annotations": {"readOnlyHint": True}} for tool in tools),
+        {"name": "create_issue", "annotations": {}}]}}})
+
+
+def _run_first_rule(tool="get_message", run_first=True, action="ask"):
+    return cp.api_mcp.create_mcp_rule(
+        cp.api_mcp.ToolRuleCreateRequest(server="mcp-github", tool=tool, action=action,
+                                         run_first=run_first),
+        _FakeRequest())
+
+
+def _report(token, client=CLASS_IP, **body):
+    """The gateway's report of a held result, a whole one unless ``body`` says
+    otherwise."""
+    fields = {"held": True, "view": "From: acme", "cut": False, "size": 321,
+              "sha256": _HELD_SHA, **body}
+    return cp.api_tool.tool_result(
+        token, cp.api_tool.ToolResultRequest(client=client, **fields))
+
+
+def _ask_row(approval_id):
+    with cp.store._connect() as conn:
+        return dict(conn.execute(
+            "SELECT status, result_view, result_view_cut, result_bytes, result_sha256 "
+            "FROM tool_approvals WHERE id=?", (approval_id,)).fetchone())
+
+
+class RunFirstDecisionTests(_ToolBridgeTestCase):
+    """Run then ask at ``/tool/authorize``: the `run_first` answer, and only where the
+    operator's flag and the server's readOnlyHint both say so, read at the call."""
+
+    def setUp(self):
+        super().setUp()
+        _read_only("get_message")
+        owed = mock.patch.object(cp.ingest, "_expect_line")
+        self.owed = owed.start()
+        self.addCleanup(owed.stop)
+
+    def test_a_flagged_read_only_ask_runs_first(self):
+        _run_first_rule()
+        answer = _tool_call(tool="get_message", args={"id": "1a"})
+        self.assertEqual(answer["decision"], "run_first")
+        self.assertTrue(answer["run_first"])
+        self.assertFalse(answer["joined"])
+        self.assertRegex(answer["resume_token"], r"^[0-9a-f]{32}$")
+        self.assertEqual(_ask_row(_ask_id(answer))["status"], "preparing")
+        # The gateway writes how the call it makes now ended.
+        self.owed.assert_called_once_with(cp.ingest.TOOL_STREAM.name)
+
+    def test_without_the_flag_it_is_a_plain_ask(self):
+        _run_first_rule(run_first=False)
+        answer = _tool_call(tool="get_message", args={"id": "1a"})
+        self.assertEqual((answer["decision"], answer["run_first"]), ("ask", False))
+        self.assertEqual(_ask_row(_ask_id(answer))["status"], "pending")
+        self.owed.assert_not_called()
+
+    def test_without_the_hint_it_is_a_plain_ask_and_the_row_says_why(self):
+        _run_first_rule(tool="create_issue")
+        with mock.patch.object(cp.store, "_audit") as audit:
+            answer = _tool_call(tool="create_issue", args={"id": "1a"})
+        self.assertEqual((answer["decision"], answer["run_first"]), ("ask", False))
+        self.assertIn("; run first is set, but mcp-github does not flag create_issue "
+                      "readOnlyHint, so it is a plain ask — nothing is blocked",
+                      audit.call_args.kwargs["reason"])
+        self.owed.assert_not_called()
+
+    def test_the_hint_is_read_at_the_call_not_when_the_flag_was_set(self):
+        _run_first_rule()
+        self.assertEqual(_tool_call(tool="get_message", args={"n": 1})["decision"],
+                         "run_first")
+        # The server drops the hint after the operator set the flag.
+        cp.inventory.record({"servers": {"mcp-github": {"tools": [
+            {"name": "get_message", "annotations": {}}]}}})
+        self.assertEqual(_tool_call(tool="get_message", args={"n": 2})["decision"],
+                         "ask")
+        # And an inventory this process has not been told yet, as after a restart.
+        cp.inventory._SEEN.clear()
+        self.assertEqual(_tool_call(tool="get_message", args={"n": 3})["decision"],
+                         "ask")
+
+    def test_the_flag_is_read_only_as_exactly_one(self):
+        _run_first_rule(run_first=False)
+        for value in (2, -1, "on", 1.5):
+            with self.subTest(value=value):
+                with cp.store._connect() as conn:
+                    conn.execute("UPDATE tool_rules SET run_first=?", (value,))
+                    conn.commit()
+                self.assertFalse(cp.policy._run_first_rule("mcp-github", "get_message"))
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_rules SET run_first=1")
+            conn.commit()
+        self.assertTrue(cp.policy._run_first_rule("mcp-github", "get_message"))
+
+    def test_under_allow_or_deny_the_flag_changes_nothing(self):
+        # No write sets it there; a hand edit can, and it is not read.
+        for action in ("allow", "deny"):
+            with self.subTest(action=action):
+                _clear_all()
+                _register()
+                _enable()
+                _read_only("get_message")
+                _tool_rule("get_message", action)
+                with cp.store._connect() as conn:
+                    conn.execute("UPDATE tool_rules SET run_first=1")
+                    conn.commit()
+                answer = _tool_call(tool="get_message", args={"id": "1a"})
+                self.assertEqual(answer["decision"], action)
+                self.assertNotIn("run_first", answer)
+                self.assertFalse(cp.policy._run_first_rule("mcp-github", "get_message"))
+
+    def test_an_answering_pin_still_makes_a_plain_allow(self):
+        _run_first_rule()
+        first = _tool_call(tool="get_message", args={"id": "1a"})
+        approval_id = _ask_id(first)
+        _report(first["resume_token"], view="x")
+        self.assertEqual(_resolve(approval_id, "allow_pinned", pins=["id"]).status_code,
+                         200)
+        answer = _tool_call(tool="get_message", args={"id": "1a"})
+        self.assertEqual(answer["decision"], "allow")
+
+    def test_an_identical_call_joins_runs_nothing_and_owes_no_line(self):
+        _run_first_rule()
+        first = _tool_call(tool="get_message", args={"id": "1a"})
+        self.owed.reset_mock()
+        joined = _tool_call(tool="get_message", args={"id": "1a"})
+        self.assertEqual((joined["decision"], joined["joined"], joined["run_first"]),
+                         ("ask", True, True))
+        self.assertEqual(joined["resume_token"], first["resume_token"])
+        self.owed.assert_not_called()
+        # Still so once the card is up.
+        _report(first["resume_token"])
+        again = _tool_call(tool="get_message", args={"id": "1a"})
+        self.assertEqual((again["decision"], again["joined"], again["run_first"]),
+                         ("ask", True, True))
+        self.owed.assert_not_called()
+
+    def test_a_plain_ask_joined_after_the_flag_is_set_stays_plain(self):
+        _run_first_rule(run_first=False)
+        first = _tool_call(tool="get_message", args={"id": "1a"})
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        _edit_run_first(rule_id, True)
+        joined = _tool_call(tool="get_message", args={"id": "1a"})
+        self.assertEqual((joined["decision"], joined["joined"], joined["run_first"]),
+                         ("ask", True, False))
+        self.assertEqual(joined["resume_token"], first["resume_token"])
+
+
+def _edit_run_first(rule_id, run_first, action="ask"):
+    with cp.store._connect() as conn:
+        row = conn.execute("SELECT server, tool, action FROM tool_rules WHERE id=?",
+                           (rule_id,)).fetchone()
+    return cp.api_mcp.edit_mcp_rule(
+        rule_id, cp.api_mcp.ToolRuleEditRequest(
+            action=action, run_first=run_first, expected_server=row["server"],
+            expected_tool=row["tool"], expected_action=row["action"]),
+        _FakeRequest())
+
+
+class _RunFirstCase(_ToolBridgeTestCase):
+    """A tool set to run first, read-only by its server's word, with one call to it
+    `preparing`: ``self.token`` and ``self.ask``."""
+
+    audits = True
+
+    def setUp(self):
+        super().setUp()
+        _read_only("get_message")
+        _run_first_rule()
+        answer = _tool_call(tool="get_message", args={"id": "1a"})
+        self.token, self.ask = answer["resume_token"], _ask_id(answer)
+
+    def rows(self, stage=None):
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT kind, stage, reason, result_bytes, result_sha256 FROM audit "
+                "WHERE approval_id=? AND (? IS NULL OR stage=?) ORDER BY id",
+                (self.ask, stage, stage))]
+
+
+class PreparingAskTests(_RunFirstCase):
+    """A `preparing` ask: raised, its call being made, its card not yet up."""
+
+    def test_its_hold_row_precedes_everything_and_says_it_runs_first(self):
+        rows = self.rows()
+        self.assertEqual([(r["kind"], r["stage"]) for r in rows], [("hold", "tool-call")])
+        self.assertTrue(rows[0]["reason"].endswith(
+            " — the call runs first: the gateway makes it now and holds its result "
+            "for the card, which appears once the result is reported, and releases "
+            "it to the agent only on approval"))
+
+    def test_it_is_in_no_listing(self):
+        self.assertEqual(cp.holds._list_tool_asks(), [])
+        self.assertEqual(cp.holds._pending_payload()["holds"], [])
+
+    def test_it_cannot_be_resolved(self):
+        for action in ("allow", "deny"):
+            with self.subTest(action=action):
+                response = _resolve(self.ask, action)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.body["status"], "preparing")
+        response = _resolve(self.ask, "allow_pinned", pins=["id"])
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(_ask_row(self.ask)["status"], "preparing")
+
+    def test_it_counts_against_the_caps(self):
+        with mock.patch.object(cp.holds, "MAX_TOOL_PENDING_PER_CLIENT", 1):
+            answer = _tool_call(tool="get_message", args={"id": "other"})
+        self.assertEqual(answer["decision"], "deny")
+        self.assertIn("tool ask capacity exceeded", answer["reason"])
+
+    def test_a_claim_answers_pending_marked_run_first(self):
+        body = _claim_with(self.token).body
+        self.assertEqual(body, {"ok": False, "detail": "not claimable (pending)",
+                                "status": "pending", "lapsed": False, "spent": False,
+                                "terminal": False, "run_first": True})
+
+    def test_it_expires_after_its_own_bound(self):
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET ts=? WHERE id=?",
+                         (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT - 1, self.ask))
+            conn.commit()
+        self.assertEqual(cp.holds._expire_tool_asks(), 1)
+        self.assertEqual(_ask_row(self.ask)["status"], "expired")
+        self.assertEqual(self.rows("tool-ask")[-1]["reason"],
+                         "the call to get_message on mcp-github was to run first, and "
+                         "the gateway reported no held result within 2m00s; no card was "
+                         "raised, and nothing will be released")
+        self.assertEqual(_report(self.token).status_code, 409)
+
+    def test_it_does_not_expire_inside_its_bound(self):
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET ts=? WHERE id=?",
+                         (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT + 5, self.ask))
+            conn.commit()
+        self.assertEqual(cp.holds._expire_tool_asks(), 0)
+        self.assertEqual(_ask_row(self.ask)["status"], "preparing")
+
+    def test_withdrawal_closes_it_and_refuses_the_report(self):
+        body = _withdraw_with(self.token).body
+        self.assertEqual((body["ok"], body["was"], body["run_first"]),
+                         (True, "preparing", True))
+        self.assertEqual(_ask_row(self.ask)["status"], "withdrawn")
+        response = _report(self.token)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.body["status"], "withdrawn")
+        self.assertIsNone(_ask_row(self.ask)["result_sha256"])
+
+    def test_a_claim_under_a_rule_that_now_denies_retires_it(self):
+        _edit_run_first(cp.api_mcp.api_mcp_rules()[0]["id"], False, action="deny")
+        body = _claim_with(self.token).body
+        self.assertEqual((body["status"], body["terminal"], body["by_policy"],
+                          body["run_first"]), ("expired", True, True, True))
+        self.assertEqual(_ask_row(self.ask)["status"], "expired")
+
+
+class HeldResultReportTests(_RunFirstCase):
+    """``POST /tool/asks/{token}/result``: the report that raises the card."""
+
+    def test_a_report_raises_the_card_with_its_view_size_and_hash(self):
+        response = _report(self.token, view="From: acme\nSubject: widgets")
+        self.assertEqual((response.status_code, response.body),
+                         (200, {"ok": True, "status": "pending"}))
+        self.assertEqual(_ask_row(self.ask),
+                         {"status": "pending",
+                          "result_view": "From: acme\nSubject: widgets",
+                          "result_view_cut": 0, "result_bytes": 321,
+                          "result_sha256": _HELD_SHA})
+        [card] = cp.holds._list_tool_asks()
+        self.assertEqual(card["result"], {"view": "From: acme\nSubject: widgets",
+                                          "cut": False, "bytes": 321,
+                                          "sha256": _HELD_SHA})
+        self.assertNotIn("result_view", card)
+        row = self.rows("tool-held")[-1]
+        self.assertEqual((row["kind"], row["result_bytes"], row["result_sha256"]),
+                         ("hold", 321, _HELD_SHA))
+        self.assertEqual(row["reason"],
+                         f"tool ask {self.ask} raised its card: its call to get_message "
+                         f"on mcp-github ran first, and the gateway holds its 321-byte "
+                         f"result until a human answers — Allow releases it to the "
+                         f"agent, Deny discards it")
+
+    def test_the_card_keys_its_result_on_the_hash(self):
+        # A held result whose view is empty, or was never written, is still one.
+        _report(self.token, view="")
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET result_view=NULL WHERE id=?",
+                         (self.ask,))
+            conn.commit()
+        [card] = cp.holds._list_tool_asks()
+        self.assertEqual(card["result"], {"view": "", "cut": False, "bytes": 321,
+                                          "sha256": _HELD_SHA})
+
+    def test_a_plain_ask_has_no_result_on_its_card(self):
+        _tool_rule("list_messages", "ask")
+        _tool_call(tool="list_messages", args={})
+        [plain] = [c for c in cp.holds._list_tool_asks() if c["tool"] == "list_messages"]
+        self.assertIsNone(plain["result"])
+
+    def test_a_long_view_is_cut_and_says_so(self):
+        long = "x" * (cp.holds.TOOL_VIEW_MAX + 1)
+        _report(self.token, view=long)
+        row = _ask_row(self.ask)
+        self.assertEqual((len(row["result_view"]), row["result_view_cut"]),
+                         (cp.holds.TOOL_VIEW_MAX, 1))
+        self.assertIs(cp.holds._list_tool_asks()[0]["result"]["cut"], True)
+        whole = "y" * cp.holds.TOOL_VIEW_MAX
+        _clear_all()
+        self.setUp()
+        _report(self.token, view=whole)
+        self.assertEqual(_ask_row(self.ask)["result_view_cut"], 0)
+        _clear_all()
+        self.setUp()
+        _report(self.token, view="short", cut=True)
+        self.assertEqual(_ask_row(self.ask)["result_view_cut"], 1)
+
+    def test_a_lone_surrogate_in_the_view_is_escaped(self):
+        _report(self.token, view="a\ud800b")
+        self.assertEqual(_ask_row(self.ask)["result_view"], "a\\ud800b")
+
+    def test_another_clients_token_is_refused_as_unknown(self):
+        response = _report(self.token, client="172.30.0.131")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(_ask_row(self.ask)["status"], "preparing")
+
+    def _retired_by(self, change, words):
+        change()
+        response = _report(self.token)
+        self.assertEqual(response.status_code, 409)
+        body = response.body
+        self.assertEqual((body["retired"], body["detail"]), (True, f"no card raised: "
+                                                                   f"{words}"))
+        row = _ask_row(self.ask)
+        self.assertEqual((row["status"], row["result_sha256"]), ("expired", None))
+        self.assertEqual(self.rows("tool-held")[-1]["reason"],
+                         f"tool ask {self.ask} retired with no card for its call "
+                         f"to get_message on mcp-github, set to run first: {words}; "
+                         f"nothing will be released")
+        self.assertEqual(cp.holds._list_tool_asks(), [])
+
+    def test_a_rule_flipped_from_ask_retires_it(self):
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        self._retired_by(lambda: _edit_run_first(rule_id, False, action="allow"),
+                         "policy now answers 'allow' ('allow' by rule (get_message on "
+                         "mcp-github))")
+
+    def test_a_cleared_flag_retires_it(self):
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        self._retired_by(lambda: _edit_run_first(rule_id, False),
+                         "get_message on mcp-github is no longer set to run first")
+
+    def test_a_dropped_hint_retires_it(self):
+        self._retired_by(lambda: cp.inventory._SEEN.clear(),
+                         "run first is set, but mcp-github does not flag get_message "
+                         "readOnlyHint, so it is a plain ask")
+
+    def test_a_disabled_server_retires_it(self):
+        self._retired_by(
+            lambda: cp.api_mcp.edit_mcp_server("mcp-github",
+                                               _edit_request(enabled=False),
+                                               _FakeRequest()),
+            "policy now answers 'deny' (MCP server 'mcp-github' is registered but "
+            "disabled — its tool rules do not decide while it is switched off)")
+
+    def test_nothing_held_retires_it(self):
+        response = _report(self.token, held=False, reason="the gateway's map was full")
+        self.assertEqual(response.body["detail"],
+                         "no card raised: the gateway holds no result of it (the "
+                         "gateway's map was full)")
+        self.assertEqual(_ask_row(self.ask)["status"], "expired")
+
+    def test_a_malformed_report_retires_it(self):
+        for body in ({"size": -1}, {"size": True}, {"size": 1 << 63}, {"size": None},
+                     {"sha256": "AB" * 32}, {"sha256": "ab" * 31},
+                     {"sha256": "ab" * 32 + "x"}, {"sha256": None}):
+            with self.subTest(body=body):
+                _clear_all()
+                self.setUp()
+                response = _report(self.token, **body)
+                self.assertEqual(response.body["detail"],
+                                 "no card raised: the gateway's report of the result "
+                                 "was malformed")
+                self.assertEqual(_ask_row(self.ask)["status"], "expired")
+
+    def test_a_second_report_changes_nothing(self):
+        _report(self.token, view="first")
+        response = _report(self.token, view="second", size=1, sha256="cd" * 32)
+        self.assertEqual((response.status_code, response.body["status"]),
+                         (409, "pending"))
+        row = _ask_row(self.ask)
+        self.assertEqual((row["result_view"], row["result_bytes"],
+                          row["result_sha256"]), ("first", 321, _HELD_SHA))
+
+    def test_a_report_for_a_plain_ask_changes_nothing(self):
+        _tool_rule("list_messages", "ask")
+        token = _tool_call(tool="list_messages", args={})["resume_token"]
+        response = _report(token)
+        self.assertEqual((response.status_code, response.body["status"]),
+                         (409, "pending"))
+        with cp.store._connect() as conn:
+            row = conn.execute("SELECT result_sha256 FROM tool_approvals "
+                               "WHERE resume_token=?", (token,)).fetchone()
+        self.assertIsNone(row["result_sha256"])
+
+    def test_a_report_after_the_ask_closed_in_between_changes_nothing(self):
+        # The window between the route's read and its write: `_held_result` is
+        # conditional on `preparing` itself.
+        with mock.patch.object(cp.holds, "_held_result", return_value=False):
+            response = _report(self.token)
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(cp.holds._held_result(self.ask + "x", "v", False, 1, _HELD_SHA))
+        cp.holds._withdraw_tool_ask(self.ask)
+        self.assertFalse(cp.holds._held_result(self.ask, "v", False, 1, _HELD_SHA))
+        self.assertIsNone(_ask_row(self.ask)["result_sha256"])
+
+    def test_a_report_past_the_bound_changes_nothing(self):
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET ts=? WHERE id=?",
+                         (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT - 1, self.ask))
+            conn.commit()
+        self.assertFalse(cp.holds._held_result(self.ask, "v", False, 1, _HELD_SHA))
+
+
+class HeldResultLifecycleTests(_RunFirstCase):
+    """A card raised on a held result: what the claim hands back, and the view cleared
+    by every write that closes the ask, its hash and size kept."""
+
+    def setUp(self):
+        super().setUp()
+        _report(self.token, view="From: acme")
+
+    def assert_closed(self, status):
+        row = _ask_row(self.ask)
+        self.assertEqual((row["status"], row["result_view"], row["result_bytes"],
+                          row["result_sha256"]), (status, None, 321, _HELD_SHA))
+        with cp.store._connect() as conn:
+            leaked = conn.execute("SELECT COUNT(*) FROM audit WHERE reason LIKE ?",
+                                  ("%From: acme%",)).fetchone()[0]
+        self.assertEqual(leaked, 0)
+
+    def test_the_claim_returns_the_hash_and_the_marker(self):
+        _resolve(self.ask, "allow")
+        body = _claim_with(self.token).body
+        self.assertEqual((body["ok"], body["run_first"], body["result_sha256"]),
+                         (True, True, _HELD_SHA))
+
+    def test_a_plain_claim_carries_no_hash(self):
+        _tool_rule("list_messages", "ask")
+        answer = _tool_call(tool="list_messages", args={})
+        _resolve(_ask_id(answer), "allow")
+        body = _claim_with(answer["resume_token"]).body
+        self.assertEqual((body["ok"], body["run_first"], body["result_sha256"]),
+                         (True, False, None))
+
+    def test_a_pending_claim_is_marked(self):
+        body = _claim_with(self.token).body
+        self.assertEqual((body["status"], body["terminal"], body["run_first"]),
+                         ("pending", False, True))
+
+    def test_allow_clears_the_view_and_its_row_carries_hash_and_size(self):
+        _resolve(self.ask, "allow")
+        self.assert_closed("allowed")
+        row = self.rows("tool-ask")[-1]
+        self.assertEqual((row["kind"], row["result_bytes"], row["result_sha256"]),
+                         ("allow", 321, _HELD_SHA))
+        self.assertEqual(row["reason"],
+                         "tool ask allowed; get_message on mcp-github — the call ran "
+                         "first, and its held result is released only if the agent "
+                         "returns for it")
+
+    def test_deny_clears_the_view_and_its_row_carries_hash_and_size(self):
+        _resolve(self.ask, "deny")
+        self.assert_closed("denied")
+        row = self.rows("tool-ask")[-1]
+        self.assertEqual((row["kind"], row["result_bytes"], row["result_sha256"]),
+                         ("deny", 321, _HELD_SHA))
+        self.assertEqual(row["reason"], "tool ask denied; get_message on mcp-github "
+                                        "ran first, and its held result is discarded")
+
+    def test_a_pinned_allow_clears_the_view(self):
+        self.assertEqual(_resolve(self.ask, "allow_pinned", pins=["id"]).status_code,
+                         200)
+        self.assert_closed("allowed")
+        row = [r for r in self.rows("tool-ask") if r["kind"] == "allow"][-1]
+        self.assertEqual((row["result_bytes"], row["result_sha256"]), (321, _HELD_SHA))
+
+    def test_expiry_clears_the_view(self):
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET deadline=? WHERE id=?",
+                         (time.time() - 1, self.ask))
+            conn.commit()
+        cp.holds._expire_tool_asks()
+        self.assert_closed("expired")
+        row = self.rows("tool-ask")[-1]
+        self.assertTrue(row["reason"].endswith(
+            "; the result of the call it ran first is not released"))
+        self.assertEqual((row["result_bytes"], row["result_sha256"]), (321, _HELD_SHA))
+
+    def test_a_lapsed_grant_clears_the_view(self):
+        _resolve(self.ask, "allow")
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET result_view='again' WHERE id=?",
+                         (self.ask,))
+            conn.execute("UPDATE tool_approvals SET resolved_at=? WHERE id=?",
+                         (time.time() - cp.holds.TOOL_GRANT_TIMEOUT - 1, self.ask))
+            conn.commit()
+        cp.holds._expire_tool_asks()
+        self.assertEqual(_ask_row(self.ask)["result_view"], None)
+
+    def test_withdrawal_clears_the_view(self):
+        _withdraw_with(self.token)
+        self.assert_closed("withdrawn")
+        row = self.rows("tool-withdraw")[-1]
+        self.assertEqual((row["result_bytes"], row["result_sha256"]), (321, _HELD_SHA))
+        self.assertEqual(row["reason"],
+                         f"tool ask {self.ask} withdrawn by the agent while pending; "
+                         f"the result of the call to get_message on mcp-github it ran "
+                         f"first will not be released")
+
+    def test_a_retire_clears_the_view(self):
+        self.assertTrue(cp.holds._retire_tool_ask(self.ask))
+        self.assert_closed("expired")
+
+
+class RunFirstRuleApiTests(_CPTestCase):
+    """The flag on ``/api/mcp/rules``: set beside `ask` only, cleared when the rule
+    leaves `ask`, and audited."""
+
+    audits = True
+
+    def setUp(self):
+        super().setUp()
+        _register()
+
+    def last_reason(self):
+        with cp.store._connect() as conn:
+            return conn.execute("SELECT reason FROM audit ORDER BY id DESC LIMIT 1"
+                                ).fetchone()["reason"]
+
+    def test_it_is_refused_beside_any_other_action(self):
+        for action in ("allow", "deny"):
+            with self.subTest(action=action):
+                response = _run_first_rule(action=action)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.body["detail"],
+                    f"run first applies only to a rule that asks: a call is made "
+                    f"before its card and released on approval, and a rule that is "
+                    f"{action!r} raises no card")
+        self.assertEqual(cp.api_mcp.api_mcp_rules(), [])
+
+    def test_a_create_stores_and_lists_it_and_says_so(self):
+        response = _run_first_rule()
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(response.body["run_first"])
+        [rule] = cp.api_mcp.api_mcp_rules()
+        self.assertIs(rule["run_first"], True)
+        self.assertEqual(self.last_reason(), "tool rule created; get_message on "
+                                             "mcp-github now asks, running the call "
+                                             "first")
+
+    def test_the_listing_reads_it_as_exactly_one(self):
+        _run_first_rule()
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_rules SET run_first=2")
+            conn.commit()
+        self.assertIs(cp.api_mcp.api_mcp_rules()[0]["run_first"], False)
+
+    def test_a_create_without_it_is_off(self):
+        _tool_rule("get_message", "ask")
+        self.assertIs(cp.api_mcp.api_mcp_rules()[0]["run_first"], False)
+        self.assertEqual(self.last_reason(), "tool rule created; get_message on "
+                                             "mcp-github now asks")
+
+    def test_a_create_that_differs_only_in_the_flag_conflicts(self):
+        _tool_rule("get_message", "ask")
+        response = _run_first_rule()
+        self.assertEqual(response.status_code, 409)
+        body = response.body
+        self.assertEqual(body["conflict"]["run_first"], False)
+        self.assertIs(cp.api_mcp.api_mcp_rules()[0]["run_first"], False)
+
+    def test_an_edit_sets_and_clears_it(self):
+        _tool_rule("get_message", "ask")
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        body = _edit_run_first(rule_id, True).body
+        self.assertEqual((body["changed"], body["run_first"], body["previous"]),
+                         (True, True, {"action": "ask", "run_first": False}))
+        self.assertEqual(self.last_reason(),
+                         "tool rule edited; get_message on mcp-github was asks, now "
+                         "asks, running the call first")
+        body = _edit_run_first(rule_id, True).body
+        self.assertEqual((body["changed"], body["run_first"]), (False, True))
+        body = _edit_run_first(rule_id, False).body
+        self.assertEqual((body["changed"], body["run_first"]), (True, False))
+
+    def test_an_action_edit_that_leaves_ask_clears_it(self):
+        _run_first_rule()
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        body = _edit_tool_rule(rule_id, "allow").body
+        self.assertEqual((body["run_first"], body["previous"]),
+                         (False, {"action": "ask", "run_first": True}))
+        # Back to ask: it does not come back on its own.
+        _edit_tool_rule(rule_id, "ask")
+        self.assertIs(cp.api_mcp.api_mcp_rules()[0]["run_first"], False)
+
+    def test_an_edit_that_keeps_ask_keeps_it_when_unsaid(self):
+        _run_first_rule()
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        _edit_tool_rule(rule_id, "deny")
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_rules SET action='ask', run_first=1")
+            conn.commit()
+        body = _edit_tool_rule(rule_id, "ask").body
+        self.assertEqual((body["changed"], body["run_first"]), (False, True))
+
+    def test_an_edit_setting_it_beside_another_action_is_refused(self):
+        _tool_rule("get_message", "ask")
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        response = _edit_run_first(rule_id, True, action="allow")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(cp.api_mcp.api_mcp_rules()[0]["action"], "ask")
+
+    def test_an_edit_racing_a_flag_change_is_stale(self):
+        _tool_rule("get_message", "ask")
+        rule_id = cp.api_mcp.api_mcp_rules()[0]["id"]
+        with _write_after_the_read(
+                "SELECT server, tool, action, run_first FROM tool_rules WHERE id=?",
+                "UPDATE tool_rules SET run_first=1"):
+            response = _edit_run_first(rule_id, False, action="deny")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(cp.api_mcp.api_mcp_rules()[0]["action"], "ask")
+
+    def test_a_non_bool_is_refused(self):
+        self.assertEqual(cp.api_mcp._run_first_error("ask", "yes"),
+                         "run_first must be true or false")
+        self.assertIsNone(cp.api_mcp._run_first_error("ask", None))
+        self.assertIsNone(cp.api_mcp._run_first_error("allow", False))
+
+
+class InventoryReadOnlyTests(_CPTestCase):
+    """``inventory.read_only``: the server's half of run then ask."""
+
+    def test_only_a_tool_the_server_flags_is_read_only(self):
+        _read_only("get_message")
+        self.assertTrue(cp.inventory.read_only("mcp-github", "get_message"))
+        self.assertFalse(cp.inventory.read_only("mcp-github", "create_issue"))
+        self.assertFalse(cp.inventory.read_only("mcp-github", "absent"))
+        self.assertFalse(cp.inventory.read_only("mcp-other", "get_message"))
+
+
+class RunFirstMigrationTests(_FreshStoreTestCase):
+    """v19, run then ask: ``tool_rules.run_first``, off, and the held result's columns
+    on ``tool_approvals``, NULL. Additive; every existing row is kept."""
+
+    def _v18_store(self, name):
+        self._use_store(name)
+        cp.store._init_db()
+        with cp.store._connect() as conn:
+            def ddl(table):
+                return conn.execute("SELECT sql FROM sqlite_master WHERE name=?",
+                                    (table,)).fetchone()[0]
+            # Each table as v18's DDL made it: today's, less what v19 added.
+            v18 = {"tool_rules": re.sub(
+                       r"\n\s*-- 1 to make the call.*?run_first\s+INTEGER NOT NULL "
+                       r"DEFAULT 0,", "", ddl("tool_rules"), flags=re.S),
+                   "tool_approvals": re.sub(
+                       r"refused_at(\s+)REAL,.*\)\s*$", r"refused_at\1REAL\n    )",
+                       ddl("tool_approvals"), flags=re.S)}
+            for table, sql in v18.items():
+                self.assertNotRegex(sql, "run_first|result_")
+                conn.execute(f"DROP TABLE {table}")
+                conn.execute(sql)
+            for index in cp.store._TOOL_APPROVALS_INDEXES:
+                conn.execute(index)
+            conn.execute("INSERT INTO tool_rules(server, tool, action, source, "
+                         "created_at) VALUES ('mcp-github', 'get_me', 'ask', "
+                         "'operator', 1.0)")
+            conn.execute(
+                "INSERT INTO tool_approvals(id, ts, server, tool, args_json, "
+                "args_digest, status, deadline) VALUES ('a1', 0, 'mcp-github', "
+                "'get_me', '{}', 'd', 'pending', 9.0)")
+            conn.execute("PRAGMA user_version = 18")
+            conn.commit()
+
+    @staticmethod
+    def _shape():
+        with cp.store._connect() as conn:
+            return {table: ([tuple(r) for r in conn.execute(f"PRAGMA table_info({table})")],
+                            sorted(tuple(r)[1:] for r in conn.execute(
+                                f"PRAGMA index_list({table})")))
+                    for table in ("tool_rules", "tool_approvals")}
+
+    def test_v19_is_the_current_step(self):
+        self.assertEqual(cp.store.SCHEMA_VERSION, 19)
+        self.assertEqual(cp.store._STEPS[-1][:2],
+                         (19, "run then ask: run_first and the held result"))
+
+    def test_the_flag_is_off_and_the_columns_null_and_the_rows_kept(self):
+        self._v18_store("run-first-migrate.db")
+        cp.store._init_db()
+        with cp.store._connect() as conn:
+            rule = tuple(conn.execute("SELECT tool, action, run_first FROM tool_rules"
+                                      ).fetchone())
+            ask = tuple(conn.execute(
+                "SELECT id, status, result_view, result_view_cut, result_bytes, "
+                "result_sha256 FROM tool_approvals").fetchone())
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        self.assertEqual((rule, ask, version),
+                         (("get_me", "ask", 0),
+                          ("a1", "pending", None, None, None, None), 19))
+
+    def test_a_migrated_and_a_fresh_store_agree(self):
+        self._v18_store("run-first-agree-migrated.db")
+        cp.store._init_db()
+        migrated = self._shape()
+        self._use_store("run-first-agree-fresh.db")
+        cp.store._init_db()
+        self.assertEqual(migrated, self._shape())
+        self.assertEqual(migrated["tool_rules"][0][-1][1:5],
+                         ("run_first", "INTEGER", 1, "0"))
+        self.assertEqual([c[1] for c in migrated["tool_approvals"][0][-4:]],
+                         ["result_view", "result_view_cut", "result_bytes",
+                          "result_sha256"])
+
+    def test_v19_leaves_a_store_that_has_the_columns_alone(self):
+        self._use_store("run-first-again.db")
+        cp.store._init_db()
+        before = self._shape()
+        with cp.store._connect() as conn:
+            cp.store._step_19_run_first(conn)
+        self.assertEqual(self._shape(), before)
+
+    def test_v19_skips_a_store_without_the_tables(self):
+        self._use_store("run-first-no-table.db")
+        with cp.store._connect() as conn:
+            cp.store._step_19_run_first(conn)
+            self.assertEqual(cp.store._columns(conn, "tool_rules"), set())
+            self.assertEqual(cp.store._columns(conn, "tool_approvals"), set())
 
 
 class _RepoHoldCase(_CPTestCase):
@@ -12126,9 +12881,8 @@ class RepoSurfaceMigrationTests(_FreshStoreTestCase):
                     [tuple(r) for r in conn.execute("PRAGMA table_info(audit)")],
                     sorted(tuple(r)[1:] for r in conn.execute("PRAGMA index_list(audit)")))
 
-    def test_v18_is_the_current_step(self):
-        self.assertEqual(cp.store.SCHEMA_VERSION, 18)
-        self.assertEqual(cp.store._STEPS[-1][:2], (18, "the repo surface"))
+    def test_v18_is_the_eighteenth_step(self):
+        self.assertEqual(cp.store._STEPS[17][:2], (18, "the repo surface"))
 
     def test_the_tables_are_made_empty_and_the_rows_kept(self):
         self._v17_store("repo-surface-migrate.db")

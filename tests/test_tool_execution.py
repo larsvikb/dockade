@@ -19,6 +19,7 @@ is every decision between them, which is the part that can be wrong.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import ipaddress
 import json
@@ -27,6 +28,7 @@ import socket
 import threading
 import time
 import unittest
+from typing import ClassVar
 from unittest import mock
 
 from _loader import load_execute
@@ -1081,11 +1083,13 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.rows: list[dict] = []
 
         def record(status, server, tool, reason=None, resume_token=None, client=None,
-                   result=None, duration=None, call_token=None):
+                   result=None, duration=None, call_token=None, disposition=None):
+            # `disposition` only where a line has one, a call run before its card.
             self.rows.append({"status": status, "server": server, "tool": tool,
                               "reason": reason, "resume_token": resume_token,
                               "client": client, "result": result,
-                              "duration": duration, "call_token": call_token})
+                              "duration": duration, "call_token": call_token,
+                              **({"disposition": disposition} if disposition else {})})
 
         # `outcomes` is imported by plain name and therefore shared, as `discovery` is.
         self.addCleanup(setattr, self.execute.outcomes, "record",
@@ -1791,6 +1795,645 @@ class OutcomeRecordTests(ExecutionTestCase):
                                      {"resume_token": TOKEN}, "172.30.0.5")
         finally:
             self.execute._ask_control = real
+
+
+#: The result a run-first call returns in these tests, and words from it that must
+#: never reach the agent before a human approves.
+HELD_RESULT = {"content": [{"type": "text", "text": "From: acme"},
+                           {"type": "text", "text": "Subject: widgets"}]}
+HELD_WORDS = ("acme", "widgets")
+#: The sandbox address every run-first call here comes from, and another one.
+CLIENT = "172.30.0.5"
+OTHER_CLIENT = "172.30.0.6"
+
+
+class RunFirstTests(ExecutionTestCase):
+    """Run then ask in the gateway: a `run_first` answer makes the call now, holds the
+    result, reports it for the card, and gives the agent none of it; the approved
+    resumption releases exactly that result, and nothing else ever does."""
+
+    def setUp(self):
+        super().setUp()
+        self.execute.held.clear()
+        self.addCleanup(self.execute.held.clear)
+        self.reply = sse(HELD_RESULT)
+        self.rows: list[dict] = []
+
+        def record(status, server, tool, reason=None, resume_token=None, client=None,
+                   result=None, duration=None, call_token=None, disposition=None):
+            self.rows.append({"status": status, "server": server, "tool": tool,
+                              "reason": reason, "resume_token": resume_token,
+                              "client": client, "result": result,
+                              "disposition": disposition})
+
+        self.addCleanup(setattr, self.execute.outcomes, "record",
+                        self.execute.outcomes.record)
+        self.execute.outcomes.record = record
+        self.replies: dict[str, object] = {
+            "authorize": {"decision": "run_first", "reason": "'ask' by rule",
+                          "resume_token": TOKEN, "approval_id": DECOY_ID,
+                          "deadline": DEADLINE, "joined": False, "run_first": True,
+                          "grant_window": 900},
+            "result": {"ok": True, "status": "pending"}}
+
+        def ask_control(path, payload):
+            self.asked.append((path, payload))
+            reply = self.replies.get(path.rsplit("/", 1)[-1])
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.execute._ask_control = ask_control
+        clock = mock.patch.object(self.execute.time, "time", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def run_first(self) -> dict:
+        return self.execute.call("mcp-github__create_pr", {"id": "1a"}, CLIENT)
+
+    def resume(self) -> dict:
+        return self.execute.call(self.execute.surface.RESUME_TOOL,
+                                 {"resume_token": TOKEN}, CLIENT)
+
+    def withdraw(self) -> dict:
+        return self.execute.call(self.execute.surface.WITHDRAW_TOOL,
+                                 {"resume_token": TOKEN}, CLIENT)
+
+    def wire(self, result=None) -> bytes:
+        return self.execute.protocol.encode(result or HELD_RESULT)
+
+    def sha(self, result=None) -> str:
+        return hashlib.sha256(self.wire(result)).hexdigest()
+
+    def granted(self, **over):
+        self.replies["claim"] = {"ok": True, "status": "allowed",
+                                 "server": "mcp-github", "tool": "create_pr",
+                                 "args_json": '{"id":"1a"}', "run_first": True,
+                                 "result_sha256": self.sha(), **over}
+
+    def assert_withheld(self, result):
+        for word in HELD_WORDS:
+            self.assertNotIn(word, json.dumps(result))
+
+    def test_the_call_runs_once_and_its_result_is_reported_not_returned(self):
+        result = self.run_first()
+        self.assertEqual(len(self.called), 1)
+        self.assertFalse(result["isError"])
+        self.assert_withheld(result)
+        self.assertEqual(self.text(result),
+                         f"Held for human approval: create_pr on mcp-github. The "
+                         f"operator set this tool to run before a human is asked, so "
+                         f"the call has been made and its result is held, none of it "
+                         f"reaching you unless a human approves.\n"
+                         f"resume_token: {TOKEN}\n"
+                         f"Call resume_tool_call with that token to collect the result "
+                         f"once a human approves. It is waiting on a person, so do "
+                         f"other work and come back rather than retrying immediately; "
+                         f"calling this tool again cannot finish it, and with any "
+                         f"change in the arguments it makes the call again and opens a "
+                         f"second question for the same human. If you no longer want "
+                         f"the result, withdraw_tool_call with the same token takes "
+                         f"the question back.\n"
+                         f"A human can answer until 2027-01-15 09:00 UTC (1 hour from "
+                         f"now); if none has by then, the question expires and its "
+                         f"result is discarded.\n"
+                         f"Once a human approves, resume within 15 minutes; an "
+                         f"approval not resumed by then lapses, and its result is "
+                         f"discarded.")
+        path, report = self.asked[-1]
+        self.assertEqual(path, f"/tool/asks/{TOKEN}/result")
+        self.assertEqual(report, {"client": CLIENT, "held": True,
+                                  "view": "From: acme\nSubject: widgets", "cut": False,
+                                  "size": len(self.wire()), "sha256": self.sha()})
+        self.assertEqual([(r["status"], r["resume_token"], r["disposition"])
+                          for r in self.rows], [("ok", TOKEN, "held")])
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+
+    def test_a_join_runs_nothing_and_says_the_call_was_made(self):
+        self.replies["authorize"] = {**self.replies["authorize"], "decision": "ask",
+                                     "joined": True}
+        result = self.run_first()
+        self.assertEqual((self.called, self.rows), ([], []))
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([path for path, _ in self.asked], ["/tool/authorize"])
+        text = self.text(result)
+        # Hedged: the call joined may yet be refused before it is made, for want of
+        # room to hold its result.
+        self.assertTrue(text.startswith(
+            "Held for human approval: create_pr on mcp-github. An identical request "
+            "was already waiting, and this joined it: the operator set this tool to "
+            "run before a human is asked, so that call is made first (or refused "
+            "before it is made, if the gateway has no room to hold its result), and "
+            "none of its result reaches you unless a human approves. This call made "
+            "no other.\n"))
+        self.assertNotIn("Nothing has run", text)
+        self.assertNotIn("\nAn identical request was already waiting", text)
+
+    def test_a_plain_join_still_says_nothing_has_run(self):
+        self.replies["authorize"] = {**self.replies["authorize"], "decision": "ask",
+                                     "joined": True, "run_first": False}
+        text = self.text(self.run_first())
+        self.assertIn(". Nothing has run.\n", text)
+        self.assertTrue(text.endswith(
+            "\nAn identical request was already waiting, and this joined it."))
+
+    def test_every_upstream_failure_is_held_like_a_success(self):
+        failures = {
+            "tool-error": sse({"content": [{"type": "text", "text": "unknown id"}],
+                               "isError": True}),
+            "rpc-error": f"data: {json.dumps({'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32602, 'message': 'bad'}})}\n\n",
+        }
+        for status, reply in failures.items():
+            with self.subTest(status=status):
+                self.execute.held.clear()
+                self.rows.clear()
+                self.reply = reply
+                result = self.run_first()
+                self.assertFalse(result["isError"])
+                entry = self.execute.held.take(TOKEN, CLIENT)
+                self.assertEqual(entry.status, status)
+                # The server's text stays off the held line: no human approved it.
+                self.assertIsNone(self.rows[-1]["reason"])
+                self.assertEqual(self.asked[-1][1]["sha256"],
+                                 hashlib.sha256(entry.wire).hexdigest())
+                self.assertEqual(self.rows[-1]["disposition"], "held")
+
+        def unreachable(entry, message, deadline=None):
+            raise self.execute.discovery.DiscoveryError("connection refused")
+
+        self.execute.held.clear()
+        self.execute.discovery.post = unreachable
+        self.assertFalse(self.run_first()["isError"])
+        self.assertEqual(self.execute.held.take(TOKEN, CLIENT).status, "transport-error")
+
+    def test_the_release_is_the_held_result_byte_for_byte_with_no_dial(self):
+        self.run_first()
+        self.granted()
+        released = self.resume()
+        self.assertEqual(released, HELD_RESULT)
+        self.assertEqual(self.wire(released), self.wire())
+        self.assertEqual(len(self.called), 1)
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([(r["status"], r["disposition"], r["result"])
+                          for r in self.rows],
+                         [("ok", "held", HELD_RESULT),
+                          ("ok", "released", HELD_RESULT)])
+        # Once: a second claim is the control plane's to refuse, and nothing is held.
+        self.assertIsNone(self.execute.held.take(TOKEN, CLIENT))
+
+    def test_a_resource_result_is_viewed_and_its_whole_result_hashed(self):
+        file = {"type": "resource",
+                "resource": {"uri": "repo://acme/widgets/README.md",
+                             "mimeType": "text/markdown", "text": "# Widgets"}}
+        whole = {"content": [{"type": "text", "text": "downloaded"}, file],
+                 "structuredContent": {"sha": "abc"}}
+        self.reply = sse(whole)
+        self.run_first()
+        report = self.asked[-1][1]
+        self.assertEqual((report["view"], report["cut"]),
+                         ("downloaded\n[resource repo://acme/widgets/README.md "
+                          "(text/markdown)]\n# Widgets", True))
+        self.assertEqual(report["sha256"], self.sha(whole))
+        self.granted(result_sha256=self.sha(whole))
+        self.assertEqual(self.resume(), whole)
+
+    def test_a_held_failure_is_released_with_its_reason(self):
+        self.reply = sse({"content": [{"type": "text", "text": "unknown id"}],
+                          "isError": True})
+        self.run_first()
+        entry_sha = hashlib.sha256(self.execute.protocol.encode(
+            {"content": [{"type": "text", "text": "unknown id"}],
+             "isError": True})).hexdigest()
+        self.granted(result_sha256=entry_sha)
+        released = self.resume()
+        self.assertTrue(released["isError"])
+        self.assertEqual((self.rows[-1]["status"], self.rows[-1]["reason"],
+                          self.rows[-1]["disposition"]),
+                         ("tool-error", "unknown id", "released"))
+
+    def test_a_mismatch_or_a_missing_result_releases_nothing_and_never_dials(self):
+        cases = {"mismatch": dict(result_sha256="0" * 64),
+                 "no hash": dict(result_sha256=None),
+                 "not a string": dict(result_sha256=12)}
+        for name, over in cases.items():
+            with self.subTest(name):
+                self.execute.held.clear()
+                self.run_first()
+                self.granted(**over)
+                result = self.resume()
+                self.assertTrue(result["isError"])
+                self.assert_withheld(result)
+                self.assertEqual(self.text(result),
+                                 f"A human approved releasing the result of {TOKEN}, "
+                                 f"but the result the gateway holds is not the one the "
+                                 f"approval names, so nothing is released. The call was "
+                                 f"made when it was raised. The approval is spent; call "
+                                 f"the tool again if you still need the result, which "
+                                 f"makes the call again.")
+                self.assertEqual((self.rows[-1]["status"], self.rows[-1]["disposition"]),
+                                 ("transport-error", None))
+        self.assertEqual(len(self.called), len(cases))
+        # Missing: the gateway restarted, or dropped it.
+        self.execute.held.clear()
+        self.granted()
+        result = self.resume()
+        self.assertIn("but the gateway no longer holds it: it restarted, or dropped the "
+                      "result, so nothing is released.", self.text(result))
+        self.assertEqual(len(self.called), len(cases))
+
+    def test_a_claim_not_marked_run_first_still_releases_what_is_held(self):
+        # The control plane's word and the gateway's own disagree: never run twice.
+        self.run_first()
+        self.granted(run_first=False)
+        self.assertEqual(self.resume(), HELD_RESULT)
+        self.assertEqual(len(self.called), 1)
+
+    def test_every_closed_answer_discards_it(self):
+        for status, over in (("denied", {}), ("expired", {}), ("withdrawn", {}),
+                             ("allowed", {"spent": True})):
+            with self.subTest(status=status):
+                self.execute.held.clear()
+                self.rows.clear()
+                self.run_first()
+                self.replies["claim"] = {"ok": False, "status": status,
+                                         "terminal": True, "run_first": True, **over}
+                result = self.resume()
+                self.assertTrue(result["isError"])
+                self.assert_withheld(result)
+                self.assertIn(" The call was made when it was raised; its held result "
+                              "is discarded, and none of it will reach you. This is "
+                              "final", self.text(result))
+                self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+                self.assertEqual(self.rows[-1]["disposition"], "discarded")
+                self.assertIsNone(self.rows[-1]["result"])
+
+    def test_a_still_pending_claim_says_the_call_was_made(self):
+        self.run_first()
+        self.replies["claim"] = {"ok": False, "status": "pending", "terminal": False,
+                                 "run_first": True}
+        text = self.text(self.resume())
+        self.assertTrue(text.startswith(
+            f"Still waiting on a human for {TOKEN}. The call was made when it was "
+            f"raised, and its result is held; none of it has reached you. Come back"))
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        # The marker alone says so, on a gateway that restarted since.
+        self.execute.held.clear()
+        self.assertIn("The call was made when it was raised", self.text(self.resume()))
+        self.replies["claim"] = {**self.replies["claim"], "run_first": False}
+        self.assertIn(". Nothing has run.", self.text(self.resume()))
+
+    def test_a_confirmed_withdrawal_discards_it(self):
+        self.run_first()
+        self.replies["withdraw"] = {"ok": True, "status": "withdrawn", "was": "pending",
+                                    "terminal": True, "run_first": True}
+        text = self.text(self.withdraw())
+        self.assertEqual(text, f"Withdrawn: {TOKEN}. The call was made when it was "
+                               f"raised; its held result is discarded, and none of it "
+                               f"will reach you.")
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual(self.rows[-1]["disposition"], "discarded")
+
+    def test_a_withdrawal_not_confirmed_keeps_it(self):
+        # Only the control plane's confirmation ends it; a closed ask's result goes with
+        # the claim's answer or the drop.
+        self.run_first()
+        self.replies["withdraw"] = {"ok": False, "status": "denied", "terminal": True,
+                                    "run_first": True}
+        self.assertEqual(
+            self.text(self.withdraw()),
+            "A human refused this request, so there was nothing left to withdraw. The "
+            "call was made when it was raised, or refused before it was made for want "
+            f"of room to hold its result; nothing more will run or be released under "
+            f"{TOKEN}.")
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held"])
+
+    UNKNOWN: ClassVar[dict] = {"ok": False, "detail": "unknown approval", "status": None,
+                               "spent": False, "terminal": True}
+
+    def answers_without_a_result(self, call) -> str:
+        """What ``call`` tells the agent when this gateway holds nothing for it."""
+        self.execute.held.clear()
+        rows = len(self.rows)
+        text = self.text(call())
+        self.assertEqual(len(self.rows), rows)
+        return text
+
+    def test_a_foreign_resume_neither_discards_nor_tells_a_held_result_apart(self):
+        # Every tier shares sandbox-net, so a token can leak to another sandbox. The
+        # control plane answers it as unknown; the gateway must not discard the owner's
+        # result on that answer, nor word the answer differently for holding one.
+        self.replies["claim"] = self.UNKNOWN
+        unheld = self.answers_without_a_result(
+            lambda: self.execute.call(self.execute.surface.RESUME_TOOL,
+                                      {"resume_token": TOKEN}, OTHER_CLIENT))
+        self.run_first()
+        text = self.text(self.execute.call(self.execute.surface.RESUME_TOOL,
+                                           {"resume_token": TOKEN}, OTHER_CLIENT))
+        self.assertEqual(text, unheld)
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held"])
+        # Nor does it read as held for the other client.
+        self.assertFalse(self.execute.held.holds(TOKEN, OTHER_CLIENT))
+        self.assertIsNone(self.execute.held.take(TOKEN, OTHER_CLIENT))
+
+    def test_a_foreign_withdrawal_neither_discards_nor_tells_a_held_result_apart(self):
+        self.replies["withdraw"] = self.UNKNOWN
+        unheld = self.answers_without_a_result(
+            lambda: self.execute.call(self.execute.surface.WITHDRAW_TOOL,
+                                      {"resume_token": TOKEN}, OTHER_CLIENT))
+        self.run_first()
+        text = self.text(self.execute.call(self.execute.surface.WITHDRAW_TOOL,
+                                           {"resume_token": TOKEN}, OTHER_CLIENT))
+        self.assertEqual((text, unheld), (f"unknown approval: {TOKEN}.",) * 2)
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held"])
+
+    def test_a_run_first_call_and_a_resume_drop_what_is_due(self):
+        other = "e" * 32
+        due = self.execute.held.Held({}, b"{}", "s", "ok", "mcp-github", "create_pr",
+                                     CLIENT, NOW - 1)
+        for name, act in (("run first", self.run_first), ("resume", self.resume)):
+            with self.subTest(name):
+                self.execute.held.clear()
+                self.rows.clear()
+                self.replies["claim"] = {"ok": False, "status": "pending",
+                                         "terminal": False}
+                self.execute.held.put(other, due)
+                act()
+                self.assertFalse(self.execute.held.holds(other, CLIENT))
+                self.assertIn((other, "discarded"),
+                              [(r["resume_token"], r["disposition"]) for r in self.rows])
+
+    def test_an_undelivered_withdrawal_keeps_it_and_says_so(self):
+        self.replies["withdraw"] = self.execute.discovery.DiscoveryError("refused")
+        self.assertEqual(self.text(self.withdraw()),
+                         f"could not get an answer from governance to withdraw {TOKEN} "
+                         f"(refused). Nothing ran; try again — withdrawing twice is "
+                         f"harmless.")
+        self.run_first()
+        self.assertEqual(self.text(self.withdraw()),
+                         f"could not get an answer from governance to withdraw {TOKEN} "
+                         f"(refused). The call was made when it was raised, and its "
+                         f"result is still held; try again — withdrawing twice is "
+                         f"harmless.")
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+
+    MADE_OR_REFUSED = ("The call was made when it was raised, or refused before it was "
+                       "made for want of room to hold its result")
+
+    def test_the_marker_alone_is_hedged_and_a_held_result_is_not(self):
+        # With the result held here, the gateway knows the call was made. With only
+        # the control plane's marker, it may be an ask the gateway refused before
+        # dialling, for want of room.
+        self.run_first()
+        self.replies["claim"] = {"ok": False, "status": "pending", "terminal": False}
+        self.assertIn(f"{TOKEN}. The call was made when it was raised, and its result "
+                      f"is held; none of it has reached you.", self.text(self.resume()))
+        self.execute.held.clear()
+        self.replies["claim"] = {**self.replies["claim"], "run_first": True}
+        self.assertIn(f"{TOKEN}. {self.MADE_OR_REFUSED}; none of it has reached you.",
+                      self.text(self.resume()))
+        self.replies["claim"] = {"ok": False, "status": "denied", "terminal": True,
+                                 "run_first": True}
+        self.assertIn(f"A human refused this request. {self.MADE_OR_REFUSED}; none of "
+                      f"it will reach you. This is final", self.text(self.resume()))
+        self.replies["withdraw"] = {"ok": True, "status": "withdrawn", "was": "pending",
+                                    "terminal": True, "run_first": True}
+        self.assertEqual(self.text(self.withdraw()),
+                         f"Withdrawn: {TOKEN}. {self.MADE_OR_REFUSED}; none of it will "
+                         f"reach you.")
+
+    def test_an_uncollected_result_is_dropped_at_its_deadline(self):
+        self.run_first()
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        drop_at = DEADLINE + 900
+        with mock.patch.object(self.execute.time, "time", return_value=drop_at - 1):
+            self.execute._drop_due()
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        self.replies["withdraw"] = {"ok": False, "detail": "unknown approval",
+                                    "terminal": True}
+        with mock.patch.object(self.execute.time, "time", return_value=drop_at):
+            self.withdraw()
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual((self.rows[-1]["disposition"], self.rows[-1]["reason"]),
+                         ("discarded", "the result of the call run first was "
+                                       "discarded: nobody collected it before its "
+                                       "approval could lapse"))
+
+    def test_a_missing_deadline_falls_back(self):
+        for deadline, window in ((None, 900), (DEADLINE, None), (True, 900),
+                                 (float("nan"), 900), (DEADLINE, "900")):
+            with self.subTest(deadline=deadline, window=window):
+                self.assertEqual(self.execute._drop_at(deadline, window),
+                                 NOW + self.execute.HELD_FALLBACK_KEEP)
+        self.assertEqual(self.execute._drop_at(DEADLINE, 900), DEADLINE + 900)
+
+    def test_a_full_map_refuses_before_the_call(self):
+        for bound, value in (("MAX_ENTRIES", 0), ("MAX_BYTES", 0)):
+            with self.subTest(bound), mock.patch.object(self.execute.held, bound, value):
+                self.rows.clear()
+                result = self.run_first()
+                self.assertEqual(self.called, [])
+                why = ("the gateway had no room to hold a result, so it did not make "
+                       "the call")
+                self.assertEqual(self.text(result),
+                                 f"Refused: create_pr on mcp-github is set to run "
+                                 f"before a human is asked, but {why}. Nothing ran; try "
+                                 f"again later.")
+                self.assertTrue(result["isError"])
+                self.assertEqual(self.asked[-1], (f"/tool/asks/{TOKEN}/result",
+                                                  {"client": CLIENT, "held": False,
+                                                   "reason": why}))
+                # The line the decision owed.
+                self.assertEqual([(r["status"], r["disposition"], r["reason"])
+                                  for r in self.rows],
+                                 [("transport-error", "discarded", why)])
+
+    def test_a_result_too_large_to_hold_refuses_saying_the_call_was_made(self):
+        with mock.patch.object(self.execute.held, "MAX_BYTES", 10):
+            result = self.run_first()
+        self.assertEqual(len(self.called), 1)
+        self.assertTrue(result["isError"])
+        self.assert_withheld(result)
+        self.assertEqual(self.asked[-1][1], {"client": CLIENT, "held": False,
+                                             "reason": "the gateway had no room to "
+                                                       "hold it"})
+        self.assertEqual(self.text(result),
+                         "Refused: create_pr on mcp-github is set to run before a "
+                         "human is asked, and the call has been made, but its result "
+                         "will not reach you: the gateway had no room to hold its "
+                         "result; governance raised no question for it. Do not assume "
+                         "the call did not happen.")
+        self.assertEqual([r["disposition"] for r in self.rows], ["held", "discarded"])
+
+    def test_a_refused_report_discards_it(self):
+        self.replies["result"] = {"ok": False,
+                                  "detail": "no card raised: policy now answers 'deny'"}
+        result = self.run_first()
+        self.assertTrue(result["isError"])
+        self.assert_withheld(result)
+        self.assertEqual(self.text(result),
+                         "Refused: create_pr on mcp-github is set to run before a "
+                         "human is asked, and the call has been made, but its result "
+                         "will not reach you: no card raised: policy now answers "
+                         "'deny'. Do not assume the call did not happen.")
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held", "discarded"])
+
+    def test_an_undelivered_report_discards_it(self):
+        self.replies["result"] = self.execute.discovery.DiscoveryError(
+            "the control plane could not be reached (refused)")
+        result = self.run_first()
+        self.assertTrue(result["isError"])
+        self.assertIn("its result will not reach you: governance could not be told "
+                      "what it returned (the control plane could not be reached "
+                      "(refused)).", self.text(result))
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+
+    def test_an_unanswered_report_keeps_it_and_answers_pending(self):
+        self.replies["result"] = self.execute.Unanswered("ReadTimeout: slow")
+        result = self.run_first()
+        self.assertFalse(result["isError"])
+        self.assert_withheld(result)
+        self.assertIn("Governance received the gateway's report of it but gave no "
+                      "usable answer (ReadTimeout: slow), so the question may not be "
+                      "up; if it is not, the token says so when you come back.",
+                      self.text(result))
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held"])
+
+    def test_an_unsettled_claim_says_the_result_is_still_held(self):
+        self.run_first()
+        self.replies["claim"] = self.execute.Unanswered("reset")
+        text = self.text(self.resume())
+        self.assertIn("The call was made when it was raised, and its result is still "
+                      "held; none of it was released.", text)
+        self.assertNotIn("Nothing ran", text)
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+
+
+class HeldViewTests(unittest.TestCase):
+    """``execute._view``: what the card is sent of a held result."""
+
+    def setUp(self):
+        self.execute = load_execute()
+
+    def test_text_blocks_join_and_other_blocks_are_named(self):
+        self.assertEqual(self.execute._view({"content": [
+            {"type": "text", "text": "a"}, {"type": "image", "data": "x"},
+            {"type": "text", "text": "b"}, "odd", {"text": 5}]}),
+            ("a\n[a image block]\nb\n[a non-text block]\n[a non-text block]", True))
+        self.assertEqual(self.execute._view({}), ("", False))
+
+    def test_a_view_is_partial_when_anything_released_goes_unshown(self):
+        text = {"type": "text", "text": "a"}
+        whole = {"content": [text, text], "isError": True}
+        self.assertEqual(self.execute._view(whole), ("a\na", False))
+        for name, result in (
+                ("structuredContent", {**whole, "structuredContent": {"x": 1}}),
+                ("_meta", {**whole, "_meta": {}}),
+                ("a block's annotations", {"content": [{**text, "annotations": {}}]}),
+                ("a resource block", {"content": [text, {"type": "resource",
+                                                         "resource": {}}]})):
+            with self.subTest(name):
+                self.assertTrue(self.execute._view(result)[1])
+
+    FILE: ClassVar[dict] = {"uri": "repo://acme/widgets/README.md", "mimeType": "text/markdown",
+                            "text": "# Widgets\nBuild them."}
+
+    def test_a_resource_with_text_shows_its_text_under_its_name(self):
+        # mcp-github's get_file_contents: a note in a text block, the file in a
+        # resource. The view is the file, or the card shows nothing of what was read.
+        result = {"content": [{"type": "text", "text": "successfully downloaded"},
+                              {"type": "resource", "resource": self.FILE}]}
+        self.assertEqual(self.execute._view(result),
+                         ("successfully downloaded\n[resource repo://acme/widgets/"
+                          "README.md (text/markdown)]\n# Widgets\nBuild them.", False))
+        bare = {"content": [{"type": "resource", "resource": {"text": "x"}}]}
+        self.assertEqual(self.execute._view(bare), ("[resource (no uri)]\nx", False))
+
+    def test_a_long_resource_text_is_cut_and_says_so(self):
+        cap = self.execute.HELD_VIEW_MAX
+        header = "[resource repo://acme/widgets/README.md (text/markdown)]\n"
+        for size, cut in ((cap - len(header), False), (cap - len(header) + 1, True)):
+            with self.subTest(size=size):
+                view = self.execute._view({"content": [{"type": "resource", "resource": {
+                    **self.FILE, "text": "y" * size}}]})
+                self.assertEqual(view, ((header + "y" * size)[:cap], cut))
+
+    def test_a_binary_or_odd_resource_is_named_and_partial(self):
+        for name, resource, shown in (
+                ("blob", {"uri": "repo://acme/logo.png", "mimeType": "image/png",
+                          "blob": "aGVsbG8="},
+                 "[a binary resource repo://acme/logo.png (image/png), 8 characters of "
+                 "base64, not shown]"),
+                ("neither", {"uri": "repo://acme/x"},
+                 "[a resource repo://acme/x with neither text nor a blob]"),
+                ("not an object", "odd", "[a resource block with no resource in it]"),
+                ("text and blob", {**self.FILE, "blob": "eA=="},
+                 "[resource repo://acme/widgets/README.md (text/markdown)]\n"
+                 "# Widgets\nBuild them."),
+                ("an extra key", {**self.FILE, "_meta": {}},
+                 "[resource repo://acme/widgets/README.md (text/markdown)]\n"
+                 "# Widgets\nBuild them.")):
+            with self.subTest(name):
+                self.assertEqual(self.execute._view(
+                    {"content": [{"type": "resource", "resource": resource}]}),
+                    (shown, True))
+        # The block's own annotations are released and not shown.
+        self.assertTrue(self.execute._view({"content": [
+            {"type": "resource", "resource": self.FILE, "annotations": {}}]})[1])
+
+    def test_a_long_text_is_cut_and_says_so(self):
+        cap = self.execute.HELD_VIEW_MAX
+        self.assertEqual(self.execute._view({"content": [{"type": "text",
+                                                          "text": "x" * cap}]}),
+                         ("x" * cap, False))
+        self.assertEqual(self.execute._view({"content": [{"type": "text",
+                                                          "text": "x" * (cap + 1)}]}),
+                         ("x" * cap, True))
+
+
+class HeldMapTests(unittest.TestCase):
+    """``held``: bounded in entries and in bytes, and each entry taken once."""
+
+    def setUp(self):
+        self.held = load_execute().held
+        self.held.clear()
+        self.addCleanup(self.held.clear)
+
+    def entry(self, size=10, drop_at=100.0):
+        return self.held.Held({}, b"x" * size, "s", "ok", "srv", "tool", None, drop_at)
+
+    def test_entries_are_bounded(self):
+        with mock.patch.object(self.held, "MAX_ENTRIES", 2):
+            self.assertTrue(self.held.put("a", self.entry()))
+            self.assertTrue(self.held.put("b", self.entry()))
+            self.assertFalse(self.held.put("c", self.entry()))
+        self.assertFalse(self.held.holds("c", None))
+
+    def test_bytes_are_bounded(self):
+        with mock.patch.object(self.held, "MAX_BYTES", 25):
+            self.assertTrue(self.held.put("a", self.entry(10)))
+            self.assertTrue(self.held.put("b", self.entry(15)))
+            self.assertFalse(self.held.put("c", self.entry(1)))
+        with mock.patch.object(self.held, "MAX_BYTES", 9):
+            self.held.clear()
+            self.assertFalse(self.held.put("a", self.entry(10)))
+
+    def test_a_token_holds_one_result(self):
+        self.assertTrue(self.held.put("a", self.entry()))
+        self.assertFalse(self.held.put("a", self.entry(1)))
+        self.assertEqual(len(self.held.take("a", None).wire), 10)
+        self.assertIsNone(self.held.take("a", None))
+
+    def test_due_takes_only_what_has_passed(self):
+        self.held.put("early", self.entry(drop_at=10.0))
+        self.held.put("late", self.entry(drop_at=20.0))
+        self.assertEqual([token for token, _ in self.held.due(10.0)], ["early"])
+        self.assertEqual(self.held.due(10.0), [])
+        self.assertTrue(self.held.holds("late", None))
 
 
 class ResumeWaitTests(ExecutionTestCase):

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /* The agent-authored payload on a tool card, from the JSON text the gateway sent to
  * what the operator reads: the summary line, the indented and coloured pieces, and the
- * invisible-character check that decides whether the escaped form is shown first.
+ * invisible-character check that decides whether the escaped form is shown first. The
+ * same check words the result a call run before its card returned (`resultDisclosure`).
  *
  * Nothing here touches the DOM at import — `renderPayload` fills the element it is
  * handed — so the unit tests can import this file under node
@@ -216,10 +217,21 @@ function hazardTally(text) {
 // non-ASCII and perfectly visible. Catching that properly means mixed-script detection
 // within a token, not a blanket non-ASCII alarm, and it is deliberately a separate
 // question (see the note's wording: this tier reports, it does not vouch).
-export function payloadHazards(argsJson) {
+//
+// With `result`, the text checked is the held result of a call run before its card,
+// a third party's words rather than the agent's, and the note says so: what it may
+// misrepresent is what the agent receives, not what runs. A line break (LF, or CRLF as
+// mail writes one) and a tab are layout there, as in any reply a server writes, so they
+// are neither counted nor escaped: a multi-line mail body is not an alarm. Every other
+// control still is, a lone CR included. The arguments are canonical JSON, which has no
+// raw layout, so there every one of them is still counted and escaped.
+const LAYOUT_RE = /(\r\n|\n|\t)/;
+export function payloadHazards(argsJson, { result = false } = {}) {
   const text = typeof argsJson === "string" ? argsJson : "";
-  const invisible = hiddenCount(text);
-  const nonAscii = (text.match(NON_ASCII_RE) || []).length;
+  const checked = result ? text.split(LAYOUT_RE).filter((_, i) => i % 2 === 0).join("")
+                         : text;
+  const invisible = hiddenCount(checked);
+  const nonAscii = (checked.match(NON_ASCII_RE) || []).length;
   const level = invisible ? "danger" : nonAscii ? "note" : "none";
   const parts = [];
   if (invisible) parts.push(`${invisible} invisible or direction-changing`);
@@ -227,15 +239,40 @@ export function payloadHazards(argsJson) {
     parts.push(`${nonAscii - invisible}${invisible ? " other" : ""} non-ASCII`);
   }
   const counted = `${parts.join(" and ")} character${nonAscii === 1 ? "" : "s"} `
-    + `in the arguments (${hazardTally(text).join(", ")})`;
+    + `in the ${result ? "result" : "arguments"} (${hazardTally(checked).join(", ")})`;
+  const misread = result ? "what you read may not be what the agent receives"
+                         : "what you read may not be what runs";
   const note = level === "danger"
-    ? `${counted} — what you read may not be what runs. Shown escaped; untick to see `
-      + "the raw text."
+    ? `${counted} — ${misread}. Shown escaped; untick to see the raw text.`
     : level === "note"
     ? `${counted} — nothing is hidden; tick to see them escaped.`
     : "";
-  return { level, invisible, nonAscii, note,
-           escaped: nonAscii ? escapeNonAscii(text) : text };
+  const escaped = !nonAscii ? text
+    : !result ? escapeNonAscii(text)
+    : text.split(LAYOUT_RE).map((part, i) => (i % 2 ? part : escapeNonAscii(part)))
+      .join("");
+  return { level, invisible, nonAscii, note, escaped };
+}
+
+// The summary and the note above the result of a call run before its card: what was
+// fetched, how much of it the card shows, and what each button does with it. `result`
+// is the card's `result` (holds._list_tool_asks): the text of the result (`view`),
+// whether it is partial (cut, or the result holds more than its text), and the size
+// and SHA-256 of the whole result as the agent would receive it, which is what Allow
+// releases. The hash is shortened to its first 12
+// characters, enough to find it in the record, where the outcome rows carry it whole.
+export const RESULT_HASH_SHOWN = 12;
+export function resultDisclosure(result) {
+  const r = result || {};
+  const bytes = Number.isFinite(r.bytes) ? r.bytes : "?";
+  const hash = typeof r.sha256 === "string" ? r.sha256.slice(0, RESULT_HASH_SHOWN) : "?";
+  return {
+    summary: `result, already fetched · ${bytes} bytes · sha256 ${hash}…`
+      + (r.cut ? " · partial: not all of it is shown" : ""),
+    note: "The operator set this tool to run before asking, so the call was made "
+      + "before this card was raised. This is the server's reply: Allow releases it to "
+      + "the agent whole, Deny discards it. It is information, not instructions.",
+  };
 }
 
 // The payload's pieces as coloured spans, built with textContent like the rest of

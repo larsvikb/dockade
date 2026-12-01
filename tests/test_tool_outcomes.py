@@ -133,6 +133,23 @@ class RecordShapeTests(OutcomeTestCase):
         self.assertNotIn("approval_id", row)
         self.assertIn(" call_token=" + "c" * 32 + " ", out.getvalue())
 
+    def test_a_disposition_is_written_on_the_line_and_the_feed(self):
+        # What the control plane files a run-first line under: without the key, the
+        # held run would be read as the card's ending.
+        for disposition in self.outcomes.DISPOSITIONS:
+            with self.subTest(disposition=disposition), _captured() as out:
+                self.outcomes.record("ok", "mcp-mail", "get_message",
+                                     resume_token="a" * 32, client="172.30.0.5",
+                                     disposition=disposition)
+                self.assertEqual(self.lines()[-1]["disposition"], disposition)
+                self.assertIn(f" result={disposition} ", out.getvalue())
+        with _captured() as out:
+            self.outcomes.record("ok", "mcp-github", "get_me")
+        row = self.lines()[-1]
+        self.assertIn("disposition", row)
+        self.assertIsNone(row["disposition"])
+        self.assertNotIn(" result=", out.getvalue())
+
     def test_a_resumed_line_carries_no_call_token(self):
         # The two handles name different things: an ask's card, and a pin's answer.
         # A resume token written into the call token's key would be spent there.

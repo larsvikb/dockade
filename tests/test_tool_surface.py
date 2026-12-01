@@ -440,6 +440,10 @@ class NativeToolTests(unittest.TestCase):
                       if t["name"] == self.surface.RESUME_TOOL)
         self.assertIn("RUNS the call", resume["description"])
         self.assertIn("once", resume["description"])
+        # Except for a call the pending result said was made already, run before its
+        # card: then it collects the result held from it.
+        self.assertIn("where the pending result said the call was already made, "
+                      "returns the result held from it", resume["description"])
 
     def test_the_withdraw_tool_takes_only_the_token(self):
         withdraw = next(t for t in self.surface.NATIVE_TOOLS

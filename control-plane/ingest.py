@@ -238,11 +238,18 @@ def _tool_row(line: bytes) -> dict | None:
     ``approval_id`` is never read off the line. A call is named by a handle the
     control plane minted, its ask's RESUME TOKEN or, for a call a pin answered, its
     CALL TOKEN, and ``_settle_tool_row`` turns that into an id. An id the line carried
-    would be the gateway crediting a card on its own word."""
+    would be the gateway crediting a card on its own word.
+
+    ``disposition`` says what became of the result of a call run before its card:
+    absent on every other line, and otherwise one of ``DISPOSITIONS``; a line with any
+    other value is dropped, since it is how the card's ending is told from the run."""
     rec = _parsed(line)
     if rec is None or rec.get("stage") != "tool-result":
         return None
     if rec.get("status") not in TOOL_STATUSES:
+        return None
+    disposition = rec.get("disposition")
+    if disposition is not None and disposition not in DISPOSITIONS:
         return None
     ts = _timestamp(rec)
     if ts is None:
@@ -265,11 +272,15 @@ def _tool_row(line: bytes) -> dict | None:
     # takes them out before the insert.
     return {"ts": ts, "kind": "outcome", "stage": "tool-result",
             "client": client, "client_class": policy._client_class(client),
-            "reason": _ingest_field(rec.get("reason")),
+            # Never on a held line: on a failure it would be the server's text about a
+            # result no human has approved, kept in the store for good. The gateway
+            # writes none there; this is the store's own guard.
+            "reason": (None if disposition == "held"
+                       else _ingest_field(rec.get("reason"))),
             "server": settled["server"], "tool": settled["tool"],
             "approval_id": None, "settled_by": None,
             "resume_token": settled["resume_token"],
-            "call_token": settled["call_token"],
+            "call_token": settled["call_token"], "disposition": disposition,
             "status": _ingest_field(rec.get("status")),
             **_result_facts(rec)}
 
@@ -313,14 +324,19 @@ def _settle_tool_row(conn, row: dict) -> None:
     the id NULL.
 
     ``settled_by`` is `resume` for an id from the resume token and NULL otherwise;
-    why, at its DDL in ``store._init_db``."""
+    why, at its DDL in ``store._init_db``. A line about a call run before its card is
+    settled by its disposition instead: `held` for the run, `discarded` for a result
+    never released, and `resume` for the release, which is the card's own ending as a
+    resumed call's is."""
     resume_token = row.pop("resume_token", None)
     call_token = row.pop("call_token", None)
+    disposition = row.pop("disposition", None)
     if resume_token is not None and call_token is None:
         found = conn.execute("SELECT id FROM tool_approvals WHERE resume_token=?",
                              (resume_token,)).fetchone()
         if found is not None:
-            row["approval_id"], row["settled_by"] = found["id"], "resume"
+            row["approval_id"] = found["id"]
+            row["settled_by"] = _SETTLED_BY.get(disposition, "resume")
     elif call_token is not None and resume_token is None:
         found = conn.execute(
             "SELECT approval_id, server, tool, client FROM tool_call_tokens "
@@ -361,6 +377,14 @@ def _describe_tool(row: dict) -> str:
 #: a gap worth a test rather than a habit.
 TOOL_STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large",
                  "timeout")
+
+#: What became of the result of a call run before its card, as the gateway's line says
+#: (``outcomes.DISPOSITIONS``, held equal by tests/test_control_plane_ingest.py): held
+#: when the call was made, then released on approval or discarded.
+DISPOSITIONS = ("held", "released", "discarded")
+#: The ``settled_by`` each disposition files its line under. `released` is `resume`:
+#: the release is the call's ending on the card (``holds._list_granted``).
+_SETTLED_BY = {"held": "held", "released": "resume", "discarded": "discarded"}
 
 #: The two streams, by name for the handlers that owe them lines
 #: (``api_authorize.authorize``, ``api_tool.tool_authorize`` and ``tool_claim``).

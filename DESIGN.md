@@ -174,7 +174,8 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
   not attached.
 - `tool-authorize-net` (`internal: true`) — the MCP gateway's authorize path, one
   conversation only: gateway → the control plane's tool listener (decide a call,
-  read the roster, push the inventory, claim an approved ask). A second bridge
+  read the roster, push the inventory, claim an approved ask, withdraw one, report
+  the held result of a call run first). A second bridge
   rather than a share of `authorize-net`, so a bypassed egress proxy gains no route
   to the gateway's claim endpoint — the one place an approved side effect is
   released. Sandbox not attached.
@@ -1240,9 +1241,9 @@ into two containers would mean externalising the hold registry, which trades a
 narrow, checkable property for a distributed-state problem.
 
 **The MCP gateway's bridge, `tool-authorize-net`, repeats the shape and does not
-share the net.** It is a third listener in the same process, serving four calls —
-decide a tool call, read the roster, push the inventory, claim an approved ask — and
-nothing that grants. `authorize-net` would have done the job for one line of YAML,
+share the net.** It is a third listener in the same process, serving six calls —
+decide a tool call, read the roster, push the inventory, claim an approved ask,
+withdraw one, report the held result of a call run first — and nothing that grants. `authorize-net` would have done the job for one line of YAML,
 and the reason it is not reused is the design assumption above: the relay guard is
 best-effort, so a bypassed proxy is planned for, and it must not land on the
 gateway's claim endpoint, which is where an approved side effect is released. Two
@@ -1890,12 +1891,14 @@ start and on change, so they may be polled — and polled is all they are: the g
 re-reconciles on an interval and a client re-lists, because the stateless transport
 has no server-to-client stream and `notifications/tools/list_changed` is deliberately
 not advertised (`tool-gateway/protocol.py`). The gateway's bridge therefore answers
-five endpoints where the proxy's answers one — decide, roster, inventory, claim,
-withdraw — and the criterion that keeps that width honest is that none of them
-*grants*: the inventory push records a claim `_decide_tool` never reads, no rule is
-written there and no approval is decided there, which is why `resolve` stays off it,
-why the claim can only release what a human already approved, and why a withdrawal
-can only retire an ask. A claim refused by policy may retire a pending ask too, because
+six endpoints where the proxy's answers one — decide, roster, inventory, claim,
+withdraw, and the report of a held result — and the criterion that keeps that width
+honest is that none of them *grants*: the inventory push records a claim `_decide_tool`
+never reads (its `readOnlyHint` is read at a call only to take run first away), no
+rule is written there and no approval is decided there, which is why `resolve` stays
+off it, why the claim can only release what a human already approved, why a
+withdrawal can only retire an ask, and why the report only puts a card in front of a
+human. A claim refused by policy may retire a pending ask too, because
 its agent is told the ask is final; that only closes a question, as a withdrawal does.
 
 How the control plane keeps what the gateway brings it — tool policy in a table of its
@@ -1933,7 +1936,8 @@ than having been replaced by it.
 **The tool inventory lives in memory, arrives by push, and is audited
 only when it changes.** The gateway is the only component that can see what a server
 exposes, so it reports; the control plane holds the result for an operator choosing
-rules and for nothing else. **In memory, never stored** — it is derived data,
+rules, and reads one claim from it at a call: a tool's `readOnlyHint`, which can only
+take run first away (see "Run then ask"). **In memory, never stored** — it is derived data,
 rebuildable by asking the servers again, and a stored copy would both outlive a
 server that has been gone for a week while reading as current and put server-authored
 text into the control plane's backup, which is the operator's own decisions and nothing
@@ -1941,9 +1945,10 @@ else.
 **Pushed, because a pull is impossible**: this process has no leg on the gateway's
 networks and must not be given one, since dialling the agent-facing service from the
 crown jewel is the lateral edge the gateway's bind guard exists to prevent. That
-makes `/tool/inventory` the only WRITE on that bridge, and the criterion keeping the
-bridge's width honest survives intact — it records a claim that `_decide_tool` never
-reads, so a tool arriving on it is denied exactly as it was before. **Audited on
+makes `/tool/inventory` one of the bridge's two reports (the other is a held result's,
+for its card), and the criterion keeping the bridge's width honest survives intact —
+it records a claim that `_decide_tool` never reads, so a tool arriving on it is denied
+exactly as it was before. **Audited on
 CHANGE**, not per push: a push lands whenever the roster moves, and a row each time
 would bury the one worth keeping — a server's surface growing without a human in the
 loop is a supply-chain event. Rows carry tool NAMES, which `policy._TOOL_RE` bounds,
@@ -2031,7 +2036,11 @@ on the egress side has nowhere to open here. Which fields actually scope a call
 operator supplies it. MCP's own `readOnlyHint` / `destructiveHint` annotations are
 **server-supplied and therefore untrusted**: they may sort and label the
 configuration surface ("this server claims these are read-only"), and they must
-never decide.
+never decide. A hint may take an option away and never grant one: a call runs before
+its card only where the operator asked for that and the server flags the tool
+read-only (see "Run then ask"), so a server dropping the hint turns its calls back
+into plain asks, and a server lying about it gets no further than the operator's own
+flag already took it.
 
 **A pinned call is one the decision and the server read alike.** The gateway parses
 the agent's JSON once and sends both `/tool/authorize` and the server a
@@ -2101,7 +2110,9 @@ purpose is that a slow decision must never starve the `/authorize` path the agen
 depends on to work at all. And the gateway answers the *agent* immediately too, with
 a **pending result** naming the approval, rather than holding the MCP call open.
 Nothing is held open at either end, so there is nothing to withdraw: no stranded
-caller exists to cancel.
+caller exists to cancel. A tool the operator set to run first answers the same way;
+what differs is behind the token, where its call has already been made and its result
+is held (see "Run then ask").
 
 Blocking the agent was available — a per-server `timeout` raises the first-byte timer
 to match, so a long wait is configurable — and is rejected on the shape of the limit
@@ -2183,7 +2194,9 @@ returns for simply never runs, so a side effect cannot happen with no one to rec
 it. Eager execution is the obvious implementation and it quietly reintroduces the exact
 failure that answering immediately was chosen to remove. It also means the agent never
 re-sends the payload, so the arguments that execute are necessarily the ones the human
-read.
+read. The one exception is chosen per tool by the operator: a call set to run first is
+made before its card, and what resumption hands over is its held result, never a
+second call (see "Run then ask").
 
 **An approval is not a standing authorization.** Deferring execution to resumption
 opens a gap between the decision and the side effect, and two things close it, neither
@@ -2197,6 +2210,45 @@ surface that releases a side effect. This is why the two bounds in
 `control-plane/holds.py` are separate numbers and why the claim endpoint depends on
 `policy._decide_tool` at all — a claim that trusted its own row would be the
 default-allow this whole path is built to avoid.
+
+**Run then ask: the card shows a view of the result, and Allow releases it.**
+For a call naming an opaque id (a message id, a DM's channel) the arguments give the
+operator nothing to judge by, and only the server can resolve the id. So an `ask` rule
+can be set to *run first* (`tool_rules.run_first`, in the MCP tab): the control plane
+answers the call `run_first`, the gateway makes it at once, holds the result in its own
+memory (`tool-gateway/held.py`), and reports a view of it, its size and the SHA-256
+of its wire bytes to `/tool/asks/{token}/result`. Only that report puts the card up.
+The view is the result's text, an embedded resource's text included under a line
+naming its uri, since a server may return what it read there (a file, a mail body);
+the card marks it partial when it is cut or the result holds anything it does not
+show (an image, a binary resource, structured content, metadata), all of which Allow
+releases too.
+The agent gets the usual pending answer and none of the result; Allow releases the held
+result the hash names, without dialling again, and a denial, an expiry, a withdrawal or
+an uncollected grant discards it. What makes it safe to offer:
+
+- **Two keys, and the server's can only turn it off.** Run first needs the operator's
+  flag and the server's `readOnlyHint`, read when the call is decided, against the
+  current inventory (`api_tool._runs_first`). It is never a default and never set from
+  the hint. The hint guards against an operator setting the flag on a tool that
+  writes; it does not guard against a server that lies about it.
+- **The call has happened before anyone says yes.** A message marked read, an
+  access-log entry, rate limit spent: a denial has them too. A gateway whose held map
+  is full refuses before the call rather than after it. That is the price of the
+  mode, which is why it is per tool and off unless set, and why the MCP tab says so
+  before it sets it.
+- **The operator approves what is released.** The release is checked against the hash
+  the card showed, and a gateway that restarted holds nothing: the agent is told the
+  call was made and nothing is released, and the approval is spent.
+- **The ask exists before the call.** It is registered `preparing`, so the caps and the
+  join apply and its `hold` row precedes the call; an identical call joins it and runs
+  nothing. A `preparing` ask is in no listing and cannot be resolved, and it expires
+  after its own bound, which outlasts the call and both control-plane answers
+  (`tests/test_topology.py`).
+
+What the store keeps of it, and for how long, is the control plane's
+(`control-plane/DESIGN.md`, "Run first is a flag under `ask`"); the server-provided
+preview, the other shape the task weighed, is not built.
 
 **One id at a time, and no roster of pending work.** A lookup scoped to a single
 approval is all resumption needs. Listing what is pending is a different capability and
@@ -2268,7 +2320,9 @@ identifier is left unresolved — is the page's own code, and is designed in
   bounded and disposable; only the facts — size, hash and the dial's duration — ride
   the outcome stream into the crown-jewel store, which is neither. That is what keeps
   response bodies out of the control plane's container, out of the store, and out of
-  anything that renders it. The hash is over the bytes the agent was sent
+  anything that renders it, bar one bounded exception the operator opts into: a call
+  run first puts a cut view of its result on its card until the ask closes (see "Run
+  then ask"). The hash is over the bytes the agent was sent
   (`protocol.encode` serializes both), so it finds the body, and proves it when the
   record kept the body whole.
 
@@ -2440,6 +2494,8 @@ a reply's status, never the token it carries. The tools that carry a claim's tok
 (`update`, `submit_plan`, `submit_work`, `send_back`, `release`, and `edit_proposal`,
 which a holder calls with it) stay at allow: an `ask` card shows a call's arguments
 and the store keeps them, while an allow row records none (`control-plane/api_tool.py`).
+None of the registry's tools should run first either: its card would show the reply,
+a claim's token included.
 So the operator's check on a plan is the approval, the operator's `approve` on a
 `refined` task, which also answers the plan's decisions, never an `ask` on
 `submit_plan`; no agent tool carries an answer.
@@ -2819,6 +2875,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — no route calls the hold yet, and the page does not draw a repo card |
 | — | GitHub write set — `GITHUB_READ_ONLY` off behind the gateway, with per-tool repo scoping | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the MCP tab | **done** |
+| — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |
 | — | pinning from a tool card — `allow_pinned` and the field picker | **done** |
 | — | timed pins — `allow_pinned_lease`, `expires_at` on `tool_pins`, the pin panel's timed button | **done** |
 | — | `mcp-net` + MCP server catalogue (`mcp-servers.yml`) | **done** |

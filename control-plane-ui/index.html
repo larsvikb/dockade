@@ -165,6 +165,9 @@
      if this looked like the alarm above, the alarm would stop meaning anything. */
   .payload .hazard.quiet { color: var(--dim); }
   .payload .hazard label { color: var(--dim); white-space: nowrap; cursor: pointer; }
+  /* The held result of a call run before its card: the server's reply, which Allow
+     releases. Its note says so in the summary's dim colour, above the text. */
+  .payload .resultnote { margin-top: 6px; color: var(--dim); }
   .payload pre { margin: 6px 0 0; padding: 8px; background: var(--bg);
     border: 1px solid var(--line); border-radius: 6px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
@@ -245,10 +248,14 @@
   .tag.block { color: var(--deny); }
   .tag.hold { color: var(--hold); }
   /* A tool `ask` and an egress `hold` are the same colour because they are the same
-     thing to the person reading the table: nothing has run, and it is waiting on them.
+     thing to the person reading the table: nothing has run (or, for a rule set to run
+     first, nothing has been released), and it is waiting on them.
      They differ in how the agent experiences the wait (DESIGN.md, "An `ask` answers
      immediately"), which is not a distinction a colour can carry. */
   .tag.ask { color: var(--hold); }
+  /* An ask rule set to run first (runFirstState in mcp.js), in the colour of what it
+     qualifies. */
+  span.runfirst { color: var(--hold); }
   /* Deliberately not one of the decision colours: an observation is a thing a server
      claimed, not a thing this system decided, and it should not read as a fourth
      verdict sitting beside allow/deny/hold. */
@@ -717,6 +724,13 @@
          using a control elsewhere. -->
     <div class="note" id="toolrule-note" aria-live="polite"></div>
     <div class="empty" id="toolrule-preview" aria-live="polite" hidden></div>
+    <div class="empty">
+      An <code>ask</code> rule can <em>run first</em>: the call is made before you are
+      asked, and its card shows what it returned, which Allow releases to the agent and
+      Deny discards. Only for a tool its server flags read-only, and the call has its
+      effects whatever you answer. Off unless you set it on a rule; moving the rule off
+      <code>ask</code> turns it off.
+    </div>
     <table>
       <thead>
         <!-- `exposed` is the rule read back against the server's current surface:

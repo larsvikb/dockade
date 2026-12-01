@@ -48,7 +48,7 @@ LEGACY_CLIENT_CLASS = "sandbox"
 # The schema this code expects. Every entry in ``_STEPS`` below adds exactly one,
 # and a store records the version it is at (see ``_migrate``), so "what has already
 # run here" is a number to compare rather than a schema to interrogate.
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 # The integers sqlite3 can bind: SQLite's INTEGER is 64-bit signed, and binding a
 # value outside it raises OverflowError, which a route would answer as a 500. A fact
@@ -455,6 +455,11 @@ _TOOL_RULES_DDL = """
         -- below `_init_db`) where this whole table was free.
         source     TEXT NOT NULL,
         created_at REAL NOT NULL,
+        -- 1 to make the call before its card is raised and show its held
+        -- result there (api_tool._runs_first), read only under 'ask' and only
+        -- for a tool its server flags readOnlyHint; 0 otherwise. Read as
+        -- exactly 1, so any other value a hand edit leaves runs nothing first.
+        run_first  INTEGER NOT NULL DEFAULT 0,
         -- Uniqueness is the PAIR, because tool names are not namespaced
         -- across servers: two servers can each expose an `issue_read`, and
         -- the server half is what stops one server's policy deciding for
@@ -560,7 +565,10 @@ _TOOL_APPROVALS_DDL = """
         -- VALUE is a different ask and cannot ride this approval.
         args_digest TEXT NOT NULL,
         client      TEXT,
-        status      TEXT NOT NULL,   -- pending | allowed | denied | expired | withdrawn
+        -- preparing | pending | allowed | denied | expired | withdrawn. A
+        -- `preparing` ask is one whose call runs first: it waits for the
+        -- gateway's report of the held result, and only that makes it pending.
+        status      TEXT NOT NULL,
         -- Durable, where the egress deadline lives only in
         -- `holds._PENDING_DEADLINE`. Nothing blocks on a tool ask, so expiry is
         -- decided by reading this column (`holds._expire_tool_asks`), and a
@@ -600,7 +608,18 @@ _TOOL_APPROVALS_DDL = """
         -- Not the audit's `deny` rows, which `_own_ask` writes too, for claims
         -- that leave the ask claimable. Read by the operator's card
         -- (holds._list_granted).
-        refused_at    REAL
+        refused_at    REAL,
+        -- For an ask whose call ran first (api_tool.tool_result): what the
+        -- gateway reported of the result it holds. `result_view` is a cut of
+        -- its text for the card, server-authored, and is cleared by every
+        -- write that closes the ask; `result_view_cut` is 1 when it does not show the
+        -- whole result. `result_bytes` and `result_sha256` are the size and hash
+        -- of the result as the agent would receive it, and stay: a release is
+        -- checked against the hash. NULL on every other ask.
+        result_view     TEXT,
+        result_view_cut INTEGER,
+        result_bytes    INTEGER,
+        result_sha256   TEXT
     )"""
 
 # UNIQUE, because a token is a lookup key: two rows under one would let a claim land
@@ -971,6 +990,33 @@ def _step_18_repo_surface(conn: sqlite3.Connection) -> None:
               "predate the repo surface)", flush=True)
 
 
+def _step_19_run_first(conn: sqlite3.Connection) -> None:
+    """v19 — run then ask: ``tool_rules`` gains ``run_first``, off on every rule, and
+    ``tool_approvals`` gains the held result's view, cut flag, size and hash, NULL on
+    every ask (each DDL carries its rule).
+
+    Either table may be ABSENT, on a store stamped before it existed, or already have
+    the columns, on a store below v11 or v16, whose rebuild made it from the shared
+    DDL; either is left to that DDL."""
+    rules = _columns(conn, "tool_rules")
+    if rules and "run_first" not in rules:
+        conn.execute("ALTER TABLE tool_rules ADD COLUMN run_first INTEGER NOT NULL "
+                     "DEFAULT 0")
+        print("control-plane: added run_first to tool_rules (off on every rule)",
+              flush=True)
+    asks = _columns(conn, "tool_approvals")
+    added = [(column, kind) for column, kind in (("result_view", "TEXT"),
+                                                 ("result_view_cut", "INTEGER"),
+                                                 ("result_bytes", "INTEGER"),
+                                                 ("result_sha256", "TEXT"))
+             if asks and column not in asks]
+    for column, kind in added:
+        conn.execute(f"ALTER TABLE tool_approvals ADD COLUMN {column} {kind}")
+    if added:
+        print(f"control-plane: added {', '.join(c for c, _ in added)} to "
+              f"tool_approvals (existing asks keep NULL — none ran first)", flush=True)
+
+
 # Ordered, and the order is the only thing that decides what runs: a step is applied
 # when its version exceeds the store's, so steps must be APPEND-ONLY and never
 # renumbered, reordered or edited once shipped — a store in the field has already run
@@ -995,6 +1041,7 @@ _STEPS: tuple[tuple[int, str, Callable[[sqlite3.Connection], None]], ...] = (
     (16, "timed pins scoped to a sandbox", _step_16_scoped_pins),
     (17, "a tool card's outcome: settled_by and refused_at", _step_17_card_outcome),
     (18, "the repo surface", _step_18_repo_surface),
+    (19, "run then ask: run_first and the held result", _step_19_run_first),
 )
 
 
@@ -1166,9 +1213,11 @@ def _init_db() -> None:
                 duration      REAL,
                 -- How ingest named this outcome's card: 'resume' when it took
                 -- `approval_id` from the ask's resume token, so the row is the
-                -- card's own call; NULL on every other row, a call a pin answered
-                -- under the same id included (ingest._settle_tool_row). Read by
-                -- the operator's card (holds._list_granted).
+                -- card's own call; for a call run before its card, 'held' for
+                -- the run and 'discarded' for a result never released, its
+                -- release being 'resume'; NULL on every other row, a call a pin
+                -- answered under the same id included (ingest._settle_tool_row).
+                -- Read by the operator's card (holds._list_granted).
                 settled_by    TEXT,
                 -- The repo a git-surface row concerns, in `policy._normalize_repo`
                 -- form, or the pattern a repo rule write names. NULL on every other
@@ -1337,14 +1386,16 @@ def _audit(kind: str, **fields) -> None:
         conn.execute(
             "INSERT INTO audit(ts, kind, stage, host, port, proto, client, "
             "client_class, actor, method, url, reason, server, tool, approval_id, "
-            "status, repo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "status, repo, result_bytes, result_sha256) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (time.time(), kind, cap(fields.get("stage")), cap(fields.get("host")),
              fields.get("port"), cap(fields.get("proto")), cap(fields.get("client")),
              cap(fields.get("client_class")), cap(fields.get("actor")),
              cap(fields.get("method")), cap(fields.get("url")), cap(fields.get("reason")),
              cap(fields.get("server")), cap(fields.get("tool")),
              cap(fields.get("approval_id")), cap(fields.get("status")),
-             cap(fields.get("repo"))))
+             cap(fields.get("repo")), fields.get("result_bytes"),
+             cap(fields.get("result_sha256"))))
         conn.commit()
     # Mirror every row to stdout, so `make logs-cp` is a live feed; the table stays
     # the record. One greppable line: empty fields omitted, reason after ' :: ', and

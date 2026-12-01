@@ -16,7 +16,10 @@ plane's backup, which is the operator's own decisions and nothing else.
 
 THE INVARIANT THIS MODULE EXISTS UNDER: nothing here is an input to
 ``policy._decide_tool``. A tool in this map is not permitted, not registered, and not
-half-registered — it is a thing a server claimed, and claims decide nothing.
+half-registered — it is a thing a server claimed, and claims decide nothing. One claim
+is read where a call is decided, and only to take an option away: a tool's
+``readOnlyHint`` is required before its call may run ahead of its card (``read_only``),
+and its absence leaves a plain ask, never a refusal and never a grant.
 
 So the trust gradient runs the other way from everywhere else in this process:
 `mcp_servers` and `tool_rules` hold what an OPERATOR decided and must be right; this
@@ -284,3 +287,16 @@ def snapshot() -> dict:
                                else dict(value) if isinstance(value, dict) else value)
                          for key, value in body.items()}
                 for server, body in _SEEN.items()}
+
+
+def read_only(server: str, tool: str) -> bool:
+    """Whether ``server`` last flagged ``tool`` ``readOnlyHint``, as this process saw it.
+
+    The server's half of run then ask (``api_tool._runs_first``), read when a call is
+    decided rather than when the operator sets the flag, so a server that drops the
+    hint stops the next call running first. False for a server or tool not in the map,
+    which is every one after a restart until the gateway's next push: a plain ask, the
+    direction a missing claim must fail in. It guards against an operator setting the
+    flag on a tool that writes, not against a server that lies about the hint."""
+    with _LOCK:
+        return tool in (_SEEN.get(server) or {}).get("read_only", ())

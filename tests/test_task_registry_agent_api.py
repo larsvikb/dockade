@@ -321,7 +321,7 @@ class DescriptionTests(unittest.TestCase):
         self.assertIn("`claim_plan`", self.described("get_task"))
         self.assertIn("`claim_plan`", self.described("submit_plan"))
 
-    def test_claim_plan_names_every_part_with_its_cap_and_the_rounds(self):
+    def test_claim_plan_names_every_part_with_its_cap(self):
         said = self.described("claim_plan")
         named = {"approach": "the approach", "tests": "the tests",
                  "out_of_scope": "what is out of scope", "risks": "the risks",
@@ -332,8 +332,55 @@ class DescriptionTests(unittest.TestCase):
                 self.assertIn(f"{label}, up to {reg.plans.TEXTS[part]} characters",
                               " ".join(said.split()))
         self.assertIn("the footprint", said)
-        self.assertIn(f"at most {reg.plans.REVIEW_ROUNDS_CAP} rounds", said)
-        self.assertIn("`get_task`", said)
+
+    def test_claim_plan_keeps_what_every_review_needs_and_defers_the_rest(self):
+        said = " ".join(self.described("claim_plan").split())
+        start = said.index("Have the plan reviewed")
+        deferral = "is for your repo's instructions to say"
+        # Split at the deferral, so a kept part moved into the default leaves the kept
+        # half rather than surviving on an earlier copy of its phrase.
+        kept, _, rest = said[start:].partition(deferral)
+        self.assertTrue(rest, "claim_plan's review is not deferred to the repo")
+        default, _, after = rest.partition(tools._HOLDING[:40])
+        self.assertTrue(after, "the review text is not before the claim's own")
+        for phrase in ("at least one round", "a fresh context reads the whole plan",
+                       "`get_task`", "Do not give the reviewer your summary of the task",
+                       "whether the plan settled something that was the operator's",
+                       "whether a decision could have been settled from the repo",
+                       "options are fair, the obvious alternative among them",
+                       "whether the plan follows every earlier answer",
+                       "exactly as the last round read it", "open findings in the note",
+                       "`review_rounds` and `review_verdict` report the rounds and the "
+                       "last verdict"):
+            with self.subTest(kept=phrase):
+                self.assertIn(phrase, kept)
+                self.assertNotIn(phrase, default)
+        for phrase in ("Where they differ from the default below they win",
+                       "they take away nothing above"):
+            with self.subTest(precedence=phrase):
+                self.assertIn(phrase, default)
+        cut = default.index("Where they say nothing")
+        deferred, default = default[:cut], default[cut:]
+        # The qualifier whole: it keeps the task and the decision checks out of the
+        # repo's hands.
+        for phrase in ("how many rounds",
+                       "what a reviewer checks beyond the task as written and the "
+                       "decisions", "whether the depth varies with the change"):
+            with self.subTest(deferred=phrase):
+                self.assertIn(phrase, deferred)
+        for phrase in ("revise between rounds",
+                       f"at most {reg.plans.REVIEW_ROUNDS_CAP} rounds",
+                       "hand the plan in once a round passes",
+                       f"after round {reg.plans.REVIEW_ROUNDS_CAP} if none has"):
+            with self.subTest(default=phrase):
+                self.assertIn(phrase, default)
+                self.assertNotIn(phrase, kept)
+
+    def test_claim_plan_fits_a_clients_up_front_cut_behind_the_ask_notice(self):
+        # Claude Code cuts a tool's description at 4096 characters when it loads the
+        # tool up front, and the gateway prepends ASK_NOTICE to a held tool's.
+        notice = load_surface().ASK_NOTICE
+        self.assertLessEqual(len(notice + self.described("claim_plan")), 4096)
 
     def test_claim_plan_says_what_a_decision_is_and_how_the_review_judges_them(self):
         said = " ".join(self.described("claim_plan").split())

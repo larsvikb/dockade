@@ -33,16 +33,17 @@ are not yours; they are not containment.
    checks its own last verdict instead of the plan.
 5. **Stop at the first round that passes.** A round passes when no should-fix finding
    stands; hand that plan in as it is. Don't edit a passed plan to fold its nits in: a
-   fresh reviewer always finds another nit, and the review would run to the round cap.
+   fresh reviewer always finds another nit, and the review would run to round 5.
    Its nits go in the hand-in note instead, each marked optional for the implementer or
    declined with its reason.
    A round that fails: verify each should-fix finding, then fix the plan, or decline the
    finding with its reason written into the plan's out-of-scope or risks part, where the
    next reviewer judges it and it binds the implementer. A finding parked only in the
    hand-in note binds nobody once the plan is approved. Then run a new full round, since
-   the plan goes in exactly as the last round read it. After round 5 with no pass, hand
-   the plan in with that round's open findings in the note, as `claim_plan`'s
-   description says.
+   the plan goes in exactly as the last round read it. dockade's cap is 5 rounds, stated
+   here rather than taken from `claim_plan`'s default so that a change to the default
+   does not move it. After round 5 with no pass, hand the plan in with that round's open
+   findings in the note, as `claim_plan`'s description says.
 6. **File what lies outside the task.** For each such finding, yours or a reviewer's,
    `tasks__search_tasks`; then `tasks__add_note` on the task it belongs to, or
    `tasks__propose` a new one. A finding only mentioned in your report is lost.

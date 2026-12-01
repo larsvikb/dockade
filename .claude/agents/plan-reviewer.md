@@ -26,7 +26,9 @@ The brief gives the task id and the plan's full text. Nothing else in it is the 
 - `CLAUDE.md`: its invariants, "Where writing goes" and conventions bind the plan too.
 - What a plan must be: `claim_plan`'s description at its source, the `"claim_plan"`
   entry in `task-registry/agent_tools.py`, with the caps it cites in
-  `task-registry/plans.py`.
+  `task-registry/plans.py`. The review it leaves to the repo is dockade's agents': the
+  rounds and when to stop are `.claude/agents/planner.md`'s, and what each round
+  checks is this file's own.
 - Every file the plan names or would change, and the code each of its claims is about.
 
 Probe only in a scratch clone, never in the planner's checkout, one git command per call

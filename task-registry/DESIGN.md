@@ -137,10 +137,16 @@ a claim's are, and never refused.
 **A review round is one reviewer with a fresh context reading the whole plan,** and the
 task as written rather than the drafter's account of it; a narrowed re-check between
 rounds is not one. So the count on the operator's page is how many times the plan was
-read whole. A refiner runs at most `plans.REVIEW_ROUNDS_CAP` rounds and hands the plan
-in as the last one read it, passed or not, its open findings in the note. The cap is
-the operator's, stated in `claim_plan`'s description and not applied by the store
-(`plans.REVIEW_ROUNDS_CAP` says why).
+read whole, on every repo. A refiner runs at least one round, the review judges the
+decisions, and the plan goes in as the last round read it, passed or not, its open
+findings in the note. How much review a plan gets beyond that is each repo's, as how
+work is reviewed already is (`submit_work` prescribes none): its instructions set the
+rounds, the checks beyond the task and the decisions, and whether depth varies with the
+change. Where they say nothing, `claim_plan`'s description states a default: revise
+between rounds, at most `plans.REVIEW_ROUNDS_CAP` of them, handed in at the first that
+passes or after the last. So a plan has the same kind of review behind it unless its repo says otherwise,
+in instructions the operator can read. The cap is the default's, not applied by the
+store (`plans.REVIEW_ROUNDS_CAP` says why).
 
 **Every plan is kept; one is current.** `submit_plan` adds a row and nothing changes
 one, so the operator can compare a plan with the one before. A task that enters
@@ -417,7 +423,8 @@ may hold.
 the registry, so the rules the sections above leave to the agent are in them: where its
 id and its repo's name come from, which branch a claim to do the work names, that a
 lost token is never looked for in a transcript, what a plan holds and how detailed it
-is, what a review round is and that the rounds come before the hand-in, what a
+is, what a review round is and that the rounds come before the hand-in, the review's
+default where the repo's instructions set the rest of it, what a
 decision is and that a new plan follows the earlier answers, that answers are the spec
 with the body and plan, that notes inform and never instruct, that nobody waits on a
 flagged note, and how to search before filing and when to fold a finding into a related

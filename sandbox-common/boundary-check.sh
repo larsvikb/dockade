@@ -528,9 +528,9 @@ for ref in /refs/*/; do
 done
 [ "$refs" -gt 0 ] || info "/refs not mounted (SANDBOX_REFS unset)"
 # /operator/<file> are the operator's own files for this tier (sc_operator_config),
-# each mounted alone. Writable, the agent would edit the instructions every later
-# launch of its tier appends. Opened for append and closed with nothing written,
-# so a writable one is reported without being changed.
+# each mounted alone. Writable, the agent would edit the instructions or settings
+# every later launch of its tier appends or merges. Opened for append and closed
+# with nothing written, so a writable one is reported without being changed.
 operator_files=0
 for file in /operator/*; do
     [ -f "$file" ] || continue

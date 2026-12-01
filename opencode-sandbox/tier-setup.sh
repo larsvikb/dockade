@@ -8,10 +8,11 @@ set -euo pipefail
 # lands in the config volume or the agent's home (see the entrypoint's contract).
 #
 # Materializes the opencode provider config pointing at the local inference
-# service. Same rationale as tier 1's hook: this is DECLARATIVE CONFIG OWNED BY
-# THE IMAGE, not mutable state, so it is rewritten authoritatively on every boot
-# from the baked template. Wiping the config volume never loses it, and any
-# in-session agent edits are transient by design.
+# service. Same rationale as tier 1's hook: this is DECLARATIVE CONFIG DERIVED
+# FROM THE IMAGE, not mutable state, so it is rewritten authoritatively on every
+# boot from the baked template, with the operator's own opencode.json merged over
+# it. Wiping the config volume never loses it, and any in-session agent edits are
+# transient by design.
 #
 # It is emphatically NOT a containment control — the agent can rewrite it, and a
 # rewritten baseURL buys nothing: the firewall permits exactly one destination,
@@ -69,6 +70,15 @@ if [ -L "$CONFIG_DIR/opencode" ] || \
 fi
 install -d -m 0755 "$CONFIG_DIR/opencode"
 install -m 0644 /etc/opencode/opencode.json "$CONFIG_DIR/opencode/opencode.json"
+# Then the operator's own, from ~/.config/dockade/opencode/opencode.json on the
+# host, when the launcher mounted one, merged over it. Plain JSON only, though
+# opencode reads comments: one merge serves every tier. No list grows here, since
+# the template holds none, and nothing is dropped: an `mcp` entry is this tier's
+# only way to a server, as no gateway reaches it.
+OPERATOR_SETTINGS_SPEC='{"lists": [], "list_maps": [], "dropped": {}}'
+# shellcheck source=sandbox-common/operator-settings.sh
+source /usr/local/lib/dockade/operator-settings.sh
+merge_operator_settings "/operator/opencode.json" "$CONFIG_DIR/opencode/opencode.json" "$OPERATOR_SETTINGS_SPEC"
 
 # AGENTS.md beside it, on the same terms. This is opencode's instruction file:
 # the session path (opencode/src/session/instruction.ts) reads

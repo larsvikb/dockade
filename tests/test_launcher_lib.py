@@ -1059,8 +1059,8 @@ class WorkspaceGuardTests(unittest.TestCase):
         self.assertIn("that is a Windows user profile", proc.stderr)
 
     # Each tier's folder in the config home, and what is already in it: a workspace
-    # that can write a tier's operator file writes the instructions its next launch
-    # appends. The guard knows no launching tier, so a sibling tier's folder counts
+    # that can write a tier's operator file writes the instructions or settings its
+    # next launch appends or merges. The guard knows no launching tier, so a sibling tier's folder counts
     # as much as Claude's. The config home here is the default, outside every
     # workspace below, so only the tier walks can refuse.
 

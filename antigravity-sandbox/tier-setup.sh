@@ -15,7 +15,9 @@ set -euo pipefail
 # these files.
 #
 #   - agy's user settings, ~/.gemini/antigravity-cli/settings.json, which lies in
-#     the config volume. They are the image's and nothing else:
+#     the config volume. They are the image's, with the operator's own
+#     ~/.config/dockade/agy/settings.json merged over them when the launcher mounted
+#     one; the image's are:
 #       enableTerminalSandbox false — agy's own terminal sandbox cannot start under
 #         this container's dropped capabilities and no-new-privileges, and where it
 #         is on, every command fails (NOTES.md). The container is the boundary.
@@ -30,8 +32,9 @@ set -euo pipefail
 #         /etc/antigravity/statusline.sh (sandbox-common/statusline.sh), which
 #         makes no network call. Cosmetic, as in claude-sandbox.
 #     Every sibling shares the volume, so whichever booted last wrote the file; they
-#     all write the same one, and each writes it beside the old one and renames it
-#     over, so a sibling's agy starting at that moment reads a whole file, old or new.
+#     all write the same one from one image and one config home, and each writes it
+#     beside the old one and renames it over, the merge too, so a sibling's agy
+#     starting at that moment reads a whole file, old or new.
 #   - the gateway entry, ~/.gemini/config/mcp_config.json, PER CONTAINER: it carries
 #     this boot's sandbox id, which siblings must never share. User-owned, unlike
 #     Claude's root-owned pointer, because agy takes no flag naming an MCP config
@@ -69,6 +72,18 @@ done
 settings="$CONFIG_DIR/antigravity-cli/settings.json"
 install -m 0600 "$IMAGE_DIR/settings.json" "$settings.tmp.$$"
 mv -f "$settings.tmp.$$" "$settings"
+# Then the operator's own, from ~/.config/dockade/agy/settings.json on the host,
+# merged over it. The permission lists and the top-level trustedWorkspaces only
+# grow, so the image's entries stay.
+OPERATOR_SETTINGS_SPEC='{
+  "lists": [["permissions", "allow"], ["permissions", "deny"], ["permissions", "ask"],
+            ["trustedWorkspaces"]],
+  "list_maps": [],
+  "dropped": {}
+}'
+# shellcheck source=sandbox-common/operator-settings.sh
+source /usr/local/lib/dockade/operator-settings.sh
+merge_operator_settings "/operator/settings.json" "$settings" "$OPERATOR_SETTINGS_SPEC"
 
 install -d -m 0700 "$HOME/.gemini" "$HOME/.gemini/config"
 install -m 0644 "$IMAGE_DIR/AGENTS.md.template" "$HOME/.gemini/AGENTS.md"

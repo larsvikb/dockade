@@ -110,6 +110,8 @@ SCRIPTS := $(LAUNCHERS) \
            sandbox-common/entrypoint.sh \
            sandbox-common/boundary-check.sh \
            sandbox-common/operator-instructions.sh \
+           sandbox-common/operator-settings.sh \
+           sandbox-common/credential-names.sh \
            sandbox-common/statusline.sh \
            claude-sandbox/tier-setup.sh \
            opencode-sandbox/tier-setup.sh \
@@ -496,7 +498,8 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	fi
 	echo "== operator mounts are READ-ONLY =="
 	# The same again for the operator's own files (sc_operator_config). Writable,
-	# the agent edits the instructions every later launch of its tier appends.
+	# the agent edits the instructions or settings every later launch of its tier
+	# appends or merges.
 	mounted=0
 	for f in $(LAUNCHERS) sandbox-lib.sh; do
 	  tot=$$(grep -cE -- '-v "[^"]*":/operator/' "$$f" || true)
@@ -1528,7 +1531,8 @@ check-boundary: up ## Stand the infra up and assert containment from inside a th
 	# recreated under them. And the throwaway sandbox boots as any tier-1 launch
 	# does: its boot writes the config volume every running Claude sandbox shares
 	# (it reinstalls settings.json and the user CLAUDE.md from its own image, and
-	# appends the operator's CLAUDE.md when ~/.config/dockade/claude holds one),
+	# merges the operator's settings.json and appends their CLAUDE.md when
+	# ~/.config/dockade/claude holds them),
 	# and its image need not match a running session's (a newer build, or a JDK
 	# variant left unrebuilt), and a running session, or one started after, reads
 	# those writes. That boot touches running sessions as launching one more session

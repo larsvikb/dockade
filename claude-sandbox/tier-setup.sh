@@ -254,12 +254,11 @@ fi
 # means removing a checkout on the host makes it disappear here — no stale entry
 # to clean up, and no state that outlives its source.
 #
-# Deliberately NOT a general host-supplied settings overlay, tempting though that
-# is (one channel, a schema we do not own, room for every future user-scope
-# knob). "What settings is this sandbox running?" is a two-file question now, and
-# a host file could quietly undo a paved-road default. So the second file is
-# root-installed, holds these two keys and nothing else (LAUNCH_SHAPE), and comes
-# only from what is mounted and allowlisted. See DESIGN.md.
+# Not the host's general settings channel: that is the operator's own
+# settings.json, merged into the user settings below, which drops these two keys.
+# They are per launch, so this file is root-installed in /etc, holds them and
+# nothing else (LAUNCH_SHAPE), and comes only from what is mounted and
+# allowlisted. See DESIGN.md.
 render_launch_settings() {
     local mk_json='{}' en_json='{}' mk_dirs=() d name id plugin market manifest
     if [[ -d "$1" ]]; then
@@ -366,11 +365,12 @@ fi
 # No `-o`/`-g` on the installs below: the files are owned by whoever writes them,
 # and that is now the user they are for.
 
-# User settings are declarative config owned by the image, not mutable state in
-# the volume. Overwrite them authoritatively on every boot from the baked
-# template, so: config always matches the repo, wiping the config volume for a
-# clean slate never loses it (only credentials/runtime state live in the volume),
-# and any in-session agent edits are transient by design. These are steering /
+# User settings are declarative config derived from the image, not mutable state
+# in the volume. Overwrite them authoritatively on every boot from the baked
+# template, with the operator's own merged over it (below), so: config always
+# matches the repo and this machine, wiping the config volume for a clean slate
+# never loses it (only credentials/runtime state live in the volume), and any
+# in-session agent edits are transient by design. These are steering /
 # mistake-prevention defaults, NOT an enforcement layer — no client settings file
 # is one here (under org auth the org's remote managed source shadows any local
 # managed file; enforcement is the firewall + capability containment). statusLine
@@ -381,6 +381,25 @@ fi
 # chmod-to-read-only: it would be theater (owner can re-chmod, and /config is
 # agent-writable so the file can be replaced). See DESIGN.md.
 install -m 0644 /etc/claude-code/user-settings.json "$CONFIG_DIR/settings.json"
+
+# Then the operator's own, from ~/.config/dockade/claude/settings.json on the host,
+# when the launcher mounted one, merged over the template. Into the shared volume:
+# it is per machine, so every sibling merges the same file. The permission lists
+# and each hook event's list only grow, so the template's entries stay. The plugin
+# keys are dropped, since they would bypass the host's allowlist and the launch
+# settings root installs above.
+OPERATOR_SETTINGS_SPEC='{
+  "lists": [["permissions", "allow"], ["permissions", "deny"], ["permissions", "ask"],
+            ["permissions", "additionalDirectories"]],
+  "list_maps": [["hooks"]],
+  "dropped": {
+    "enabledPlugins": "~/.config/dockade/plugins on the host",
+    "extraKnownMarketplaces": "~/.config/dockade/marketplaces on the host"
+  }
+}'
+# shellcheck source=sandbox-common/operator-settings.sh
+source /usr/local/lib/dockade/operator-settings.sh
+merge_operator_settings "/operator/settings.json" "$CONFIG_DIR/settings.json" "$OPERATOR_SETTINGS_SPEC"
 
 # User-scope CLAUDE.md, on the same terms and for the same reasons as the
 # settings above: baked in the image, overwritten every boot, transient if the

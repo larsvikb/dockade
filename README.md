@@ -165,7 +165,9 @@ the measured throughput behind those decisions.
 - **Mounts reference material** at `/refs/<name>` (**read-only**, every tier)
   for each directory in `SANDBOX_REFS` — see *Reference material* below.
 - **Adds your own instructions** from `~/.config/dockade/claude/CLAUDE.md`,
-  mounted **read-only**, after the image's — see *Your own instructions* below.
+  mounted **read-only**, after the image's — see *Your own instructions* below —
+  and merges your own `settings.json` from there over the image's — see *Your own
+  settings*.
 - **Adds a JDK** when `SANDBOX_JDK` is set, under its own image tag — see
   *Java in the sandbox* below.
 - **Forwards your host git identity** into the container (it is not baked into
@@ -185,7 +187,7 @@ open egress is exactly the state this sandbox exists to prevent.
 | **Network egress** | With the infra up, `sandbox-net` is `internal: true` — the sandbox has **no route to the internet at all**; the only path off-box is the **egress proxy**, which reaches the internet on a separate `egress-net`. The proxy enforces a **domain**-level allowlist with per-connection audit (closing the shared-CDN/fronting gap that an IP-level rule can't). The in-container firewall (`init-firewall.sh`) is now **defense-in-depth**: in governed mode it permits only the proxy, the tool gateway and embedded DNS, so even if it failed there's no route out. IPv6 fully denied. Without the infra, the launcher falls back to **standalone** mode (non-internal net, direct `ipset` IP-allowlist) for proxy-less use. |
 | **Privilege** | Non-root `sandbox` user; `--cap-drop=ALL` + minimal adds; `no-new-privileges`; no host Docker socket. |
 | **Filesystem** | Only the bind-mounted `/workspace/<folder-name>` and the `/config` volume are *persistent* writable state (the rest of the container filesystem is writable but ephemeral). |
-| **Config** | `CLAUDE_CONFIG_DIR=/config`; user settings are re-materialized from a baked template on every boot, so config always matches the repo and volume wipes lose only credentials/runtime state. |
+| **Config** | `CLAUDE_CONFIG_DIR=/config`; user settings are re-materialized from a baked template on every boot, with your own from `~/.config/dockade/claude/settings.json` merged over it, so config always matches the repo and your config home, and volume wipes lose only credentials/runtime state. |
 
 **Not a containment boundary:** no Claude Code settings file. Under
 organization authentication, Claude Code loads the org's *remote* managed
@@ -273,6 +275,44 @@ as is one in a credential directory, so copy it out of a dotfiles repo rather th
 linking it there if you launch on that repo. An image built before this existed
 mounts the file and appends nothing until `--rebuild`. Design: DESIGN.md, "Operator
 customization".
+
+## Your own settings
+
+A model, a theme, an extra permission rule or a hook for every session of a tier on
+your machine goes in that tier's settings file, beside its instructions:
+
+```bash
+mkdir -p ~/.config/dockade/claude
+printf '{"model": "opus", "permissions": {"allow": ["Bash(npm test)"]}}\n' \
+  > ~/.config/dockade/claude/settings.json
+./run-claude-sandbox.sh       # at boot: Operator settings -> merged: model, permissions
+```
+
+`opencode/opencode.json` does the same for opencode, and `agy/settings.json` for agy.
+The file is mounted read-only, as your instructions are, and **merged** at each boot
+over the image's settings: objects key by key, your value winning, except that the
+permission lists (and Claude's hook lists and `additionalDirectories`, and agy's
+`trustedWorkspaces`) **add** your entries after the image's, so on Claude and agy your
+file cannot drop the image's rules. opencode's settings hold no such list: its `/refs`
+grant and its `tools` switches are keys your file can set like any other. And a
+setting can still switch a rule off without removing it: Claude's
+`"disableAllHooks": true` turns off every hook and the status line, though they stay
+in the merged file. The boot line `Operator settings -> merged:` names the keys it
+took; with no such line, it took none. It must be **plain JSON** on every tier, with
+no comments or trailing commas, even for opencode, which accepts them in its own
+file. A file that is not, or that sets a list to something other than a list, is
+refused with a warning and the image's settings are used as they are. The parser is
+`jq`, which still takes some inputs JSON forbids, such as `NaN` or a repeated key
+(the last one wins), so check the merged file rather than counting on a refusal.
+Claude's `enabledPlugins` and `extraKnownMarketplaces` are not merged: plugins are set
+by `~/.config/dockade/plugins` and `~/.config/dockade/marketplaces` (see *Plugins and
+marketplaces*).
+
+An `env` entry becomes an environment variable in every session, so a name that looks
+like a credential (a word ending in `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, ...) draws a
+warning at boot: a write-capable credential must never be in the sandbox. It is a
+warning, not a refusal, and the entry is merged. Like everything in a settings file,
+none of this is a security control. Design: DESIGN.md, "Operator customization".
 
 ## Java in the sandbox
 
@@ -392,7 +432,7 @@ is still shared, so:
 | `~/.config/dockade/plugins` | `plugin@marketplace` ids to enable, one per line, `#` comments ok |
 | `~/.config/dockade/secrets/` | MCP client credentials (`MCP_SECRETS`) |
 | `~/.config/dockade/mcp-local/` | a folder per MCP server outside the catalogue, each holding a copy of `mcp-local.example.yml` |
-| `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions* |
+| `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions*; `settings.json` for claude and agy, `opencode.json` for opencode — see *Your own settings* |
 
 Durable per-machine config lives **outside this repo** on purpose: a sandbox
 pointed at dockade as its workspace bind-mounts this tree read-write, so anything
@@ -558,13 +598,15 @@ dockade/
     init-firewall.sh        # default-deny egress firewall (governed/local/standalone)
     boundary-check.sh       # on-demand smoke test of the containment boundary
     operator-instructions.sh # sourced at boot: appends the operator's own instructions to the baked ones
+    operator-settings.sh    # sourced at boot: merges the operator's own settings over the baked ones
+    credential-names.sh     # sourced: the names that look like a credential, warned on, never refused
     statusline.sh           # the Claude and agy tiers' sandbox-indicator status line
     dotfiles/               # shared .bashrc / .gitconfig / .inputrc / .vimrc, baked into every tier
     instructions/           # the agent instructions' shared fragments (every-tier/, cloud-tier/, bashrc-shell/), in no image
       render.py             #   make instructions: each <tier>/instructions.md to the file it names
   claude-sandbox/           # TIER 1 image — Claude, governed egress
     Dockerfile
-    tier-setup.sh           # tier hook: materialize Claude user settings
+    tier-setup.sh           # tier hook: materialize Claude user settings, the operator's merged over them
     claude-wrapper.sh       # the `claude` on PATH: adds --mcp-config and this launch's --settings
     user-settings.json      # baked template, materialized to /config each boot
     instructions.md         # source of user-CLAUDE.md: its header, includes and vocabulary

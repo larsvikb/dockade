@@ -18,9 +18,11 @@
 # are optional and neither needs network. See sandbox-lib.sh (sc_marketplaces,
 # sc_plugin_allowlist) and claude-sandbox/tier-setup.sh.
 #
-# ~/.config/dockade/claude/CLAUDE.md, when it exists, is mounted READ-ONLY at
-# /operator/CLAUDE.md and appended to the baked user-scope CLAUDE.md at boot
-# (sandbox-lib.sh, sc_operator_config; sandbox-common/operator-instructions.sh).
+# ~/.config/dockade/claude/CLAUDE.md and settings.json, each when it exists, are
+# mounted READ-ONLY at /operator/<name>; at boot the first is appended to the baked
+# user-scope CLAUDE.md and the second merged over the baked settings.json
+# (sandbox-lib.sh, sc_operator_config; sandbox-common/operator-instructions.sh and
+# operator-settings.sh).
 #
 # --build-only builds the image and exits WITHOUT launching (no workspace mount,
 # no network) — a headless way to assert the image still builds (used by
@@ -112,7 +114,7 @@ sc_guard_workspace "$WORKSPACE"
 WORKSPACE="$SC_WORKSPACE"
 sc_workspace_mount "$WORKSPACE"
 sc_refs
-sc_operator_config claude "$WORKSPACE" CLAUDE.md
+sc_operator_config claude "$WORKSPACE" CLAUDE.md settings.json
 
 if [[ "$REBUILD" == "true" ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     sc_build_image "$IMAGE_NAME" "$IMAGE_DIR" "$CACHE_FLAG" ${SC_BUILD_ARGS[@]+"${SC_BUILD_ARGS[@]}"}

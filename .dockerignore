@@ -13,6 +13,9 @@
 .github
 proxies
 tests
+# make metrics: its report and pins, and the tools it installs. No image runs either.
+metrics
+.metrics-tools*
 models
 run-*-sandbox.sh
 sandbox-lib.sh

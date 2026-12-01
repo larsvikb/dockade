@@ -38,3 +38,6 @@ backups/
 .claude/settings.local.json
 # The UI harness's npm install (`make ui-diff` runs `npm ci` from its lockfile).
 tests/ui-harness/node_modules/
+# `make metrics`'s pinned tools (scc, and lizard's wheels), installed at run time, and
+# the fresh directory each install fills beside them before it moves into place.
+/.metrics-tools*

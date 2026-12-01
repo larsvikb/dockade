@@ -133,7 +133,7 @@ JSONFILES := $(shell git ls-files '*.json' 2>/dev/null)
 # here is tracked, PyfilesTests in tests/test_suite_layout.py fails naming it.
 PYFILES := $(wildcard proxies/egress/*.py control-plane/*.py control-plane-ui/*.py \
                       ui-common/*.py tasks-ui/*.py tool-gateway/*.py task-registry/*.py \
-                      sandbox-common/instructions/*.py)
+                      sandbox-common/instructions/*.py metrics/*.py)
 # Dependency-free unit tests for the governance-critical decision logic. Kept
 # separate from PYFILES so they can be linted with the app code but discovered
 # and run on their own (python -m unittest, no pip installs — see tests/).
@@ -240,7 +240,7 @@ REFFILES := $(SCRIPTS) \
         print-config-home \
         mcp-up mcp-down mcp-ps mcp-tools gateway-tools tasks-up tasks-down \
         claude opencode agy boundary check-boundary split-check ui-diff ui-test \
-        instructions
+        instructions metrics
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -748,6 +748,72 @@ ui-test: ## Run the approval and tasks pages' browser tests with expected values
 	  echo "== ui-test: failed on:$$failed =="
 	  exit 1
 	fi
+
+# A map of where the code's size and complexity sit, for reading: nothing in check,
+# lint, consistency or CI runs the report (make test runs this recipe only with stub
+# tools), and no number in it fails anything, since a number to stay under becomes a
+# guard to appease. metrics/report.py says what it counts.
+#
+# Its two tools are pinned, and installed by the target itself, into METRICS_TOOLS, the
+# first time and whenever a pin changes; later runs fetch nothing. scc is pinned as the
+# images pin hadolint: a version, and the sha256 of each arch's release archive from the
+# release's checksums.txt. lizard and its closure are pinned with hashes in
+# metrics/tools.lock. The install goes to a fresh directory beside METRICS_TOOLS, so the
+# move into place is a rename, and replaces the old one whole: pip --target into a used
+# directory would leave the old version loaded.
+METRICS_TOOLS ?= .metrics-tools
+METRICS_TOP ?= 20
+METRICS_COMPONENT ?=
+METRICS_PIP ?= python3 -m pip
+METRICS_REPORT ?= python3 metrics/report.py
+SCC_VERSION := v4.1.0
+SCC_SHA256_X86_64 := c7328436d3027f4357d3d7853f7dc3ac2bbcb4ca08f1adad91a27c593884079b
+SCC_SHA256_ARM64 := 6e0d2a1f8d3540ba7df185477dec40bb7340f1b214bfd303147de5cad2bd7b8b
+metrics: ## Print where the code's size and complexity sit, ranked (METRICS_TOP=20, METRICS_COMPONENT=a,b)
+	@tools="$(METRICS_TOOLS)"
+	# The install below deletes METRICS_TOOLS whole, and make reads it from the
+	# environment too, so only a directory named for this use is ever deleted.
+	case "$$tools" in
+	  .metrics-tools|*/.metrics-tools) ;;
+	  *) echo "make metrics: METRICS_TOOLS must name a .metrics-tools directory, not '$$tools'"
+	     exit 2;;
+	esac
+	pinned=$$( { echo "scc==$(SCC_VERSION)"
+	             sed -n 's/^\([^#= ][^= ]*\)==\([^ ]*\) .*/\1==\2/p' metrics/tools.lock; } \
+	           | tr 'A-Z' 'a-z' | sort)
+	installed=$$( { "$$tools/bin/scc" --version || true; ls "$$tools/lib" || true; } 2>/dev/null \
+	              | sed -n -e 's/^scc version /scc==v/p' \
+	                       -e 's/^\(.*\)-\([^-]*\)\.dist-info$$/\1==\2/p' \
+	              | tr 'A-Z' 'a-z' | sort)
+	if [ "$$installed" != "$$pinned" ]; then
+	  case "$$(uname -m)" in
+	    x86_64|amd64) arch=x86_64; sha=$(SCC_SHA256_X86_64);;
+	    aarch64|arm64) arch=arm64; sha=$(SCC_SHA256_ARM64);;
+	    *) echo "make metrics: scc has no pin for $$(uname -m)"; exit 1;;
+	  esac
+	  echo "== metrics: installing scc $(SCC_VERSION) and metrics/tools.lock into $$tools =="
+	  mkdir -p "$$(dirname "$$tools")"
+	  new=$$(mktemp -d "$$tools.new.XXXXXX")
+	  trap 'rm -rf "$$new"' EXIT
+	  url=https://github.com/boyter/scc/releases/download/$(SCC_VERSION)/scc_Linux_$$arch.tar.gz
+	  if ! curl -fsSL -o "$$new/scc.tar.gz" "$$url"; then
+	    echo "make metrics: could not fetch $$url"; exit 1
+	  fi
+	  if ! (cd "$$new" && echo "$$sha  scc.tar.gz" | sha256sum -c --quiet -); then
+	    echo "make metrics: $$url is not the archive SCC_SHA256_* pins"; exit 1
+	  fi
+	  mkdir "$$new/bin"
+	  tar -xzf "$$new/scc.tar.gz" -C "$$new/bin" scc
+	  rm "$$new/scc.tar.gz"
+	  if ! $(METRICS_PIP) install --quiet --require-hashes --no-deps --only-binary=:all: \
+	         --target "$$new/lib" -r metrics/tools.lock; then
+	    echo "make metrics: pip could not install metrics/tools.lock"; exit 1
+	  fi
+	  rm -rf "$$tools"
+	  mv "$$new" "$$tools"
+	  trap - EXIT
+	fi
+	$(METRICS_REPORT) --tools "$$tools" --top "$(METRICS_TOP)" --component "$(METRICS_COMPONENT)"
 
 verify-build: ## Assert every default image still builds (skipped if docker unavailable)
 	@if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then

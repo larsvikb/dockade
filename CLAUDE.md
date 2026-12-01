@@ -87,6 +87,21 @@ only the invariants and conventions for working in the repo.
   `implementer` agent with the task id, the token and the branch the claim names; the
   worker updates after each commit, and the briefing session submits once the review
   passes.
+
+  The branch a `tasks__claim_work` names is `task-<id>-<slug>`, the slug a few
+  lowercase words naming the change: `task-166-mcp-net-external-servers`. Hyphens
+  throughout: a slash would turn review-before-push's `host-check-<branch>.sh` into a
+  path through a directory that does not exist, and every branch here is kebab-case.
+  The branch of a commit landing more than one task, a child and its parent, takes the
+  id of the task claimed first for it; the others stay named in the body. The prefix
+  does not replace the body's `Registry task N.` line
+  (`.claude/skills/review-before-push/SKILL.md`, "Commit first"): a squash merge drops
+  the branch. A worktree-isolated worker leaves the harness's `worktree-agent-<id>`
+  branch beside its own; once its branch is handed over and its worktree removed, the
+  briefing session deletes that placeholder with `git branch -D` if it still points at
+  the start commit the worker reported, and looks at it first if not. Not `git branch
+  -d`: the harness bases a worktree on `origin/main`, which can be ahead of the local
+  `main`, so `-d` can refuse a placeholder that holds nothing.
 - Don't commit or push unless asked.
 - In the main session, before handing a commit over for push, run the
   `review-before-push` skill.

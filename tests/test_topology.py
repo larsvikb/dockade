@@ -1800,6 +1800,25 @@ class RestartPolicyTests(unittest.TestCase):
         self.assertEqual(_restart_of("llm-intel"), "unless-stopped")
 
 
+class GatewayMemoryCapTests(unittest.TestCase):
+    """The one infra cap the operator sets: GATEWAY_MEM_LIMIT, by the name compose's
+    comment gives it, defaulting to 256m (DESIGN.md, "Resource limits —
+    blast radius, not boundary"). test_a_memory_cap_always_disables_swap holds the two
+    keys equal to each other; this holds each to the variable, so both keys at one
+    literal, a renamed variable or a changed default fails here though the pair
+    still matches."""
+
+    EXPRESSION = "${GATEWAY_MEM_LIMIT:-256m}"
+
+    def test_both_keys_read_the_one_variable(self):
+        # `:-` rather than `-`: an empty value takes the default as an unset one does,
+        # so a bare `GATEWAY_MEM_LIMIT=` in .env means 256m rather than an empty value.
+        body = _service("tool-gateway")
+        for key in ("mem_limit", "memswap_limit"):
+            with self.subTest(key=key):
+                self.assertEqual(_scalar(body, key), self.EXPRESSION)
+
+
 class RelayGuardAgreesWithComposeTests(unittest.TestCase):
     """The proxy's relay guard hard-blocks the control subnets by CIDR, and those
     CIDRs are written twice — once as a compose subnet, once as a default in

@@ -348,13 +348,14 @@ services:
     # container turns "the kernel picks a victim" into "the container that
     # misbehaved is the one contained". The agent cannot exhaust host RAM directly
     # (its launcher caps it — tier 1 at 4g, tier 2 at 2g), but it CAN drive proxy
-    # memory through connection volume, which is the residual path this closes.
+    # memory through connection volume, and tool-gateway memory through the tool
+    # calls whose replies it chooses: those are the residual paths this closes.
     #
     # Sized generously on purpose: these must never fire in normal operation. An
     # OOM-killed control plane makes the addon fail closed and write denials to the
     # audit log — the same pollution the health gating above exists to prevent.
-    # This is the one infra service with a real growth path (per-connection
-    # buffers), hence the larger share.
+    # This and the tool gateway are the infra services with a real growth path:
+    # here per-connection buffers, hence the larger share; the gateway's below.
     #
     # memswap_limit == mem_limit disables swap for the container so the cap is
     # hard; WSL2 enables swap by default, and without this the limit leaks into it.
@@ -702,10 +703,17 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    # See egress-proxy for the rationale. A FastAPI process that brokers calls and
-    # holds no store: the footprint is small and this is headroom, not a target.
-    mem_limit: 256m
-    memswap_limit: 256m
+    # See egress-proxy for the blast-radius rationale. What does not carry over is
+    # "sized to never fire": the gateway holds each tool reply it brokers, up to
+    # GATEWAY_REPLY_MAX (discovery.py's REPLY_MAX), and what a reply costs follows
+    # its shape, which the servers choose (NOTES.md). So the cap is the operator's:
+    # GATEWAY_MEM_LIMIT, from the shell's environment or the checkout's .env (compose
+    # reads both, through make too), sets both keys, so swap stays off at any cap.
+    # Compose reads it and the gateway never sees it; the gateway's own GATEWAY_
+    # settings reach it only through `environment:` above, so .env cannot set them.
+    # A value below what the gateway needs restarts it in a loop (restart: always).
+    mem_limit: ${GATEWAY_MEM_LIMIT:-256m}
+    memswap_limit: ${GATEWAY_MEM_LIMIT:-256m}
     pids_limit: 128
     cap_drop:
       - ALL

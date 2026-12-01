@@ -977,7 +977,7 @@ the gateway rather than handed to compose, so no version-dependent `env_file`
 behaviour decides whether a missing file is fatal. See "Where the material lives"
 under the MCP gateway for the file's shape and why a directory bind beats a compose
 `secrets:` entry. `.env` keeps the non-secret overrides it was meant for: DNS, model
-selection, the render gid, a port.
+selection, the render gid, a port, a memory cap.
 
 **Workspace bind-mount:** the one deliberate writable host coupling (the
 read-only ones are `/marketplaces`, `/refs` and the operator's files under
@@ -2534,7 +2534,8 @@ across the whole host, so an unbounded egress proxy under a connection flood cou
 get the **control plane** killed instead of itself. Per-container caps turn "the
 kernel picks a victim" into "the container that misbehaved is the one contained."
 The agent cannot exhaust host RAM directly, but it can drive proxy memory through
-connection volume, and that is the residual path.
+connection volume, and tool-gateway memory through the tool calls whose replies it
+chooses: those are the residual paths.
 
 Every direction of failure here is fail-safe: lose the control plane and the addon
 denies; lose the proxy and `sandbox-net` (internal) leaves no egress at all. The
@@ -2543,6 +2544,14 @@ control plane writes denials to the audit log — the same pollution the readine
 gating exists to prevent. The `llm-*` services are the one deliberate exception,
 uncapped for reasons that are the inference service's own (see "The service is
 deliberately uncapped" in `opencode-sandbox/DESIGN.md`).
+
+The infra caps are fixed in compose, except the tool gateway's: `GATEWAY_MEM_LIMIT`
+sets both its keys, default `256m`. Its servers' replies, not dockade, decide what it
+holds, and a reply under the size cap can cost several times its size to parse
+depending on its shape (figures in `NOTES.md`), so "sized to never fire" is a promise
+no default keeps for every reply, and the operator whose servers send large ones
+raises it in `.env`. When it fires during a call, the call may have run and its
+outcome row is lost (registry task 459).
 
 ## Local inference — an ungoverned LLM tool
 

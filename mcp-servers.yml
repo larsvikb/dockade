@@ -14,6 +14,15 @@
 # `mcp-net` resolves to the definition in `docker-compose.yml` rather than needing
 # an `external: true` network that must exist first.
 #
+# A server OUTSIDE the catalogue is the other side of that: a project of its own
+# that joins `mcp-net` as an external network (`mcp-local.example.yml`; DESIGN.md,
+# "A server outside the catalogue is a compose project of its own"), never a third
+# `-f` here, which could redefine a server below. It has no `depends_on` on the
+# proxy: `restart: unless-stopped` acts only on an exit, so a server that exits when
+# it cannot reach its upstream is restarted until the proxy is up, and any other's
+# calls fail until then. Either way a call made before the proxy is up fails on the
+# internal network rather than going direct.
+#
 #     make up                       # infra only; no server starts
 #     make mcp-up SERVER=github     # add one
 #     make mcp-ps                   # who is on mcp-net right now
@@ -53,7 +62,12 @@
 #     172.28.0.2    tool-gateway's leg   (pinned in docker-compose.yml)
 #     172.28.0.3    the task registry    (pinned in docker-compose.yml)
 #     172.28.0.10   egress-proxy's leg   (pinned in docker-compose.yml)
-#     172.28.0.11+  MCP servers          (pinned below, one each)
+#     172.28.0.11 - 172.28.0.127   catalogue servers   (pinned below, one each)
+#     172.28.0.128/25               servers outside the catalogue (reserved)
+#
+# The reserved block is for servers run as a project of their own, so a pin there
+# never collides with one here. tests/test_topology.py holds that no compose file
+# here pins inside it.
 #
 # The gateway sits BELOW the server range on purpose: it is not a tenant of this
 # catalogue, so it should not consume an address from the block that grows. It
@@ -66,7 +80,7 @@
 # DESIGN.md, "MCP gateway".
 #
 # Adding a server = copy the block below, change image/env/profile, take the next
-# free address, keep the four properties. That is what this file is for.
+# free address below the reserved block, keep the four properties. That is what this file is for.
 services:
   mcp-github:
     profiles:

@@ -96,7 +96,8 @@ export function serverPreview(name, desc, endpoint) {
     return { ok: false,
              text: `${n} is not a DNS label — lowercase letters, digits and '-', not `
                  + `starting or ending with '-'. It is the container name, so it has `
-                 + `to match what mcp-servers.yml declares.` };
+                 + `to match what mcp-servers.yml declares, or a container of your own `
+                 + `under a name the catalogue does not use.` };
   }
   const problem = endpointProblem(endpoint);
   if (problem) return { ok: false, text: problem };
@@ -700,7 +701,8 @@ function renderServers(rows) {
       "may no longer be what the gateway is dialling."
     : (rows.length ? "" :
        "No servers registered, so the gateway dials nothing. Register the container " +
-       "name declared in mcp-servers.yml.");
+       "name declared in mcp-servers.yml, or in a project of your own for a server " +
+       "outside the catalogue.");
   // The tool-policy picker below reads THIS map for its server list, and the tool
   // rules table shows the rules of the server that list has selected. The refreshes
   // race on load — so both are redrawn here rather than left to wait for whichever

@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+# An MCP server OUTSIDE the catalogue — custom, employer-internal, a one-off — as a
+# compose project of its own that joins dockade's `mcp-net`. An example to copy, not
+# a file anything here runs. Why a project of its own and never a third `-f` beside
+# mcp-servers.yml, and what running one accepts: DESIGN.md, "A server outside the
+# catalogue is a compose project of its own".
+#
+# RUNNING ONE IS TRUSTING IT AS A NEIGHBOUR. `mcp-net` is one flat bridge, so this
+# server can dial every catalogue server, and one holding its own credential answers
+# it with no gateway policy and no gateway audit row. It also shares the `mcp` egress
+# class with the catalogue: it may reach every host approved for a catalogue server,
+# and they every host approved for it.
+#
+# 1. Copy this file OUT of the checkout, which a sandbox can write, into a folder of
+#    its own under the config home, one folder and one copy per server:
+#        mkdir -p ~/.config/dockade/mcp-local/widgets
+#        cp mcp-local.example.yml ~/.config/dockade/mcp-local/widgets/compose.yml
+#    The launchers refuse anything under the config home as a workspace (short of
+#    ALLOW_UNSAFE_WORKSPACE=1), so no sandbox gets to write the copy you run.
+# 2. Give each copy a project `name:` of its own (below). Without one, compose names
+#    the project after the file's folder, and a folder named like another project
+#    makes this one that project: `down` there would take this server with it.
+# 3. Name the server something the catalogue does not use (mcp-servers.yml). A
+#    shared name answers on `mcp-net` too, so the gateway can send a catalogue
+#    server's credential to this one.
+# 4. Pin an address in the reserved block, 172.28.0.128/25 (mcp-servers.yml's
+#    allocation header), one no other project of yours pins. The egress proxy knows
+#    a caller only by its address, so its audit rows carry this one.
+# 5. Start it once dockade is up (`make up` creates `mcp-net`):
+#        docker compose -f ~/.config/dockade/mcp-local/widgets/compose.yml up -d
+#    and take it down BEFORE `make down`, since compose cannot remove a network a
+#    container is still on, and this one would run on cut off from the proxy:
+#        docker compose -f ~/.config/dockade/mcp-local/widgets/compose.yml down
+#    `down`, not `stop`: a stopped container may still name the `mcp-net` it
+#    joined after a later `make up` has recreated it.
+# 6. Register it by name in the approval UI's MCP tab, with the port and path it
+#    listens on, then give its tools rules there as for any server.
+# 7. A credential: one the server reads from its own environment stays in this copy
+#    or an env file beside it, outside the checkout. One the gateway injects goes
+#    where DESIGN.md, "The secret's path is derived from the server name", says.
+#
+# What checks it: the launchers' gate refuses to launch while it also has a
+# `sandbox-net` leg (`sc_refuse_dual_homed`, sandbox-lib.sh). Nothing checks its
+# address, its name or any other network it is given; steps 3 and 4, and keeping
+# `mcp-net` its only network, are yours. tests/test_topology.py holds this
+# example to the shape below, and cannot see your copy.
+name: dockade-local-widgets
+services:
+  local-widgets:
+    # A placeholder: no such image exists. Pin a real one by version, as the
+    # catalogue does — an unpinned tag is an auto-updating supply chain into a
+    # container that may hold a credential.
+    image: ghcr.io/acme/widgets-mcp:1.0.0
+    # The name the gateway dials, and the one you register.
+    container_name: local-widgets
+    hostname: local-widgets
+    networks:
+      mcp-net:
+        ipv4_address: 172.28.0.128
+    environment:
+      # The egress proxy is the only way off `mcp-net`, which is internal; a server
+      # that ignores these gets an error, not a route out. A Node server also needs
+      # NODE_USE_ENV_PROXY=1: see the note on mcp-github's in mcp-servers.yml.
+      HTTP_PROXY: http://egress-proxy:8080
+      HTTPS_PROXY: http://egress-proxy:8080
+      NO_PROXY: localhost,127.0.0.1
+    # No `depends_on`: the proxy is another project's service. A restart acts only
+    # on an exit, so a server that exits when it cannot reach its upstream is
+    # restarted until the proxy is up, and any other's calls fail until then. Either
+    # way a call made before then fails rather than going direct: `mcp-net` is
+    # internal.
+    restart: unless-stopped
+    # Drop it only if the image needs a writable root; prefer a tmpfs for the path.
+    read_only: true
+    # Swap ceiling equal to the memory ceiling, or the cap is really 2x (DESIGN.md,
+    # "Resource limits"). Size both to the server.
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # No `ports`: nothing on the host reaches a server. And no second network of
+    # any kind: a `sandbox-net` leg puts it in a sandbox's reach, any other leg is a
+    # route off `mcp-net` past the proxy or a bridge between it and that network,
+    # and the launchers' gate looks for `sandbox-net` legs only.
+networks:
+  # dockade's network, created by `make up`; this project only joins it.
+  mcp-net:
+    name: mcp-net
+    external: true

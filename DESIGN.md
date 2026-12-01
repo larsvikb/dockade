@@ -182,7 +182,9 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
   MCP gateway dialing the server containers, and those containers reaching the
   egress proxy for their own upstream calls. The servers live here and never on
   `sandbox-net`, which is their whole boundary — each holds a credential the agent
-  must not have. Sandbox not attached. Its tenants are in `mcp-servers.yml`.
+  must not have. Sandbox not attached. Its tenants are in `mcp-servers.yml`, and a
+  server outside that catalogue joins from a compose project of its own (see "A server
+  outside the catalogue is a compose project of its own").
 - `egress-net` — only outbound-capable governed proxies + internet.
 - `control-ui-net` — non-internal bridge carrying ONLY the control-plane-ui
   frontend's host-loopback UI publish; masquerade disabled so it is
@@ -374,7 +376,8 @@ embedded credentials — while the exact figure is already local and free.
 ### Durable host config lives outside the repo (`~/.config/dockade`)
 
 Per-machine settings that outlive a launch — MCP client credentials
-(`MCP_SECRETS`), plugin marketplace checkouts, the enabled-plugin allowlist, and a
+(`MCP_SECRETS`), the compose files of MCP servers outside the catalogue (`mcp-local/`),
+plugin marketplace checkouts, the enabled-plugin allowlist, and a
 folder per tier for the operator's own additions to it (`claude/`, `opencode/`,
 `agy/`; see "Operator customization") — live under `$XDG_CONFIG_HOME/dockade` (default `~/.config/dockade`), **never in this
 tree**. The reason is specific to this repo rather than convention: a sandbox
@@ -600,8 +603,9 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   config cannot switch containment off, because the boundary is capability, not
   configuration.
 - **Not duplicated**: skills, agents and hooks already reach a session from the
-  host through plugin marketplaces, and a user's own MCP servers are registry task
-  166. This layer adds no second route for either.
+  host through plugin marketplaces, and a user's own MCP servers run as compose
+  projects of their own (see "A server outside the catalogue is a compose project of
+  its own"). This layer adds no second route for either.
 - **Each file mounted alone, read-only, at `/operator/<name>`** (`sc_operator_config`),
   never the folder, so the sandbox gets no host path it does not need. It is refused
   as every read-only mount refuses, and when the workspace could write it or a link
@@ -994,8 +998,8 @@ growing without anyone noticing.
 deliberate split the topology relies on: `docker-compose.yml` owns the **shared,
 long-lived infrastructure** — the egress proxy, the control plane and its UI
 frontend, the MCP gateway, the profile-gated inference service, with the MCP servers
-beside it in `mcp-servers.yml` — and the `run-*-sandbox.sh` launchers launch the
-**ephemeral sandbox(es)** that attach to it (`docker run -it --rm`, one or many,
+beside it in `mcp-servers.yml` and any outside that catalogue in projects of their own
+— and the `run-*-sandbox.sh` launchers launch the **ephemeral sandbox(es)** that attach to it (`docker run -it --rm`, one or many,
 each per-workspace with its own firewall/DNS/git wiring). Sandboxes are
 intentionally *not* compose services: they are interactive, disposable, and plural,
 which `compose run` models poorly.
@@ -1594,6 +1598,32 @@ name, anything placed after the launch, or a container on `sandbox-net` alone: w
 `mcp-net` leg it is no route onto the credential holders, and the gateway will not dial
 it (`tool-gateway/discovery.py` dials only addresses on `mcp-net`).
 
+**A server outside the catalogue is a compose project of its own.** A custom,
+employer-internal or one-off server runs as a separate compose project that joins
+`mcp-net` as an external network (`mcp-local.example.yml`), and is registered by name in
+the MCP tab. Not as an overlay merged with a third `-f`: compose merges `-f` files, so an
+overlay could redefine a catalogue server or give one a `sandbox-net` leg while the repo
+files still read correctly, where a separate project cannot touch dockade's services.
+The line is reviewability, not capability: `mcp-servers.yml` is the curated baseline
+anyone auditing reads, and a standard server worth having arrives there as a PR. Such a
+server pins an address in the block `mcp-servers.yml`'s allocation header reserves for
+it, because the egress proxy identifies callers by peer address, and no compose file here
+pins inside that block (`OutOfCatalogueServerTests`). It has no `depends_on` on the
+proxy, another project's service. `restart: unless-stopped` acts only on an exit, so a
+server that exits when it cannot reach its upstream is restarted until the proxy is up,
+and any other's calls fail until then; either way a call made before the proxy is up
+fails on the internal network rather than going direct.
+
+Running one is trusting it as a neighbour. `mcp-net` is one flat bridge, so it can dial
+every catalogue server, and one holding its own credential answers it with no gateway in
+the path: no per-tool policy and no gateway audit row. Only a server that checks auth
+refuses it, as `mcp-github` in http mode and the task registry's agent listener do. It
+gets no egress class of its own and shares `mcp` with the catalogue (the bound under
+"Egress classes stay per-network until a second server exists"). The topology tests
+cannot see it, so the launch gate above is what checks it, at each launch and for a
+`sandbox-net` leg only; nothing checks its address or its name, and the example's
+comments are the only guard on either.
+
 **The gateway is `tool-gateway`, and it is placed before it speaks.** The service
 is **triple-homed** — `sandbox-net`, `mcp-net`, `tool-authorize-net` — and the
 asymmetry between the three legs is the design rather than an implementation
@@ -1622,9 +1652,10 @@ in "What the tool list carries".
 **The control plane configures servers; it never starts them.** Adding a server
 means starting a container, and that would mean a docker socket on the
 crown-jewel container — the one component whose compromise is total. So the split
-is: **compose declares, the UI configures.** A human edits `mcp-servers.yml` and
-brings the container up; the control plane owns which of the running servers are
-enabled and what each of their tools may do. The policy store holds nothing that
+is: **compose declares, the UI configures.** A human edits `mcp-servers.yml`, or a
+project of their own for a server outside the catalogue, and brings the container up;
+the control plane owns which of the running servers are enabled and what each of their
+tools may do. The policy store holds nothing that
 grants — it never sees a credential.
 
 **Per-server identity has two different answers, because it is asked on two paths
@@ -1657,6 +1688,8 @@ its egress decided under that server's rules — an ordinary operational race ne
 no attacker. Pinning removes it rather than narrowing it, and it costs one line in
 the file that is being edited anyway. `tests/test_topology.py` holds every server to
 it, since an unpinned server does not fail loudly — it quietly stops being separable.
+A server outside the catalogue pins too, in the block the allocation header reserves
+for it, so its address never collides with a catalogue server's.
 
 **Egress classes stay per-network until a second server exists.** With addresses
 pinned, splitting `mcp` into one class per server is a one-line change to
@@ -1668,7 +1701,10 @@ to be true before any of it is sound.
 
 The bound while it waits, stated so it is known rather than rediscovered: containers
 on `mcp-net` share one egress class, so a second MCP server inherits the first's
-approved hosts. It reaches nothing approved only for the agent.
+approved hosts. It reaches nothing approved only for the agent. The bound covers servers
+outside the catalogue too: by the operator's decision they get no class of their own, so
+an unreviewed server inherits every host approved for a catalogue server, and the
+reverse.
 
 **The alternative that would remove the pins is worth naming, and rejecting.** Point
 each server's `HTTPS_PROXY` at the *gateway*, have it forward upstream, and it can
@@ -2756,6 +2792,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | the gateway's bridge — `tool-authorize-net`, third listener, decide/roster/inventory/claim | **done** |
 | — | `tool-gateway` placement — triple-homed, agent leg only, bind guard | **done** |
 | — | launch gate — nothing but the egress proxy and the tool gateway on both `sandbox-net` and `mcp-net` | **done** — checked at launch only |
+| — | MCP servers outside the catalogue — a compose project of their own on `mcp-net`, a reserved address block, `mcp-local.example.yml` | **done** — nothing checks such a server's address or name |
 | — | gateway discovery — roster pull, `tools/list`, policy-vs-server report | **done** — reports to the log; writes no rule |
 | — | MCP client credentials — read-only mount, path derived from the server name | **done** — the gateway holds the directory; the task registry, its own file alone |
 | — | MCP server registration — UI tab: register, enable/disable, revoke | **done** |

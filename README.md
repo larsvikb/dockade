@@ -391,6 +391,7 @@ is still shared, so:
 | `~/.config/dockade/marketplaces/` | marketplace checkouts (or one checkout directly) |
 | `~/.config/dockade/plugins` | `plugin@marketplace` ids to enable, one per line, `#` comments ok |
 | `~/.config/dockade/secrets/` | MCP client credentials (`MCP_SECRETS`) |
+| `~/.config/dockade/mcp-local/` | a folder per MCP server outside the catalogue, each holding a copy of `mcp-local.example.yml` |
 | `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions* |
 
 Durable per-machine config lives **outside this repo** on purpose: a sandbox
@@ -417,6 +418,7 @@ dockade/
   .github/workflows/        # CI: lint + consistency + tests + image builds (make check)
   docker-compose.yml        # shared infra: egress proxy + control plane + UI + local LLM
   mcp-servers.yml           # MCP server catalogue (one container + profile per server)
+  mcp-local.example.yml     # an MCP server outside the catalogue, as a project of its own
   run-claude-sandbox.sh     # tier 1: build + launch a Claude sandbox (one or many)
   run-antigravity-sandbox.sh  # tier 1: build + launch an agy (Antigravity CLI) sandbox
   run-opencode-sandbox.sh   # tier 2: build + launch an opencode/local-LLM sandbox

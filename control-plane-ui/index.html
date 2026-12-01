@@ -603,8 +603,10 @@
     <div class="empty">
       Which of the running MCP servers the gateway may dial, and how it authenticates
       to each. Nothing here starts a container &mdash; a server is declared in
-      <code>mcp-servers.yml</code> and brought up with <code>make mcp-up</code>; this
-      decides whether policy may be written about it. Registering does not enable, and
+      <code>mcp-servers.yml</code> and brought up with <code>make mcp-up</code>, or one
+      outside that catalogue runs as a compose project of its own, under a name the
+      catalogue does not use (<code>mcp-local.example.yml</code>); this decides whether policy may be written
+      about it. Registering does not enable, and
       enabling does not permit: a server with no tool rules denies every call, because
       an unconfigured tool is denied rather than held.
     </div>

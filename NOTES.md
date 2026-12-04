@@ -1924,7 +1924,7 @@ session that built the tier.
   container, reading that file, still ran `touch` with exit 0, so in 1.5.16 the
   dropped key leaves the terminal sandbox off. #328 found it on by default in
   1.5.13. The workspace trust lives in that file, so the hook's rewrite at boot
-  drops it, and agy asks again after every restart (#445).
+  then dropped it, and agy asked again after every restart (#445).
 - *Boundary.* `./run-antigravity-sandbox.sh --boundary-check` passed all 29 checks,
   among them `daily-cloudcode-pa.googleapis.com` reachable through the proxy.
 

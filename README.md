@@ -114,8 +114,10 @@ agy-yolo              # agy --dangerously-skip-permissions — a conscious opt-i
 - **Modes.** The image sets the mode agy's docs call default. In it, plain `agy` asks
   before every command and every gateway tool call, and the gateway may then hold
   the call too. It turns agy's own terminal sandbox off, since that cannot start in
-  this container; the container is the boundary. agy asks to trust the workspace
-  again after each restart.
+  this container; the container is the boundary. agy asks once to trust each
+  workspace, and the trust is kept across restarts in the config volume, which every
+  agy sandbox shares. It is kept by the container path, `/workspace/<folder-name>`, so
+  another checkout in a folder of the same name is trusted too.
 
 Tier 2 is an [opencode](https://opencode.ai) agent driven by a local model served
 in-cluster by llama.cpp, and its grant is defined by *subtraction*: no proxy, no
@@ -293,8 +295,11 @@ The file is mounted read-only, as your instructions are, and **merged** at each 
 over the image's settings: objects key by key, your value winning, except that the
 permission lists (and Claude's hook lists and `additionalDirectories`, and agy's
 `trustedWorkspaces`) **add** your entries after the image's, so on Claude and agy your
-file cannot drop the image's rules. opencode's settings hold no such list: its `/refs`
-grant and its `tools` switches are keys your file can set like any other. And a
+file cannot drop the image's rules. agy's settings carry their `trustedWorkspaces`
+into the next boot, so a workspace your file trusted stays trusted after you remove
+it from the file: remove it from the config volume's `settings.json`. opencode's
+settings hold no such list: its `/refs` grant and its `tools` switches are keys your
+file can set like any other. And a
 setting can still switch a rule off without removing it: Claude's
 `"disableAllHooks": true` turns off every hook and the status line, though they stay
 in the merged file. The boot line `Operator settings -> merged:` names the keys it

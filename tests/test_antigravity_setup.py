@@ -11,6 +11,7 @@ three are wired by, in the Dockerfile, is held in tests/test_sandbox_wiring.py.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -36,6 +38,7 @@ _OPERATOR_SETTINGS_PATH = "/operator/settings.json"
 _BASH = shutil.which("bash")
 _SH = shutil.which("sh")
 _JQ = shutil.which("jq")
+_TIMEOUT = shutil.which("timeout")
 _GIT = shutil.which("git")
 # Missing tools SKIP on a dev machine and FAIL under DOCKADE_REQUIRE_TOOLS, which CI
 # sets — as in tests/test_launcher_lib.py.
@@ -82,6 +85,14 @@ class _Boot(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc
 
+    @staticmethod
+    def template() -> dict:
+        return json.loads((TIER / "settings.json").read_text())
+
+    @property
+    def settings(self) -> Path:
+        return self.config / "antigravity-cli" / "settings.json"
+
     @property
     def mcp_config(self) -> Path:
         return self.home / ".gemini" / "config" / "mcp_config.json"
@@ -91,7 +102,7 @@ class _Boot(unittest.TestCase):
 
 
 @unittest.skipIf(_ROOT_USER, "as root the hook hands itself to the sandbox user")
-@unittest.skipUnless((_BASH and _JQ) or _STRICT, "bash or jq is not installed")
+@unittest.skipUnless((_BASH and _JQ and _TIMEOUT) or _STRICT, "bash, jq or timeout is not installed")
 class HookTests(_Boot):
 
     def test_the_volume_halves_are_made_as_private_directories(self):
@@ -125,7 +136,8 @@ class HookTests(_Boot):
         settings.write_text("{}")
         rules.write_text("edited in a session")
         self.boot()
-        self.assertEqual(settings.read_bytes(), (TIER / "settings.json").read_bytes())
+        # Parsed, not bytes: the hook writes the template through jq.
+        self.assertEqual(json.loads(settings.read_text()), self.template())
         self.assertIn("statusLine", json.loads(settings.read_text()))
         self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
         self.assertEqual(sorted(p.name for p in settings.parent.iterdir()),
@@ -153,7 +165,7 @@ class HookTests(_Boot):
         self.operator_settings.unlink()
         proc = self.boot()
         self.assertNotIn("Operator settings", proc.stdout)
-        self.assertEqual(settings.read_bytes(), (TIER / "settings.json").read_bytes())
+        self.assertEqual(json.loads(settings.read_text()), self.template())
 
     def test_the_operators_instructions_follow_the_images_every_boot(self):
         # Once per boot, onto the freshly installed template, never onto the last
@@ -208,6 +220,184 @@ class HookTests(_Boot):
                 "cards show)"])
             ids.append(sandbox_id)
         self.assertNotEqual(ids[0], ids[1])
+
+    def reboot_with(self, old: str | dict) -> dict:
+        """Boot once, leave ``old`` as the volume's settings, boot again: the result."""
+        self.boot()
+        self.settings.write_text(old if isinstance(old, str) else json.dumps(old))
+        self.boot()
+        return json.loads(self.settings.read_text())
+
+    def test_a_reboot_keeps_the_trusted_workspaces_and_nothing_else_agy_wrote(self):
+        # The file as agy 1.5.16 left it (NOTES.md, "Settings after a run"), plus a
+        # key of agy's own the image does not set.
+        old = {k: v for k, v in self.template().items() if k != "enableTerminalSandbox"}
+        old.update(trustedWorkspaces=["/workspace/acme"], lastSeenVersion="1.5.16")
+        doc = self.reboot_with(old)
+        self.assertEqual(doc, {"trustedWorkspaces": ["/workspace/acme"],
+                               **self.template()})
+        self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
+        self.assertEqual(sorted(p.name for p in self.settings.parent.iterdir()),
+                         ["settings.json"])
+        # And on the boot after, from the file the last boot wrote.
+        self.boot()
+        self.assertEqual(json.loads(self.settings.read_text()), doc)
+
+    def test_a_list_too_long_for_one_argument_is_carried(self):
+        # Over the kernel's 128 KiB limit on one argument, which passing the list or
+        # the baked settings as a jq argument would hit, failing this boot (or
+        # silently dropping the operator's settings merge) on every later boot.
+        trusted = [f"/workspace/acme-{i:05d}" for i in range(6000)]
+        self.assertGreater(len(json.dumps(trusted)), 128 * 1024)
+        doc = self.reboot_with({"trustedWorkspaces": trusted})
+        self.assertEqual(doc, {"trustedWorkspaces": trusted, **self.template()})
+        self.assertEqual(sorted(p.name for p in self.settings.parent.iterdir()),
+                         ["settings.json"])
+        # The operator merge follows the rename and reads that >128 KiB file too.
+        self.operator_settings.write_text(json.dumps(
+            {"agentMode": "auto", "trustedWorkspaces": ["/workspace/widgets"]}))
+        proc = self.boot()
+        self.assertEqual(proc.stderr, "")
+        self.assertIn("Operator settings -> merged: agentMode, trustedWorkspaces\n", proc.stdout)
+        self.assertEqual(json.loads(self.settings.read_text()), {
+            **self.template(),
+            "agentMode": "auto",
+            "trustedWorkspaces": [*trusted, "/workspace/widgets"],
+        })
+        self.assertEqual(sorted(p.name for p in self.settings.parent.iterdir()),
+                         ["settings.json"])
+
+    def test_an_edited_image_key_is_reset_on_the_same_reboot(self):
+        # Fails a carry-over where the old file's keys win over the template's; one
+        # that carries the whole file under the template fails the test above, on
+        # the key the image does not set.
+        old = self.template()
+        old.update(agentMode="auto", permissions={"allow": []},
+                   trustedWorkspaces=["/workspace/acme"])
+        self.assertEqual(self.reboot_with(old),
+                         {"trustedWorkspaces": ["/workspace/acme"], **self.template()})
+
+    def test_a_trusted_workspaces_the_image_sets_wins(self):
+        image = {**self.template(), "trustedWorkspaces": ["/workspace/widgets"]}
+        (self.etc / "settings.json").write_text(json.dumps(image))
+        self.assertEqual(self.reboot_with({"trustedWorkspaces": ["/workspace/acme"]}),
+                         image)
+
+    def test_only_normal_paths_under_workspace_are_carried_once_each_in_order(self):
+        dropped = [None, 7, ["/workspace/acme"], {"p": "/workspace/acme"}, "", "/",
+                   "/workspace", "/workspace/", "/workspace//", "/workspace/acme/",
+                   "/workspace/acme//x", "/workspace/./acme", "/workspace/acme/.",
+                   "/workspace/../etc", "/workspace/acme/..", "workspace/acme",
+                   "./workspace/acme", "/workspacex/acme", "/etc", "/etc/workspace/acme",
+                   "relative\n/workspace/acme"]
+        with self.subTest("only dropped entries"):
+            self.assertEqual(self.reboot_with({"trustedWorkspaces": dropped}),
+                             self.template())
+        # Unsorted, so a de-duplication that sorts fails; a deeper path is kept.
+        kept = ["/workspace/widgets", "/workspace/acme", "/workspace/widgets",
+                "/workspace/acme/sub", "/workspace/acme"]
+        with self.subTest("kept"):
+            doc = self.reboot_with({"trustedWorkspaces": dropped[:3] + kept})
+            self.assertEqual(doc["trustedWorkspaces"],
+                             ["/workspace/widgets", "/workspace/acme", "/workspace/acme/sub"])
+
+    def test_anything_but_one_object_with_a_list_carries_nothing(self):
+        trusted = ["/workspace/acme"]
+        for name, old in (
+                ("empty", ""),
+                ("an empty object", "{}"),
+                ("not JSON", '{"trustedWorkspaces": ["/workspace/acme"]'),
+                ("two objects", "{}\n" + json.dumps({"trustedWorkspaces": trusted})),
+                ("two objects, the first with the list",
+                 json.dumps({"trustedWorkspaces": trusted}) + "\n{}"),
+                ("a top-level array", json.dumps([{"trustedWorkspaces": trusted}])),
+                ("the key an object", json.dumps({"trustedWorkspaces": {"a": trusted[0]}})),
+                ("the key a string", json.dumps({"trustedWorkspaces": trusted[0]}))):
+            with self.subTest(old=name):
+                self.assertEqual(self.reboot_with(old), self.template())
+        with self.subTest(old="no file"):
+            self.boot()
+            self.settings.unlink()
+            self.boot()
+            self.assertEqual(json.loads(self.settings.read_text()), self.template())
+        with self.subTest(old="unreadable"):
+            self.boot()
+            self.settings.write_text(json.dumps({"trustedWorkspaces": trusted}))
+            self.settings.chmod(0o000)
+            self.addCleanup(lambda: self.settings.exists() and self.settings.chmod(0o600))
+            self.boot()
+            self.assertEqual(json.loads(self.settings.read_text()), self.template())
+            self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
+
+    def test_a_link_or_a_fifo_at_the_settings_carries_nothing(self):
+        target = self.tmp / "elsewhere.json"
+        target.write_text(json.dumps({"trustedWorkspaces": ["/workspace/acme"]}))
+        before = target.read_text()
+        self.boot()
+        self.settings.unlink()
+        self.settings.symlink_to(target)
+        self.boot()
+        self.assertFalse(self.settings.is_symlink())
+        self.assertEqual(json.loads(self.settings.read_text()), self.template())
+        self.assertEqual(target.read_text(), before)
+        # Read, a FIFO without a writer would block jq until the timeout; with a
+        # writer ready on the same inode, a hook that dropped its -f guard would read
+        # and carry the writer's payload instead of skipping the FIFO.
+        self.settings.unlink()
+        os.mkfifo(self.settings)
+        self.boot()
+        self.assertTrue(self.settings.is_file())
+        self.assertEqual(json.loads(self.settings.read_text()), self.template())
+        self.settings.unlink()
+        os.mkfifo(self.settings)
+        fifo_keep = self.tmp / "fifo-keep"
+        os.link(self.settings, fifo_keep)
+        stop = threading.Event()
+        payload = json.dumps({"trustedWorkspaces": ["/workspace/acme"]}) + "\n"
+
+        def feed():
+            while not stop.is_set():
+                try:
+                    fd = os.open(fifo_keep, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as exc:
+                    if exc.errno == errno.ENXIO:
+                        stop.wait(0.01)
+                        continue
+                    raise
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(payload)
+                return
+
+        writer = threading.Thread(target=feed)
+        writer.start()
+        try:
+            self.boot()
+        finally:
+            stop.set()
+            writer.join(timeout=5)
+        self.assertFalse(writer.is_alive())
+        self.assertTrue(self.settings.is_file())
+        self.assertEqual(json.loads(self.settings.read_text()), self.template())
+
+    def test_operator_trusted_workspaces_follow_carried_ones_and_stay_after_removal(self):
+        self.boot()
+        self.settings.write_text(json.dumps({"trustedWorkspaces": ["/workspace/acme"]}))
+        self.operator_settings.write_text(json.dumps(
+            {"trustedWorkspaces": ["/workspace/widgets", "/workspace/acme"]}))
+        self.boot()
+        self.assertEqual(json.loads(self.settings.read_text()), {
+            "trustedWorkspaces": ["/workspace/acme", "/workspace/widgets"],
+            **self.template(),
+        })
+        self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
+        self.assertEqual(sorted(p.name for p in self.settings.parent.iterdir()),
+                         ["settings.json"])
+        self.operator_settings.unlink()
+        self.boot()
+        self.assertEqual(json.loads(self.settings.read_text()), {
+            "trustedWorkspaces": ["/workspace/acme", "/workspace/widgets"],
+            **self.template(),
+        })
 
 
 class SettingsTests(unittest.TestCase):

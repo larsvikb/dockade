@@ -10,14 +10,18 @@ set -euo pipefail
 # Three things, each rewritten on every boot from what the image bakes in
 # /etc/antigravity, so the effective config always matches the repo and an in-session
 # edit lasts until the next boot that writes it: this container's for the two per
-# container, any sibling's for the settings. None is a containment control: the agent
+# container, any sibling's for the settings. The one exception is the workspace trust
+# agy records in the settings, carried over. None is a containment control: the agent
 # owns all of them, and what makes that harmless is the firewall and the proxy, not
 # these files.
 #
 #   - agy's user settings, ~/.gemini/antigravity-cli/settings.json, which lies in
-#     the config volume. They are the image's, with the operator's own
-#     ~/.config/dockade/agy/settings.json merged over them when the launcher mounted
-#     one; the image's are:
+#     the config volume. They are the image's, plus the old file's top-level
+#     trustedWorkspaces, with the operator's own ~/.config/dockade/agy/settings.json
+#     merged over them when the launcher mounted one. agy writes the workspaces the
+#     operator trusts into that key, and without it asks again on every boot; only
+#     paths under /workspace/ are carried, since every launch mounts its checkout
+#     there. Every other key the old file held is dropped. The image's are:
 #       enableTerminalSandbox false — agy's own terminal sandbox cannot start under
 #         this container's dropped capabilities and no-new-privileges, and where it
 #         is on, every command fails (NOTES.md). The container is the boundary.
@@ -32,9 +36,10 @@ set -euo pipefail
 #         /etc/antigravity/statusline.sh (sandbox-common/statusline.sh), which
 #         makes no network call. Cosmetic, as in claude-sandbox.
 #     Every sibling shares the volume, so whichever booted last wrote the file; they
-#     all write the same one from one image and one config home, and each writes it
-#     beside the old one and renames it over, the merge too, so a sibling's agy
-#     starting at that moment reads a whole file, old or new.
+#     all write the same one from one image, one config home and the trust the file
+#     already held, and each writes it beside the old one and renames it over, the
+#     merge too, so a sibling's agy starting at that moment reads a whole file, old
+#     or new.
 #   - the gateway entry, ~/.gemini/config/mcp_config.json, PER CONTAINER: it carries
 #     this boot's sandbox id, which siblings must never share. User-owned, unlike
 #     Claude's root-owned pointer, because agy takes no flag naming an MCP config
@@ -70,7 +75,33 @@ for dir in antigravity-cli antigravity; do
 done
 
 settings="$CONFIG_DIR/antigravity-cli/settings.json"
-install -m 0600 "$IMAGE_DIR/settings.json" "$settings.tmp.$$"
+# The trust to carry: always one JSON array, empty when the old file is not a regular
+# file holding exactly one object whose trustedWorkspaces is an array. A FIFO would
+# block jq, and the timeout covers one an agent swaps in after the -f test; a file a
+# sibling's agy is writing may be half-done: either way the boot goes on with the
+# image's settings alone. Each entry kept is a string naming a path under /workspace/
+# in normal form (no empty, "." or ".." segment, so no trailing "/" either), so
+# equal paths are equal strings for the de-duplication.
+# shellcheck disable=SC2016  # jq's variables, not the shell's
+TRUST_JQ='
+def under_workspace:
+  split("/") | length >= 3 and .[0] == "" and .[1] == "workspace"
+    and all(.[2:][]; . != "" and . != "." and . != "..");
+if length == 1 and (.[0] | type) == "object"
+   and (.[0].trustedWorkspaces | type) == "array"
+then reduce (.[0].trustedWorkspaces[] | strings | select(under_workspace)) as $p
+       ({a: [], s: {}}; if .s[$p] then . else .a += [$p] | .s[$p] = true end) | .a
+else [] end'
+trusted='[]'
+if [ -f "$settings" ] && [ ! -L "$settings" ]; then
+    trusted="$(timeout 5 jq -cs "$TRUST_JQ" -- "$settings" 2>/dev/null)" || trusted='[]'
+fi
+# Added under the image's settings, so a trustedWorkspaces the image sets would win,
+# and left out when there is nothing to carry. On stdin, not as an argument, which
+# a long list would push past the kernel's limit on one.
+printf '%s\n' "$trusted" | jq --slurpfile image "$IMAGE_DIR/settings.json" \
+    'if . == [] then $image[0] else {trustedWorkspaces: .} + $image[0] end' \
+    | install -m 0600 /dev/stdin "$settings.tmp.$$"
 mv -f "$settings.tmp.$$" "$settings"
 # Then the operator's own, from ~/.config/dockade/agy/settings.json on the host,
 # merged over it. The permission lists and the top-level trustedWorkspaces only

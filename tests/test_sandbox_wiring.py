@@ -447,13 +447,19 @@ class AntigravityWiringTests(unittest.TestCase):
 
     def test_the_shared_settings_are_renamed_into_place(self):
         # The volume is every sibling's: a write in place could be read half-done.
-        # The operator's merge follows the rename and renames its own result into
-        # place (tests/test_operator_settings.py).
+        # The trust carried over is read before the temp file is written, and the
+        # operator's merge follows the rename and renames its own result into place
+        # (tests/test_operator_settings.py). What the read keeps is
+        # tests/test_antigravity_setup.py's.
         lines = [ln.strip() for ln in self.HOOK.splitlines()
                  if "settings" in ln and not ln.lstrip().startswith("#")]
         self.assertEqual(lines, [
             'settings="$CONFIG_DIR/antigravity-cli/settings.json"',
-            'install -m 0600 "$IMAGE_DIR/settings.json" "$settings.tmp.$$"',
+            'if [ -f "$settings" ] && [ ! -L "$settings" ]; then',
+            'trusted="$(timeout 5 jq -cs "$TRUST_JQ" -- "$settings" 2>/dev/null)" '
+            '|| trusted=\'[]\'',
+            'printf \'%s\\n\' "$trusted" | jq --slurpfile image "$IMAGE_DIR/settings.json" \\',
+            '| install -m 0600 /dev/stdin "$settings.tmp.$$"',
             'mv -f "$settings.tmp.$$" "$settings"',
             'source /usr/local/lib/dockade/operator-settings.sh',
             'merge_operator_settings "/operator/settings.json" "$settings" '

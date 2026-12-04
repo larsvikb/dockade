@@ -1006,19 +1006,33 @@ def _placed(server: str, port: int) -> str:
 
     Once, and then dialled as an address, because checking one lookup and letting
     urllib do a second to connect would check one answer and use another — and a name
-    on two networks can answer differently each time. The first answer on mcp-net
-    wins; one elsewhere is skipped rather than fatal, since sharing a name with a
-    container on another network is not this server's fault. None at all refuses the
-    call before a credential is read."""
+    on two networks can answer differently each time. The one answer on mcp-net is
+    dialled; one elsewhere is skipped rather than fatal, since sharing a name with a
+    container on another network is not this server's fault. None on mcp-net, or more
+    than one, refuses the call before a credential is read: a compose service answers
+    to its service name as an alias, so a same-named service in another project on
+    mcp-net makes the name answer from both, in varying order ("A same-named service
+    on mcp-net answers to the server's name" in NOTES.md). The gateway knows no pinned
+    addresses, so a name with exactly one answer on mcp-net is dialled even when it is
+    not the catalogue server, say while that server is stopped."""
     name = check_name(server)
     try:
         infos = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise DiscoveryError(f"unreachable: {server} does not resolve ({exc})") from exc
+    # Duplicates dropped BEFORE counting: one container answering twice is one answer.
     addresses = list(dict.fromkeys(info[4][0] for info in infos))
-    for address in addresses:
-        if ipaddress.ip_address(address) in MCP_NET:
-            return address
+    on_mcp_net = [a for a in addresses if ipaddress.ip_address(a) in MCP_NET]
+    if len(on_mcp_net) == 1:
+        return on_mcp_net[0]
+    if on_mcp_net:
+        # Sorted, so the reason is the same whatever order DNS gave this time.
+        listed = ", ".join(sorted(on_mcp_net, key=ipaddress.ip_address))
+        raise DiscoveryError(
+            f"refusing to dial {server}: it resolves to more than one address on "
+            f"mcp-net ({listed}), so which container is the server cannot be told, and "
+            f"nothing was sent. Rename or stop the one that is not the catalogue "
+            f"server; `make mcp-ps` shows each address with its container's name")
     raise DiscoveryError(
         f"refusing to dial {server}: it resolves to {', '.join(addresses)}, none of "
         f"it on mcp-net ({MCP_NET}), and its credential goes nowhere else")

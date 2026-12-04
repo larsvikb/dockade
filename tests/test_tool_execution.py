@@ -1334,6 +1334,28 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.assertNotIn(secret, json.dumps(result))
         self.assertIn("cannot be sent", self.rows[0]["reason"])
 
+    def test_a_name_with_two_mcp_net_answers_is_recorded_as_never_sent(self):
+        # A same-named service in another project on mcp-net: the real `post` refuses
+        # it before any secret is read, and the record says nothing reached a server.
+        self.execute.discovery.post = self._real_post
+        opened = []
+        with mock.patch.object(self.execute.discovery, "read_secret",
+                               mock.Mock(return_value="the-token")) as read_secret, \
+                mock.patch.object(self.execute.discovery._OPENER, "open",
+                                  lambda *a, **k: opened.append(a)), \
+                mock.patch("socket.getaddrinfo",
+                           lambda host, port, *_a, **_k:
+                           [(2, 1, 6, "", ("172.28.0.11", port)),
+                            (2, 1, 6, "", ("172.28.0.4", port))]):
+            result = self.allow()
+        self.assertTrue(result["isError"])
+        self.assertEqual(opened, [])
+        read_secret.assert_not_called()
+        self.assertEqual(len(self.rows), 1)
+        self.assertEqual(self.rows[0]["status"], "transport-error")
+        self.assertIn("172.28.0.4, 172.28.0.11", self.rows[0]["reason"])
+        self.assertIn("172.28.0.4, 172.28.0.11", self.text(result))
+
     def test_a_grant_spent_on_unparseable_arguments_is_not_silent_either(self):
         # The third path where a claim succeeds and no call happens. Rare — the control
         # plane stores the canonical form it serialized itself, so only a depth this

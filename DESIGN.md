@@ -1651,8 +1651,11 @@ refuses it, as `mcp-github` in http mode and the task registry's agent listener 
 gets no egress class of its own and shares `mcp` with the catalogue (the bound under
 "Egress classes stay per-network until a second server exists"). The topology tests
 cannot see it, so the launch gate above is what checks it, at each launch and for a
-`sandbox-net` leg only; nothing checks its address or its name, and the example's
-comments are the only guard on either.
+`sandbox-net` leg only. Nothing checks its address. Its name is checked only where it
+makes a catalogue server's name answer from two `mcp-net` addresses, which the gateway
+refuses (below, "Per-server identity has two different answers"); while that server is
+stopped the name answers from this one alone, and the example's comments are the only
+guard.
 
 **The gateway is `tool-gateway`, and it is placed before it speaks.** The service
 is **triple-homed** — `sandbox-net`, `mcp-net`, `tool-authorize-net` — and the
@@ -1698,7 +1701,12 @@ that do not meet.** Conflating them is the easy mistake here.
   answered by placement: Docker DNS answers from every network the gateway shares,
   sandbox-net included, so a server's credential is sent only to an address on
   `mcp-net` (`_placed` in `tool-gateway/discovery.py`, held to compose's subnet by
-  `tests/test_topology.py`). The server cannot move it either: a redirect is refused
+  `tests/test_topology.py`). A name that answers from more than one `mcp-net` address,
+  as a same-named service in another compose project makes it ("A same-named service
+  on mcp-net answers to the server's name" in NOTES.md), is refused before its
+  credential is read. A single wrong answer, such as that service's while the catalogue
+  server is stopped, is not caught, since the gateway knows no pins; `make mcp-ps` is
+  the operator's check. The server cannot move it either: a redirect is refused
   rather than followed (`_NoRedirect`), since a followed one is dialled on a host
   `_placed` never checked.
 - **A server's own egress** runs server → egress proxy → internet, and the gateway

@@ -1944,6 +1944,27 @@ the image built from the task's branch, plain `agy` with the image's baked
   `product`, `agent_state`, `vcs`, `sandbox` (`enabled`), `plan_tier`, `email` and
   `terminal_width`.
 
+**agy 1.5.21's quota, from startup.** On 2026-12-04 the maintainer ran #509's host
+check on the reference machine: the image built from the task's branch, `agy
+--version` 1.5.21, a scratch workspace, and as the `statusLine` command a stub that
+saved each stdin with its time and piped it to the baked script. Two one-line
+prompts, about 3.5 minutes apart. agy ran the command 25 times in about 4 minutes,
+several times a second around startup and each turn.
+
+- *Before the first turn.* The first call, at startup, held no `quota`. From about
+  2 s after startup, before any prompt was sent, every call held one; the first
+  turn's context figure appeared only at 21 s. So the quota is not a post-turn field
+  in this version: agy fetches it at startup.
+- *One bucket.* Every call held `gemini-weekly` alone, no `3p-5h` or `3p-weekly`.
+  Whether that turns on the version, the model or the account is unmeasured.
+- *The fields.* `remaining_fraction` a JSON number, `reset_in_seconds` a JSON
+  number, `reset_time` a string of the form `YYYY-MM-DDTHH:MM:SSZ` (UTC, whole
+  seconds).
+- *What they mean.* `remaining_fraction` went from 0.7264 to 0.7118 across the
+  second prompt: it falls with use, so it is the fraction left. `reset_in_seconds`
+  fell 254 over 253 s of wall clock, so it is seconds, recomputed on each call; and
+  capture time plus it was within 1 s of `reset_time` on every call.
+
 ## Local inference and the accelerator survey: in `opencode-sandbox/NOTES.md`
 
 Tier 2 is the only consumer of the local model, so its evidence sits beside it: the

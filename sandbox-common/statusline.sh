@@ -25,8 +25,8 @@
 #     and after a turn"). Nothing sets it for Claude, whose payload id is its
 #     registry id
 #   - used context window (tokens + %)
-#   - subscription rate-limit usage: the rolling 5-hour and 7-day windows,
-#     each with a ⟳ countdown to when that window resets
+#   - subscription rate-limit usage: Claude's rolling 5-hour and 7-day windows,
+#     or agy's quota buckets, each with a ⟳ countdown to when it resets
 #
 # Context usage and the window's size arrive on stdin (.context_window.*), NOT
 # from any API call. The sandbox has no direct egress by design (see DESIGN.md),
@@ -39,8 +39,10 @@
 # API responses — the one endpoint the sandbox is already allowed to reach. They
 # appear only for Pro/Max sessions and only after the first API response of the
 # session, and either window can be absent, so we render each only when present.
-# agy sends no .rate_limits, before or after a turn, so for agy neither segment
-# shows; it sends a .quota object in their place, which this does not read.
+# agy sends no .rate_limits; it sends a .quota object in their place (NOTES.md,
+# "agy 1.5.17's status line, before and after a turn"), from about 2 s after it
+# starts ("agy 1.5.21's quota, from startup"), whose buckets show when .rate_limits
+# is absent or null: `3p 5h`, `3p wk` and `gem wk`.
 set -euo pipefail
 
 input="$(cat)"
@@ -60,13 +62,35 @@ dir="workspace"
 # whoever made the directory chose it: no control character reaches the terminal.
 dir="${dir//[[:cntrl:]]/}"
 
-# Rate-limit windows: percentage of each rolling limit consumed (0-100, may be a
-# float) plus the epoch-seconds instant the window resets. Either may be absent
-# (see header) — // empty yields "" so the segment is simply skipped.
+# Claude's rate-limit windows: percentage of each rolling limit consumed (0-100,
+# may be a float) plus the epoch-seconds instant the window resets. Either may be
+# absent (see header) — // empty yields "" so the segment is simply skipped.
 lim5h="$(field '.rate_limits.five_hour.used_percentage // empty')"
 lim5h_reset="$(field '.rate_limits.five_hour.resets_at // empty')"
 lim7d="$(field '.rate_limits.seven_day.used_percentage // empty')"
 lim7d_reset="$(field '.rate_limits.seven_day.resets_at // empty')"
+
+# agy's quota buckets, read only without .rate_limits so a Claude payload renders as
+# it always has. Only the three measured keys, in this order, each under a label of
+# the script's own, so no text agy chose reaches the terminal. One tab-separated line
+# per bucket: the label, the percent used, and the seconds to its reset or nothing.
+# remaining_fraction must be a number in [0,1], or the bucket is skipped; the percent
+# is rounded to six decimals before it is truncated, so 0.9 shows 10, not 9, and 79.5
+# shows 79, as limseg truncates Claude's used_percentage. reset_in_seconds counts
+# only above 0 and up to a year: a number jq would print in exponent form never
+# reaches bash arithmetic. objects and numbers keep any other shape from failing jq.
+# shellcheck disable=SC2016  # jq's variables, not the shell's
+quota="$(field 'if .rate_limits == null then
+    (.quota | objects) as $q
+    | (["3p-5h", "3p 5h"], ["3p-weekly", "3p wk"], ["gemini-weekly", "gem wk"])
+    | . as [$key, $label]
+    | $q[$key] | objects
+    | (.remaining_fraction | numbers | select(. >= 0 and . <= 1)) as $left
+    | [$label,
+       ((100 * (1 - $left) * 1000000 | round) / 1000000 | floor),
+       ((.reset_in_seconds | numbers | select(. > 0 and . <= 31536000) | floor) // "")]
+    | @tsv
+  else empty end')"
 
 branch=""
 if [ -n "$cwd" ] && git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -109,10 +133,12 @@ reset_fmt() { # epoch-seconds -> compact time-until ("2h7m"/"45m"); empty if pas
     else                                        printf '%dm' "$m"; fi
 }
 
-# Render a "<label> <pct>% ⟳<reset>" segment for a rate-limit window, colored by
-# usage. $1 = label, $2 = used_percentage (float/int/empty), $3 = resets_at epoch
-# (optional). No-op when the percentage is empty; the ⟳ part is dropped if the
-# reset instant is missing or already past.
+# Render a "<label> <pct>% ⟳<reset>" segment for a rate-limit window or quota
+# bucket, colored by usage. $1 = label, $2 = percent used (Claude's used_percentage,
+# a float or int, or a quota bucket's integer; empty), $3 = the reset's epoch
+# (Claude's resets_at, or now plus a bucket's reset_in_seconds; optional). No-op
+# when the percentage is empty; the ⟳ part is dropped if the reset instant is
+# missing or already past.
 limseg() {
     [ -n "$2" ] || return 0
     local p="${2%%.*}"           # drop any fractional part for integer compare
@@ -133,5 +159,10 @@ if [ -n "$used" ] && [ -n "$ctx_limit" ]; then
 fi
 
 line="${line}$(limseg 5h "$lim5h" "$lim5h_reset")$(limseg 7d "$lim7d" "$lim7d_reset")"
+
+while IFS=$'\t' read -r label used_q secs; do
+    at=""; [ -z "$secs" ] || at=$(( now + secs ))
+    line="${line}$(limseg "$label" "$used_q" "$at")"
+done <<< "$quota"
 
 printf '%s' "$line"

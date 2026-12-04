@@ -315,8 +315,8 @@ class StatusLineTests(unittest.TestCase):
         self.plain = Path(tmp.name) / "widgets"
         self.plain.mkdir()
 
-    def line(self, payload: dict, launch_id: str | None = None) -> str:
-        """What the script prints, with its own colours taken out."""
+    def raw(self, payload: dict, launch_id: str | None = None) -> str:
+        """What the script prints, colours and all."""
         env = {k: v for k, v in os.environ.items() if k != "DOCKADE_SESSION_ID"}
         if launch_id is not None:
             env["DOCKADE_SESSION_ID"] = launch_id
@@ -324,7 +324,11 @@ class StatusLineTests(unittest.TestCase):
             [_BASH, str(self.SCRIPT)], input=json.dumps(payload), capture_output=True,
             text=True, env=env, timeout=60)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-        return self._SGR.sub("", proc.stdout)
+        return proc.stdout
+
+    def line(self, payload: dict, launch_id: str | None = None) -> str:
+        """What the script prints, with its own colours taken out."""
+        return self._SGR.sub("", self.raw(payload, launch_id))
 
     def agy(self, **over) -> dict:
         """agy 1.5.17's payload before the first turn, as measured, with the cwd."""
@@ -346,8 +350,30 @@ class StatusLineTests(unittest.TestCase):
         self.assertEqual(self.line(self.agy(), self.LAUNCH_ID),
                          "🔒 sandbox · widgets · id 0f1e2d3c")
 
-    def test_agys_payload_after_a_turn_shows_the_launchs_id_and_agys_context(self):
-        # The figures as measured; the conversation id invented. quota is unread.
+    @staticmethod
+    def quota(**over) -> dict:
+        """agy's quota: the bucket and field names as measured (NOTES.md,
+        "agy 1.5.17's status line, before and after a turn"), the values invented. The
+        keys run in the reverse of the order the line shows them in."""
+        return {"gemini-weekly": {"remaining_fraction": 0.51,
+                                  "reset_time": "2026-12-08T00:00:00Z",
+                                  "reset_in_seconds": 360000},
+                "3p-weekly": {"remaining_fraction": 0.205,
+                              "reset_time": "2026-12-04T00:10:00Z",
+                              "reset_in_seconds": 600},
+                "3p-5h": {"remaining_fraction": 0.9,
+                          "reset_time": "2026-12-04T02:01:00Z",
+                          "reset_in_seconds": 7260}, **over}
+
+    def bucket(self, **fields) -> str:
+        """The line for a quota holding only 3p-5h with these fields, after the base."""
+        text = self.line(self.agy(quota={"3p-5h": fields}))
+        base = "🔒 sandbox · widgets"
+        self.assertTrue(text.startswith(base), text)
+        return text[len(base):]
+
+    def test_agys_payload_after_a_turn_shows_the_launchs_id_context_and_quota(self):
+        # The context figures as measured; the conversation id invented.
         payload = self.agy(
             session_id="cd8a5f9c-1111-2222-3333-444455556666",
             context_window={"total_input_tokens": 26741, "total_output_tokens": 2427,
@@ -355,9 +381,66 @@ class StatusLineTests(unittest.TestCase):
                             "current_usage": {"input_tokens": 4968, "output_tokens": 1524,
                                               "cache_creation_input_tokens": 0,
                                               "cache_read_input_tokens": 16853}},
-            quota={"3p-5h": {"remaining_fraction": 0.9, "reset_in_seconds": 600}})
+            quota=self.quota())
+        # 0.9 left is 10% used, where a plain floor of 100 * 0.1 gives 9; 0.205 left is
+        # 79.5% used, which truncates to 79 as Claude's used_percentage does.
         self.assertEqual(self.line(payload, self.LAUNCH_ID),
-                         "🔒 sandbox · widgets · id 0f1e2d3c · ctx 26k/1M 2%")
+                         "🔒 sandbox · widgets · id 0f1e2d3c · ctx 26k/1M 2%"
+                         " · 3p 5h 10% ⟳2h1m · 3p wk 79% ⟳10m · gem wk 49% ⟳100h")
+
+    def test_a_quota_bucket_takes_claudes_colour_thresholds(self):
+        green, yellow, red = "\x1b[32m", "\x1b[33m", "\x1b[31m"
+        # 0.99999999 left is 0.000001% used, which jq prints as 1e-06 unless floored.
+        for left, used, colour in ((0.51, 49, green), (0.5, 50, yellow),
+                                   (0.2, 80, red), (0, 100, red), (1, 0, green),
+                                   (0.99999999, 0, green)):
+            with self.subTest(remaining_fraction=left):
+                raw = self.raw(self.agy(quota={"3p-5h": {"remaining_fraction": left}}))
+                self.assertIn(f"{colour}3p 5h {used}%", raw)
+
+    def test_a_quota_reset_shows_only_for_a_number_of_seconds_up_to_a_year(self):
+        year = 365 * 24 * 3600
+        for name, fields, shown in (
+                ("absent", {}, ""),
+                ("null", {"reset_in_seconds": None}, ""),
+                ("a string", {"reset_in_seconds": "7260"}, ""),
+                ("zero", {"reset_in_seconds": 0}, ""),
+                ("1e19", {"reset_in_seconds": 1e19}, ""),
+                ("-1e19", {"reset_in_seconds": -1e19}, ""),
+                ("a year and a second", {"reset_in_seconds": year + 1}, ""),
+                ("a year", {"reset_in_seconds": year}, " ⟳8760h"),
+                ("a float", {"reset_in_seconds": 7260.7}, " ⟳2h1m"),
+                ("under an hour", {"reset_in_seconds": 600}, " ⟳10m"),
+                ("whole hours", {"reset_in_seconds": 7200}, " ⟳2h")):
+            with self.subTest(reset=name):
+                self.assertEqual(self.bucket(remaining_fraction=0.9, **fields),
+                                 f" · 3p 5h 10%{shown}")
+
+    def test_a_malformed_quota_or_bucket_is_skipped_and_the_rest_shown(self):
+        base = "🔒 sandbox · widgets"
+        for name, quota in (("null", None), ("a string", "3p-5h"),
+                            ("an array", [{"remaining_fraction": 0.5}])):
+            with self.subTest(quota=name):
+                self.assertEqual(self.line(self.agy(quota=quota)), base)
+        rest = " · 3p wk 79% ⟳10m · gem wk 49% ⟳100h"
+        for name, bucket in (("a string", "0.9"), ("no fraction", {"reset_in_seconds": 60}),
+                             ("a string fraction", {"remaining_fraction": "0.9"}),
+                             ("a null fraction", {"remaining_fraction": None}),
+                             ("below 0", {"remaining_fraction": -0.1}),
+                             ("above 1", {"remaining_fraction": 1.5})):
+            with self.subTest(bucket=name):
+                self.assertEqual(self.line(self.agy(quota=self.quota(**{"3p-5h": bucket}))),
+                                 base + rest)
+        with self.subTest(bucket="an unknown key"):
+            self.assertEqual(
+                self.line(self.agy(quota={"pro-daily": {"remaining_fraction": 0.5}})), base)
+
+    def test_rate_limits_win_over_a_quota_and_a_null_one_does_not(self):
+        claude = "🔒 sandbox · widgets · id abcdef01 · ctx 142k/1M 14%"
+        self.assertEqual(self.line(self.claude(quota=self.quota())),
+                         claude + " · 5h 30% · 7d 60%")
+        self.assertEqual(self.line(self.claude(rate_limits=None, quota=self.quota())),
+                         claude + " · 3p 5h 10% ⟳2h1m · 3p wk 79% ⟳10m · gem wk 49% ⟳100h")
 
     def test_claudes_payload_shows_its_own_id_context_and_limits(self):
         self.assertEqual(

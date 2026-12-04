@@ -909,7 +909,9 @@ class OutOfCatalogueServerTests(unittest.TestCase):
                 self.assertEqual(set(legs), {"mcp-net"})
                 leg = _mapping(legs["mcp-net"], f"{name}'s mcp-net leg")
                 # An alias answers on mcp-net as the name does, so one spelled like a
-                # catalogue server would be dialled, credential and all, in its place.
+                # catalogue server would be dialled, credential and all, in its place
+                # while that server is stopped, and would make its name refused while
+                # it runs.
                 self.assertNotIn("aliases", leg)
                 pinned = _scalar(leg, "ipv4_address")
                 self.assertIsNotNone(pinned, f"{name} does not pin an mcp-net address")

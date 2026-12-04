@@ -21,8 +21,9 @@
 #    the project after the file's folder, and a folder named like another project
 #    makes this one that project: `down` there would take this server with it.
 # 3. Name the server something the catalogue does not use (mcp-servers.yml). A
-#    shared name answers on `mcp-net` too, so the gateway can send a catalogue
-#    server's credential to this one.
+#    shared name answers on `mcp-net` too. While the catalogue server runs, the
+#    gateway sees two answers and refuses to dial either; while it is stopped, this
+#    one is the only answer, and the gateway sends it that server's credential.
 # 4. Pin an address in the reserved block, 172.28.0.128/25 (mcp-servers.yml's
 #    allocation header), one no other project of yours pins. The egress proxy knows
 #    a caller only by its address, so its audit rows carry this one.
@@ -40,10 +41,11 @@
 #    where DESIGN.md, "The secret's path is derived from the server name", says.
 #
 # What checks it: the launchers' gate refuses to launch while it also has a
-# `sandbox-net` leg (`sc_refuse_dual_homed`, sandbox-lib.sh). Nothing checks its
-# address, its name or any other network it is given; steps 3 and 4, and keeping
-# `mcp-net` its only network, are yours. tests/test_topology.py holds this
-# example to the shape below, and cannot see your copy.
+# `sandbox-net` leg (`sc_refuse_dual_homed`, sandbox-lib.sh), and the gateway checks
+# its name only in step 3's two-answer case. Nothing checks its address or any other
+# network it is given; steps 3 and 4, and keeping `mcp-net` its only network, are
+# yours. tests/test_topology.py holds this example to the shape below, and cannot
+# see your copy.
 name: dockade-local-widgets
 services:
   local-widgets:

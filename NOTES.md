@@ -1143,6 +1143,29 @@ line is what distinguishes those, which is why `boundary-check.sh` reads both.
 Note also that the container's own hostname resolves from `/etc/hosts` (Docker writes
 it there), so resolving it proves nothing about the resolver being alive.
 
+## A same-named service on mcp-net answers to the server's name
+
+Measured on the reference machine on 2026-11-27. `container_name` is unique per Docker
+host, but compose also gives every service its service name as a network alias, and an
+alias is not unique. A second compose project (`-p acme`) ran one service named
+`mcp-github` (the tool-gateway image, entrypoint `sleep`) on the external `mcp-net`. In
+each phase `socket.getaddrinfo('mcp-github', 80, type=SOCK_STREAM)` ran five times
+inside `tool-gateway` through `docker exec`, the resolver path the gateway dials by:
+
+| phase | answers |
+|---|---|
+| catalogue server alone | `172.28.0.11` (its pin) every time |
+| the other service beside it | both, in varying order: `172.28.0.4` first twice, `172.28.0.11` first three times |
+| catalogue server stopped | `172.28.0.4` every time |
+| after cleanup | `172.28.0.11` again |
+
+So the embedded resolver returns every container holding the name, not one of them, and
+while the catalogue server is stopped it returns only the other one's. The other
+service got `172.28.0.4` from Docker's dynamic range ("Docker's dynamic IP is the
+lowest free one, so it collides with `.2`"), not a pin. A Docker release that returned
+one holder at random would make the second phase look like the third; a re-run of this
+method is what would show it.
+
 ## Docker drops a packet routed to another network's address on a shared neighbour
 
 Measured on the maintainer's host (rootful Docker Engine on WSL2) on 2026-10-12, by the

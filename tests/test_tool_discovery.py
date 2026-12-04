@@ -374,8 +374,51 @@ class PlacementTests(unittest.TestCase):
         self.assertIn("mcp-net", str(caught.exception))
 
     def test_the_mcp_net_answer_is_chosen_whatever_order_dns_gives(self):
-        self.post("172.30.0.9", "172.28.0.11")
-        self.assertEqual(self.dialled[0].full_url, "http://172.28.0.11:8082/mcp")
+        for answers in (("172.30.0.9", "172.28.0.11"), ("172.28.0.11", "172.30.0.9")):
+            with self.subTest(answers=answers):
+                self.dialled.clear()
+                self.post(*answers)
+                [request] = self.dialled
+                self.assertEqual(request.full_url, "http://172.28.0.11:8082/mcp")
+
+    def test_a_name_with_two_mcp_net_answers_is_refused_before_its_credential_is_read(self):
+        # A same-named service in another compose project on mcp-net answers to the
+        # name too, in varying order ("A same-named service on mcp-net answers to the
+        # server's name" in NOTES.md): dialling the first would send the credential to
+        # whichever came first.
+        self.discovery.read_secret = mock.Mock(return_value="the-token")
+        reasons = set()
+        for answers in (("172.28.0.11", "172.28.0.4"), ("172.28.0.4", "172.28.0.11"),
+                        ("172.30.0.9", "172.28.0.4", "172.28.0.11")):
+            with self.subTest(answers=answers), \
+                    self.assertRaises(self.discovery.DiscoveryError) as caught:
+                self.post(*answers)
+            self.assertEqual(caught.exception.kind, "transport-error")
+            reasons.add(str(caught.exception))
+        self.assertEqual(self.dialled, [])
+        self.discovery.read_secret.assert_not_called()
+        # The same reason whatever DNS order gave, the addresses in numeric order.
+        [reason] = reasons
+        self.assertIn("mcp-github", reason)
+        self.assertIn("172.28.0.4, 172.28.0.11", reason)
+        self.assertNotIn("172.30.0.9", reason)
+        self.assertIn("nothing was sent", reason)
+        self.assertIn("make mcp-ps", reason)
+
+    def test_one_mcp_net_address_answering_twice_is_one_answer(self):
+        self.post("172.28.0.11", "172.28.0.11")
+        [request] = self.dialled
+        self.assertEqual(request.full_url, "http://172.28.0.11:8082/mcp")
+
+    def test_reconcile_reports_an_ambiguous_name_and_keeps_no_tools(self):
+        with mock.patch("socket.getaddrinfo",
+                        _resolves_to("172.28.0.11", "172.28.0.4")):
+            status = self.discovery.reconcile(ENTRY)
+        self.assertNotIn("tools", status)
+        self.assertEqual(self.dialled, [])
+        report = "\n".join(self.discovery.format_report([status]))
+        self.assertIn("NOT ENUMERATED", report)
+        self.assertIn("more than one address on mcp-net", report)
 
     def test_a_name_that_does_not_resolve_dials_nothing(self):
         def unresolvable(*args, **kwargs):

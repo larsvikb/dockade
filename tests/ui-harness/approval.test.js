@@ -2,10 +2,10 @@
 // The approval page's cards, against values written down in advance: what a confirm
 // panel says it will write and what the click then sends, the countdowns, and what a
 // card says once its resolve is answered; and the MCP view's tool rules table, which
-// shows the rules of the server picked in its form. ui-diff's oracle is the previous
-// version of the page; this one's is the fixture in backend.js and the spec in the
-// page's comments, so every expected value below is worked out from those by hand and
-// none is copied from a run.
+// shows the rules of the server picked in its form, and how the MCP tab's three tables
+// fit a 390 px window. ui-diff's oracle is the previous version of the page; this
+// one's is the fixture in backend.js and the spec in the page's comments, so every
+// expected value below is worked out from those by hand and none is copied from a run.
 //
 //   node approval.test.js <served dir>
 //
@@ -656,10 +656,11 @@ for (const [why, wait] of [["absent", undefined], ["zero", 0]]) {
 
 // ── the MCP tab's policy export ─────────────────────────────────────────────
 
-// The page on its MCP tab, every download it starts kept in `downloads`.
-async function toolsTab(t) {
+// The page on its MCP tab in a window `viewport` sizes, page.js's 1280 px desktop by
+// default, every download it starts kept in `downloads`.
+async function toolsTab(t, { viewport } = {}) {
   backend.reset();
-  const run = await openPage(browser, uiDir, backend);
+  const run = await openPage(browser, uiDir, backend, viewport ? { viewport } : {});
   t.after(() => run.close());
   const { page, helpers } = run;
   const downloads = [];
@@ -710,6 +711,75 @@ for (const [how, status] of [
     assert.equal(await text(page.locator("#mcp-export-status")), "");
   });
 }
+
+// ── the MCP tab's tables on a phone-width window ────────────────────────────
+
+const PHONE = { width: 390, height: 844 };
+
+test("on a 390 px window the MCP tab is no wider than the window", TIMEOUT, async t => {
+  const { page } = await toolsTab(t, { viewport: PHONE });
+  const { scroll, client } = await page.evaluate(() => ({
+    scroll: document.documentElement.scrollWidth,
+    client: document.documentElement.clientWidth }));
+  assert.ok(scroll <= client, `the document is ${scroll} px wide in a ${client} px window`);
+});
+
+// Each table by its tbody's id, with the buttons backend.js's fixture gives it: per
+// server edit, disable or enable, and revoke; per rule its two moves and revoke, and on
+// the ask rule run first; per pin revoke.
+for (const [tbody, buttons] of [["#servers", 6], ["#toolrules", 7], ["#toolpins", 2]]) {
+  test(`on a 390 px window a sideways wheel over the table holding ${tbody} brings `
+       + "each of its buttons into the window", TIMEOUT, async t => {
+    const { page } = await toolsTab(t, { viewport: PHONE });
+    const table = page.locator(`table:has(> ${tbody})`);
+    // Whether each button with a box lies inside the window, its scrollbar left out. A
+    // button with no box is hidden: nobody can reach it, so nobody is asked to.
+    const inside = () => table.evaluate(el => {
+      const width = document.documentElement.clientWidth;
+      const height = document.documentElement.clientHeight;
+      return [...el.querySelectorAll("tbody button")]
+        .filter(b => b.getClientRects().length)
+        .map(b => {
+          const r = b.getBoundingClientRect();
+          return { text: b.textContent, inside: r.left >= 0 && r.right <= width
+                                                && r.top >= 0 && r.bottom <= height };
+        });
+    });
+    assert.equal((await inside()).length, buttons);
+    // The page scrolled down until the table is on screen, as a person would, and the
+    // pointer on its visible left part: over a table below the fold, or at a centre
+    // past the window's edge, the wheel scrolls no table.
+    await table.evaluate(el =>
+      window.scrollTo(0, window.scrollY + el.getBoundingClientRect().top - 40));
+    const box = await table.boundingBox();
+    await page.mouse.move(box.x + 20, box.y + Math.min(box.height / 2, 40));
+    await page.mouse.wheel(2000, 0);
+    // The wheel returns before the scroll lands, so the buttons are read until all are
+    // in or the bound passes.
+    let out;
+    for (const until = Date.now() + 3000; Date.now() < until;) {
+      out = (await inside()).filter(b => !b.inside);
+      if (!out.length) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    assert.deepEqual(out.map(b => b.text), []);
+  });
+}
+
+// Where the tables fit, the box each sits in takes the table's own width: the desktop
+// layout is main's.
+test("on a 1280 px window each MCP table is as wide as the tab", TIMEOUT, async t => {
+  const { page } = await toolsTab(t);
+  const widths = await page.locator("#view-tools").evaluate(view => {
+    const style = getComputedStyle(view);
+    const content = view.clientWidth - parseFloat(style.paddingLeft)
+                    - parseFloat(style.paddingRight);
+    return ["#servers", "#toolrules", "#toolpins"].map(id => ({ id, content,
+      row: view.querySelector(id).closest("table").querySelector("thead tr")
+        .getBoundingClientRect().width }));
+  });
+  assert.deepEqual(widths.map(w => [w.id, w.row]), widths.map(w => [w.id, w.content]));
+});
 
 // ── the MCP view: the tool rules table follows the form's server ────────────
 

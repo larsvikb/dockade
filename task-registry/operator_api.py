@@ -74,18 +74,26 @@ def actor(request: Request) -> str:
         through the page. Only as trustworthy as whoever set it: absent, the write was
         posted to the registry straight; the host could also set it.
       - ``origin`` / ``ua``: self-reported, so forgeable; recorded because they are what
-        usually betrays a caller that is not a browser.
+        usually betrays a caller that is not a browser. Each is quoted and escaped
+        (``quoted``), as that module says, so neither can read as a field.
     Detection, not prevention, for the reason that module gives."""
     client = getattr(request, "client", None)
     parts = [f"peer={getattr(client, 'host', None) or '?'}"]
-    for label, header in (("via-ui", ACTOR_HEADER), ("origin", "origin")):
+    asserted = request.headers.get(ACTOR_HEADER)
+    if asserted:
+        parts.append(f"via-ui={asserted[:ACTOR_FIELD_MAX]}")
+    for label, header in (("origin", "origin"), ("ua", "user-agent")):
         value = request.headers.get(header)
         if value:
-            parts.append(f"{label}={value[:ACTOR_FIELD_MAX]}")
-    ua = request.headers.get("user-agent")
-    if ua:
-        parts.append(f'ua="{ua[:ACTOR_FIELD_MAX]}"')
+            parts.append(f"{label}={quoted(value)}")
     return " ".join(parts)
+
+
+def quoted(value: str) -> str:
+    """A self-reported value as one double-quoted token, ``\\`` and ``"`` escaped, cut
+    before escaping: the control plane's ``_quoted``, which a test holds this to."""
+    cut = value[:ACTOR_FIELD_MAX]
+    return '"' + cut.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def refused(refusal: Refused) -> tuple[int, dict]:

@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -122,6 +123,16 @@ def _auth_req(host, **kw):
     unclassified path by accident."""
     kw.setdefault("client", CLASS_IP)
     return cp.api_authorize.AuthorizeRequest(host=host, **kw)
+
+
+#: Self-reported values a caller could send to make a stored actor read as if it
+#: asserted a field: task 420's two examples, a value ending in a backslash, one made of
+#: quotes, backslash-quote together, and a tab and an ESC, which h11 lets through;
+#: and an empty one, which h11 delivers too and which writes no field. ActorTests.HOSTILE
+#: (tests/test_task_registry_operator.py) holds the same values for the registry.
+HOSTILE_ACTOR_VALUES = (
+    "http://x via-ui=10.9.9.9", 'curl" via-ui=10.9.9.9', "curl\\", '"""',
+    '\\" via-ui=10.9.9.9 \\"', "a\tb", "a\x1b[31mb", "")
 
 
 class _FakeRequest:
@@ -2881,7 +2892,7 @@ class ProvenanceTests(_CPTestCase):
             "user-agent": "Mozilla/5.0 (X11)"}))
         self.assertIn("peer=172.31.0.3", actor)      # observed by us
         self.assertIn("via-ui=127.0.0.1", actor)     # asserted by the relay
-        self.assertIn("origin=http://127.0.0.1:28090", actor)
+        self.assertIn('origin="http://127.0.0.1:28090"', actor)
         self.assertIn('ua="Mozilla/5.0 (X11)"', actor)
 
     def test_actor_writes_the_trusted_fields_ahead_of_the_self_reported_ones(self):
@@ -2896,6 +2907,41 @@ class ProvenanceTests(_CPTestCase):
                         relayed)
         direct = cp.provenance._actor(_FakeRequest(peer="172.31.0.3", headers=forged))
         self.assertTrue(direct.startswith("peer=172.31.0.3 origin="), direct)
+
+    def test_a_self_reported_value_cannot_read_as_a_field(self):
+        """Read as ``shlex.split`` reads it, the actor is exactly its fields with the
+        values sent, an empty one writing none: a quote or backslash in Origin or
+        User-Agent cannot close the quoting, so no second ``via-ui=`` exists."""
+        for origin in HOSTILE_ACTOR_VALUES:
+            for ua in HOSTILE_ACTOR_VALUES:
+                with self.subTest(origin=origin, ua=ua):
+                    actor = cp.provenance._actor(_FakeRequest(peer="172.31.0.3", headers={
+                        cp.provenance.ACTOR_HEADER: "172.18.0.1",
+                        "origin": origin, "user-agent": ua}))
+                    self.assertEqual(shlex.split(actor), [
+                        "peer=172.31.0.3", "via-ui=172.18.0.1",
+                        *([f"origin={origin}"] if origin else []),
+                        *([f"ua={ua}"] if ua else [])])
+
+    def test_an_empty_header_writes_no_field(self):
+        actor = cp.provenance._actor(_FakeRequest(peer="172.31.0.3", headers={
+            cp.provenance.ACTOR_HEADER: "", "origin": "", "user-agent": ""}))
+        self.assertEqual(actor, "peer=172.31.0.3")
+
+    def test_a_long_hostile_value_is_cut_before_it_is_escaped(self):
+        """Escaping first and cutting after can end the value on half an escape, a
+        lone backslash that swallows the closing quote: ``a`` then quotes puts the
+        cut there."""
+        cap = cp.provenance._ACTOR_UA_MAX
+        for value in ('"' * 5000, "\\" * 5000, "a" + '"' * 5000):
+            with self.subTest(value=value[:3]):
+                actor = cp.provenance._actor(_FakeRequest(peer="172.31.0.3", headers={
+                    "origin": value, "user-agent": value}))
+                self.assertEqual(shlex.split(actor), [
+                    "peer=172.31.0.3", f"origin={value[:cap]}", f"ua={value[:cap]}"])
+                # Each quoted value is bounded at twice the cap and its quotes.
+                self.assertLessEqual(len(actor), len("peer=172.31.0.3 origin= ua=")
+                                     + 2 * (2 * cap + 2))
 
     def test_actor_tolerates_a_bare_request(self):
         self.assertIn("peer=?", cp.provenance._actor(_FakeRequest(peer=None)))

@@ -24,7 +24,9 @@
 // asserts first (`peer=`, then `via-ui=`) and the forgeable `origin=` and `ua=` after
 // them. A label is text any caller can type into its Origin or User-Agent, so only
 // position tells a relayed address from a claimed one: the cell keeps the leading
-// `peer=` token, and a `via-ui=` token only when it comes straight after it.
+// `peer=` token, and a `via-ui=` token only when it comes straight after it. New rows
+// quote and escape `origin=` and `ua=`; rows written before that do not, so position
+// stays the rule.
 //
 // The full string still goes in the cell's `title`, and the audit record is untouched:
 // this shortens a rendering, never the stored value.

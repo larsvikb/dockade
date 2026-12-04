@@ -22,6 +22,15 @@ ACTOR_HEADER = "x-dockade-actor"
 _ACTOR_UA_MAX = 120
 
 
+def _quoted(value: str) -> str:
+    """A self-reported value as one double-quoted token, ``\\`` and ``"`` escaped, so
+    nothing a caller sends can close the quote and read as a field of its own. Cut
+    before escaping, so the cut never splits an escape and leaves a ``\\`` that
+    swallows the closing quote."""
+    cut = value[:_ACTOR_UA_MAX]
+    return '"' + cut.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _actor(request) -> str:
     """The actor string, in labelled fields because each is trusted differently:
       - ``peer``   — the socket address this process observed. The caller cannot forge
@@ -38,7 +47,16 @@ def _actor(request) -> str:
     strips a caller's copy, and the tool gateway, which reaches the tool listener
     directly, sets none. Through either, neither value holds a space. A process on the
     host can set the header too (SECURITY.md, "Out of scope"), and its value is then
-    free text, which the cell cuts at the first whitespace."""
+    free text, which the cell cuts at the first whitespace.
+
+    The format is what Python's ``shlex.split`` parses: space-separated
+    ``label=value`` tokens, each self-reported value double-quoted with ``\\`` and
+    ``"`` escaped, as in ``origin="http://127.0.0.1:28090"``. It holds while
+    ``via-ui`` is as the relay sets it, an address; a host-set one holding a ``"``
+    can break the parse. Not a string to paste into a shell, which expands ``$(...)``
+    and backticks inside double quotes. Rows written
+    before that rule hold an unquoted ``origin`` and an unescaped ``ua``, so a reader
+    still goes by position, not by quote rules."""
     if request is None:                      # hand-invoked / non-HTTP caller
         return "unrecorded (no request context)"
     client = getattr(request, "client", None)
@@ -49,8 +67,8 @@ def _actor(request) -> str:
         parts.append(f"via-ui={asserted}")
     origin = headers.get("origin")
     if origin:
-        parts.append(f"origin={origin[:_ACTOR_UA_MAX]}")
+        parts.append(f"origin={_quoted(origin)}")
     ua = headers.get("user-agent")
     if ua:
-        parts.append(f'ua="{ua[:_ACTOR_UA_MAX]}"')
+        parts.append(f"ua={_quoted(ua)}")
     return " ".join(parts)

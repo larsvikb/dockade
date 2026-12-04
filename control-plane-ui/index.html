@@ -241,6 +241,10 @@
   button.deny { border-color: #4d1f22; }
   button:disabled { opacity: .5; cursor: default; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  /* A table wider than the window scrolls sideways in this box rather than widening
+     the page, so the text and forms around it stay in the window. A block, so where the
+     table fits the box is the table's width and nothing scrolls. */
+  .table-scroll { overflow-x: auto; }
   td, th { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
   th { color: var(--dim); font-weight: 500; }
   .tag { font-size: 11px; padding: 1px 6px; border-radius: 4px; font-weight: 600; }
@@ -669,13 +673,15 @@
          table — the same discipline the rule form's preview follows. Polite, because
          it changes as a consequence of typing. -->
     <div class="note" id="server-preview" aria-live="polite"></div>
-    <table>
-      <thead>
-        <tr><th>server</th><th>state</th><th>endpoint</th><th>auth</th><th>rules</th>
-            <th></th></tr>
-      </thead>
-      <tbody id="servers"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>server</th><th>state</th><th>endpoint</th><th>auth</th><th>rules</th>
+              <th></th></tr>
+        </thead>
+        <tbody id="servers"></tbody>
+      </table>
+    </div>
     <!-- Below the table, next to the rows it qualifies. Says nothing about whether a
          server's SECRET resolves: only the gateway can know that, and it has no way to
          tell this page yet. -->
@@ -731,21 +737,24 @@
       effects whatever you answer. Off unless you set it on a rule; moving the rule off
       <code>ask</code> turns it off.
     </div>
-    <table>
-      <thead>
-        <!-- `exposed` is the rule read back against the server's current surface:
-             yes, no, or unknown when nobody has been able to ask. A rule for a tool
-             that is not there decides nothing while reading exactly like one that
-             does, which is the whole reason the column is here.
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <!-- `exposed` is the rule read back against the server's current surface:
+               yes, no, or unknown when nobody has been able to ask. A rule for a tool
+               that is not there decides nothing while reading exactly like one that
+               does, which is the whole reason the column is here.
 
-             No `source` column, unlike the egress table: no file seeds `tool_rules`,
-             so every row in it is an operator's and the column would hold one value. -->
+               No `source` column, unlike the egress table: no file seeds
+               `tool_rules`, so every row in it is an operator's and the column would
+               hold one value. -->
 
-        <tr><th>server</th><th>tool</th><th>action</th><th>exposed</th>
-          <th>added</th><th></th></tr>
-      </thead>
-      <tbody id="toolrules"></tbody>
-    </table>
+          <tr><th>server</th><th>tool</th><th>action</th><th>exposed</th>
+            <th>added</th><th></th></tr>
+        </thead>
+        <tbody id="toolrules"></tbody>
+      </table>
+    </div>
     <!-- Same job as `rules-empty`, and the empty case says more here: an empty egress
          policy holds everything for a human, an empty tool policy refuses everything
          outright. The table is one server's, so the empty case also tells "no rules
@@ -764,13 +773,15 @@
       out.
     </div>
     <!-- No add form: a pin is written by resolving a card, as a lease is. -->
-    <table>
-      <thead>
-        <tr><th>server</th><th>tool</th><th>pinned</th><th>decides</th>
-          <th>expires in</th><th>pinned at</th><th></th></tr>
-      </thead>
-      <tbody id="toolpins"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>server</th><th>tool</th><th>pinned</th><th>decides</th>
+            <th>expires in</th><th>pinned at</th><th></th></tr>
+        </thead>
+        <tbody id="toolpins"></tbody>
+      </table>
+    </div>
     <div class="empty" id="toolpins-empty" hidden></div>
   </section>
 </main>

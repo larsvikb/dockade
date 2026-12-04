@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
 from _loader import load_control_plane, load_discovery, load_inventory
@@ -877,6 +878,26 @@ class ServerRequestTests(unittest.TestCase):
         self.assertEqual(lines, [self.UNDELIVERED
                                  + "no complete reply from mcp-github within 0.3s"])
 
+    def test_an_answer_whose_connect_times_out_is_logged_never_sent(self):
+        # The call's own connect goes through; the answer's times out.
+        real = socket.create_connection
+        connects = []
+
+        def create_connection(*args, **kwargs):
+            connects.append(args[0])
+            if len(connects) > 1:
+                raise TimeoutError("timed out")
+            return real(*args, **kwargs)
+
+        upstream = _Upstream(self, self._ping_then_result)
+        with mock.patch.object(self.discovery, "TIMEOUT", 3), \
+                mock.patch("socket.create_connection", create_connection):
+            response, lines = self.post(upstream)
+        self.assertEqual(response["result"], _result("done"))
+        self.assertEqual(len(connects), 2)
+        self.assertEqual(lines, [self.UNDELIVERED + "no connection to mcp-github "
+                                 "within 3s; nothing was sent"])
+
     def test_why_an_answer_failed_is_logged_capped(self):
         # The reason phrase is the server's, of any length, once per request it sends.
         upstream = _Upstream(self, self._ping_then_result, answer_status=500,
@@ -1141,6 +1162,10 @@ class DeadlineTests(_LoopbackCase):
     def overrun(self, budget: float, server: str = "mcp-github") -> str:
         return f"no complete reply from {server} within {budget}s"
 
+    @staticmethod
+    def never_sent(budget: float, server: str = "mcp-github") -> str:
+        return f"no connection to {server} within {budget}s; nothing was sent"
+
     def test_a_server_holding_its_reply_under_a_per_read_timeout_overruns(self):
         sse = ("text/event-stream", "Transfer-Encoding: chunked")
         for label, head, drip in (
@@ -1273,17 +1298,20 @@ class DeadlineTests(_LoopbackCase):
         with mock.patch.object(self.discovery._OPENER, "open",
                                lambda *a, **k: opened.append(a)):
             error, _took = self.refused(9, self.discovery.Deadline(0))
-        self.assertEqual((str(error), error.kind), (self.overrun(0), "timeout"))
+        self.assertEqual((str(error), error.kind),
+                         (self.never_sent(0), "transport-error"))
         self.assertEqual(opened, [])
 
     def test_a_request_after_the_deadline_is_not_answered_and_the_call_overruns(self):
         # Read late, past a deadline no watchdog enforces here: the stand-in for the
-        # dial has no socket.
+        # dial has no socket, so it marks the watch connected itself, as the real
+        # connect would have, and the call is one whose request was out.
         dialled = []
 
         @contextlib.contextmanager
         def late(request, *_args, **_kwargs):
             dialled.append(request)
+            request.watch.registered = True
             time.sleep(0.3)
             ident = json.loads(request.data)["id"]
             yield Reply('data: {"jsonrpc": "2.0", "id": 5, "method": "ping"}\n\n'
@@ -1298,7 +1326,7 @@ class DeadlineTests(_LoopbackCase):
             "tool-gateway: mcp-github: the answer to its ping request was not sent — "
             + self.overrun(0.1)])
 
-    def test_nothing_left_at_the_connect_is_the_overrun_not_a_socket_error(self):
+    def test_nothing_left_at_the_connect_is_never_sent_not_a_socket_error(self):
         # Between the check before the dial and the connect, the time can run out; a
         # timeout of zero would make the connect non-blocking, one below it raise.
         listener = socket.create_server(("127.0.0.1", 0))
@@ -1309,7 +1337,14 @@ class DeadlineTests(_LoopbackCase):
                 deadline.passed = lambda: False
                 deadline.remaining = lambda left=left: left
                 error, _took = self.refused(listener.getsockname()[1], deadline)
-                self.assertEqual((str(error), error.kind), (self.overrun(5), "timeout"))
+                self.assertEqual((str(error), error.kind),
+                                 (self.never_sent(5), "transport-error"))
+
+    def test_never_sent_rounds_the_budget_as_the_overrun_does(self):
+        deadline = self.discovery.Deadline(2.345)
+        self.assertEqual(
+            (str(deadline.never_sent("mcp-github")), str(deadline.overrun("mcp-github"))),
+            (self.never_sent(2.3), self.overrun(2.3)))
 
     def test_a_deadline_with_nothing_left_has_passed(self):
         deadline = self.discovery.Deadline(5)
@@ -1340,7 +1375,7 @@ class DeadlineTests(_LoopbackCase):
 
     def test_a_socket_timeout_once_connected_is_the_overrun(self):
         # The socket's own timeout and the watchdog end together; the socket winning
-        # must not read as the connect's "no answer". The watchdog is stood down, and
+        # must not read as a connect that never sent. The watchdog is stood down, and
         # the listener never accepts: the kernel completes the connect, nothing answers.
         self.discovery._watchdog = lambda: None
         silent = socket.create_server(("127.0.0.1", 0))
@@ -1355,15 +1390,33 @@ class DeadlineTests(_LoopbackCase):
         self.post(server.port, self.discovery.Deadline(30))
         self.assertEqual(self.discovery._WATCHED, [])
 
-    def test_a_connect_timeout_keeps_its_wording(self):
-        # Nothing was received, so not "no complete reply".
+    def test_a_connect_timeout_is_never_sent(self):
+        # urllib wraps it in URLError; nothing was written, so it cannot have run.
         def create_connection(*_args, **_kwargs):
             raise TimeoutError("timed out")
 
         with mock.patch("socket.create_connection", create_connection):
             error, _took = self.refused(9, self.discovery.Deadline(5))
         self.assertEqual((str(error), error.kind),
-                         ("no answer from mcp-github within 5s", "timeout"))
+                         (self.never_sent(5), "transport-error"))
+
+    def test_a_send_timing_out_after_the_connect_is_the_overrun(self):
+        # urllib wraps a timeout on the send in URLError exactly as it wraps the
+        # connect's, so only the connect having happened tells them apart: the request
+        # may be partly on the wire.
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def send(connection, _data):
+            if connection.sock is None:
+                connection.connect()
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(http.client.HTTPConnection, "send", send):
+            error, _took = self.refused(listener.getsockname()[1],
+                                        self.discovery.Deadline(5))
+        self.assertEqual((str(error), error.kind), (self.overrun(5), "timeout"))
+        self.assertIsInstance(error.__cause__, urllib.error.URLError)
 
     def test_a_tools_list_is_bound_by_the_discovery_timeout_and_the_round_goes_on(self):
         stalled = _Raw(self, lambda _ident: _head("application/json",

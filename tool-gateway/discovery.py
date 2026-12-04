@@ -179,9 +179,11 @@ class DiscoveryError(Exception):
     ``kind`` exists for the OUTCOME audit and for nothing else. Every caller here does
     the same thing with this exception — report it and move on — so it does not need
     subclasses; what the record needs is one fact the message cannot be trusted to
-    carry. A timeout and a refused connection are both "no answer", but only one of
-    them may have LANDED upstream, and for an approved write that is the difference
-    between "it did not happen" and "it might have". The third kind, ``too-large``, is
+    carry. A timeout once connected and a refused connection are both "no answer", but
+    only the first may have LANDED upstream, and for an approved write that is the
+    difference between "it did not happen" and "it might have". A dial that ran out of
+    time before its socket connected sent nothing, so it is the refused kind
+    (``Deadline.never_sent``), not a timeout. The third kind, ``too-large``, is
     a reply refused for size (``_Reply``): the server answered, and the call most
     likely ran. Reading any of that back out of the message text would be the same
     prose-parsing the audit columns exist to avoid.
@@ -573,11 +575,19 @@ class Deadline:
             f"no complete reply from {server} within {round(self.budget, 1)}s",
             kind="timeout")
 
+    def never_sent(self, server: str) -> DiscoveryError:
+        """What a dial that ran out of time before its socket connected is recorded
+        as: ``transport-error``, since no byte of the request was written, so it
+        cannot have run."""
+        return DiscoveryError(
+            f"no connection to {server} within {round(self.budget, 1)}s; nothing was "
+            f"sent")
+
 
 class _Overrun(Exception):
-    """A dial's deadline passed: raised where that is found, and turned into the
-    deadline's ``overrun`` by ``_dial``. Not an OSError, so urllib passes it through
-    unwrapped."""
+    """A dial's deadline passed: raised where that is found, and turned by ``_dial``
+    into the deadline's ``overrun`` once the socket had connected, its ``never_sent``
+    before. Not an OSError, so urllib passes it through unwrapped."""
 
 
 class _Watch:
@@ -674,8 +684,8 @@ class _BoundedConnection(http.client.HTTPConnection):
 
     def connect(self):
         remaining = self._watch_of.deadline.remaining()
-        # Nothing left is the overrun, never a timeout of zero (non-blocking) or below
-        # (a ValueError) handed to the socket.
+        # Nothing left ends the dial unconnected, so never sent, rather than handing
+        # the socket a timeout of zero (non-blocking) or below (a ValueError).
         if remaining <= 0:
             raise _Overrun()
         self.timeout = remaining
@@ -934,9 +944,9 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
     Bound by ``deadline`` from the connect until this function exits, below
     http.client: the connect waits only what remains, and the watchdog shuts the
     socket down when the deadline passes, whatever read is under way. A deadline
-    already passed dials nothing."""
+    already passed dials nothing, and is never sent."""
     if deadline.passed():
-        raise deadline.overrun(server)
+        raise deadline.never_sent(server)
     address, port, path = target
     # The URL is assembled here and nowhere else, and the scheme is a literal, so there
     # is no S310 to suppress: the address is one `_placed` has put on mcp-net, and the
@@ -951,13 +961,18 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
             with _OPENER.open(request, timeout=deadline.budget) as response:
                 yield _Reply(response, server, watch)
         except Exception as exc:
-            # THE OVERRUN FIRST. Once the watchdog has shut the socket down, any
-            # failure is that cut, never what the server sent; so is a socket timeout
-            # once the socket was connected, which only beat the watchdog to it. The
-            # request was out, so it is `timeout`: an approved write may have landed.
-            if (isinstance(exc, _Overrun) or watch.fired
-                    or (watch.registered and _timed_out(exc))):
-                raise deadline.overrun(server) from exc
+            # THE DEADLINE FIRST. Once the watchdog has shut the socket down, any
+            # failure is that cut, never what the server sent; a socket timeout only
+            # beat the watchdog to it. Which side of the connect it fell on is read off
+            # the watch, not off how urllib spelled it: urllib wraps a send after the
+            # connect in URLError just as it wraps the connect. Connected (the watchdog
+            # fires only on a connected socket), the request may be out, so it is
+            # `timeout`: an approved write may have landed. Not connected, nothing was
+            # written.
+            if isinstance(exc, _Overrun) or watch.fired or _timed_out(exc):
+                if watch.registered:
+                    raise deadline.overrun(server) from exc
+                raise deadline.never_sent(server) from exc
             raise
     except urllib.error.HTTPError as exc:
         # The reason phrase and the Location are the SERVER'S text, and this message is
@@ -975,13 +990,7 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
         raise DiscoveryError(f"HTTP {exc.code} from {server} — {exc.reason!r}",
                              status=exc.code) from exc
     except (urllib.error.URLError, OSError) as exc:
-        # TIMEOUT SEPARATED FIRST: a timeout here is the connect's, since one after it
-        # is the overrun above. Nothing was received, so it keeps the wording it always
-        # had, and the kind (task 443).
-        if _timed_out(exc):
-            raise DiscoveryError(
-                f"no answer from {server} within {round(deadline.budget, 1)}s",
-                kind="timeout") from exc
+        # Never a timeout: every one is classified above.
         raise DiscoveryError(f"unreachable: {exc}") from exc
     except http.client.HTTPException as exc:
         # A reply that is not HTTP (`BadStatusLine` and kin), which is not an OSError,
@@ -995,8 +1004,10 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
 
 def _timed_out(exc: BaseException) -> bool:
     """Whether ``exc`` is a socket timeout. urlopen surfaces one either bare (it is an
-    OSError subclass) or wrapped in URLError, and both spellings occur: the wrapped one
-    on a connect timeout, the bare one on a read timeout."""
+    OSError subclass) or wrapped in URLError: wrapped when it is raised inside the
+    request, the connect and the send alike, bare when it is raised reading the
+    reply. Which tells nothing of whether the request was out; ``_dial`` reads that off
+    the watch."""
     return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None),
                                                         TimeoutError)
 

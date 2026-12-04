@@ -343,8 +343,9 @@ containment is capability + egress, not file bits or any settings scope.
 
 The default **status line** ships this way. It shows a sandbox indicator,
 directory, git branch, the session id's first eight characters (why, in
-`sandbox-common/statusline.sh`), **used context window** (tokens + %), and 5h/7d
-subscription rate-limit usage with reset countdowns. The **script
+`sandbox-common/statusline.sh`), **used context window** (tokens + %), and
+subscription rate-limit usage with reset countdowns: Claude's 5h/7d windows, or agy's
+quota buckets. The **script
 itself stays root-owned and baked** at `/etc/claude-code/statusline.sh`, so the
 non-root agent can toggle the pointer but not tamper with the code it runs — an
 acceptable trade-off for a cosmetic feature. User-scope delivery (not managed
@@ -355,8 +356,9 @@ records per path, so each `/workspace/<folder-name>` is trusted on its own.
 agy's tier bakes the same script at `/etc/antigravity/statusline.sh`, root-owned
 for the same reason, with the pointer in its `settings.json`. For agy the id shown
 is the launch's `$DOCKADE_SESSION_ID`, which wins over any id in the payload because
-it is the one agy's claims are made under. agy sends no rate limits, before or
-after a turn (NOTES.md), so the rate-limit segments do not show.
+it is the one agy's claims are made under. agy sends no rate limits; from shortly
+after it starts it sends a quota (NOTES.md), whose measured buckets show in their
+place.
 
 The **yolo disclaimer acceptance ships this way too** —
 `skipDangerousModePermissionPrompt: true` in the template. This is a consequence of

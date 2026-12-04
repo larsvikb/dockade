@@ -16,12 +16,16 @@ constant appeasement gets deleted, and takes the useful ones with it.
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import tokenize
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -59,8 +63,43 @@ def _tracked(root: Path = ROOT) -> list[str]:
     return [f for f in out.stdout.split("\0") if f] if out.returncode == 0 else []
 
 
-def _docs() -> list[str]:
-    return [f for f in _tracked() if f.endswith(".md")]
+def _docs(root: Path = ROOT) -> list[str]:
+    return [f for f in _tracked(root) if f.endswith(".md")]
+
+
+def _texts(root: Path = ROOT) -> Iterator[tuple[str, str]]:
+    """(name, text) for each tracked file that is a regular file and reads as UTF-8."""
+    for name in _tracked(root):
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            yield name, path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+
+
+@contextlib.contextmanager
+def _planted_repo(tracked: dict[str, str],
+                  untracked: dict[str, str] | None = None) -> Iterator[Path]:
+    """A temp git repository whose index holds ``tracked`` (name: text), with
+    ``untracked`` written beside it, where a name ending in ``/`` is an empty
+    directory. A git hook exports GIT_DIR and GIT_INDEX_FILE: inherited, they would
+    point these commands at the real repository, so GIT_* is stripped for as long as
+    the repository lives. ``add -f``, past a global ignore."""
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, clean, clear=True):
+        root = Path(tmp)
+        subprocess.run([_GIT, "-C", tmp, "init", "-q"], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
+        for name, text in {**tracked, **(untracked or {})}.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            if name.endswith("/"):
+                (root / name).mkdir(exist_ok=True)
+            else:
+                (root / name).write_text(text, encoding="utf-8")
+        if tracked:
+            subprocess.run([_GIT, "-C", tmp, "add", "-f", "--", *tracked], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
+        yield root
 
 
 def _lead_ins(text: str) -> set[str]:
@@ -138,16 +177,160 @@ class TrackedListingTests(_NeedsGit):
 
     def test_a_name_with_a_space_or_a_non_ascii_byte_arrives_whole(self):
         names = ["plain.md", "with space.md", "ångström.md"]
-        # A git hook exports GIT_DIR and GIT_INDEX_FILE: inherited, they would stage
-        # these names into the real repository's index. -f, past a global ignore.
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, clean, clear=True):
-            git = [_GIT, "-C", tmp]
-            subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
-            for name in names:
-                (Path(tmp) / name).touch()
-            subprocess.run([*git, "add", "-f", "--", *names], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
-            self.assertEqual(sorted(_tracked(Path(tmp))), sorted(names))
+        with _planted_repo(dict.fromkeys(names, "")) as root:
+            self.assertEqual(sorted(_tracked(root)), sorted(names))
+
+
+#: A backtick and a double quote, from which every planted text below is built at run
+#: time: written out in this file, a planted citation or path would be read by the
+#: guards over the real tree.
+_B, _Q = "`", '"'
+
+
+class DocGuardReaderTests(_NeedsGit):
+    """The readers behind the path, citation and cited-artifact guards, each run on one
+    planted repository. A case the guard accepts is asserted read as well as passing,
+    since one absent from the failures could have been skipped instead."""
+
+    #: Paths a doc names in backticks, each on its own line: (token, reported).
+    PATHS = (
+        # Resolved by the index and the tracked .gitignore, not by the disk.
+        ("tests/a.py", False), ("lib/sub", False),
+        ("tests/untracked.sh", True),       # on disk, untracked
+        ("tests/excluded.sh", True),        # on disk, ignored by .git/info/exclude only
+        ("lib/nested.sh", True),            # on disk, ignored by an untracked .gitignore only
+        ("tests/genx", True),               # a directory on disk, re-included by a negation
+        ("lib/su", True),                   # a prefix of a tracked directory, no segment of one
+        ("tests/x.log", False),             # a broad pattern, nothing on disk
+        ("tests/cache", False),             # a directory pattern, no directory on disk
+        ("tests/keep.log", False),          # a broad pattern, then a directory-only negation
+        # A placeholder or a wildcard is anything within one segment.
+        ("tests/cache/<name>", False), ("tests/<name>.py", False), ("tests/*.py", False),
+        ("tests/<name>.sh", True), ("tests/*.sh", True), ("lib/<name>.py", True),
+        ("tests/<name>.p", True),           # matches the start of a tracked name, not all of it
+        # A token with a space: whole, or its first word.
+        ("tests/missing.sh --flag", True), ("tests/a.py --flag", False),
+        ("lib/with space.md", False),
+    )
+
+    @classmethod
+    def _readme(cls) -> str:
+        paths = [f"- {_B}{token}{_B}" for token, _ in cls.PATHS]
+        return "\n".join([
+            "# planted", *paths,
+            "Not read, bare in prose: tests/bare.sh.",
+            f"- {_B}test_real{_B}, {_B}RealTests{_B}, {_B}test_async{_B}, {_B}test_ghost{_B},",
+            f"  {_B}test_elsewhere{_B}",
+            f"- {_B}make real FILE=x{_B}", f"- {_B}make nope FILE=x{_B}",
+            f"- {_B}make", f"  nope{_B}", f"- {_B}make tier=x up{_B}", ""])
+
+    @classmethod
+    @contextlib.contextmanager
+    def _planted(cls) -> Iterator[Path]:
+        doc, missing, present = "docs/A.md", "Missing Heading", "Real Heading"
+        cites = [f"{_B * 2}{doc}{_B * 2}, {_Q}{missing}{_Q} .",
+                 f"{_Q}{missing}{_Q} in {_B * 2}{doc}{_B * 2} .",
+                 f"{_B * 2}{doc}{_B * 2}, {_Q}{present}{_Q} .",
+                 f"docs/Gone.md, {_Q}{present}{_Q} .",
+                 f"docs/New.md, {_Q}{present}{_Q} .",
+                 f"/x/CLAUDE.md {_Q}Some Heading{_Q} .",
+                 f"{doc} {_Q}$CONFIG_DIR{_Q} .",
+                 f"append_operator_instructions /operator/CLAUDE.md {_Q}$CONFIG_DIR/CLAUDE.md{_Q}",
+                 f"case {_Q}$name{_Q} in CLAUDE.md|AGENTS.md) ;;",
+                 f"{_Q}Some Heading{_Q} in /config/CLAUDE.md ."]
+        tracked = {
+            "README.md": cls._readme(),
+            "docs/A.md": f"# A\n\n## {present}\n",
+            "cite.txt": "\n".join(cites) + "\n",
+            "tests/a.py": ("class RealTests:\n    def test_real(self):\n        pass\n"
+                           "async def test_async():\n    pass\n# test_ghost\n"),
+            "lib/sub/b.py": "", "lib/with space.md": "",
+            "src/x.py": "def test_elsewhere():\n    pass\n",
+            # Comments by tokenize: a docstring's and a string's # lines are not read.
+            "tests/fixture.py": (f"{_Q * 3}A docstring.\n# see tests/indoc.sh\n{_Q * 3}\n"
+                                 f"MAKEFILE = {_Q * 3}\n# see tests/instring.sh\n{_Q * 3}\n"
+                                 "x = 1  # see tests/trailing.sh\n# see tests/whole.sh\n"),
+            ".gitignore": "tests/cache/\n*.log\n!keep.log/\ntests/gen*/\n!tests/genx/\n",
+            "Makefile": "\n".join([
+                "real:", "\t@cat tests/unread.sh", "# see tests/gone.sh",
+                f"# see {_B}tests/gone2.sh{_B}", "  # see tests/a.py.",
+                "\t@true  # a trailing comment outside Python: tests/trail.sh", ""]),
+            "app.js": "// see tests/gone3.js\nconst x = 1;\n",
+        }
+        untracked = {"docs/New.md": f"## {present}\n", "tests/untracked.sh": "", "tests/excluded.sh": "", "lib/nested.sh": "",
+                     ".git/info/exclude": "tests/excluded.sh\n", "lib/.gitignore": "nested.sh\n",
+                     "tests/genx/": ""}
+        with _planted_repo(tracked, untracked) as root:
+            yield root
+
+    def _paths(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """(file, token) of what the path guard read, and of what it reported."""
+        with self._planted() as root:
+            return ([(f, t) for f, _, t in DocPathReferenceTests.references(root)],
+                    [(f, t) for f, _, t in DocPathReferenceTests.unresolved(root)])
+
+    def test_each_doc_path_is_read_and_resolved_by_the_index_and_tracked_gitignore(self):
+        read, reported = self._paths()
+        self.assertEqual([t for f, t in read if f == "README.md"],
+                         [token for token, _ in self.PATHS])
+        self.assertEqual([t for f, t in reported if f == "README.md"],
+                         [token for token, bad in self.PATHS if bad])
+
+    def test_a_tracked_excludes_file_that_is_no_gitignore_ignores_nothing(self):
+        # Configured relative, git names it by its tracked path, so only the name
+        # check tells it from a .gitignore.
+        with self._planted() as root:
+            (root / "lib" / "excludes").write_text("untracked.sh\n")
+            subprocess.run([_GIT, "-C", str(root), "add", "-f", "lib/excludes"], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
+            subprocess.run([_GIT, "-C", str(root), "config", "core.excludesFile", "lib/excludes"],  # noqa: S603 (absolute path from shutil.which, fixed args)
+                           check=True)
+            reported = [t for _, _, t in DocPathReferenceTests.unresolved(root)]
+        self.assertIn("tests/untracked.sh", reported)
+
+    def test_comments_are_read_for_paths_backticked_or_bare(self):
+        read, reported = self._paths()
+        comments = [("Makefile", "tests/gone.sh"), ("Makefile", "tests/gone2.sh"),
+                    ("app.js", "tests/gone3.js"), ("tests/fixture.py", "tests/trailing.sh"),
+                    ("tests/fixture.py", "tests/whole.sh")]
+        self.assertEqual(sorted(r for r in read if r[0] != "README.md"),
+                         sorted([*comments, ("Makefile", "tests/a.py")]))
+        self.assertEqual(sorted(r for r in reported if r[0] != "README.md"), sorted(comments))
+
+    def test_a_citation_is_read_in_one_or_two_backticks_and_a_shell_line_is_not(self):
+        with self._planted() as root:
+            read = SectionCitationTests.citations(root)
+            misses = SectionCitationTests.misses(root)
+        doc, gone, new = "docs/A.md", "docs/Gone.md", "docs/New.md"
+        self.assertEqual(sorted(read), sorted([("cite.txt", doc, "Missing Heading"),
+                                               ("cite.txt", doc, "Missing Heading"),
+                                               ("cite.txt", doc, "Real Heading"),
+                                               ("cite.txt", gone, "Real Heading"),
+                                               ("cite.txt", new, "Real Heading")]))
+        untracked = ("which is no tracked file: renamed or removed, or new and not yet "
+                     f"staged ({_B}git add -N{_B} is enough)")
+        self.assertEqual(sorted(misses), sorted([
+            ("cite.txt", doc, "Missing Heading",
+             f"cite.txt cites {doc} {_Q}Missing Heading{_Q}, which is not in it")] * 2 + [
+            ("cite.txt", d, "Real Heading", f"cite.txt cites {d}, {untracked}")
+            for d in (gone, new)]))
+
+    def test_a_test_name_must_be_defined_not_merely_mentioned(self):
+        with self._planted() as root:
+            cited = CitedArtifactTests.cited_test_names(root)
+            defined = CitedArtifactTests.defined_tests(root)
+        self.assertEqual(cited, [("README.md", "test_real"), ("README.md", "RealTests"),
+                                 ("README.md", "test_async"), ("README.md", "test_ghost"),
+                                 ("README.md", "test_elsewhere")])
+        self.assertEqual([n for _, n in cited if n not in defined],
+                         ["test_ghost", "test_elsewhere"])
+
+    def test_a_make_citation_is_read_past_arguments_and_a_line_break(self):
+        with self._planted() as root:
+            cited = CitedArtifactTests.cited_make_targets(root)
+            defined = CitedArtifactTests.make_targets(root)
+        self.assertEqual(cited, [("README.md", "real"), ("README.md", "nope"),
+                                 ("README.md", "nope")])
+        self.assertEqual(defined, {"real"})
 
 
 class NetworkRosterTests(unittest.TestCase):
@@ -263,36 +446,118 @@ class HomingClaimTests(_NeedsGit):
 
 
 class DocPathReferenceTests(_NeedsGit):
-    """A backticked repo path in a doc must exist.
+    """A repo path a doc names, or a comment in any other tracked file, exists.
 
-    Restricted to paths that START with a tracked top-level directory, which is
-    what keeps this quiet enough to survive: the docs are full of backticked
-    tokens that look like paths and are not — CIDRs (`172.16/12`), MIME types
+    Read: each backticked token in a tracked ``.md``, and the comments of every other
+    tracked text file, their paths backticked or bare. In Python a comment is what
+    ``tokenize`` calls one, a trailing one included, so a ``#`` line inside a string,
+    such as a test's planted Makefile, is not read. Elsewhere it is a line opening
+    with ``#`` or ``//``: a trailing ``#`` in shell or YAML may be a string's, a URL's
+    or ``$#``, and nothing short of each language's grammar tells them apart. Only a
+    token whose first segment is a tracked top-level directory counts, which is what
+    keeps this quiet enough to survive: the docs are full of backticked tokens that
+    look like paths and are not — CIDRs (`172.16/12`), MIME types
     (`text/event-stream`), MCP methods (`tools/call`), and files inside OTHER
     projects (`mitmproxy/tls.py`, `pkg/http/middleware/token.go`). Bare basenames
     like `addon.py` are also excluded: referring to a file by name is normal in
     prose here, and resolving them by search would guess.
+
+    Resolved against the index, not the disk: a path is a tracked file, a directory
+    holding tracked files, or a path a pattern in a tracked ``.gitignore`` ignores, not
+    one re-including it with ``!``. A file only in a checkout passed there and failed
+    in CI; a new file counts once staged, ``git add -N`` being enough. The ignore check
+    asks each path both ways, and either answer resolves it. With a trailing slash,
+    because a directory pattern (``cache/``) matches a slashless path only when the
+    directory is on disk. As written, because a directory-only negation after a
+    broader pattern (``*.log``, then ``!keep.log/``) leaves the slashed form matching
+    nothing at all. That one ask does see the disk, in the strict direction only: with
+    a directory of that name on disk, it meets the negation and the path is reported,
+    where a clean checkout would resolve it. Its cost: a path a
+    broad pattern covers (``*.log``) resolves whether or not it exists, which suits a
+    log the docs name before a run makes it. A ``*`` or a ``<name>`` placeholder is
+    anything within one segment, and resolves when a tracked path matches or the
+    ignore check passes the path as written. A token with a space resolves whole, or
+    by its first word: a command with its arguments.
+
+    Not read: bare paths in ``.md`` prose, which marks paths with backticks and where a
+    bare reader takes "proxies or tools" written with a slash for a path; Python
+    docstrings, which name user-scope files the repo does not track; block comments
+    continued by ``*``, which carry no line marker. An example path in a comment that
+    is not meant to exist starts with no tracked top-level directory.
     """
 
+    #: A path written bare in a comment: segments of word characters, dots, hyphens,
+    #: placeholders and wildcards, starting where no path character precedes it.
+    BARE = re.compile(r"(?<![\w./<>*-])[\w.-]+/[\w./<>*-]*")
+    COMMENT = re.compile(r"\s*(?:#|//)")
+    WILD = re.compile(r"\*|<[^<>/]*>")
+
+    @staticmethod
+    def _clean(token: str) -> str:
+        return token.rstrip(".,:;)").rstrip("/")
+
+    @classmethod
+    def _read_lines(cls, name: str, text: str) -> list[tuple[int, str]]:
+        """(line, text read) of a file: a doc whole, Python's comment tokens, and
+        elsewhere the lines opening as a comment."""
+        if name.endswith(".md"):
+            return list(enumerate(text.splitlines(), 1))
+        if name.endswith(".py"):
+            return [(tok.start[0], tok.string)
+                    for tok in tokenize.generate_tokens(io.StringIO(text).readline)
+                    if tok.type == tokenize.COMMENT]
+        return [(i, line) for i, line in enumerate(text.splitlines(), 1)
+                if cls.COMMENT.match(line)]
+
+    @classmethod
+    def references(cls, root: Path = ROOT) -> list[tuple[str, int, str]]:
+        """(file, line, token) for each token read as a repo path."""
+        topdirs = {t.split("/")[0] for t in _tracked(root) if "/" in t}
+        found = []
+        for name, text in _texts(root):
+            is_doc = name.endswith(".md")
+            for i, line in cls._read_lines(name, text):
+                tokens = [t.strip() for t in re.findall(r"`([^`]+)`", line)]
+                if not is_doc:
+                    tokens += cls.BARE.findall(re.sub(r"`[^`]*`", " ", line))
+                found += [(name, i, cls._clean(t)) for t in tokens
+                          if t and cls._clean(t.split()[0]).split("/")[0] in topdirs]
+        return found
+
+    @classmethod
+    def unresolved(cls, root: Path = ROOT) -> list[tuple[str, int, str]]:
+        """The references to nothing in the index or a tracked .gitignore."""
+        refs = cls.references(root)
+        tracked = set(_tracked(root))
+        known = tracked | {"/".join(f.split("/")[:k])
+                           for f in tracked for k in range(1, f.count("/") + 1)}
+
+        def forms(token: str) -> list[str]:
+            return [token, cls._clean(token.split()[0])] if " " in token else [token]
+
+        def in_index(path: str) -> bool:
+            if not cls.WILD.search(path):
+                return path in known
+            pattern = "[^/]*".join(map(re.escape, cls.WILD.split(path)))
+            return any(re.fullmatch(pattern, k) for k in known)
+
+        asked = sorted({q for _, _, token in refs for path in forms(token)
+                        if not in_index(path)
+                        for q in ([path] if cls.WILD.search(path) else [path, f"{path}/"])})
+        ignored = _tracked_gitignore_matches(asked, tracked, root) if asked else set()
+        return [(name, i, token) for name, i, token in refs
+                if not any(in_index(p) or p in ignored or f"{p}/" in ignored
+                           for p in forms(token))]
+
     def test_every_referenced_repo_path_exists(self):
-        tracked = set(_tracked())
-        topdirs = {t.split("/")[0] for t in tracked if "/" in t}
-        checked = 0
-        for doc in _docs():
-            text = (ROOT / doc).read_text()
-            for i, line in enumerate(text.splitlines(), 1):
-                for tok in re.findall(r"`([^`\s]+)`", line):
-                    path = tok.rstrip(".,:;)").rstrip("/")
-                    if path.split("/")[0] not in topdirs or "*" in path:
-                        continue
-                    checked += 1
-                    with self.subTest(doc=doc, line=i, path=path):
-                        self.assertTrue(
-                            path in tracked or (ROOT / path).exists(),
-                            f"{doc}:{i} references `{path}`, which does not exist "
-                            f"(renamed or removed without updating the doc)")
-        self.assertGreater(checked, 0, "no repo paths found in any doc — the glob "
-                                       "or the docs changed shape")
+        self.assertGreater(len(self.references()), 0, "no repo paths found in any doc — "
+                                                      "the glob or the docs changed shape")
+        for name, i, path in self.unresolved():
+            with self.subTest(file=name, line=i, path=path):
+                self.fail(f"{name}:{i} references `{path}`, which is no tracked file, no "
+                          f"directory of tracked files and nothing a tracked .gitignore "
+                          f"ignores: renamed or removed without updating it, or new and "
+                          f"not yet staged (`git add -N` is enough)")
 
 
 class InstructionFileTests(_NeedsGit):
@@ -466,15 +731,26 @@ class SectionCitationTests(_NeedsGit):
     Text, unless the phrase is the name of a section somewhere, and then it must name
     one in the file cited. A section that moves to another file leaves its name behind
     in the pointer that replaces it, so the text still matches. Twice, when a section
-    moved to a component's `DESIGN.md`, that hid a citation still naming the root."""
+    moved to a component's `DESIGN.md`, that hid a citation still naming the root.
 
-    #: `DESIGN.md, "X"`, `NOTES.md "X"`, `DESIGN.md → "X"` (the name may be backticked),
-    #: and `"X" in DESIGN.md`. The separator is required, so a file name inside a string
-    #: literal is not a citation. The path starts after any character a path can hold,
-    #: not at `\b`: there is no word boundary before `.`, so `.claude/` read as `claude/`.
-    NAMED_FIRST = re.compile(
-        r'(?<![\w./-])([\w./-]*[A-Z][\w./-]*\.md)`?(?:,\s*|:\s*|\s+|\s*→\s*)"([^"]{4,120})"')
-    QUOTE_FIRST = re.compile(r'"([^"]{4,120})"\s+in\s+`?([\w./-]*[A-Z][\w./-]*\.md)\b')
+    Every tracked text file is read, so a citation of a doc that no longer exists
+    fails rather than being skipped as no citation: a renamed doc is the false pass
+    this guard exists for. What the patterns below refuse instead is what cannot be a
+    citation at all, and the comment on them says which."""
+
+    #: `DESIGN.md, "X"`, `NOTES.md "X"`, `DESIGN.md → "X"` (the name may be in one or
+    #: two backticks, a docstring's usual form), and `"X" in DESIGN.md`. The separator
+    #: is required, so a file name inside a string literal is not a citation. The path
+    #: starts after any character a path can hold, not at `\b`: there is no word
+    #: boundary before `.`, so `.claude/` read as `claude/`. Nor at a `/`, in either
+    #: order: a repo path never starts with one, and a shell line passing an absolute
+    #: path and then a quoted argument read as a citation. A quoted part starting with
+    #: `$` is a shell variable, never a section's name, as in a shell `case` over
+    #: file names.
+    NAMED_FIRST = re.compile(r'(?<![\w./-])(?!/)([\w./-]*[A-Z][\w./-]*\.md)`{0,2}'
+                             r'(?:,\s*|:\s*|\s+|\s*→\s*)"(?!\$)([^"]{4,120})"')
+    QUOTE_FIRST = re.compile(r'"(?!\$)([^"]{4,120})"\s+in\s+`{0,2}'
+                             r'(?!/)([\w./-]*[A-Z][\w./-]*\.md)\b')
 
     @staticmethod
     def _flat(text: str) -> str:
@@ -485,39 +761,47 @@ class SectionCitationTests(_NeedsGit):
     def _norm(s: str) -> str:
         return re.sub(r"\s+", " ", s.lower().replace("*", "").replace("`", "")).strip()
 
-    def _citations(self):
+    @classmethod
+    def citations(cls, root: Path = ROOT) -> list[tuple[str, str, str]]:
         """(citing file, doc it names, phrase it quotes), for every tracked file."""
-        for name in _tracked():
-            path = ROOT / name
-            if not path.is_file():
-                continue
-            try:
-                text = self._flat(path.read_text())
-            except UnicodeDecodeError:
-                continue
-            for m in self.NAMED_FIRST.finditer(text):
-                yield name, *m.groups()
-            for m in self.QUOTE_FIRST.finditer(text):
-                yield name, *m.groups()[::-1]
+        found = []
+        for name, text in _texts(root):
+            flat = cls._flat(text)
+            found += [(name, *m.groups()) for m in cls.NAMED_FIRST.finditer(flat)]
+            found += [(name, *m.groups()[::-1]) for m in cls.QUOTE_FIRST.finditer(flat)]
+        return found
+
+    @classmethod
+    def misses(cls, root: Path = ROOT) -> list[tuple[str, str, str, str]]:
+        """(citing file, doc, phrase, why) for each citation its doc does not hold.
+
+        The doc must be tracked, not merely on disk, as in DocPathReferenceTests: a doc
+        only in a checkout passed there and failed in CI."""
+        failures = []
+        tracked = set(_tracked(root))
+        for name, doc, ref in cls.citations(root):
+            target = root / doc
+            if doc not in tracked:
+                failures.append((name, doc, ref, f"{name} cites {doc}, which is no tracked "
+                                                 f"file: renamed or removed, or new and not "
+                                                 f"yet staged (`git add -N` is enough)"))
+            elif cls._norm(ref) not in cls._norm(target.read_text()):
+                failures.append((name, doc, ref, f'{name} cites {doc} "{ref}", which is '
+                                                 f"not in it"))
+        return failures
 
     def test_every_cited_section_is_in_the_file_it_names(self):
-        checked = 0
-        for name, doc, ref in self._citations():
-            checked += 1
+        self.assertGreater(len(self.citations()), 0, "no citations found — the syntax "
+                                                     "changed and this checks nothing")
+        for name, doc, ref, why in self.misses():
             with self.subTest(file=name, doc=doc, ref=ref):
-                target = ROOT / doc
-                self.assertTrue(target.is_file(), f"{name} cites {doc}, which "
-                                                  f"does not exist")
-                self.assertTrue(self._norm(ref) in self._norm(target.read_text()),
-                                f'{name} cites {doc} "{ref}", which is not in it')
-        self.assertGreater(checked, 0, "no citations found — the syntax changed and "
-                                       "this checks nothing")
+                self.fail(why)
 
     def test_a_cited_section_name_is_one_in_the_file_it_names(self):
         names = {doc: {self._norm(n) for n in _lead_ins((ROOT / doc).read_text())}
                  for doc in _docs()}
         checked = 0
-        for name, doc, ref in self._citations():
+        for name, doc, ref in self.citations():
             phrase = self._norm(ref)
             homes = sorted(d for d, ns in names.items() if any(phrase in n for n in ns))
             if not homes:
@@ -585,9 +869,17 @@ class CitedArtifactTests(_NeedsGit):
 
     Both are load-bearing citations rather than decoration: the docs answer "how do
     you know?" by naming the test, and "how do I run it?" by naming the target. A
-    rename breaks the answer silently, and these are the two identifier kinds that
-    can be resolved with no false positives — a `test_*` name can only live in
-    ``tests/``, and a target can only be defined in the Makefile.
+    rename breaks the answer silently, and both kinds are resolvable by name alone,
+    with no false positives — a `test_*` name can only live in ``tests/``, and a target
+    can only be defined in the Makefile.
+
+    Read: a backticked `test_*` or `*Tests` name in a tracked ``.md``, which must be a
+    function or class defined in a tracked ``tests/**/*.py``; a name left only in a
+    comment or a string defines nothing, so a subtest's label cannot be cited. And a
+    backticked `make` citation there, arguments and a line break inside it included,
+    whose first word is the target; one that sets a variable before the target is not
+    read, since telling an option from a target needs make's own grammar. Citations in
+    code are not read here: fixture names and usage strings would fail it.
 
     Deliberately NOT extended to every backticked identifier. That reader finds
     ~18 symbols in no tracked source, and all of them are correct: upstream Claude
@@ -598,40 +890,56 @@ class CitedArtifactTests(_NeedsGit):
     guard with a growing exception list is one that gets appeased rather than read.
     """
 
+    TEST_NAME = re.compile(r"`(test_[a-z0-9_]+|[A-Z][A-Za-z0-9]*Tests)`")
+    #: Backticked only: bare "make" is an ordinary English verb, and scanning for it
+    #: reports "make it", "make the" and "make good" as targets. The target ends at
+    #: whitespace or the closing backtick, so `make foo_bar` is not read as `foo`.
+    MAKE = re.compile(r"`make\s+([a-z][a-z0-9-]*)(?=[\s`])[^`]*`")
+
+    @staticmethod
+    def defined_tests(root: Path = ROOT) -> set[str]:
+        """Each function and class name defined in a tracked ``tests/**/*.py``."""
+        return {node.name for name, text in _texts(root)
+                if name.startswith("tests/") and name.endswith(".py")
+                for node in ast.walk(ast.parse(text, name))
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+
+    @classmethod
+    def cited_test_names(cls, root: Path = ROOT) -> list[tuple[str, str]]:
+        """(doc, name) for each test name a tracked doc cites."""
+        return [(doc, m.group(1)) for doc in _docs(root)
+                for m in cls.TEST_NAME.finditer((root / doc).read_text())]
+
+    @staticmethod
+    def make_targets(root: Path = ROOT) -> set[str]:
+        return set(re.findall(r"^([a-z][a-z0-9-]*):", (root / "Makefile").read_text(), re.M))
+
+    @classmethod
+    def cited_make_targets(cls, root: Path = ROOT) -> list[tuple[str, str]]:
+        """(doc, target) for each make citation a tracked doc holds."""
+        return [(doc, m.group(1)) for doc in _docs(root)
+                for m in cls.MAKE.finditer((root / doc).read_text())]
+
     def test_every_cited_test_name_exists(self):
-        tests = "\n".join(
-            (ROOT / f).read_text() for f in _tracked()
-            if f.startswith("tests/") and f.endswith(".py"))
-        checked = 0
-        for doc in _docs():
-            text = (ROOT / doc).read_text()
-            for m in re.finditer(r"`(test_[a-z0-9_]+|[A-Z][A-Za-z0-9]*Tests)`", text):
-                name = m.group(1)
-                checked += 1
-                with self.subTest(doc=doc, name=name):
-                    self.assertRegex(
-                        tests, rf"\b{re.escape(name)}\b",
-                        f"{doc} cites {name}, which no file under tests/ defines")
-        self.assertGreater(checked, 0, "no test names cited in any doc")
+        defined = self.defined_tests()
+        cited = self.cited_test_names()
+        self.assertGreater(len(cited), 0, "no test names cited in any doc")
+        for doc, name in cited:
+            with self.subTest(doc=doc, name=name):
+                self.assertIn(name, defined, f"{doc} cites {name}, which no function or "
+                                             f"class under tests/ is")
 
     def test_every_cited_make_target_exists(self):
-        makefile = (ROOT / "Makefile").read_text()
-        defined = set(re.findall(r"^([a-z][a-z0-9-]*):", makefile, re.M))
+        defined = self.make_targets()
         self.assertIn("check", defined, "the Makefile target reader found nothing "
                                         "recognisable — did the file change shape?")
-        checked = 0
-        for doc in _docs():
-            text = (ROOT / doc).read_text()
-            # Backticked only. Bare "make" is an ordinary English verb, and scanning
-            # for it reports "make it", "make the" and "make good" as targets.
-            for m in re.finditer(r"`make ([a-z][a-z0-9-]*)`", text):
-                target = m.group(1)
-                checked += 1
-                with self.subTest(doc=doc, target=target):
-                    self.assertIn(target, defined,
-                                  f"{doc} tells the reader to run `make {target}`, "
-                                  f"which the Makefile does not define")
-        self.assertGreater(checked, 0, "no `make <target>` citations found in docs")
+        cited = self.cited_make_targets()
+        self.assertGreater(len(cited), 0, "no `make <target>` citations found in docs")
+        for doc, target in cited:
+            with self.subTest(doc=doc, target=target):
+                self.assertIn(target, defined,
+                              f"{doc} tells the reader to run `make {target}`, "
+                              f"which the Makefile does not define")
 
 
 class ShippedComponentTests(_NeedsGit):
@@ -986,17 +1294,17 @@ def _layout_entries(text: str, doc: str = "README.md") -> list[tuple[int, str, b
     return entries
 
 
-def _ignored_by_tracked_gitignore(dirs: list[str], tracked: set[str],
-                                  root: Path = ROOT) -> set[str]:
-    """The directories of ``dirs`` a pattern in a tracked ``.gitignore`` ignores.
+def _tracked_gitignore_matches(paths: list[str], tracked: set[str],
+                               root: Path = ROOT) -> set[str]:
+    """The paths of ``paths``, as written, a pattern in a tracked ``.gitignore`` ignores.
 
-    Each is asked with its trailing slash, so the answer does not depend on the
-    directory being on disk. A match from .git/info/exclude, a global excludes file
-    or an untracked .gitignore does not count, so a checkout and CI agree; nor does
-    a ``!`` pattern, which re-includes rather than ignores."""
+    A match from .git/info/exclude, a global excludes file or an untracked .gitignore
+    does not count, so a checkout and CI agree; nor does a ``!`` pattern, which
+    re-includes rather than ignores. Each path must lie inside ``root``: git exits
+    128 on one outside it, and any exit but 0 or 1 raises."""
     out = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
         [_GIT, "-C", str(root), "check-ignore", "--no-index", "-v", "-n", "-z", "--stdin"],
-        input="".join(f"{d}/\0" for d in dirs), capture_output=True,
+        input="".join(f"{p}\0" for p in paths), capture_output=True,
         encoding="utf-8", errors="surrogateescape", check=False)
     if out.returncode not in (0, 1):
         raise AssertionError(f"git check-ignore exited {out.returncode}: {out.stderr}")
@@ -1006,8 +1314,18 @@ def _ignored_by_tracked_gitignore(dirs: list[str], tracked: set[str],
         source, _, pattern, path = fields[i:i + 4]
         if (source in tracked and Path(source).name == ".gitignore"
                 and not pattern.startswith("!")):
-            ignored.add(path.rstrip("/"))
+            ignored.add(path)
     return ignored
+
+
+def _ignored_by_tracked_gitignore(dirs: list[str], tracked: set[str],
+                                  root: Path = ROOT) -> set[str]:
+    """The directories of ``dirs`` a pattern in a tracked ``.gitignore`` ignores.
+
+    Each is asked with its trailing slash, so the answer does not depend on the
+    directory being on disk."""
+    return {p.rstrip("/") for p in
+            _tracked_gitignore_matches([f"{d}/" for d in dirs], tracked, root)}
 
 
 def _layout_failures(entries: list[tuple[int, str, bool]],
@@ -1150,24 +1468,10 @@ class LayoutTreeTests(_NeedsGit):
         ``a/sub/c.py``, ``top.md`` and a .gitignore holding ``ignore``. ``exclude`` goes
         to .git/info/exclude and ``nested`` to an untracked .gitignore in ``a/``;
         ``on_disk`` are directories made there, untracked."""
-        # GIT_* stripped, as in TrackedListingTests: a hook's GIT_DIR would point
-        # these commands at the real repository.
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         files = {"a/b.sh": "", "a/sub/c.py": "", "top.md": "", ".gitignore": ignore}
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, clean, clear=True):
-            root = Path(tmp)
-            git = [_GIT, "-C", tmp]
-            subprocess.run([*git, "init", "-q"], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
-            for name, body in files.items():
-                (root / name).parent.mkdir(parents=True, exist_ok=True)
-                (root / name).write_text(body)
-            subprocess.run([*git, "add", "-f", "--", *files], check=True)  # noqa: S603 (absolute path from shutil.which, fixed args)
-            (root / ".git" / "info").mkdir(exist_ok=True)
-            (root / ".git" / "info" / "exclude").write_text(exclude)
-            if nested:
-                (root / "a" / ".gitignore").write_text(nested)
-            for d in on_disk:
-                (root / d).mkdir(parents=True)
+        untracked = {".git/info/exclude": exclude, **({"a/.gitignore": nested} if nested else {}),
+                     **{f"{d}/": "" for d in on_disk}}
+        with _planted_repo(files, untracked) as root:
             entries = self._entries("r/", *tree)
             return [(n, path) for n, path, _ in _layout_failures(entries, root)]
 

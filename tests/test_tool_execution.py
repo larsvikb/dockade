@@ -1746,8 +1746,12 @@ class OutcomeRecordTests(ExecutionTestCase):
                     conn.sendall(drip)
 
         threading.Thread(target=serve, daemon=True).start()
-        roster = [{**ROSTER[0], "endpoint": {"port": listener.getsockname()[1],
-                                             "path": "/mcp"}}]
+        return self._through_real_post(listener.getsockname()[1])
+
+    def _through_real_post(self, port: int) -> dict:
+        """One allowed call through the real ``post`` to ``port`` on loopback, and the
+        result the agent got."""
+        roster = [{**ROSTER[0], "endpoint": {"port": port, "path": "/mcp"}}]
         self.execute.surface.publish(roster, [RESULT])
         self.execute.discovery.post = self._real_post
         with mock.patch.object(self.execute.discovery, "MCP_NET",
@@ -1777,6 +1781,31 @@ class OutcomeRecordTests(ExecutionTestCase):
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 b"Content-Length: 99999\r\n\r\n", b" ")
         self.assertLess(time.monotonic() - started, 0.5 + 1.0)
+        self.assertTrue(result["isError"])
+        self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
+                         [("timeout", "no complete reply from mcp-github within 0.5s")])
+
+    def test_a_connect_timeout_is_one_row_saying_nothing_was_sent(self):
+        def create_connection(*_args, **_kwargs):
+            raise TimeoutError("timed out")
+
+        never_sent = "no connection to mcp-github within 5s; nothing was sent"
+        with mock.patch.object(self.execute, "CALL_TIMEOUT", 5), \
+                mock.patch("socket.create_connection", create_connection):
+            result = self._through_real_post(9)
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["content"][0]["text"],
+                         f"could not call get_issue on mcp-github: {never_sent}")
+        self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
+                         [("transport-error", never_sent)])
+
+    def test_a_server_that_accepts_and_never_answers_is_one_timeout_row(self):
+        # The kernel completes the connect on a listener that never accepts, so the
+        # request goes out and nothing comes back.
+        silent = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(silent.close)
+        with mock.patch.object(self.execute, "CALL_TIMEOUT", 0.5):
+            result = self._through_real_post(silent.getsockname()[1])
         self.assertTrue(result["isError"])
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
                          [("timeout", "no complete reply from mcp-github within 0.5s")])

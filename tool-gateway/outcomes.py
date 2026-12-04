@@ -64,7 +64,7 @@ AUDIT_PATH = os.environ.get("GATEWAY_AUDIT_LOG", "/var/log/tool-gateway/audit.js
 
 #: Rotation, mirroring the egress proxy's: bounded total bytes, oldest dropped. The
 #: control plane's ingest follows files by INODE and drains oldest-first precisely so
-#: this cannot strand records — see ``_drain_egress_audit``.
+#: this cannot strand records — see ``_drain``.
 AUDIT_MAX_BYTES = int(os.environ.get("GATEWAY_AUDIT_MAX_BYTES", str(8 << 20)))
 AUDIT_BACKUPS = int(os.environ.get("GATEWAY_AUDIT_BACKUPS", "3"))
 
@@ -337,7 +337,7 @@ def record(status: str, server: str, tool: str, reason: str | None = None,
 
     `stage` is carried so the control plane's ingest can be INCURIOUS about everything
     else — a line it does not fully recognise is dropped rather than guessed at, the
-    same discipline `_ingest_row` already applies to the proxy's file.
+    same discipline `_egress_row` already applies to the proxy's file.
 
     ``result`` is the ``CallToolResult`` the agent is handed, and ``duration`` the
     seconds the dial took, None where nothing was dialled. The line carries the

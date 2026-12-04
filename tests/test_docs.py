@@ -16,6 +16,7 @@ constant appeasement gets deleted, and takes the useful ones with it.
 from __future__ import annotations
 
 import ast
+import bisect
 import contextlib
 import io
 import os
@@ -77,6 +78,14 @@ def _texts(root: Path = ROOT) -> Iterator[tuple[str, str]]:
             yield name, path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
+
+
+def _py_comments(text: str) -> list[tuple[int, str]]:
+    """(line, text) of each comment ``tokenize`` finds in Python source, a trailing one
+    included, so a ``#`` inside a string is not one."""
+    return [(tok.start[0], tok.string)
+            for tok in tokenize.generate_tokens(io.StringIO(text).readline)
+            if tok.type == tokenize.COMMENT]
 
 
 @contextlib.contextmanager
@@ -503,9 +512,7 @@ class DocPathReferenceTests(_NeedsGit):
         if name.endswith(".md"):
             return list(enumerate(text.splitlines(), 1))
         if name.endswith(".py"):
-            return [(tok.start[0], tok.string)
-                    for tok in tokenize.generate_tokens(io.StringIO(text).readline)
-                    if tok.type == tokenize.COMMENT]
+            return _py_comments(text)
         return [(i, line) for i, line in enumerate(text.splitlines(), 1)
                 if cls.COMMENT.match(line)]
 
@@ -1539,6 +1546,645 @@ class LayoutTreeTests(_NeedsGit):
             with mock.patch.dict(os.environ, clean, clear=True), \
                     self.assertRaisesRegex(AssertionError, r"^git check-ignore exited 128"):
                 _ignored_by_tracked_gitignore(["cache"], set(), Path(tmp))
+
+
+#: An identifier, and a .py or .js path: not `.json`, `x.js.map`, `x.js-old` or a
+#: directory named `x.js/`.
+_CN_IDENT = r"[A-Za-z_]\w*"
+_CN_FILE = r"(?:[\w.-]+/)*[\w-][\w.-]*\.(?:py|js)(?![\w/-]|\.\w)"
+#: A name: backticked, once in Markdown and twice in a reST docstring, or bare. Bare,
+#: it is a whole word, and no part of a dotted name, a path or a kebab-case word.
+_CN_NAME = (rf"(?:(?P<bt>`{{1,2}})(?P<quoted>{_CN_IDENT})(?:\(\))?(?P=bt)"
+            rf"|(?<![\w./-])(?P<bare>{_CN_IDENT})(?:\(\))?(?!\.?\w))")
+#: Form 1, "`name` in file.js"; form 2, "file.js name" or "`file.js`'s `name`".
+_CN_NAME_IN_FILE = re.compile(rf"{_CN_NAME}\s+in\s+`{{0,2}}(?P<file>{_CN_FILE})")
+_CN_FILE_NAME = re.compile(
+    rf"(?P<file>{_CN_FILE})`{{0,2}}(?:'s)?\s+{_CN_NAME}")
+#: Form 3, a backticked `mod.attr`: in ``mod.attr`` the inner pair matches.
+_CN_MOD_ATTR = re.compile(rf"`(?P<mod>{_CN_IDENT})\.(?P<attr>{_CN_IDENT})(?:\(\))?`")
+#: A line break and the comment marker after it, which a wrapped citation rejoins
+#: across: ``SectionCitationTests._flat``'s rule.
+_CN_BREAK = re.compile(r"[ \t]*\n[ \t]*(?:#:?|//|\*|--)?[ \t]*")
+#: A line that opens as a comment: `#`, `//`, a block comment's `/*` or `*`, SQL's `--`.
+_CN_COMMENT_LINE = re.compile(r"[ \t]*(?:#|//|/?\*|--)")
+#: What JS declares, each kind capturing the name: a function, a class, a const, let or
+#: var, a destructuring one (every identifier in the brackets, a key as well as its
+#: binding), a method or shorthand method opening a line, and an object-literal
+#: property whose value is a function. An import is none of them.
+_CN_JS_DECLARATIONS = (
+    re.compile(rf"\bfunction\b\s*\*?\s*({_CN_IDENT})"),
+    re.compile(rf"\bclass\s+({_CN_IDENT})"),
+    re.compile(rf"\b(?:const|let|var)\s+({_CN_IDENT})"),
+    re.compile(r"\b(?:const|let|var)\s*(\{[^}]*\}|\[[^\]]*\])"),
+    re.compile(rf"^[ \t]*(?:(?:async|static|get|set)\s+)*\*?\s*({_CN_IDENT})\s*\([^()\n]*\)\s*\{{",
+               re.M),
+    re.compile(rf"({_CN_IDENT})\s*:\s*(?:async\s+)?"
+               rf"(?:function\b|\([^()]*\)\s*=>|{_CN_IDENT}\s*=>)"),
+)
+
+
+def _cn_flat(text: str) -> tuple[str, list[int]]:
+    """``text`` on one line, by ``_CN_BREAK``, and the offset in it where each source
+    line starts, so a match is reported at its own line."""
+    out, starts, pos = [], [0], 0
+    for m in _CN_BREAK.finditer(text):
+        out.append(text[pos:m.start()] + " ")
+        starts.append(starts[-1] + m.start() - pos + 1)
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out), starts
+
+
+def _cn_docstrings(tree: ast.Module) -> list[ast.Constant]:
+    """The docstrings of a module, its classes and its functions."""
+    return [node.body[0].value for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)]
+
+
+def _cn_prose(name: str, text: str) -> list[tuple[int, str, bool]]:
+    """(first line, text, whether it is prose) of each part of a file a pointer can sit
+    in. In a .py file, its docstrings and its comments, a run of them on consecutive
+    lines as one part: its other strings are program text, such as a test's message
+    describing usage. Any other file, or a .py file that does not parse, is read whole,
+    and is prose only as a .md or .html file is."""
+    whole = [(1, text, name.endswith((".md", ".html")))]
+    if not name.endswith(".py"):
+        return whole
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return whole
+    parts = [(doc.lineno, doc.value, True) for doc in _cn_docstrings(tree)]
+    run: list[str] = []
+    start = last = 0
+    for line, comment in _py_comments(text):
+        if run and line != last + 1:
+            parts.append((start, "\n".join(run), True))
+            run = []
+        if not run:
+            start = line
+        run.append(comment)
+        last = line
+    if run:
+        parts.append((start, "\n".join(run), True))
+    return parts
+
+
+def _cn_py_code(text: str) -> str:
+    """A .py file's tokens without its comments and docstrings: ``_cn_prose``'s
+    complement, where a name is used rather than pointed at."""
+    try:
+        docs = {(doc.lineno, doc.col_offset) for doc in _cn_docstrings(ast.parse(text))}
+    except SyntaxError:
+        return text
+    return " ".join(tok.string for tok in tokenize.generate_tokens(io.StringIO(text).readline)
+                    if tok.type != tokenize.COMMENT
+                    and not (tok.type == tokenize.STRING and tok.start in docs))
+
+
+def _cn_py_names(text: str) -> tuple[set[str], set[str]]:
+    """(what a Python file binds, what it imports). A binding is a def or a class,
+    anywhere, or a name bound outside any function: at module level or in a class, a
+    loop or `with` target there included. A function's locals are not the file's."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set(), set()
+    defs: set[str] = set()
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defs.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.update((a.asname or a.name).split(".")[0] for a in node.names)
+    outside: list[ast.AST] = [tree]
+    while outside:
+        node = outside.pop()
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            defs.add(node.id)
+        outside += [child for child in ast.iter_child_nodes(node)
+                    if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    return defs, imports
+
+
+def _cn_js_names(text: str) -> set[str]:
+    """What a JS file declares (``_CN_JS_DECLARATIONS``)."""
+    return {name for pattern in _CN_JS_DECLARATIONS for m in pattern.finditer(text)
+            for name in re.findall(_CN_IDENT, m.group(1))}
+
+
+def _cn_columns(files: dict[str, str]) -> dict[str, set[str]]:
+    """table -> its columns, from the CREATE TABLE, ADD COLUMN and RENAME COLUMN
+    statements in .py files outside tests/: a test's scratch table is not the schema.
+    A column is the first word of each comma-separated entry, so a constraint adds a
+    word no citation names."""
+    columns: dict[str, set[str]] = {}
+    for name, text in files.items():
+        if not name.endswith(".py") or name.startswith("tests/"):
+            continue
+        for m in re.finditer(r"CREATE TABLE (?:IF NOT EXISTS )?(\w+)\s*\(", text):
+            depth, i = 1, m.end()
+            while depth and i < len(text):
+                depth += {"(": 1, ")": -1}.get(text[i], 0)
+                i += 1
+            body = re.sub(r"--[^\n]*", "", text[m.end():i - 1])
+            columns.setdefault(m.group(1), set()).update(
+                entry.split()[0] for entry in body.split(",") if entry.split())
+        for m in re.finditer(r"ALTER TABLE (\w+) ADD COLUMN (\w+)", text):
+            columns.setdefault(m.group(1), set()).add(m.group(2))
+        for m in re.finditer(r"ALTER TABLE (\w+) RENAME COLUMN (\w+) TO (\w+)", text):
+            columns.setdefault(m.group(1), set()).update(m.group(2, 3))
+    return columns
+
+
+def _cn_code_shaped(name: str) -> bool:
+    """A bare word is read as a code name only with an underscore or an internal
+    capital, which English words rarely have: `AUDIT_WINDOWS`, `createPreview`."""
+    return "_" in name or re.search(r"[a-z][A-Z]", name) is not None
+
+
+def _code_name_failures(root: Path = ROOT) -> tuple[list[str], dict[str, int]]:
+    """``CodeNameCitationTests``' reader over the tracked files under ``root``: each
+    failure, and how many citations of each form it checked."""
+    files = dict(_texts(root))
+    topdirs = {name.split("/")[0] for name in _tracked(root) if "/" in name}
+    by_base: dict[str, list[str]] = {}
+    for name in files:
+        by_base.setdefault(name.rsplit("/", 1)[-1], []).append(name)
+    defs: dict[str, set[str]] = {}
+    imports: dict[str, set[str]] = {}
+    for name, text in files.items():
+        if name.endswith(".py"):
+            defs[name], imports[name] = _cn_py_names(text)
+        elif name.endswith(".js"):
+            defs[name] = _cn_js_names(text)
+    defined_anywhere = set().union(*defs.values())
+    code = {name: _cn_py_code(text) if name.endswith(".py") else text
+            for name, text in files.items()}
+    columns = _cn_columns(files)
+    extensions = {name.rsplit(".", 1)[1] for name in files if "." in name.rsplit("/", 1)[-1]}
+
+    def resolve(cited: str, citer: str) -> list[str] | None:
+        """The files a cited path can mean: None to skip it, none to fail it."""
+        if "/" in cited:
+            if cited in files:
+                return [cited]
+            return [] if cited.split("/")[0] in topdirs else None
+        beside = f"{citer.rsplit('/', 1)[0]}/{cited}" if "/" in citer else cited
+        return [beside] if beside in files else by_base.get(cited)
+
+    def holds(name: str, targets: list[str], *, imported: bool = False) -> bool:
+        if name not in defined_anywhere:
+            # Nothing tracked defines it (an upstream class, a wire field), so there
+            # is no definition to point at: it need only be used there, in a .py file
+            # by its code, so a pointer in the file cannot vouch for itself.
+            return any(re.search(rf"\b{re.escape(name)}\b", code[t])
+                       for t in targets)
+        return any(name in defs.get(t, ()) or (imported and name in imports.get(t, ()))
+                   for t in targets)
+
+    failures: list[str] = []
+    checked = {"name in file": 0, "file name": 0, "mod.attr": 0}
+    for citer, text in files.items():
+        directory = citer.rsplit("/", 1)[0] + "/" if "/" in citer else ""
+        for first, part, prose in _cn_prose(citer, text):
+            flat, starts = _cn_flat(part)
+            source_lines = part.split("\n")
+
+            def index(offset: int, starts: list[int] = starts) -> int:
+                return bisect.bisect_right(starts, offset) - 1
+
+            def line(offset: int, first: int = first) -> int:
+                return first + index(offset)
+
+            for form, pattern in (("name in file", _CN_NAME_IN_FILE),
+                                  ("file name", _CN_FILE_NAME)):
+                for m in pattern.finditer(flat):
+                    name, cited = m.group("quoted") or m.group("bare"), m.group("file")
+                    if m.group("bare") and not _cn_code_shaped(name):
+                        continue
+                    if (form == "file name" and m.group("bare") and not prose
+                            and index(m.start("bare")) != index(m.end("file"))
+                            and not all(_CN_COMMENT_LINE.match(source_lines[index(at)])
+                                        for at in (m.end("file"), m.start("bare")))):
+                        # Program text, where the next line is the next statement (a
+                        # Makefile's `SCC_VERSION :=`, a shell command, a JS call) or
+                        # a comment on it: read across only from comment to comment.
+                        continue
+                    targets = resolve(cited, citer)
+                    if targets is None:
+                        continue
+                    checked[form] += 1
+                    if not targets:
+                        failures.append(f"{citer}:{line(m.start())} places `{name}` in "
+                                        f"{cited}, which is not tracked")
+                    elif not holds(name, targets):
+                        failures.append(f"{citer}:{line(m.start())} places `{name}` in "
+                                        f"{cited}, which does not define it")
+            for m in _CN_MOD_ATTR.finditer(flat):
+                mod, attr = m.group("mod", "attr")
+                if attr in extensions or not any(
+                        f"{directory}{mod}.{ext}" in files for ext in ("py", "js")):
+                    continue
+                checked["mod.attr"] += 1
+                if attr in columns.get(mod, ()):
+                    continue
+                if not holds(attr, by_base.get(f"{mod}.py", []) + by_base.get(f"{mod}.js", []),
+                             imported=True):
+                    failures.append(f"{citer}:{line(m.start())} cites `{mod}.{attr}`, which "
+                                    f"no {mod}.py or {mod}.js defines")
+    return failures, checked
+
+
+class CodeNameCitationTests(_NeedsGit):
+    """A code name the docs or a comment place in a file is defined there.
+
+    Three forms, read in every tracked text file, flattened as ``SectionCitationTests``
+    does so a citation wrapped across lines rejoins:
+
+    1. "name in file": `_egress_row` in control-plane/ingest.py. The name is
+       backticked, or bare and code-shaped (an underscore or an internal capital).
+    2. "file name", the reverse: `ingest.py`'s `_drain`, or addon.py `_authorize`.
+       A bare name on the line after the file is read only where the break is prose:
+       a .md or .html file, a .py comment or docstring, or a comment whose file
+       line and name line both open with its marker. In other program text the next
+       line is the next statement, or a comment on it: a Makefile's next variable, a
+       shell command, a JS call.
+    3. A backticked ``mod.attr``, checked only where mod.py or mod.js sits beside the
+       citing file, and never when attr is a tracked file's extension (``app.py``).
+
+    Each went stale unnoticed while code moved between modules: a constant renamed in
+    audit.py, an ingest function split in two, a dozen names moved out of the approval
+    page's app.js. Defined means declared: in Python a def or a class, or a name bound
+    outside any function (a function's locals are not the file's), and in JS a
+    function, class, const, let or var, a destructured binding, a method or an
+    object-literal function. An import is not one, since a name
+    moved out and imported back is the drift this exists for. The one place an import
+    counts is form 3 in Python, because ``mod.attr`` resolves an imported name too.
+
+    In a .py file only its comments and docstrings are read: its other strings are
+    program text, as a test's assertion message saying what a module uses a name for.
+    A JS file is read whole, since separating its strings needs a tokenizer.
+
+    The file: a path with a slash is from the root, and fails untracked under a tracked
+    top-level directory (``DocPathReferenceTests``' rule) and is skipped elsewhere, as
+    an upstream ``mitmproxy/tls.py``. A bare basename means the file beside the citer,
+    else every tracked file of that name, else nothing tracked, and is skipped. For form
+    3, every tracked mod.py and mod.js. A wider set can only let a citation pass.
+
+    Two exemptions, each from a false alarm a first run met:
+
+    - A name no tracked .py or .js defines, such as `RotatingFileHandler` in addon.py or
+      a wire field, has no definition to point at, so it need only occur in the file as
+      a word: in a .py file, in its code, so a pointer in the cited file does not vouch
+      for itself. A name absent from the file still fails.
+    - In form 3, a table's column: ``audit.repo`` names a column, not an attribute of
+      audit.py. Columns are read from CREATE TABLE, ADD COLUMN and both sides of RENAME
+      COLUMN in .py files outside tests/. An attr that is no column is still checked
+      against the module. store.py's ADD COLUMNs built in an f-string are invisible to
+      this, which is harmless while its CREATE TABLE lists every column.
+
+    Accepted false passes: a renamed or dropped column's old name, kept by its RENAME,
+    passes as a column; a bare basename passes when any tracked file of that name
+    defines the name, and one whose file was renamed away reads as an upstream file and
+    is skipped; a list before "in file" checks only its last name; a plain lowercase
+    bare name (diff in app.js) is not read, since catching it would read English; a
+    destructured key counts as declared beside its binding. A JS file's declarations
+    are read by pattern over the whole file, its comments and strings included, so a
+    commented-out declaration counts, and a name defined nowhere passes by a mention
+    in a comment of the file cited: separating them needs a tokenizer, as for strings.
+    A pointer wrapped inside a `/* ... */` block whose lines carry no leading `*` is not
+    read, since outside prose a name is read across a break only from comment line to
+    comment line. The defined-nowhere exemption searches a .py target's code with its
+    strings in it, so a log message or an f-string naming a gone name lets it pass:
+    the strings stay because wire fields live in them.
+
+    Not ``CitedArtifactTests``' rejected "every backticked identifier": a name placed in
+    a file has one place to look, so there is no allowlist to grow. A failure that is a
+    pointer is retargeted at what the code calls the name now. One that describes usage
+    ("X in file.js" for a name defined elsewhere) is a defect of this guard, to fix
+    here, never a rewording to appease it.
+    """
+
+    def test_every_code_name_cited_with_a_file_is_defined_there(self):
+        failures, checked = _code_name_failures()
+        self.assertEqual(failures, [])
+        for form, count in checked.items():
+            self.assertGreater(count, 0, f"no {form!r} citation found: the reader or "
+                                         f"the docs changed shape, and this checks nothing")
+
+    @staticmethod
+    def _run(files: dict[str, str], missing: str = "") -> tuple[list[str], dict[str, int]]:
+        """``_code_name_failures`` over a temp git repo holding ``files``, with
+        ``missing`` tracked but gone from disk."""
+        with _planted_repo(files) as root:
+            if missing:
+                (root / missing).unlink()
+            return _code_name_failures(root)
+
+    def _fails(self, files: dict[str, str], *expected: str) -> None:
+        self.assertEqual(self._run(files)[0], list(expected))
+
+    def _passes(self, files: dict[str, str], form: str) -> None:
+        failures, checked = self._run(files)
+        self.assertEqual(failures, [])
+        self.assertEqual(checked[form], 1, checked)
+
+    def _skips(self, files: dict[str, str], missing: str = "") -> None:
+        self.assertEqual(self._run(files, missing), ([], dict.fromkeys(
+            ("name in file", "file name", "mod.attr"), 0)))
+
+    # The JS file most cases cite, and another module that defines what it lacks.
+    APP: ClassVar[dict[str, str]] = {
+        "ui/app.js": "export function start() {}\n",
+        "ui/other.js": "export function moved() {}\nexport const SOME_LIMIT = 3;\n"}
+
+    # -- form 1 -----------------------------------------------------------------------
+
+    def test_a_name_not_declared_in_the_file_named_fails(self):
+        self._fails({**self.APP, "ui/DESIGN.md": "See `moved` in app.js.\n"},
+                    "ui/DESIGN.md:1 places `moved` in app.js, which does not define it")
+        self._passes({**self.APP, "ui/DESIGN.md": "See `start()` in app.js.\n"},
+                     "name in file")
+        self._fails({**self.APP, "ui/DESIGN.md": "See `moved` in `app.js`.\n"},
+                    "ui/DESIGN.md:1 places `moved` in app.js, which does not define it")
+        self._fails({**self.APP, "ui/DESIGN.md": "See someName() in app.js.\n"},
+                    "ui/DESIGN.md:1 places `someName` in app.js, which does not define it")
+
+    def test_a_js_name_moved_out_and_imported_back_fails(self):
+        self._fails({**self.APP, "ui/app.js": 'import { moved } from "./other.js";\nmoved();\n',
+                     "ui/DESIGN.md": "`moved` in app.js\n"},
+                    "ui/DESIGN.md:1 places `moved` in app.js, which does not define it")
+
+    def test_a_python_name_moved_out_and_imported_back_fails(self):
+        self._fails({"cp/other.py": "def moved():\n    pass\n",
+                     "cp/app.py": "from other import moved\nmoved()\n",
+                     "cp/DESIGN.md": "`moved` in app.py\n"},
+                    "cp/DESIGN.md:1 places `moved` in app.py, which does not define it")
+
+    def test_bare_code_shaped_names_in_an_html_comment_are_read(self):
+        page = "<!-- the window is SOME_LIMIT in app.js,\n     and moved in app.js too -->\n"
+        self._fails({**self.APP, "ui/index.html": page},
+                    "ui/index.html:1 places `SOME_LIMIT` in app.js, which does not define it")
+        self._fails({**self.APP, "ui/index.html": "<!-- pendingThing in app.js -->\n",
+                     "ui/x.js": "let pendingThing;\n"},
+                    "ui/index.html:1 places `pendingThing` in app.js, which does not define it")
+
+    def test_a_python_comment_wrapped_across_lines_rejoins(self):
+        self._fails({**self.APP, "ui/tool.py": "x = 1\n# the limit, `SOME_LIMIT`\n# in app.js\n"},
+                    "ui/tool.py:2 places `SOME_LIMIT` in app.js, which does not define it")
+
+    def test_a_citation_wraps_past_each_comment_marker(self):
+        for name, source in (("ui/tool.py", "x = 1\n#: `SOME_LIMIT`\n#: in app.js\n"),
+                             ("ui/tool.js", "// `SOME_LIMIT`\n// in app.js\n"),
+                             ("ui/tool.js", "/* `SOME_LIMIT`\n * in app.js */\n"),
+                             ("ui/tool.sql", "-- `SOME_LIMIT`\n-- in app.js\n")):
+            with self.subTest(source=source):
+                line = 2 if source.startswith("x") else 1
+                self._fails({**self.APP, name: source},
+                            f"{name}:{line} places `SOME_LIMIT` in app.js, which does not "
+                            f"define it")
+
+    def test_comments_apart_do_not_rejoin(self):
+        self._skips({**self.APP, "ui/tool.py": "# the limit, `SOME_LIMIT`\nx = 1\n# in app.js\n"})
+
+    def test_double_backticks_in_a_docstring_are_read(self):
+        self._fails({**self.APP, "ui/audit.py": "KINDS = ()\n",
+                     "ui/tool.py": '"""``SOME_LIMIT`` in ``app.js``, and ``audit.GONE``."""\n'},
+                    "ui/tool.py:1 places `SOME_LIMIT` in app.js, which does not define it",
+                    "ui/tool.py:1 cites `audit.GONE`, which no audit.py or audit.js defines")
+
+    def test_each_kind_of_docstring_is_read(self):
+        source = ('"""`SOME_LIMIT` in app.js"""\n'
+                  'class A:\n    """`SOME_LIMIT` in app.js"""\n'
+                  'def f():\n    """`SOME_LIMIT` in app.js"""\n'
+                  'async def g():\n    """`SOME_LIMIT` in app.js"""\n')
+        self._fails({**self.APP, "ui/tool.py": source}, *(
+            f"ui/tool.py:{n} places `SOME_LIMIT` in app.js, which does not define it"
+            for n in (1, 3, 5, 7)))
+
+    def test_a_python_string_that_is_no_docstring_is_not_read(self):
+        self._skips({**self.APP, "ui/tool.py": 'x = 1\nMSG = "`moved` in app.js paces it"\n'})
+
+    def test_a_python_file_that_does_not_parse_is_read_whole(self):
+        self._fails({**self.APP, "ui/tool.py": 'x = (\nMSG = "`moved` in app.js"\n'},
+                    "ui/tool.py:2 places `moved` in app.js, which does not define it")
+
+    def test_a_stale_root_path_fails(self):
+        self._fails({**self.APP, "DESIGN.md": "`moved` in ui/app.js\n"},
+                    "DESIGN.md:1 places `moved` in ui/app.js, which does not define it")
+
+    def test_an_untracked_path_under_a_tracked_directory_fails(self):
+        self._fails({**self.APP, "DESIGN.md": "`moved` in ui/gone.js\n"},
+                    "DESIGN.md:1 places `moved` in ui/gone.js, which is not tracked")
+
+    def test_an_untracked_path_under_no_tracked_directory_is_skipped(self):
+        self._skips({**self.APP, "DESIGN.md": "`moved` in mitmproxy/tls.py\n"})
+
+    def test_a_basename_no_tracked_file_has_is_skipped(self):
+        self._skips({**self.APP, "DESIGN.md": "`moved` in tls.py\n"})
+
+    def test_a_basename_resolving_to_two_files_defining_it_in_neither_fails(self):
+        self._fails({"a/util.js": "let one;\n", "b/util.js": "let two;\n",
+                     "c/x.js": "let moved;\n", "DESIGN.md": "`moved` in util.js\n"},
+                    "DESIGN.md:1 places `moved` in util.js, which does not define it")
+        self._passes({"a/util.js": "let one;\n", "b/util.js": "let moved;\n",
+                      "DESIGN.md": "`moved` in util.js\n"}, "name in file")
+
+    def test_a_basename_beside_a_citer_at_the_root_is_the_one_meant(self):
+        self._fails({**self.APP, "app.js": "let other;\n", "DESIGN.md": "`start` in app.js\n"},
+                    "DESIGN.md:1 places `start` in app.js, which does not define it")
+
+    def test_a_tracked_file_gone_from_disk_is_passed_over(self):
+        self._skips({**self.APP, "ui/DESIGN.md": "`moved` in app.js\n"}, missing="ui/DESIGN.md")
+
+    def test_a_basename_beside_the_citer_is_the_one_meant(self):
+        self._fails({**self.APP, "lib/app.js": "function moved() {}\n",
+                     "ui/DESIGN.md": "`moved` in app.js\n"},
+                    "ui/DESIGN.md:1 places `moved` in app.js, which does not define it")
+
+    def test_a_name_defined_nowhere_need_only_be_used_in_the_file(self):
+        self._passes({**self.APP, "ui/app.js": "new RotatingThing();\n",
+                      "ui/DESIGN.md": "`RotatingThing` in app.js\n"}, "name in file")
+        # A JS file is read as it is, even one that parses as Python too, where its
+        # opening string would be a docstring.
+        self._passes({**self.APP, "ui/app.js": '"RotatingThing";\n',
+                      "ui/DESIGN.md": "`RotatingThing` in app.js\n"}, "name in file")
+        for source in ("start();\n", "new RotatingThingy();\n"):
+            with self.subTest(source=source):
+                self._fails({**self.APP, "ui/app.js": source,
+                             "ui/DESIGN.md": "`RotatingThing` in app.js\n"},
+                            "ui/DESIGN.md:1 places `RotatingThing` in app.js, which does not "
+                            "define it")
+
+    def test_what_is_no_citation_is_not_read(self):
+        for prose in ("see the plain word in app.js", "obj.someName in app.js",
+                      "ui/someName in app.js", "x-someName in app.js",
+                      "`x.someName` in app.js", "`moved` in app.json",
+                      "`moved` in app.js.map", "`moved` in app.js/x", "`moved` in app.js-old",
+                      "app.js and more", "app.js plainword", "app.js someObj.someName"):
+            with self.subTest(prose=prose):
+                self._skips({**self.APP, "ui/DESIGN.md": prose + "\n"})
+
+    # -- each declaration kind ---------------------------------------------------------
+
+    def test_each_js_declaration_kind_counts(self):
+        for name, source in (
+                ("moved", "function moved() {}"),
+                ("moved", "async function* moved() {}"),
+                ("Moved", "class Moved {}"),
+                ("moved", "const moved = 1;"),
+                ("moved", "let moved;"),
+                ("moved", "var moved;"),
+                ("moved", "const { a, moved } = x;"),
+                ("moved", "let [a, moved] = x;"),
+                ("moved", "class A {\n  moved(a, b) {\n  }\n}"),
+                ("moved", "class A {\n  static async moved() {}\n}"),
+                ("moved", "const o = { moved: function () {} };"),
+                ("moved", "const o = { moved: async (a) => a };"),
+                ("moved", "const o = { moved: a => a };")):
+            with self.subTest(source=source):
+                # Defined elsewhere in Python, so a JS kind dropped is not then excused
+                # as a name nothing defines.
+                self._passes({"ui/app.js": source + "\n", "ui/other.py": f"def {name}(): pass\n",
+                              "ui/DESIGN.md": f"`{name}` in app.js\n"}, "name in file")
+
+    def test_each_python_binding_kind_counts(self):
+        for source in ("def moved(): pass", "async def moved(): pass", "class moved: pass",
+                       "def f():\n    def moved(): pass", "moved = 1", "class A:\n    moved = 1",
+                       "if x:\n    moved = 1", "for moved in (): pass",
+                       "with x as moved: pass"):
+            with self.subTest(source=source):
+                self._passes({"cp/app.py": source + "\n", "cp/other.js": "let moved;\n",
+                              "cp/DESIGN.md": "`moved` in app.py\n"}, "name in file")
+
+    def test_a_function_local_is_not_the_files(self):
+        for source in ("def f():\n    moved = 1\n    return moved",
+                       "async def f():\n    for moved in x: pass"):
+            with self.subTest(source=source):
+                self._fails({"cp/app.py": source + "\n", "cp/other.js": "let moved;\n",
+                             "cp/DESIGN.md": "`moved` in app.py\n"},
+                            "cp/DESIGN.md:1 places `moved` in app.py, which does not define it")
+
+    def test_a_pointer_in_the_cited_file_does_not_vouch_for_itself(self):
+        for source in ('"""Rotation: `_drain_gone` in ingest.py."""\nx = 1\n',
+                       "x = 1\n# Rotation: `_drain_gone` in ingest.py.\n"):
+            with self.subTest(source=source):
+                line = 1 if source.startswith('"') else 2
+                self._fails({"cp/ingest.py": source},
+                            f"cp/ingest.py:{line} places `_drain_gone` in ingest.py, which does "
+                            f"not define it")
+        # A string that is no docstring is code, such as a wire field's name.
+        self._passes({"cp/ingest.py": '"""`_drain_gone` in ingest.py."""\nK = "_drain_gone"\n'},
+                     "name in file")
+        self._passes({"cp/broken.py": "x = (\n_drain_gone\n",
+                      "cp/DESIGN.md": "`_drain_gone` in broken.py\n"}, "name in file")
+
+    # -- form 2 -----------------------------------------------------------------------
+
+    def test_a_file_then_a_name_is_read(self):
+        self._fails({**self.APP, "ui/DESIGN.md": "app.js SOME_LIMIT, then\n"},
+                    "ui/DESIGN.md:1 places `SOME_LIMIT` in app.js, which does not define it")
+        self._passes({**self.APP, "ui/DESIGN.md": "`app.js` `start` runs\n"}, "file name")
+
+    def test_a_possessive_is_read_even_wrapped(self):
+        self._fails({**self.APP, "ui/DESIGN.md": "as `app.js`'s\n`moved` does\n"},
+                    "ui/DESIGN.md:1 places `moved` in app.js, which does not define it")
+        self._fails({**self.APP, "ui/DESIGN.md": "as app.js's\nmoved_thing does\n"},
+                    "ui/DESIGN.md:1 places `moved_thing` in app.js, which does not define it")
+
+    def test_a_name_wrapped_after_a_file_in_prose_is_read(self):
+        for name, source in (("ui/DESIGN.md", "see app.js\nSOME_LIMIT for it\n"),
+                             ("ui/index.html", "<!-- (see app.js\n     SOME_LIMIT), so -->\n"),
+                             ("ui/tool.py", '"""see app.js\nSOME_LIMIT for it"""\n'),
+                             ("ui/tool.js", "// see app.js\n// SOME_LIMIT for it\n"),
+                             ("ui/run.sh", "# see app.js\n# SOME_LIMIT for it\n"),
+                             ("ui/tool.js", "/* see app.js\n * SOME_LIMIT for it */\n"),
+                             ("ui/tool.sql", "-- see app.js\n-- SOME_LIMIT for it\n"),
+                             ("ui/tool.js", "run app.js\n`SOME_LIMIT` next\n"),
+                             ("ui/run.sh", "check SOME_LIMIT\nin app.js\n"),
+                             ("ui/run.sh", "see app.js SOME_LIMIT\n")):
+            with self.subTest(source=source):
+                self._fails({**self.APP, name: source},
+                            f"{name}:1 places `SOME_LIMIT` in app.js, which does not define it")
+
+    def test_a_bare_name_after_a_line_break_in_program_text_is_no_citation(self):
+        scripts = {"svc/server.py": "x = 1\n", "scripts/check.py": "x = 1\n",
+                   "audit_prune.py": "x = 1\n", "control-plane/audit_prune.py": "x = 1\n"}
+        for name, source in (
+                ("docker-compose.yml", "    command: python3 svc/server.py\n    env_file: .env\n"),
+                ("run.sh", "python3 scripts/check.py\nlog_result done\n"),
+                ("ui/boot.js", "// loaded after ui/app.js\nrenderAll();\n"),
+                ("Makefile", "REPORT ?= python3 ui/app.js\nSOME_LIMIT := 1\n"),
+                # Code, then a comment on it: not one comment wrapped.
+                ("Makefile", "\tpython3 audit_prune.py\n\n# AUDIT_RETENTION_DAYS defaults to 90.\n"),
+                ("docker-compose.yml", "    command: python3 control-plane/audit_prune.py\n"
+                                       "    # AUDIT_DB_PATH comes from env_file\n"),
+                ("ui/broken.py", "x = (\nP = ui/app.js\nSOME_LIMIT = 1\n")):
+            with self.subTest(source=source):
+                self._skips({**self.APP, **scripts, name: source})
+
+    # -- form 3 -----------------------------------------------------------------------
+
+    def test_a_stale_mod_attr_beside_the_module_fails(self):
+        self._fails({"cp/audit.py": "KINDS = ()\n", "cp/x.py": "GONE = 1\n",
+                     "cp/DESIGN.md": "intro\n\n`audit.GONE` gains\n"},
+                    "cp/DESIGN.md:3 cites `audit.GONE`, which no audit.py or audit.js defines")
+        self._passes({"cp/audit.py": "KINDS = ()\n", "cp/DESIGN.md": "`audit.KINDS`\n"},
+                     "mod.attr")
+        self._passes({"cp/audit.py": "def kinds(): pass\n", "cp/DESIGN.md": "`audit.kinds()`\n"},
+                     "mod.attr")
+        self._passes({"ui/audit.js": "export const KINDS = [];\n",
+                      "ui/DESIGN.md": "`audit.KINDS`\n"}, "mod.attr")
+
+    def test_a_python_mod_attr_may_name_an_import(self):
+        self._passes({"cp/audit.py": "from other import KINDS\n", "cp/other.py": "KINDS = ()\n",
+                      "cp/DESIGN.md": "`audit.KINDS`\n"}, "mod.attr")
+
+    def test_a_mod_attr_with_no_module_beside_the_citer_is_skipped(self):
+        self._skips({"cp/audit.py": "KINDS = ()\n", "ui/DESIGN.md": "`audit.GONE`\n"})
+
+    def test_a_mod_attr_inside_a_longer_code_span_is_not_read(self):
+        self._skips({"cp/audit.py": "KINDS = ()\n", "cp/DESIGN.md": "`x = audit.GONE`\n"})
+
+    def test_a_file_name_is_no_mod_attr(self):
+        self._skips({"cp/audit.py": "KINDS = ()\n", "cp/DESIGN.md": "`audit.py`\n"})
+
+    SCHEMA: ClassVar[str] = (
+        'SQL = """CREATE TABLE IF NOT EXISTS audit (\n'
+        '    -- the row, one per decision\n'
+        '    id INTEGER PRIMARY KEY,\n    kind TEXT\n);"""\n'
+        'A = "ALTER TABLE audit ADD COLUMN repo TEXT"\n'
+        'R = "ALTER TABLE audit RENAME COLUMN decision TO verdict"\n'
+        'N = "CREATE TABLE notes (body TEXT)"\n')
+
+    def test_a_table_column_passes_as_mod_attr(self):
+        for column in ("id", "kind", "repo", "decision", "verdict"):
+            with self.subTest(column=column):
+                self._passes({"cp/store.py": self.SCHEMA, "cp/audit.py": "KINDS = ()\n",
+                              "cp/DESIGN.md": f"`audit.{column}`\n"}, "mod.attr")
+        self._passes({"cp/store.py": self.SCHEMA, "cp/notes.py": "X = 1\n",
+                      "cp/DESIGN.md": "`notes.body`\n"}, "mod.attr")
+
+    def test_an_attr_that_is_no_column_is_checked_against_the_module(self):
+        self._fails({"cp/store.py": self.SCHEMA, "cp/audit.py": "KINDS = ()\n",
+                     "cp/DESIGN.md": "`audit.notacolumn`\n"},
+                    "cp/DESIGN.md:1 cites `audit.notacolumn`, which no audit.py or audit.js "
+                    "defines")
+
+    def test_a_table_under_tests_is_not_the_schema(self):
+        self._fails({"tests/fixture.py": self.SCHEMA.replace("kind TEXT", "scratch TEXT"),
+                     "cp/store.py": self.SCHEMA, "cp/audit.py": "KINDS = ()\n",
+                     "cp/DESIGN.md": "`audit.scratch`\n"},
+                    "cp/DESIGN.md:1 cites `audit.scratch`, which no audit.py or audit.js defines")
+
+    def test_a_table_outside_a_py_file_is_not_the_schema(self):
+        self._fails({"cp/store.py": self.SCHEMA, "cp/audit.py": "KINDS = ()\n",
+                     "cp/DESIGN.md": "`audit.scratch`: CREATE TABLE audit (scratch TEXT)\n"},
+                    "cp/DESIGN.md:1 cites `audit.scratch`, which no audit.py or audit.js defines")
 
 
 if __name__ == "__main__":

@@ -659,7 +659,7 @@ files is what does *not* carry over from the persist path:
 
 This is also a **third way to grant egress**, and the first that does not begin with a
 request. It sits on the management listener with `resolve` for that reason, and the
-audit vocabulary (`audit.DECISIONS`) gains `create` beside `revoke` so a rule that
+audit vocabulary (`audit.KINDS`) gains `create` beside `revoke` so a rule that
 appeared without a card is distinguishable in the record from one a human approved at
 one — which, once it is sitting in the table, it otherwise is not.
 
@@ -703,7 +703,7 @@ each page sends the row its confirm described, which for the egress form is the 
 captured on entering edit mode (`editingExpected` in
 `control-plane-ui/egress-rules.js`), not the one its preview re-reads at save.
 
-`audit.DECISIONS` gains `edit`, and the row carries **both** states. That is the whole
+`audit.KINDS` gains `edit`, and the row carries **both** states. That is the whole
 difference from what it replaces: the record now says what a rule was, not only what it
 became. The UI's confirm says the same thing in the same shape, which is why
 `editPreview` flags *both* loosening directions where `createPreview` only has a new

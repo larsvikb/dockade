@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import importlib.util
 import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -53,7 +55,7 @@ class ThroughTheRelay:
     SENT: ClassVar[dict] = {"x-dockade-actor": "172.24.0.1",
                             "origin": "http://127.0.0.1:8091", "user-agent": "Mozilla/5.0"}
     #: What ``operator_api.actor`` makes of ``SENT`` from the default peer.
-    ACTOR = ('peer=172.26.0.4 via-ui=172.24.0.1 origin=http://127.0.0.1:8091 '
+    ACTOR = ('peer=172.26.0.4 via-ui=172.24.0.1 origin="http://127.0.0.1:8091" '
              'ua="Mozilla/5.0"')
 
     def __init__(self, peer: str | None = "172.26.0.4", headers: dict | None = None):
@@ -870,13 +872,59 @@ class ActorTests(_Store):
         self.assertEqual(api.actor(ThroughTheRelay(headers={"user-agent": "curl/8"})),
                          'peer=172.26.0.4 ua="curl/8"')
         self.assertEqual(api.actor(ThroughTheRelay(peer=None, headers={})), "peer=?")
+        # Sent empty, which h11 delivers: no field, as if not sent.
+        self.assertEqual(api.actor(ThroughTheRelay(headers={
+            api.ACTOR_HEADER: "", "origin": "", "user-agent": ""})), "peer=172.26.0.4")
 
     def test_what_the_caller_sent_is_cut_short(self):
         long = "x" * 5000
         got = api.actor(ThroughTheRelay(headers={api.ACTOR_HEADER: long, "origin": long,
                                                  "user-agent": long}))
         cut = "x" * api.ACTOR_FIELD_MAX
-        self.assertEqual(got, f'peer=172.26.0.4 via-ui={cut} origin={cut} ua="{cut}"')
+        self.assertEqual(got, f'peer=172.26.0.4 via-ui={cut} origin="{cut}" ua="{cut}"')
+
+    #: Self-reported values a caller could send to make the history's actor read as if
+    #: it asserted a field: task 420's two examples, a value ending in a backslash, one
+    #: made of quotes, backslash-quote together, and a tab and an ESC, which h11 lets
+    #: through, and an empty one, which h11 delivers too and which writes no field: the
+    #: values of tests/test_control_plane_api.py's HOSTILE_ACTOR_VALUES, kept together
+    #: with it. Then long ones, where a cut after escaping would split an escape.
+    HOSTILE: ClassVar[tuple[str, ...]] = (
+        "http://x via-ui=10.9.9.9", 'curl" via-ui=10.9.9.9', "curl\\", '"""',
+        '\\" via-ui=10.9.9.9 \\"', "a\tb", "a\x1b[31mb", "",
+        '"' * 5000, "\\" * 5000, "a" + '"' * 5000)
+
+    def test_a_self_reported_value_cannot_read_as_a_field(self):
+        """Read as ``shlex.split`` reads it, the actor is exactly its fields with the
+        values sent, cut, an empty one writing none: a quote or backslash in Origin or
+        User-Agent cannot close the quoting, so no second ``via-ui=`` exists."""
+        cut = api.ACTOR_FIELD_MAX
+        for origin in self.HOSTILE:
+            for ua in self.HOSTILE:
+                with self.subTest(origin=origin[:20], ua=ua[:20]):
+                    got = api.actor(ThroughTheRelay(headers={
+                        api.ACTOR_HEADER: "172.24.0.1", "origin": origin,
+                        "user-agent": ua}))
+                    self.assertEqual(shlex.split(got), [
+                        "peer=172.26.0.4", "via-ui=172.24.0.1",
+                        *([f"origin={origin[:cut]}"] if origin else []),
+                        *([f"ua={ua[:cut]}"] if ua else [])])
+
+    def test_it_writes_what_the_control_plane_writes(self):
+        """The two writers share no module, as the two services build separate images,
+        so this holds them to one format: the control plane's ``_actor``, loaded by
+        path, given the same request."""
+        spec = importlib.util.spec_from_file_location(
+            "_registry_test_provenance", ROOT / "control-plane" / "provenance.py")
+        provenance = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(provenance)
+        for value in self.HOSTILE:
+            for headers in ({api.ACTOR_HEADER: "172.24.0.1", "origin": value,
+                             "user-agent": value}, {"user-agent": value},
+                            {api.ACTOR_HEADER: "", "origin": value}):
+                with self.subTest(value=value[:20], headers=sorted(headers)):
+                    request = ThroughTheRelay(headers=headers)
+                    self.assertEqual(api.actor(request), provenance._actor(request))
 
     def test_its_header_and_cap_are_the_control_planes_and_the_relays(self):
         provenance = (ROOT / "control-plane" / "provenance.py").read_text()

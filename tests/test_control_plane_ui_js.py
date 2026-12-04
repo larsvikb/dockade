@@ -1554,8 +1554,16 @@ console.log(JSON.stringify({
     unrecognized: m.shortActor("actor unrecorded"),
     absent: m.shortActor(undefined),
     blank: m.shortActor("   "),
-    // Forged labels, written as `_actor` writes them: the self-reported fields come
-    // after the trusted ones, and any caller can type a label into them.
+    // Forged labels, as `_actor` writes them now, `origin` and `ua` quoted and escaped:
+    // relayed, and direct with nothing asserted.
+    quoted: m.shortActor(
+      'peer=172.25.0.2 via-ui=172.18.0.1 origin="http://x via-ui=10.9.9.9" ' +
+      'ua="curl\\" via-ui=10.9.9.8 \\\\"'),
+    quoted_direct: m.shortActor(
+      'peer=172.25.0.2 origin="http://x via-ui=10.9.9.9" ua="curl"'),
+    // Forged labels, as `_actor` wrote them before it quoted `origin` and escaped
+    // `ua`: the self-reported fields come after the trusted ones, and any caller can
+    // type a label into them. Stored rows keep this shape.
     forged_in_ua: m.shortActor(
       'peer=172.25.0.2 via-ui=172.18.0.1 origin=http://localhost:28090 ' +
       'ua="curl via-ui=10.9.9.9"'),
@@ -2406,11 +2414,14 @@ class PageScriptTests(unittest.TestCase):
         a forged `via-ui=` showed in the cell as if the relay had asserted it; only the
         leading `peer`, and a `via-ui` straight after it, are the trusted ones."""
         a = self.probe["actor"]
-        for case in ("forged_in_ua", "forged_in_origin", "forged_closing_quote"):
+        for case in ("quoted", "forged_in_ua", "forged_in_origin",
+                     "forged_closing_quote"):
             with self.subTest(case=case):
                 self.assertEqual(a[case], "peer=172.25.0.2 via-ui=172.18.0.1")
                 self.assertNotIn("10.9.9.", a[case])
-        self.assertEqual(a["forged_direct"], "peer=172.25.0.2")
+        for case in ("quoted_direct", "forged_direct"):
+            with self.subTest(case=case):
+                self.assertEqual(a[case], "peer=172.25.0.2")
         self.assertEqual(a["repeated_via_ui"], "peer=a via-ui=b")
 
     def test_provenance_fields_that_do_not_lead_are_shown_whole_not_picked(self):

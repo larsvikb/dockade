@@ -424,7 +424,7 @@ services:
       # The egress proxy's own audit file, READ-ONLY. Not all egress decisions are
       # made by /authorize — the relay guard, port gate, SNI anti-fronting check and
       # permanent-lifeline allow are decided locally in the proxy — so the control
-      # plane tails this file and ingests those (see _drain_egress_audit). `:ro` is
+      # plane tails this file and ingests those (see _egress_row). `:ro` is
       # the point: the proxy owns the record, and the reader must not be able to
       # rewrite the evidence it is reading.
       - egress-audit:/var/log/egress:ro

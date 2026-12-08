@@ -149,6 +149,6 @@ Consequences worth stating, because each was learned by violating it:
   reports; name the command.
 - **A doc claim with a machine-checkable counterpart gets a guard.**
   `tests/test_docs.py` holds the derivable ones — a claim about compose, a path, an
-  anchor, a quoted section name, a cited test or target — each class with its reason
-  in its docstring. Prose only a human can judge stays out of it: a guard that needs
-  appeasing gets deleted, and takes the useful ones along.
+  anchor, a quoted section name, a cited test or target, a code name placed in a file —
+  each class with its reason in its docstring. Prose only a human can judge stays out
+  of it: a guard that needs appeasing gets deleted, and takes the useful ones along.

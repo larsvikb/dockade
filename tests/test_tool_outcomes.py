@@ -107,7 +107,7 @@ class RecordShapeTests(OutcomeTestCase):
 
     def test_stage_is_present_so_the_ingest_can_be_incurious(self):
         # The drain drops any line it does not fully recognise rather than guessing at
-        # it — the discipline `_ingest_row` already applies to the proxy's file. That
+        # it — the discipline `_egress_row` already applies to the proxy's file. That
         # only works if every line this writes says what kind it is.
         self.outcomes.record("ok", "s", "t")
         self.assertEqual({row["stage"] for row in self.lines()}, {"tool-result"})

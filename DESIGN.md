@@ -1389,7 +1389,7 @@ spans all three components:
   fill (the proxy's `RotatingFileHandler`); the ingest follows a file across the
   rename by inode and drains rotated siblings oldest-first, so rotation does not
   strand the un-ingested tail — and warns loudly in the one case it could, a backup
-  deleted before it was read (`_drain_egress_audit`).
+  deleted before it was read (`_drain`).
 - **Pulling makes the ingest exactly-once for free.** The cursor lives in the same
   SQLite as the audit table, so rows and cursor advance in one transaction. Every
   push design delivers at-least-once, which imports an idempotency key, a unique

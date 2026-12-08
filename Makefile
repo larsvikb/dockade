@@ -1167,7 +1167,7 @@ destroy: ## Stop infra AND delete its volumes: egress audit, tool audit, tool re
 # Retention window for `audit-prune`, in days. A variable, not a literal in the
 # script, so operators tune it without editing the recipe: `make audit-prune
 # AUDIT_RETENTION_DAYS=90`. Kept out of prose elsewhere on purpose — this is the
-# one place the number lives (numbers in prose rot; CLAUDE.md).
+# one place the number lives (numbers in prose rot; AGENTS.md).
 AUDIT_RETENTION_DAYS ?= 30
 
 audit-prune: ## Trim audit rows and unspent call tokens older than AUDIT_RETENTION_DAYS (default 30) and reclaim disk; leaves policy + approvals intact (operator-run)

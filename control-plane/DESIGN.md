@@ -394,7 +394,7 @@ reason string. The magnitude of that bound is readable off the running config, w
 
 For values changed this rarely — compose sets none of them — a compose diff is also
 the better trail than a row in a named volume, carrying a message, an author, a date and
-a review. It is the argument `CLAUDE.md` already makes for commit messages, applied to
+a review. It is the argument `AGENTS.md` already makes for commit messages, applied to
 configuration.
 
 So per-surface hold config is a **naming** problem rather than a storage one, and the MCP

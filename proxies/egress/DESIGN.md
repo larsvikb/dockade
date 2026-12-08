@@ -37,7 +37,7 @@ not restated here; `tests/test_topology.py` holds it equal to the real subnets, 
 Because no outcome of policy overrides it, no rule, human approval, or change to the
 port allowlist can widen it, and a public name whose DNS is pointed at a control
 subnet is caught by the resolve step. This makes the
-CLAUDE.md invariant ("the agent must never reach the control plane") independently
+AGENTS.md invariant ("the agent must never reach the control plane") independently
 enforced at the one place segmentation cannot cover; `boundary-check.sh` asserts the
 proxy 403s a control-plane host and a literal IP in every control subnet, each in
 its dotted-quad and its IPv4-mapped-IPv6 spelling — the second list has to gain

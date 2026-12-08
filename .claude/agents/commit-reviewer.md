@@ -30,8 +30,9 @@ shared by every worktree.
 
 The brief names a tier; if it names none, work at Standard and say so first.
 
-- **Always:** `CLAUDE.md` — its invariants, "Where writing goes" and conventions are
-  review criteria — and every file the commit touches, in full.
+- **Always:** `AGENTS.md` — its invariants, "Where writing goes" and conventions are
+  review criteria — `CLAUDE.md` for Claude-only harness rules, and every file the
+  commit touches, in full.
 - **Standard and Full:** the DESIGN.md, NOTES.md and CLAUDE.md beside each touched
   component.
 - **Full:** SECURITY.md's accepted and known-open lists as well.

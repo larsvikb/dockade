@@ -178,6 +178,11 @@ Also confirmed while establishing this: with `CLAUDE_CONFIG_DIR` set, user-scope
 memory follows it (`/config/CLAUDE.md`, not `~/.claude/CLAUDE.md`), and `~/.claude`
 holds only a downloads cache.
 
+Measured in a tier-1 sandbox on Claude Code 2.1.339 (2026-12-08): in a scratch git
+repo whose `CLAUDE.md` opened with `@AGENTS.md` followed by a Claude-only section,
+`claude -p --settings '{}'` loaded both at launch with no approval prompt and included
+the `AGENTS.md` text once.
+
 ## Claude Code records the yolo disclaimer in user settings
 
 Measured on Claude Code 2.1.207: accepting the `--dangerously-skip-permissions`
@@ -1836,6 +1841,10 @@ Plan 148 asked for the other case too: a directory reachable only through a sett
 read rule, which is how tier 1 wires `/refs`. Not measured, because the scratch
 dir was deleted before the gap was seen. agy's documented settings form is a
 `read_file(<dir>)` allow rule under `permissions` in `settings.json`.
+
+Measured in a live `agy` 1.5.26 session in `/workspace/dockade` (2026-12-08):
+`CLAUDE.md` was not auto-loaded into session rules; only `~/.gemini/AGENTS.md` appeared
+under `user_rules` until `CLAUDE.md` was read explicitly.
 
 **MCP.** `~/.gemini/config/mcp_config.json` with one server, `"url":
 "http://172.30.0.11:8100/mcp"` (the gateway, without the `X-Dockade-Sandbox` header):

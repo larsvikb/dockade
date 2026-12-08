@@ -196,7 +196,7 @@ organization authentication, Claude Code loads the org's *remote* managed
 settings and ignores any local managed file, so hard policy belongs in the org
 admin console — not in this repo. User-scope `settings.json` is used only for
 mistake-prevention/steering. See [`DESIGN.md`](DESIGN.md) and
-[`CLAUDE.md`](CLAUDE.md) for the full reasoning.
+[`AGENTS.md`](AGENTS.md) for the full reasoning.
 
 **Known blind spots:** each cloud tier's CLI runs some tools on its vendor's side,
 where the firewall cannot see or block them. Claude's is `WebSearch`, read-only and
@@ -453,7 +453,8 @@ and `SANDBOX_PLUGINS` (the id list, comma- or space-separated).
 dockade/
   README.md                 # this file
   CONTRIBUTING.md           # how to build, test and submit a change
-  CLAUDE.md                 # invariants + conventions for working in the repo
+  AGENTS.md                 # invariants + conventions for working in the repo
+  CLAUDE.md                 # @AGENTS.md + rules specific to Claude Code's harness
   DESIGN.md                 # architecture, topology, and rationale (read this)
   NOTES.md                  # lab notebook: measurements, hardware behaviour, dead ends
   SECURITY.md               # how to report a boundary bypass; the accepted-risk ceiling
@@ -673,8 +674,10 @@ which, and what each one landed, is one table:
 - [`tool-gateway/DESIGN.md`](tool-gateway/DESIGN.md) — the MCP gateway: which tools the
   agent is shown and under what name, what must hold before a call runs, and the rule
   for tools of its own.
-- [`CLAUDE.md`](CLAUDE.md) — the invariants that must never be violated and the
+- [`AGENTS.md`](AGENTS.md) — the invariants that must never be violated and the
   conventions for working in this repo.
+- [`CLAUDE.md`](CLAUDE.md) — imports `@AGENTS.md` and adds rules specific to Claude
+  Code's harness.
 - [`SECURITY.md`](SECURITY.md) — how to report a boundary bypass, and — worth
   reading first — which weaknesses are already known, both the ones consciously
   accepted and the ones still open.

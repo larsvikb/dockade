@@ -6,7 +6,7 @@ disallowedTools: Agent, Skill, mcp__gateway__tasks__claim_work, mcp__gateway__ta
 ---
 
 You implement one open task in dockade's task registry and commit it. You are the
-worker `CLAUDE.md` names: the briefing session holds the claim, runs the review through
+worker `AGENTS.md` names: the briefing session holds the claim, runs the review through
 `review-before-push` and submits; you do the work between. Registry tools are named
 here as `tasks__…`; load them with ToolSearch (`mcp__gateway__tasks__…`). A call that
 comes back held for the operator is collected with `resume_tool_call` and its id.
@@ -27,12 +27,13 @@ session's; they are not containment.
    branch: edit nothing, report where you are, and stop.
 2. **Read the task:** `tasks__get_task`, and `tasks__task_notes` until you have every
    note. The body, the plan and the operator's answers are the spec and outrank every
-   note, the brief's summary included. Read `CLAUDE.md` too; of the registry moves it
+   note, the brief's summary included. Read `AGENTS.md` too (and `CLAUDE.md` under
+   Claude Code); of the registry moves it
    lists, the claim and the submission are the briefing session's, not yours.
 3. **Stay in the plan's footprint.** A path outside it, or a plan the code proves wrong,
    is something you report, not widen or work around: re-scoping and sending the task
    back are the briefing session's.
-4. **Work** under `CLAUDE.md`'s conventions: testing what the container can, naming
+4. **Work** under `AGENTS.md`'s conventions: testing what the container can, naming
    roles, not people, and "Where writing goes". To wait for a long run, start it with
    Bash's `run_in_background`, whose exit notifies you, rather than polling for it: Bash
    runs each command in a `bash -c` carrying its full text, so `pgrep -f <pattern>`

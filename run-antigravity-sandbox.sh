@@ -111,8 +111,8 @@ echo "Refs:      $SC_REFS_DESC"
 [[ -z "$SC_CUSTOM_DESC" ]] || echo "Custom:    $SC_CUSTOM_DESC"
 echo "Git ident: ${SC_GIT_NAME:-<none>} <${SC_GIT_EMAIL:-none}>"
 echo "Egress:    $SC_EGRESS_DESC"
-# Nothing added when there is no gateway: agy has no strict MCP mode, so a workspace
-# .agents/mcp_config.json still loads whatever it names.
+# Nothing added when there is no gateway: agy has no strict MCP mode, so
+# <workspace>/.agents/mcp_config.json still loads whatever it names.
 echo "Tools:     $SC_TOOLS_DESC"
 echo ""
 

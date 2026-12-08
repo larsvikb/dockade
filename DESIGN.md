@@ -420,6 +420,16 @@ list, with its reasons, in `tests/test_claude_config.py`. Only per-checkout stat
 ignored: agent worktrees and `settings.local.json`. A skill that serves every project
 rather than this repo still belongs in the image.
 
+**Shared skills across agent CLIs.** Repo skills live solely under `.claude/skills/`
+and are exposed to `agy` via `.agents/skills.json` (`"entries": [{"path":
+".claude/skills"}]`), rather than moving or duplicating files into
+`<workspace>/.agents/skills/`: Claude Code does not read `<workspace>/.agents/skills/`
+(`NOTES.md`), and committed symlinks are forbidden (`tests/test_claude_config.py`).
+Because `agy` scans `.agents/skills.json` entries one directory level deep, every repo
+skill sits at `.claude/skills/<name>/SKILL.md`, and `tests/test_shared_skills.py` holds
+`.agents/skills.json` to that single entry and forbids tracked copies under
+`<workspace>/.agents/skills/`.
+
 **That covers commits, not the live checkout.** The host's own checkout *is* the
 sandbox's `/workspace/<folder-name>`, and a host session reads its working tree —
 reloading settings mid-session — before any commit or test sees a change. There an
@@ -2480,7 +2490,7 @@ that resuming it may wait on a human, or an `ask` is indistinguishable from a fa
 
 **agy has none of those flags, so its tier takes the weaker channel.** agy reads MCP
 servers from `~/.gemini/config/mcp_config.json` and from a workspace's
-`.agents/mcp_config.json`, takes no flag naming a file, and has no strict mode. So
+`<workspace>/.agents/mcp_config.json`, takes no flag naming a file, and has no strict mode. So
 `antigravity-sandbox/tier-setup.sh` writes the gateway entry into the user-owned file
 on each boot, per container and never in the config volume, since it carries the
 boot's sandbox id. The agent can edit it, and a workspace's file adds servers beside

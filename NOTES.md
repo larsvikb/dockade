@@ -1824,8 +1824,8 @@ aliases only if its shell reads it".
 
 **Workspace config (H8).** Markers in files, with `--add-dir` naming a second dir made
 read-only with `chmod -R a-w`; agy reports which markers its context carries. Loaded:
-`AGENTS.md`, `GEMINI.md` and skills under `.agents/skills/`, from the cwd and from the
-added dir alike. Not loaded: `.agents/rules/*.md` in either. A run without
+`AGENTS.md`, `GEMINI.md` and skills under `<dir>/.agents/skills/`, from the cwd and from the
+added dir alike. Not loaded: `<dir>/.agents/rules/*.md` in either. A run without
 `--add-dir` loaded the cwd's three only. Compared with Claude Code's command-line
 flag on a directory (the table in "An allowed read directory loads nothing from it"),
 both load skills from it, but only agy loads instruction files from it (`AGENTS.md`,
@@ -1987,6 +1987,33 @@ several times a second around startup and each turn.
   second prompt: it falls with use, so it is the fraction left. `reset_in_seconds`
   fell 254 over 253 s of wall clock, so it is seconds, recomputed on each call; and
   capture time plus it was within 1 s of `reset_time` on every call.
+
+**agy 1.5.26 and Claude Code 2.1.339 skill discovery (2026-12-08).** Both CLIs were
+probed in the tier-1 sandbox to decide how repo skills are shared without duplicate
+files:
+
+- *Claude Code 2.1.339* does not discover `<dir>/.agents/skills/` or
+  `<dir>/.agents/agents/`. In a scratch git repo under `mktemp -d` holding a marker
+  skill `<dir>/.agents/skills/zebra-marker/SKILL.md`, a control skill
+  `<dir>/.claude/skills/llama-control/SKILL.md`, a marker agent
+  `<dir>/.agents/agents/okapi-agent.md` and a control agent
+  `<dir>/.claude/agents/tapir-agent.md`, `claude -p --settings '{}'` listed
+  `llama-control` and `tapir-agent` and neither `zebra-marker` nor `okapi-agent`.
+  Claude Code's docs (`code.claude.com/docs/en/skills`, `sub-agents`) list managed,
+  user, project, nested, `--add-dir` and plugin `<dir>/.claude/` locations and do not
+  mention `<dir>/.agents/`.
+- *agy 1.5.26* did not auto-discover `.claude/skills/review-before-push` without a
+  manifest: only its 6 built-in skills appeared in `Available skills` in
+  `/workspace/dockade`. With `.agents/skills.json` holding
+  `{"entries": [{"path": ".claude/skills"}]}`, live probes in the tier-1 sandbox
+  exposed `review-before-push` alongside the 6 built-in skills from the repo root (on
+  an untrusted workspace path too), from a subdirectory (`control-plane/`), and from a
+  linked git worktree under `.claude/worktrees/` (resolved to the worktree's
+  `.claude/skills/`). `agy`'s `skills.json` scans each listed directory one level deep
+  (`<name>/SKILL.md`), and `review-before-push/SKILL.md` frontmatter (`name` and
+  `description` only) loaded cleanly. Live `antigravity.google/docs/subagents`
+  (fetched the same day) documents automatic workspace discovery for custom subagents
+  under `<dir>/.agents/agents/<name>.md`.
 
 ## Local inference and the accelerator survey: in `opencode-sandbox/NOTES.md`
 

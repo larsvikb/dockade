@@ -18,8 +18,8 @@
 source "$(dirname -- "${BASH_SOURCE[0]}")/credential-names.sh"
 
 # The jq merge_operator_settings runs, one entry point per call. Input is the array of
-# the operator file's documents, but for merged, which takes its documents as
-# arguments.
+# the operator file's documents, except for merged, which reads the baked and operator
+# document arrays on stdin (avoiding argv limits on large settings files).
 # shellcheck disable=SC2016  # jq's variables, not the shell's
 _OPERATOR_SETTINGS_JQ='
 # Control characters as "?", so a key cannot write to the terminal it is shown on.
@@ -153,8 +153,8 @@ merge_operator_settings() {
         echo "WARNING: $dest is not one JSON object — the operator's settings were not merged." >&2
         return 0
     fi
-    if ! merged="$(jq -n --argjson spec "$spec" --argjson b "$baked" --argjson o "$docs" \
-            "$_OPERATOR_SETTINGS_JQ"' merged($spec; $b[0]; $o[0])' 2>/dev/null)" \
+    if ! merged="$(printf '%s\n%s\n' "$baked" "$docs" | jq -s --argjson spec "$spec" \
+            "$_OPERATOR_SETTINGS_JQ"' merged($spec; .[0][0]; .[1][0])' 2>/dev/null)" \
             || ! kept="$(jq -r --argjson spec "$spec" "$_OPERATOR_SETTINGS_JQ"' kept($spec)' <<<"$docs" 2>/dev/null)"; then
         echo "WARNING: $src could not be merged into $dest — the operator's settings were not merged." >&2
         return 0

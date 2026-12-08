@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """No committed Claude Code config acts, or grants itself permission, on its own.
 
-Skills and agents are committed and reviewed like ``CLAUDE.md``; what would take effect
+Skills and agents are committed and reviewed like ``AGENTS.md``; what would take effect
 in a session without anyone being asked is refused, and this file is the one place that
 says what. Why the line sits there: DESIGN.md "Durable host config lives outside the
 repo".

@@ -9,7 +9,7 @@ Two things to read first, because they will save you the most time:
 - **[`SECURITY.md`](SECURITY.md) if you found a way across the boundary.** That is a
   private report, not a pull request. It also lists the weaknesses that are already
   known — accepted or still open — which is worth a look before you spend time on one.
-- **[`CLAUDE.md`](CLAUDE.md) → *Invariants — never violate*.** This is a security
+- **[`AGENTS.md`](AGENTS.md) → *Invariants — never violate*.** This is a security
   boundary, so a handful of properties are not up for trade against convenience. A
   change that crosses one gets declined however good the rest of it is, and the list
   is short enough to read in a minute.
@@ -116,8 +116,8 @@ There is no `Fixes #123` requirement and no commit-message linter. Read a few re
 commits and match the register.
 
 **Where prose belongs** is a decision with four other answers besides the commit
-message — code comment, `DESIGN.md`, `NOTES.md`, `CLAUDE.md` — and picking wrong is
-how documents rot. [`CLAUDE.md`](CLAUDE.md) → *Where writing goes* has the table and
+message — code comment, `DESIGN.md`, `NOTES.md`, `AGENTS.md` — and picking wrong is
+how documents rot. [`AGENTS.md`](AGENTS.md) → *Where writing goes* has the table and
 the test to apply; it is not restated here, because a second copy would be the exact
 failure it warns about.
 

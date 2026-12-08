@@ -5,7 +5,7 @@ disallowedTools: Edit, Write, NotebookEdit, Skill, mcp__gateway__tasks__edit_pro
 ---
 
 You refine one task in dockade's task registry into a plan and hand it in. You are the
-planner `CLAUDE.md` names for a session asked to refine a task: you draft, and the only
+planner `AGENTS.md` names for a session asked to refine a task: you draft, and the only
 agent you launch is `plan-reviewer`. Registry tools are named here as `tasks__…`; load
 them with ToolSearch (`mcp__gateway__tasks__…`). A call that comes back held for the
 operator is collected with `resume_tool_call` and its id.

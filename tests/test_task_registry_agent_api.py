@@ -476,7 +476,7 @@ class InstructionTests(unittest.TestCase):
 
     IMAGE = ROOT / "claude-sandbox" / "user-CLAUDE.md"
     TIER_1 = ROOT / "claude-sandbox" / "instructions.md"
-    REPO = ROOT / "CLAUDE.md"
+    REPO = ROOT / "AGENTS.md"
     # Any whitespace between the words, so a reflowed paragraph still matches.
     REPO_NAME = re.compile(r"name\s+in\s+the\s+task\s+registry\s+is\s+`([^`]*)`")
     # One CLI's name, file or variable: the known CLIs' names (GEMINI.md and
@@ -521,6 +521,7 @@ class InstructionTests(unittest.TestCase):
         names = self.REPO_NAME.findall(self.REPO.read_text())
         self.assertEqual(len(names), 1, names)
         self.assertTrue(reg.tasks.REPO_NAME_RE.fullmatch(names[0]), names[0])
+        self.assertEqual(self.REPO_NAME.findall((ROOT / "CLAUDE.md").read_text()), [])
 
     def test_every_tool_the_instructions_name_is_served(self):
         # The skills and agents too: `review-before-push` files its leftovers with a
@@ -535,8 +536,9 @@ class InstructionTests(unittest.TestCase):
                  *sorted((ROOT / render.FRAGMENTS).glob("*/*.md"))]
         self.assertIn(self.IMAGE, tiers)
         named = {str(path.relative_to(ROOT)): re.findall(r"tasks__(\w+)", path.read_text())
-                 for path in (self.IMAGE, self.REPO, *skills, *agents, *tiers)}
-        self.assertTrue(named["CLAUDE.md"])
+                 for path in (self.IMAGE, self.REPO, ROOT / "CLAUDE.md",
+                              *skills, *agents, *tiers)}
+        self.assertTrue(named["AGENTS.md"])
         self.assertTrue(named[".claude/agents/planner.md"]
                         + named[".claude/agents/plan-reviewer.md"])
         for where, names in named.items():
@@ -547,7 +549,7 @@ class InstructionTests(unittest.TestCase):
 class PlanAgentToolTests(unittest.TestCase):
     """The plan reviewer's registry tools are the ones that only read, and the planner
     is denied the moves that are not a planner's but keeps Agent, which it launches its
-    reviewers with. Mistake prevention, not containment (CLAUDE.md, "`settings.json` is
+    reviewers with. Mistake prevention, not containment (AGENTS.md, "`settings.json` is
     mistake-prevention"): Bash stays with both."""
 
     AGENTS = ROOT / ".claude" / "agents"

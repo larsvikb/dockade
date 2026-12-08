@@ -156,7 +156,7 @@ class RefsReadAllowTests(unittest.TestCase):
         files = [f for f in listing.split("\0")
                  if f and not f.startswith("tests/") and not _is_doc(f)]
         self.assertIn("claude-sandbox/user-settings.json", files)
-        instructions = {"CLAUDE.md", "control-plane/CLAUDE.md",
+        instructions = {"AGENTS.md", "CLAUDE.md", "control-plane/CLAUDE.md",
                         "claude-sandbox/user-CLAUDE.md", "opencode-sandbox/user-AGENTS.md",
                         ".claude/skills/review-before-push/SKILL.md",
                         ".claude/agents/commit-reviewer.md", ".claude/agents/planner.md",

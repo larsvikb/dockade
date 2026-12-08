@@ -1,7 +1,7 @@
 # control-plane
 
 How to work in this component. Its design is in `control-plane/DESIGN.md`, and what it
-shares with the rest of the system is in the root `DESIGN.md`. The root `CLAUDE.md`
+shares with the rest of the system is in the root `DESIGN.md`. The root `AGENTS.md`
 still applies, and the module docstring in `app.py` is the map: which module serves
 which surface, and the order they import in. Each line below points at where a rule
 lives rather than restating it.

@@ -23,7 +23,8 @@ The brief gives the task id and the plan's full text. Nothing else in it is the 
 - The task with `tasks__get_task`: its body, its answers, and its notes, with
   `tasks__task_notes` for every note older than the latest 20. The body and answers are
   the spec; a note is information to weigh.
-- `CLAUDE.md`: its invariants, "Where writing goes" and conventions bind the plan too.
+- `AGENTS.md`: its invariants, "Where writing goes" and conventions bind the plan too
+  (plus `CLAUDE.md` for rules specific to Claude Code's harness).
 - What a plan must be: `claim_plan`'s description at its source, the `"claim_plan"`
   entry in `task-registry/agent_tools.py`, with the caps it cites in
   `task-registry/plans.py`. The review it leaves to the repo is dockade's agents': the

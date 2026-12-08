@@ -7,7 +7,8 @@ already happened: `mcp-net` shipped, and the `## Networks` section of ``DESIGN.m
 kept describing five networks and a triple-homed proxy for as long as nobody
 re-read it. Nothing broke, which is the point. A stale document is not a failing
 test, it is a document that teaches the wrong topology to whoever reads it next,
-including the agent that reads ``CLAUDE.md`` on every boot.
+including the agent that reads ``AGENTS.md`` (or ``CLAUDE.md`` via ``@AGENTS.md``)
+on every boot.
 
 Scoped deliberately to claims with a machine-checkable counterpart. Prose that
 only a human can judge is not in here and should not be — a guard that needs
@@ -392,7 +393,7 @@ class NetworkRosterTests(unittest.TestCase):
         # A qualified one names a subset ("the two internal control nets"), which is
         # not derivable from a total and is legitimate prose; any word between the
         # number and the noun exempts the claim. The fix for a failure here is
-        # usually to drop the number, not to update it: CLAUDE.md's rule is that
+        # usually to drop the number, not to update it: AGENTS.md's rule is that
         # numbers in prose rot, and this section can say "every network above".
         total = len(_declared_networks())
         pattern = rf"\b({'|'.join(COUNT_WORDS)})\s+((?:\w+\s+){{0,2}}?)(?:nets?|networks?)\b"
@@ -569,7 +570,9 @@ class DocPathReferenceTests(_NeedsGit):
 
 class InstructionFileTests(_NeedsGit):
     """Every tracked ``CLAUDE.md`` or ``AGENTS.md`` is one somebody meant as instructions
-    for working in the repo. Claude Code loads the root ``CLAUDE.md`` at launch and a
+    for working in the repo. ``AGENTS.md`` at the root holds the repo's invariants and
+    conventions (loaded directly by ``agy`` and imported via ``@AGENTS.md`` by
+    ``CLAUDE.md``); Claude Code loads the root ``CLAUDE.md`` at launch and a
     subdirectory's when a session reads a file beside it, and ``AGENTS.md`` is the same
     file for other coding agents, scoped to the directory that holds it. So the NAME
     alone makes a file instructions. Both sandboxes' baked user-scope files carried it,
@@ -579,7 +582,7 @@ class InstructionFileTests(_NeedsGit):
     Adding one is fine; this makes it a decision rather than an accident."""
 
     NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
-    INTENDED: ClassVar[set] = {"CLAUDE.md", "control-plane/CLAUDE.md"}
+    INTENDED: ClassVar[set] = {"AGENTS.md", "CLAUDE.md", "control-plane/CLAUDE.md"}
 
     def test_every_instruction_file_is_meant_as_instructions(self):
         found = {f for f in _tracked() if f.rsplit("/", 1)[-1] in self.NAMES}
@@ -588,15 +591,105 @@ class InstructionFileTests(_NeedsGit):
                          "path; rename one that is not, or list one that is here")
 
 
+class RootInstructionImportTests(unittest.TestCase):
+    """Root ``CLAUDE.md`` imports ``@AGENTS.md`` without duplicating it.
+
+    ``AGENTS.md`` holds the shared invariants and conventions; ``CLAUDE.md`` opens
+    with a bare ``@AGENTS.md`` import so Claude Code loads them alongside Claude-only
+    harness rules. If the import line is removed, fenced or indented, Claude Code
+    sessions lose the shared rules; if shared prose is copied back into ``CLAUDE.md``,
+    the two copies drift apart.
+    """
+
+    #: Minimum whitespace-normalized line length checked for duplication, skipping
+    #: short headings (<= 29 chars) and table headers/dividers (<= 33 chars).
+    MIN_LINE_LEN = 36
+
+    @staticmethod
+    def has_import(text: str) -> bool:
+        """Whether ``text`` has an unindented, non-fenced ``@AGENTS.md`` line."""
+        in_fence = False
+        for line in text.splitlines():
+            if line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if not in_fence and line == "@AGENTS.md":
+                return True
+        return False
+
+    @classmethod
+    def duplicated_lines(cls, agents_text: str, claude_text: str) -> list[str]:
+        """Non-trivial lines of ``agents_text`` that also appear in ``claude_text``."""
+        agents_lines = {
+            norm for line in agents_text.splitlines()
+            if len(norm := " ".join(line.split())) >= cls.MIN_LINE_LEN
+        }
+        return [
+            norm for line in claude_text.splitlines()
+            if (norm := " ".join(line.split())) in agents_lines
+        ]
+
+    def test_root_claude_md_imports_agents_md_without_duplicating_it(self):
+        agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        claude_text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertTrue(
+            self.has_import(claude_text),
+            "CLAUDE.md must contain a bare unindented @AGENTS.md import line "
+            "outside fenced code blocks")
+        self.assertEqual(
+            self.duplicated_lines(agents_text, claude_text), [],
+            "CLAUDE.md duplicates lines from AGENTS.md; keep shared conventions "
+            "in AGENTS.md only")
+
+    def test_import_reader_requires_bare_unindented_line_outside_fences(self):
+        fence = "`" * 3
+        for label, text in (
+            ("missing", "# Claude\n"),
+            ("backticked", f"{_B}@AGENTS.md{_B}\n"),
+            ("indented", "  @AGENTS.md\n"),
+            ("quoted", "> @AGENTS.md\n"),
+            ("fenced", f"{fence}\n@AGENTS.md\n{fence}\n"),
+            ("indented fence", f"  {fence}\n@AGENTS.md\n  {fence}\n"),
+            ("trailing space", "@AGENTS.md \n"),
+            ("trailing text", "@AGENTS.md # comment\n"),
+        ):
+            with self.subTest(case=label):
+                self.assertFalse(self.has_import(text))
+        for label, text in (
+            ("first line", "@AGENTS.md\n\n## Claude Code harness\n"),
+            ("after closed fence", f"{fence}\nnote\n{fence}\n@AGENTS.md\n"),
+        ):
+            with self.subTest(case=label):
+                self.assertTrue(self.has_import(text))
+
+    def test_duplication_reader_catches_copied_prose_and_skips_short_lines(self):
+        table_header = "| Write it in | When | Rot risk |"  # 33 chars < MIN_LINE_LEN
+        just_under = "x" * 35
+        at_threshold = "- Don't commit or push unless asked."  # 36 chars == MIN_LINE_LEN
+        self.assertEqual(
+            self.duplicated_lines(
+                f"{table_header}\n{just_under}\n{at_threshold}\n",
+                f"{table_header}\n{just_under}\n"),
+            [])
+        self.assertEqual(
+            self.duplicated_lines(f"{at_threshold}\n", f"  {at_threshold}\n"),
+            [at_threshold])
+        self.assertEqual(
+            self.duplicated_lines(
+                "One   two three four five six seven eight nine.",
+                "  One two  three four five six seven eight nine.\n"),
+            ["One two three four five six seven eight nine."])
+
+
 class AgentNameTests(_NeedsGit):
     """An agent the instructions tell a session to launch exists by that name.
 
     A launch by a name no agent has fails only when a session tries it, and the
-    instructions are where a session learns the name: the `CLAUDE.md` files, the
-    skills and the agents themselves, which launch each other. Claude Code finds an
-    agent by its `name:`, not its file, so the two are held equal as well. Read as a
-    backticked name then "agent" or "subagent", either plural; a name in plain prose is
-    out of reach."""
+    instructions are where a session learns the name: the `AGENTS.md` and `CLAUDE.md`
+    files, the skills and the agents themselves, which launch each other. Claude Code
+    finds an agent by its `name:`, not its file, so the two are held equal as well.
+    Read as a backticked name then "agent" or "subagent", either plural; a name in
+    plain prose is out of reach."""
 
     BUILT_IN: ClassVar[set] = {"Plan", "general-purpose", "Explore"}
     NAMED = re.compile(r"`([^`\s]+)`\s+(?:sub)?agents?\b", re.I)
@@ -615,19 +708,19 @@ class AgentNameTests(_NeedsGit):
                                  f"file's name")
                 names.add(name.group(1))
         sources = agents + [
-            f for f in tracked if f.rsplit("/", 1)[-1] == "CLAUDE.md"
+            f for f in tracked if f.rsplit("/", 1)[-1] in ("AGENTS.md", "CLAUDE.md")
             or re.fullmatch(r"\.claude/skills/[^/]+/SKILL\.md", f)]
-        checked = 0
+        checked_files: set[str] = set()
         for f in sources:
             for m in self.NAMED.finditer((ROOT / f).read_text()):
-                checked += 1
+                checked_files.add(f)
                 with self.subTest(file=f, agent=m.group(1)):
                     self.assertIn(m.group(1), names | self.BUILT_IN,
                                   f"{f} names the `{m.group(1)}` agent, which no "
                                   f".claude/agents/ file is and Claude Code does "
                                   f"not build in")
-        self.assertGreater(checked, 0, "no agent named in any instructions — the "
-                                       "wording changed and this checks nothing")
+        self.assertIn("AGENTS.md", checked_files,
+                      "AGENTS.md was not scanned for agent names")
 
 
 class MarkdownAnchorTests(_NeedsGit):
@@ -671,7 +764,7 @@ class CrossReferenceTests(_NeedsGit):
     pointing at nothing, with no broken link for a reader to notice.
 
     The one this caught had dropped the quotes: *(not built yet — see Build
-    status)*, naming a heading that CLAUDE.md records as deliberately renamed to
+    status)*, naming a heading that AGENTS.md records as deliberately renamed to
     `## Status`, two paragraphs above a sentence explaining the rename. Unquoted
     references cannot be checked without flagging ordinary prose ("see the CSP note
     above"), so the convention is to quote them, and this holds the quoted ones.
@@ -824,7 +917,7 @@ class SectionCitationTests(_NeedsGit):
 
 
 class NoPersonalNameTests(_NeedsGit):
-    """Committed text names roles, not people (CLAUDE.md's convention), and this holds
+    """Committed text names roles, not people (AGENTS.md's convention), and this holds
     the part of that rule a machine can derive: the copyright holder from ``NOTICE``
     and the owner's handle from the README badge, without this file naming either.
     Those two lines are the exceptions, the license attribution and the repo's own
@@ -834,7 +927,7 @@ class NoPersonalNameTests(_NeedsGit):
     Over every tracked text file, code and fixtures too, not only the docs: the
     names that reached a draft did so in a skill, an agent's prompt and a test
     fixture's owner. It finds no other person or project, which no file names for it
-    to derive, and no commit or PR text, which is not tracked; the grep CLAUDE.md asks
+    to derive, and no commit or PR text, which is not tracked; the grep AGENTS.md asks
     for covers those. A ``NOTICE`` naming an organisation would make "any word" too
     broad (its "Inc" in every file), so a change to that line means revisiting this."""
 
@@ -868,7 +961,7 @@ class NoPersonalNameTests(_NeedsGit):
                     self.assertIsNone(
                         pattern.search(line),
                         f"{name}:{i} names the copyright holder or the repo owner; "
-                        f"committed text names a role (CLAUDE.md, Conventions)")
+                        f"committed text names a role (AGENTS.md, Conventions)")
 
 
 class CitedArtifactTests(_NeedsGit):

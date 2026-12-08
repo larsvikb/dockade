@@ -1,6 +1,6 @@
 # Design
 
-Architecture and rationale for dockade. See `CLAUDE.md` for working
+Architecture and rationale for dockade. See `AGENTS.md` for working
 conventions and invariants.
 
 ## Mental model (read this first)
@@ -414,7 +414,7 @@ over — where an edit made inside the sandbox would steer the next launch from 
 it. `.claude/` is read by the agents instead, never the launcher, and they load whatever
 is there whether git tracks it or not; ignoring it never kept the agent from writing it,
 only kept what it wrote out of `git status` and review. So skills and agents are
-committed and reviewed like `CLAUDE.md`, which already reaches every session the same
+committed and reviewed like `AGENTS.md`, which already reaches every session the same
 way, and nothing else under `.claude/` is: what may be committed there is an allowed
 list, with its reasons, in `tests/test_claude_config.py`. Only per-checkout state stays
 ignored: agent worktrees and `settings.local.json`. A skill that serves every project
@@ -671,7 +671,7 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   draws a warning naming it, from one shared name list
   (`sandbox-common/credential-names.sh`). A warning, because a name heuristic
   cannot be trusted to block a launch. The invariant it points at stands:
-  write-capable credentials never live in the sandbox (`CLAUDE.md`).
+  write-capable credentials never live in the sandbox (`AGENTS.md`).
 - **Readable by the agent, and paid for in context.** Instructions exist to be read,
   and the settings are a file in the sandbox too, so nothing secret belongs in
   either; and on opencode's 24k window every line of an `AGENTS.md` comes out of
@@ -711,7 +711,7 @@ even where it ignores managed settings". What follows:
   the firewall, the non-root user, dropped caps, and no route to the control plane
   — plus, for policy that must not be bypassable, the **org admin console**, which
   is the only managed source Claude Code honors here. This is the position the
-  CLAUDE.md invariants also state: containment is by capability, not by any client
+  AGENTS.md invariants also state: containment is by capability, not by any client
   settings scope.
 - **`settings.json` (user scope) is retained for mistake-prevention only.** A
   `permissions.deny` there stops *accidents* and steers the agent onto the paved
@@ -2913,7 +2913,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | what a call returned — the body to the gateway's own `tool-content` file, its size, hash and duration to the audit row | **done** |
 | — | task registry — the store, the agent listener (MCP, behind the gateway's secret), the operator API | **done** |
 | — | task registry as a service — `tasks` behind a profile on `mcp-net` + `tasks-operator-net`, one listener per leg | **done** |
-| — | task registry, agent side — where the id comes from in the image's instructions, dockade's repo name and checkpoints in `CLAUDE.md`, the id in the status line | **done** |
+| — | task registry, agent side — where the id comes from in the image's instructions, dockade's repo name and checkpoints in `AGENTS.md`, the id in the status line | **done** |
 | — | task registry backups — its store and a markdown export in `make backup`, `make restore-tasks` | **done** |
 | — | task registry view — the operator listener's one client | **done** — reads, and the operator's writes: moves, approving with answers, breaking a claim, spec edits, reparenting, creating a task, notes and the moves on them, and the repo list's |
 | — | the task registry's own UI — `tasks-ui`, on another origin and with no `control-net` leg; what both UIs share in `ui-common/` | **done** — the approval page links to it; the page opens on an inbox worked out from task state |
@@ -2976,7 +2976,7 @@ shares with tier 1". What is open here:
 ## Layout
 
 See `README.md` → Layout for the current tree. Companion documents: `NOTES.md` holds
-the evidence behind decisions recorded here (see CLAUDE.md → "Where writing goes" for
+the evidence behind decisions recorded here (see AGENTS.md → "Where writing goes" for
 which file takes what). A component whose reasoning is its own keeps it beside its code:
 tier 2 in `opencode-sandbox/DESIGN.md` and `opencode-sandbox/NOTES.md`, the control
 plane in `control-plane/DESIGN.md`, its frontend in `control-plane-ui/DESIGN.md`, the

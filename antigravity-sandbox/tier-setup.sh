@@ -43,7 +43,7 @@ set -euo pipefail
 #   - the gateway entry, ~/.gemini/config/mcp_config.json, PER CONTAINER: it carries
 #     this boot's sandbox id, which siblings must never share. User-owned, unlike
 #     Claude's root-owned pointer, because agy takes no flag naming an MCP config
-#     file; it reads this path, and a workspace's .agents/mcp_config.json beside it.
+#     file; it reads this path, and <workspace>/.agents/mcp_config.json beside it.
 #   - the instructions, ~/.gemini/AGENTS.md, one of agy's user-level rule files,
 #     with the operator's own appended when the launcher mounted any. Per
 #     container, since they hold nothing a sibling differs in.

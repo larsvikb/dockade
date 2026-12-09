@@ -102,6 +102,9 @@ only the invariants and conventions for working in the repo.
   (`.claude/skills/review-before-push/SKILL.md`, "Commit first"): a squash merge drops
   the branch.
 - Don't commit or push unless asked.
+- Every agent-authored commit carries a `Co-authored-by:` trailer for the CLI that
+  helped write it, regardless of the CLI (`.claude/skills/review-before-push/SKILL.md`,
+  "Commit first"; `CONTRIBUTING.md`, "AI-assisted contributions").
 - In the main session, before handing a commit over for push, run the
   `review-before-push` skill.
 - Test what the container can, and let the commit body say what ran and what did not —

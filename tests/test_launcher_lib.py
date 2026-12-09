@@ -949,7 +949,7 @@ class WorkspaceGuardTests(unittest.TestCase):
     def test_an_entry_linked_out_of_the_config_home_is_refused_where_it_lands(self):
         home = self.home / ".config" / "dockade"
         home.mkdir(parents=True)
-        for entry in ("plugins", "marketplaces", "secrets", "backups"):
+        for entry in ("plugins", "marketplaces", "secrets", "secrets-store", "backups"):
             with self.subTest(entry=entry):
                 lands = self.root / "cfgs" / f"{entry}-dir"
                 lands.mkdir(parents=True)
@@ -991,6 +991,7 @@ class WorkspaceGuardTests(unittest.TestCase):
         home = self.home / ".config" / "dockade"
         (home / "marketplaces" / "x").mkdir(parents=True)
         (home / "secrets").mkdir()
+        (home / "secrets-store").mkdir()
         dotfiles = cfgs / "dotfiles"
         dotfiles.mkdir(parents=True)
         for workspace, env in ((home, {}), (home / "marketplaces" / "x", {}),
@@ -1001,6 +1002,7 @@ class WorkspaceGuardTests(unittest.TestCase):
                 self.assertAllowed(self.guard(workspace, ALLOW_UNSAFE_WORKSPACE="1", **env))
         proc = self.guard(home, ALLOW_UNSAFE_WORKSPACE="1")
         self.assertIn("WARNING: workspace contains 'secrets'", proc.stderr)
+        self.assertIn("WARNING: workspace contains 'secrets-store'", proc.stderr)
 
     def test_a_sibling_or_a_name_prefix_of_the_config_home_is_allowed(self):
         config = self.home / ".config"
@@ -1513,6 +1515,19 @@ class RefsTests(unittest.TestCase):
         self.assertIn(f"the MCP secrets directory ({self.config / 'secrets'}) is inside it",
                       proc.stderr)
 
+    def test_secrets_store_linked_or_held_is_refused_and_matches_makefile(self):
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertRegex(makefile, r"SECRETS_STORE\s*=\s*\$\(DOCKADE_CONFIG_HOME\)/secrets-store")
+        lands = self.root / "vault" / "age-store"
+        lands.mkdir(parents=True)
+        (lands / "sub").mkdir()
+        (self.config / "secrets-store").symlink_to(lands)
+        self.assertRefused(str(lands.parent), f"the MCP secrets store ({lands}) is inside it")
+        self.assertRefused(str(lands / "sub"), f"it lies inside the MCP secrets store ({lands})")
+        plain_store = self.src / "tools" / "secrets-store"
+        plain_store.mkdir(parents=True)
+        self.assertRefused(str(plain_store), "is credential material ('secrets-store')")
+
     def test_the_read_only_mount_rules_hold(self):
         profile = self.root / "mnt" / "c" / "Users" / "Alice"
         profile.mkdir(parents=True)
@@ -1825,6 +1840,16 @@ class OperatorConfigTests(unittest.TestCase):
         (self.folder / "CLAUDE.md").symlink_to(creds / "token")
         self.assertRefused(self.operator(),
                            f"{creds / 'token'}: it lies inside the MCP secrets directory ({creds}).")
+
+    def test_a_file_in_the_secrets_store_is_refused_by_its_real_name(self):
+        creds = self.root / "vault" / "age-store"
+        creds.mkdir(parents=True)
+        (creds / "identity.age").write_text("age\n")
+        (self.config / "secrets-store").symlink_to(creds)
+        self.folder.mkdir()
+        (self.folder / "CLAUDE.md").symlink_to(creds / "identity.age")
+        self.assertRefused(self.operator(),
+                           f"{creds / 'identity.age'}: it lies inside the MCP secrets store ({creds}).")
 
     def test_the_read_only_mount_rules_hold(self):
         # A file under a runtime directory: what every read-only mount refuses.

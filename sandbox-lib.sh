@@ -191,7 +191,7 @@ _sc_walk_path() {
 # settings, and the MCP secrets and backups. A workspace that can write any of them
 # is a channel out of its own session — even when they do not exist yet, because a
 # workspace of ~/.config can create dockade/plugins on a fresh host. So each of those paths is
-# walked rather than resolved: the home, its four fixed entries, every tier's
+# walked rather than resolved: the home, its five fixed entries, every tier's
 # folder, a sibling tier's included, and every entry already in one. A tier file
 # that does not exist yet needs a write to its folder, which the folder's walk
 # covers. Every location on the way counts too: a workspace holding
@@ -205,7 +205,7 @@ _sc_walk_path() {
 # never matches "holds"; the root refusal covers it.
 _sc_config_home_reason() {
     local real="$1" home what entry line kind path tier found
-    local -a entries=("" /plugins /marketplaces /secrets /backups)
+    local -a entries=("" /plugins /marketplaces /secrets /secrets-store /backups)
     home="$(sc_config_home)"
     [[ "$home" == /* ]] || home="$PWD/$home"
     what="dockade's config home ($home), where later launches read plugins, marketplaces, operator files and secrets"
@@ -239,7 +239,7 @@ _sc_config_home_reason() {
 # Non-fatal: credential material sitting inside a directory about to be mounted.
 # Legal (you may genuinely want to work there), but the agent will be able to read
 # it, so make that visible rather than silent.
-_SC_CREDENTIAL_PATHS=(.ssh .aws .gnupg .config/gcloud .kube .docker/config.json .netrc .git-credentials secrets)
+_SC_CREDENTIAL_PATHS=(.ssh .aws .gnupg .config/gcloud .kube .docker/config.json .netrc .git-credentials secrets secrets-store)
 _sc_warn_credentials() {
     local sensitive
     for sensitive in "${_SC_CREDENTIAL_PATHS[@]}"; do
@@ -411,10 +411,14 @@ sc_tier_config_dir() {
 # a tmux server or an ssh-agent would take the agent's requests. Hence the
 # runtime directories, where those live, and a shallow scan for any elsewhere.
 _sc_ro_mount_reason() {
-    local real="$1" real_home secrets reason hit
+    local real="$1" real_home home secrets secrets_store reason hit
     real_home="$(CDPATH='' cd "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
-    secrets="$(sc_config_home)/secrets"
+    home="$(sc_config_home)"
+    [[ "$home" == /* ]] || home="$PWD/$home"
+    secrets="$home/secrets"
     [[ -d "$secrets" ]] && secrets="$(CDPATH='' cd "$secrets" && pwd -P)"
+    secrets_store="$home/secrets-store"
+    [[ -d "$secrets_store" ]] && secrets_store="$(CDPATH='' cd "$secrets_store" && pwd -P)"
 
     if [[ "$real" == "/" ]]; then
         echo "that is the filesystem root."
@@ -437,6 +441,14 @@ _sc_ro_mount_reason() {
         return 0
     elif [[ "$real" == "$secrets"/* ]]; then
         echo "it lies inside the MCP secrets directory ($secrets)."
+        return 0
+    fi
+    # Encrypted store holds identity.age, which is brute-forceable offline if read.
+    if [[ "$secrets_store" == "$real" || "$secrets_store" == "$real"/* ]]; then
+        echo "the MCP secrets store ($secrets_store) is inside it."
+        return 0
+    elif [[ "$real" == "$secrets_store"/* ]]; then
+        echo "it lies inside the MCP secrets store ($secrets_store)."
         return 0
     fi
     # The scan below covers the tmux-<uid> and ssh-* children of /tmp.

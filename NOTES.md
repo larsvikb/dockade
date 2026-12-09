@@ -2024,6 +2024,42 @@ files:
   (fetched the same day) documents automatic workspace discovery for custom subagents
   under `<dir>/.agents/agents/<name>.md`.
 
+## Encrypted MCP secrets on tmpfs: host check on the reference machine
+
+On 2026-12-10 the maintainer ran the host check for #452 on the reference machine
+(WSL2 with systemd, `age --version` 1.1.1):
+
+- *Real `age` PTY round trip.* `DOCKADE_REQUIRE_TOOLS=1 PYTHONPATH=tests python3 -B -m unittest tests/test_secrets_store.py`
+  passed all 15 tests in 7.310 s, confirming `age` 1.1.1 reads an identity on
+  `-i -` while prompting for the passphrase on `/dev/tty`.
+- *Init and lock gate.* `make secrets-init` imported `mcp-github` and `tasks` into
+  `~/.config/dockade/secrets-store/` (`0700` directory; `0600` on `identity.age`,
+  `recipient`, `mcp-github.json.age` and `tasks.json.age`). While locked, `make up`
+  exited 1 naming `make secrets-unlock`.
+- *Unlock, tmpfs and perm check.* `make secrets-unlock` decrypted into
+  `$XDG_RUNTIME_DIR/dockade/secrets` (`stat -f -c %T` reported `tmpfs`; directory
+  `0700`, `mcp-github.json` and `tasks.json` `0600`) and recreated the unlabelled
+  `tool-gateway`, `tasks` and `tasks-ui` containers. `make up` and `make tasks-up`
+  then passed `secrets-dir`, `make secrets-perm-check` reported only the expected
+  warnings for the leftover plaintext `secrets/*.json` files kept beside the store
+  during testing, and both a task-registry read and a `mcp-github` PR read succeeded
+  from the sandbox.
+- *Idempotent re-unlock.* A second `make secrets-unlock` while the stack was up
+  left `tool-gateway` and `tasks` untouched (same container IDs, `StartedAt` and
+  `dockade.secrets-epoch` label).
+- *Passphrase-free rotation.* Piping `{"token":"bogus"}` into
+  `make secrets-set SERVER=mcp-github` prompted for no passphrase and caused a
+  sandbox `mcp-github` read to fail immediately (`HTTP 400`) without restarting
+  `tool-gateway`; piping the real `mcp-github.json` back restored the read with no
+  restart.
+- *Reboot recovery.* After a reboot, `$XDG_RUNTIME_DIR/dockade` was absent.
+  `make secrets-unlock` recreated `$XDG_RUNTIME_DIR/dockade/secrets`
+  (`mcp-github.json`, `tasks.json`) and recreated `tool-gateway`, `tasks` and
+  `tasks-ui`; both the task registry and a `mcp-github` read from the sandbox
+  recovered.
+- *Not separately measured.* Last-logout deletion of `$XDG_RUNTIME_DIR` without a
+  reboot was not separately exercised on WSL2.
+
 ## Local inference and the accelerator survey: in `opencode-sandbox/NOTES.md`
 
 Tier 2 is the only consumer of the local model, so its evidence sits beside it: the

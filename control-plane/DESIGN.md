@@ -777,10 +777,11 @@ other side to land in between.
 **A timed pin is a column on `tool_pins`, where a lease got a table.** A lease needed
 one because of who reads `rules`: every reader of standing policy would have had to
 learn "except the expired ones" (`store._step_2_leases`). A timed pin is the same
-predicate under the same ceiling as a permanent one and differs only in how long and
-for which sandbox it answers (its `sandbox`, set exactly when it is timed), and the
+predicate under the same ceiling as a permanent one and differs only in how long
+and for which sandbox it answers (its `sandbox`, set exactly when it is timed), and the
 readers that must know are few and name it: the decision (`policy._pins_met`), the
-pins view, the rule revoke's pin check, and the write that extends, rebinds, promotes
+pins view, the rule revoke's pin check, the policy export (`api_mcp._policy_export`),
+and the write that extends, rebinds, promotes
 or revokes a pin set's rows (`holds._resolve_tool_ask_pinned`). The
 cost is a reader that cannot learn: code from before v8 reads every timed pin as
 permanent, lapsed ones included, as code from before v1 applies a class-scoped rule to
@@ -921,7 +922,7 @@ something needs it as one operation.
 MCP view's button saves those bytes unchanged. The file is the backend's rather than
 assembled in the page from `/api/mcp/rules` and `/api/mcp/servers`, whose views can be
 filtered or sorted for reading. Every caller gets one snapshot (`_policy_export`'s
-docstring says how). A wider export (egress rules, pins)
+docstring says how). A wider export (egress rules)
 adds its sections inside this builder rather than writing a second tool-rule format.
 
 The format is written to be read back by an import that does not exist yet. Import
@@ -930,21 +931,37 @@ grants tools, so it is its own task with its own design. What the file commits t
 - **A name and a version.** `format: "dockade-policy"` and `format_version`; a
   change an older reader would misread raises the version.
 - **Every field a row is recreated from, and no id.** An id is local to one store; a
-  rule is keyed by (server, tool), its `UNIQUE` key, and a registration by its name.
+  rule is keyed by (server, tool), its `UNIQUE` key, a registration by its name, and
+  a permanent pin by `(server, tool, pins_json)` (with `created_at` kept — the row's,
+  preserved when a timed pin is made permanent — `approval_id` omitted as store-local,
+  `granted_by` omitted as provenance an import cannot carry truthfully, holding a
+  User-Agent no shape covers, and `schema_digest` exported so an import recreates the
+  pin's exact binding rather than binding to a moved schema). Timed pins are excluded:
+  each is a short-lived grant for one sandbox, like a lease, not standing policy.
 - **An absent section means "not exported", never "empty".** A later section is
-  added beside the two here, so an import must not read a missing key as "delete
+  added beside the sections here, so an import must not read a missing key as "delete
   all".
 - **Natural-key order, no timestamp.** Servers by name, rules by server then tool,
-  so one store gives byte-identical files and an action edit changes one line of a
-  diff. The date is in the file name.
+  and permanent pins by `(server, tool, pins_json)` with each pin's entries sorted by
+  field name, so one store gives byte-identical files and an action edit changes one
+  line of a diff. The date is in the file name.
 - **Withheld, not refused.** The file reports what the store holds, including rows
   written before the write-time checks refused token-shaped values. A header name,
   auth template or path that does not have the shape of configuration is exported as
-  null with a `..._withheld` flag. The export still succeeds, and the flag tells the
-  operator which registration the file cannot recreate. Each shape and why it is
-  that narrow is in the comments on the patterns in `control-plane/api_mcp.py`.
-  Server and tool names are exported as stored, as every view, audit row and backup
-  already shows them; a tool name is picked from what the server reported.
+  null with a `..._withheld` flag. Each pinned value is checked alone by shape
+  (`api_mcp._export_pin_value`): a failing value stays in `pins` as `null` with
+  `withheld: true` — never dropped, because a pin with fewer fields answers more calls,
+  and `policy._parse_pins` rejects `null` so an import cannot widen it. Because pin
+  field names come from the call rather than the server's schema, a name holding a 24+
+  alphanumeric run (`policy._token_run` with `policy._HEADER_TOKEN_CHARS`) withholds
+  the row's whole `pins` as `null` with `pins_withheld: true` (as an unparseable
+  `pins_json` does). `schema_digest` is exported when `inventory._DIGEST_RE` matches
+  it, `null` when NULL, and `null` with `schema_digest_withheld: true` otherwise. The
+  export still succeeds, and the flag tells the operator which registration or pin
+  the file cannot recreate. Each shape and why it is that narrow is in the comments on
+  the patterns in `control-plane/api_mcp.py`. Server and tool names are exported as
+  stored, as every view, audit row and backup already shows them; a tool name is
+  picked from what the server reported.
 
 ## The store, and the URLs
 

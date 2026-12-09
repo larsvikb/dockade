@@ -383,7 +383,7 @@ embedded credentials — while the exact figure is already local and free.
 ### Durable host config lives outside the repo (`~/.config/dockade`)
 
 Per-machine settings that outlive a launch — MCP client credentials
-(`MCP_SECRETS`), the compose files of MCP servers outside the catalogue (`mcp-local/`),
+(`MCP_SECRETS`, or `~/.config/dockade/secrets-store` when encrypted at rest), the compose files of MCP servers outside the catalogue (`mcp-local/`),
 plugin marketplace checkouts, the enabled-plugin allowlist, and a
 folder per tier for the operator's own additions to it (`claude/`, `opencode/`,
 `agy/`; see "Operator customization") — live under `$XDG_CONFIG_HOME/dockade` (default `~/.config/dockade`), **never in this
@@ -1876,9 +1876,27 @@ name does not — that is the descriptor's job, and config split across two stor
 neither is the source of truth.
 
 **Where the material lives:** one file per server on the host, outside this repo,
-`~/.config/dockade/secrets/` at 0700 with files at 0600 — not in a Docker volume, not
-in the policy store, not in the image, not in git. Hence a property worth having
-explicitly: **a crown-jewel backup never contains a credential.** That does not rest
+at 0700 with files at 0600 — not in a Docker volume, not
+in the policy store, not in the image, not in git. Plaintext lives under
+`~/.config/dockade/secrets/` by default, or opt-in encrypted at rest under
+`~/.config/dockade/secrets-store/` (`secrets-store.sh`): a public `recipient`, a
+passphrase-encrypted `identity.age`, and one `<server>.json.age` per secret. When
+the encrypted store exists, `make secrets-unlock` decrypts the identity once in memory
+into a tmpfs (`$XDG_RUNTIME_DIR/dockade/secrets` at 0700, files 0600, refusing a
+missing or non-tmpfs `XDG_RUNTIME_DIR`) and `MCP_SECRETS` defaults there, failing
+closed in `secrets-dir` until unlocked. Encrypting one file per secret rather than
+one tar keeps rotation passphrase-free (`make secrets-set`) and avoids a lock step
+that could overwrite the store with a stale tmpfs copy; `make tasks-up` writes
+`tasks.json.age` too when a store exists. What encrypted-at-rest buys is protection
+for home-directory backups, dotfile syncs, and offline disk copies while locked; it
+does not protect against a compromise of the operator's account while unlocked (0600
+under the same uid, and the `docker` group can exec into `tool-gateway`), and on
+WSL2 Windows processes under the user can read the distro and its swap. A random
+epoch written into the tmpfs directory and carried on `tool-gateway` and `tasks`
+(`dockade.secrets-epoch`) lets a re-unlock leave running containers with the current
+epoch untouched while recreating stopped or stale-bound ones after a reboot or logout.
+Hence a property worth having explicitly: **a crown-jewel backup never contains a
+credential.** That does not rest
 on the operator never pasting a token into the descriptor: the store refuses a header
 name or template holding a run shaped like one (`policy._token_run`), and none of the
 control plane's refusals or audit rows quotes either field. A token short of the run
@@ -1890,17 +1908,20 @@ the whole project — the same eager-validation trap as `${VAR:?}`, and this rep
 paid for that lesson twice. A directory bind degrades instead: a missing file means
 *that* server fails closed while every other service is unaffected. A missing
 *directory* fails the gateway's start, on purpose (`create_host_path: false`): dockerd
-would make it as root, and `make` always makes it first. `make up`, `make mcp-up` and
-`make tasks-up` warn on the mode of anything under `MCP_SECRETS` (`secrets-perm-check`
-in the `Makefile`), each creating the directory first (`secrets/` at 0700, as the
-user; `secrets-dir`). Compose never does, and only `make tasks-up` writes a file in it: the
+would make it as root, and `make` always makes it first (or refuses when a store is
+locked). `make up`, `make mcp-up` and
+`make tasks-up` warn on the mode of anything under `MCP_SECRETS` and the store (`secrets-perm-check`
+in the `Makefile`), each gating on `secrets-dir` first (`secrets/` at 0700 as the
+user, or an unlocked tmpfs when a store is present). Compose never does, and only
+`make tasks-up` writes a file in it: the
 task registry's secret, which no one issues, made once and never overwritten.
 
 **What the UI can say without ever seeing a value:** whether the secret *resolves*,
 per server. That is what makes a forced-injection server fail legibly — "configured,
 secret missing" — instead of surfacing an upstream 401 that reads like a policy
-problem. Rotation is replacing the file; the gateway reads it on every call, so
-there is nothing to restart and nothing to edit in the UI.
+problem. Rotation is replacing the file (or running `make secrets-set`); the gateway
+reads it on every call, so there is nothing to restart (save `tasks`, whose single-file
+bind pins the inode until `make tasks-down tasks-up`) and nothing to edit in the UI.
 
 **The gateway pulls, and what it may cache is not uniform.** Same shape as the
 proxy's `/authorize`, for the same reason: no client-side cache means an operator
@@ -2910,6 +2931,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | MCP servers outside the catalogue — a compose project of their own on `mcp-net`, a reserved address block, `mcp-local.example.yml` | **done** — nothing checks such a server's address or name |
 | — | gateway discovery — roster pull, `tools/list`, policy-vs-server report | **done** — reports to the log; writes no rule |
 | — | MCP client credentials — read-only mount, path derived from the server name | **done** — the gateway holds the directory; the task registry, its own file alone |
+| — | encrypted MCP secrets at rest (`secrets-store.sh`) — opt-in age store unlocked to tmpfs | **done** — per-secret `.json.age`, passphrase-free `secrets-set`, epoch-bound containers |
 | — | MCP server registration — UI tab: register, enable/disable, revoke | **done** |
 | — | tool inventory — gateway pushes, control plane holds it in memory | **done** — audited on change |
 | — | tool policy UI — pick from the inventory, write allow/ask/deny, promote | **done** — every row in `tool_rules` now has an operator surface |

@@ -134,6 +134,11 @@ jobs:
           echo "$sha  $RUNNER_TEMP/hadolint" | sha256sum -c -
           sudo install -m 0755 "$RUNNER_TEMP/hadolint" /usr/local/bin/hadolint
 
+      - name: Install age
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age
+
       # Recorded in the log so a run's verdict can be traced to the exact tool
       # versions that produced it — the necessary counterpart to floating them.
       # shellcheck and node come with the runner image; strict mode fails loudly
@@ -153,6 +158,7 @@ jobs:
           ruff --version
           yamllint --version
           python3 --version
+          age --version
           minor=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
           if [ "$minor" != "$PYTHON_VERSION" ]; then
             echo "python3 is $minor, not PYTHON_VERSION $PYTHON_VERSION: the tests" >&2

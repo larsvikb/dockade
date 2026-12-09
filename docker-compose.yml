@@ -670,10 +670,11 @@ services:
       #
       # `:-` and never `:?`: interpolation runs over the whole file before profiles
       # select services, so a required variable here would take the infra down with it
-      # (tests/test_topology.py). The Makefile exports the real, XDG-aware path and
-      # makes it first (`secrets-dir`). The in-repo default is gitignored, and is only
-      # what a hand-run compose without MCP_SECRETS names: the long form, so a missing
-      # directory fails the gateway's start instead of being made, as root.
+      # (tests/test_topology.py). The Makefile exports the real path — the unlocked
+      # tmpfs when an age store is initialized, else `secrets/` — and gates it in
+      # `secrets-dir`. The in-repo default is gitignored, and is only what a hand-run
+      # compose without MCP_SECRETS names: the long form, so a missing directory fails
+      # the gateway's start instead of being made, as root.
       - type: bind
         source: ${MCP_SECRETS:-./secrets}
         target: /run/dockade/secrets
@@ -687,6 +688,11 @@ services:
       - tool-audit:/var/log/tool-gateway
       # The response bodies, this service's alone: see `tool-content` under volumes.
       - tool-content:/var/log/tool-content
+    # Which unlocked tmpfs generation this container holds, so `make secrets-unlock`
+    # leaves a healthy container alone and recreates one whose tmpfs source was
+    # replaced after reboot or logout.
+    labels:
+      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"
     healthcheck:
       # Dials the PINNED ADDRESS, not loopback, because the listener binds one
       # address and loopback is not it. Read out of the environment rather than
@@ -748,6 +754,9 @@ services:
     hostname: tasks
     # As the other optional services: a deliberate stop survives a reboot.
     restart: unless-stopped
+    # Which unlocked tmpfs generation this container holds (see tool-gateway above).
+    labels:
+      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"
     networks:
       # The agent listener, which the gateway dials by name. .3, below the catalogue's
       # .11-.127 range, as the gateway's .2 is: not a tenant of mcp-servers.yml.

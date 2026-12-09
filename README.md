@@ -36,7 +36,9 @@ inside the sandbox.
 # 1. Bring up the shared infrastructure once (egress proxy + control plane + UI).
 #    Sandboxes route their traffic through it and it audits every connection.
 cd /path/to/dockade && make up   # or by hand, making the secrets directory first,
-                                 # as compose will not:
+                                 # as compose will not (with an encrypted store, use
+                                 # `make secrets-unlock up` so MCP_SECRETS and
+                                 # DOCKADE_SECRETS_EPOCH are exported):
 #   s=${XDG_CONFIG_HOME:-$HOME/.config}/dockade/secrets; mkdir -p -m 700 "$s"
 #   MCP_SECRETS=$s docker compose -f docker-compose.yml -f mcp-servers.yml up -d --build
 
@@ -249,7 +251,7 @@ SANDBOX_REFS=docs-a=~/a/docs,docs-b=~/b/docs ./run-opencode-sandbox.sh
 
 Every launcher takes the same variable, separated by commas or newlines. The paths
 `/marketplaces` refuses as too broad are refused here too: the filesystem root, your home or
-anything holding it, a Windows profile, the dockade secrets directory, `/tmp`,
+anything holding it, a Windows profile, the dockade secrets directory and secrets store, `/tmp`,
 `/run` and `$XDG_RUNTIME_DIR`, and any directory with a unix socket or FIFO near
 its top — read-only does not stop the agent using those. So is a credential
 directory such as `~/.ssh`, a name with a leading dot, and an entry that is not
@@ -435,7 +437,8 @@ is still shared, so:
 |---|---|
 | `~/.config/dockade/marketplaces/` | marketplace checkouts (or one checkout directly) |
 | `~/.config/dockade/plugins` | `plugin@marketplace` ids to enable, one per line, `#` comments ok |
-| `~/.config/dockade/secrets/` | MCP client credentials (`MCP_SECRETS`) |
+| `~/.config/dockade/secrets/` | MCP client credentials (`MCP_SECRETS`, plaintext default) |
+| `~/.config/dockade/secrets-store/` | opt-in age-encrypted MCP credentials (`make secrets-init`, unlocked to `$XDG_RUNTIME_DIR/dockade/secrets`) |
 | `~/.config/dockade/mcp-local/` | a folder per MCP server outside the catalogue, each holding a copy of `mcp-local.example.yml` |
 | `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions*; `settings.json` for claude and agy, `opencode.json` for opencode — see *Your own settings* |
 
@@ -446,6 +449,39 @@ into the agent must not be. `XDG_CONFIG_HOME` is honoured; `DOCKADE_CONFIG_HOME`
 overrides the lot. Per-launch overrides: `SANDBOX_MARKETPLACES_DIR` (host path;
 when set explicitly, a missing directory is a launch failure rather than a shrug)
 and `SANDBOX_PLUGINS` (the id list, comma- or space-separated).
+
+## Encrypted MCP secrets (opt-in)
+
+By default, MCP server credentials rest as `0600` JSON files under
+`~/.config/dockade/secrets/`. To keep them passphrase-encrypted at rest with `age`
+and decrypted into a `tmpfs` (`$XDG_RUNTIME_DIR/dockade/secrets`) only while the
+stack runs:
+
+```bash
+# 1. Initialize once (needs `age` and `age-keygen` on PATH).
+#    Prompts for a passphrase for identity.age and imports any secrets/*.json:
+make secrets-init
+#    Verify the imported files, then delete plaintext ~/.config/dockade/secrets/*.json.
+
+# 2. Unlock once per boot or login session (requires a tmpfs XDG_RUNTIME_DIR):
+make secrets-unlock
+make up
+
+# 3. Add or rotate a secret without re-entering the passphrase (updates the
+#    unlocked tmpfs copy too; for server `tasks`, follow with `make tasks-down tasks-up`):
+printf '{"token":"..."}\n' | make secrets-set SERVER=mcp-github
+```
+
+- **Re-unlock:** running `make secrets-unlock` while the stack is already bound to
+  the current tmpfs epoch leaves running containers untouched; after a reboot or logout
+  (when `$XDG_RUNTIME_DIR` was wiped), the new epoch recreates `tool-gateway` and
+  `tasks` cleanly.
+- **Remove a secret:** delete `~/.config/dockade/secrets-store/<server>.json.age`
+  and `$XDG_RUNTIME_DIR/dockade/secrets/<server>.json`.
+- **Back up `identity.age` and `recipient`:** losing `identity.age` or forgetting
+  its passphrase loses every encrypted secret.
+- **Opt back out:** restore plaintext `<server>.json` files into
+  `~/.config/dockade/secrets/` (mode `0600`) and remove `~/.config/dockade/secrets-store/`.
 
 ## Layout
 
@@ -469,6 +505,7 @@ dockade/
   run-antigravity-sandbox.sh  # tier 1: build + launch an agy (Antigravity CLI) sandbox
   run-opencode-sandbox.sh   # tier 2: build + launch an opencode/local-LLM sandbox
   sandbox-lib.sh            # launcher plumbing shared by every tier
+  secrets-store.sh          # opt-in age store + tmpfs unlock for MCP secrets
   control-plane/            # governance authority BACKEND (agent cannot reach it)
     Dockerfile              #   FastAPI over SQLite; internal nets only, fully internal
     app.py                  #   the process: three listeners, which surface each

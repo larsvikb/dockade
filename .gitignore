@@ -4,8 +4,9 @@ __pycache__/
 models/
 # Fallback location for MCP client credentials when MCP_SECRETS is unset — only a
 # hand-run `docker compose` lands here, since the Makefile exports the real path under
-# ~/.config/dockade. Ignored because the real ones must NEVER be in this tree: it is
-# bind-mounted read-write into the sandbox, so a token here is a token the agent holds.
+# ~/.config/dockade (or the unlocked tmpfs when `secrets-store/` is initialized).
+# Ignored because the real ones must NEVER be in this tree: it is bind-mounted
+# read-write into the sandbox, so a token here is a token the agent holds.
 secrets/
 # Local compose overrides (DNS, model selection). Host-specific, never shared.
 .env

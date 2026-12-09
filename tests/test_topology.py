@@ -2938,6 +2938,7 @@ class _MakeRun(unittest.TestCase):
     under (``-n``, ``-j``) decides what this one does. Stdin is closed."""
 
     CLEARED = ("MCP_SECRETS", "XDG_CONFIG_HOME", "DOCKADE_CONFIG_HOME", "BACKUP_DIR",
+               "DOCKADE_SECRETS_EPOCH",
                "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEOVERRIDES",
                "MAKEFILES")
     DEFAULT_TARGET = "secrets-dir"
@@ -3192,8 +3193,10 @@ class EgressProxyStdoutUnbufferedTests(unittest.TestCase):
 
 
 class SecretsDirTests(_MakeRun):
-    """``make secrets-dir`` makes ``MCP_SECRETS`` as the invoking user, since the
-    gateway's mount will not have dockerd make it (``create_host_path: false``).
+    """``make secrets-dir`` makes ``MCP_SECRETS`` as the invoking user when no
+    encrypted store is initialized, and gates on an unlocked tmpfs when
+    ``secrets-store/`` exists (since the gateway's mount will not have dockerd make
+    it, ``create_host_path: false``).
     What matters is who owns what after it, so it is run."""
 
     def unwritable(self, path: Path) -> None:
@@ -3294,6 +3297,183 @@ class SecretsDirTests(_MakeRun):
         for target in ("up", "tasks-up", "mcp-up"):
             with self.subTest(target=target, goal="secrets-perm-check"):
                 self.assertTrue(reaches(target, "secrets-perm-check"))
+
+    def _stub_bin(self) -> tuple[Path, Path]:
+        stub = self.tmp / "stub-bin"
+        stub.mkdir(exist_ok=True)
+        logs = self.tmp / "stub-logs"
+        logs.mkdir(exist_ok=True)
+        (stub / "stat").write_text(
+            '#!/usr/bin/env python3\nimport os, sys\na = sys.argv[1:]\n'
+            'if "-f" in a and "-c" in a and "%T" in a:\n'
+            '    t = a[-1]; nt = os.environ.get("STUB_NON_TMPFS", "")\n'
+            '    print("ext4" if nt and t.startswith(nt) else "tmpfs"); sys.exit(0)\n'
+            'os.execv("/usr/bin/stat", ["stat", *a])\n'
+        )
+        (stub / "age").write_text(
+            '#!/usr/bin/env python3\nimport json, os, pathlib, sys\nargs = sys.argv[1:]\n'
+            'data = sys.stdin.read()\n'
+            'if os.environ.get("STUB_LOG"):\n'
+            '    logs = pathlib.Path(os.environ["STUB_LOG"])\n'
+            '    idx = len(list(logs.glob("age-*.json")))\n'
+            '    (logs / f"age-{idx:03d}.json").write_text(json.dumps({"args": args}))\n'
+            'if "-p" in args:\n'
+            '    pathlib.Path(args[args.index("-o") + 1]).write_text("ENC-ID\\n" + data)\n'
+            'elif "-r" in args:\n'
+            '    rec = args[args.index("-r") + 1]\n'
+            '    pathlib.Path(args[args.index("-o") + 1]).write_text(\n'
+            '        f"age-encryption.org/v1\\n-> X25519 {rec}\\n--- mac\\n" + data)\n'
+            'elif "-d" in args and "-i" in args:\n'
+            '    body = pathlib.Path(args[-1]).read_text().split("--- mac\\n", 1)[-1]\n'
+            '    pathlib.Path(args[args.index("-o") + 1]).write_text(body)\n'
+            'elif "-d" in args:\n'
+            '    sys.stdout.write(pathlib.Path(args[-1]).read_text().split("ENC-ID\\n", 1)[-1])\n'
+        )
+        (stub / "age-keygen").write_text(
+            '#!/bin/sh\necho "# public key: age1stub000"\necho "AGE-SECRET-KEY-1STUB"\n'
+        )
+        (stub / "docker").write_text(
+            '#!/usr/bin/env python3\nimport json, os, pathlib, sys\n'
+            'logs = pathlib.Path(os.environ["STUB_LOG"])\n'
+            'idx = len(list(logs.glob("docker-*.json")))\n'
+            '(logs / f"docker-{idx:03d}.json").write_text(json.dumps({\n'
+            '    "args": sys.argv[1:],\n'
+            '    "epoch": os.environ.get("DOCKADE_SECRETS_EPOCH"),\n'
+            '    "mcp_secrets": os.environ.get("MCP_SECRETS"),\n'
+            '}))\n'
+        )
+        for name in ("stat", "age", "age-keygen", "docker"):
+            (stub / name).chmod(0o755)
+        return stub, logs
+
+    def _print_mcp_secrets(self, **kwargs) -> str:
+        run = self.make(
+            "--eval", "print-mcp-secrets: ; @printf '%s\\n' \"$(MCP_SECRETS)\"",
+            "print-mcp-secrets", **kwargs,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return run.stdout.strip()
+
+    def test_mcp_secrets_defaults_with_and_without_store(self):
+        self.assertEqual(self._print_mcp_secrets(unset=("XDG_RUNTIME_DIR",)),
+                         str(self.secrets))
+        (self.config / "secrets-store").mkdir(parents=True)
+        runtime = self.tmp / "run"
+        self.assertEqual(
+            self._print_mcp_secrets(env={"XDG_RUNTIME_DIR": str(runtime)}),
+            str(runtime / "dockade" / "secrets"),
+        )
+        self.secrets.mkdir(parents=True, mode=0o700)
+        locked = self._print_mcp_secrets(unset=("XDG_RUNTIME_DIR",))
+        self.assertTrue(locked.startswith("/"), locked)
+        self.assertNotEqual(locked, str(self.secrets))
+        self.assertFalse(Path(locked).exists())
+        self.assertNotEqual(locked, "")
+
+    def test_store_present_secrets_dir_refuses_locked_non_tmpfs_and_missing_marker(self):
+        stub, _ = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        (self.config / "secrets-store").mkdir(parents=True)
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+
+        # Locked (no directory yet): refuses naming secrets-unlock and makes nothing.
+        res = self.make("secrets-dir", path=path, env={"XDG_RUNTIME_DIR": str(runtime)})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("secrets-unlock", res.stderr)
+        self.assertFalse((runtime / "dockade").exists())
+
+        # Override to a non-tmpfs directory: refuses.
+        plain_dir = self.tmp / "not-tmpfs"
+        plain_dir.mkdir()
+        (plain_dir / ".dockade-epoch").write_text("ep1\n")
+        res = self.make("secrets-dir", f"MCP_SECRETS={plain_dir}", path=path,
+                        env={"XDG_RUNTIME_DIR": str(runtime),
+                             "STUB_NON_TMPFS": str(plain_dir)})
+        self.assertNotEqual(res.returncode, 0)
+
+        # Missing epoch marker on tmpfs: refuses.
+        unlocked = runtime / "dockade" / "secrets"
+        unlocked.mkdir(parents=True, mode=0o700)
+        res = self.make("secrets-dir", path=path, env={"XDG_RUNTIME_DIR": str(runtime)})
+        self.assertNotEqual(res.returncode, 0)
+
+        # Marker present on tmpfs: passes.
+        (unlocked / ".dockade-epoch").write_text("ep1\n")
+        res = self.make("secrets-dir", path=path, env={"XDG_RUNTIME_DIR": str(runtime)})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_one_make_call_secrets_unlock_then_up_labels_with_new_epoch(self):
+        stub, logs = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        env = {"XDG_RUNTIME_DIR": str(runtime), "STUB_LOG": str(logs)}
+        self.assertEqual(self.make("secrets-init", path=path, env=env).returncode, 0)
+        res = self.make("secrets-unlock", "up", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        epoch = (runtime / "dockade" / "secrets" / ".dockade-epoch").read_text().strip()
+        self.assertTrue(epoch)
+        calls = [json.loads(p.read_text()) for p in sorted(logs.glob("docker-*.json"))]
+        up_calls = [c for c in calls if "compose" in c["args"] and "up" in c["args"]]
+        self.assertTrue(up_calls)
+        self.assertEqual(up_calls[-1]["epoch"], epoch)
+
+    def test_compose_labels_gateway_and_tasks_with_secrets_epoch(self):
+        for svc in ("tool-gateway", "tasks"):
+            with self.subTest(service=svc):
+                labels = _key_values(_service(svc).get("labels"), f"{svc}.labels")
+                self.assertEqual(labels.get("dockade.secrets-epoch"),
+                                 "${DOCKADE_SECRETS_EPOCH:-}")
+
+    def test_secrets_perm_check_warns_on_store_modes_leftover_and_stray_tmpfs(self):
+        stub, logs = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        env = {"XDG_RUNTIME_DIR": str(runtime), "STUB_LOG": str(logs)}
+        self.assertEqual(self.make("secrets-init", path=path, env=env).returncode, 0)
+        self.assertEqual(self.make("secrets-unlock", path=path, env=env).returncode, 0)
+        store = self.config / "secrets-store"
+        store.chmod(0o755)
+        (store / "identity.age").chmod(0o644)
+        self.secrets.mkdir(parents=True, mode=0o700)
+        (self.secrets / "old.json").write_text("{}\n")
+        (runtime / "dockade" / "secrets" / "stray.json").write_text("{}\n")
+        res = self.make("secrets-perm-check", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(str(store), res.stdout)
+        self.assertIn(str(store / "identity.age"), res.stdout)
+        self.assertIn("old.json", res.stdout)
+        self.assertIn("stray.json", res.stdout)
+
+    def test_tasks_up_with_store_writes_tasks_json_age_once_and_keeps_tmpfs_copy(self):
+        stub, logs = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        env = {"XDG_RUNTIME_DIR": str(runtime), "STUB_LOG": str(logs)}
+        self.assertEqual(self.make("secrets-init", path=path, env=env).returncode, 0)
+        self.assertEqual(self.make("secrets-unlock", path=path, env=env).returncode, 0)
+        res = self.make("tasks-up", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        age_file = self.config / "secrets-store" / "tasks.json.age"
+        plain_file = runtime / "dockade" / "secrets" / "tasks.json"
+        self.assertTrue(age_file.exists())
+        first_token = json.loads(plain_file.read_text())["token"]
+        first_inode = plain_file.stat().st_ino
+        age_calls_before = len(list(logs.glob("age-*.json")))
+        # Second run does not overwrite it or recreate its inode.
+        self.assertEqual(self.make("tasks-up", path=path, env=env).returncode, 0)
+        self.assertEqual(json.loads(plain_file.read_text())["token"], first_token)
+        self.assertEqual(plain_file.stat().st_ino, first_inode)
+        self.assertEqual(len(list(logs.glob("age-*.json"))), age_calls_before)
+        # If tasks.json already sits in tmpfs without tasks.json.age, tasks-up stores it.
+        age_file.unlink()
+        plain_file.write_text('{"token":"existing-token"}\n')
+        self.assertEqual(self.make("tasks-up", path=path, env=env).returncode, 0)
+        self.assertTrue(age_file.exists())
+        self.assertEqual(json.loads(plain_file.read_text())["token"], "existing-token")
 
 
 #: A recipe that names MAKE directly. GNU make runs such a line even under `make -n`,
@@ -3749,9 +3929,11 @@ class ComposeFormTests(unittest.TestCase):
                "    labels:\n      com.docker.network.bridge.enable_ip_masquerade"),
          lambda: _masquerade_off("control-ui-net")),
         ("user in a label", "docker-compose.yml",
-         _swap('    user: "${DOCKADE_UID:-1000}:${DOCKADE_GID:-1000}"\n',
-               '    labels:\n      user: "${DOCKADE_UID:-1000}:${DOCKADE_GID:-1000}"\n'
-               '    user: "0"\n'),
+         _edits(_swap('    labels:\n      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"\n',
+                      '    labels:\n      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"\n'
+                      '      user: "${DOCKADE_UID:-1000}:${DOCKADE_GID:-1000}"\n'),
+                _swap('    user: "${DOCKADE_UID:-1000}:${DOCKADE_GID:-1000}"\n',
+                      '    user: "0"\n')),
          _rule(GatewayPlacementTests,
                "test_the_gateway_runs_as_a_user_that_can_read_the_secrets_mount")),
         ("image in a label", "docker-compose.yml",
@@ -3792,8 +3974,10 @@ class ComposeFormTests(unittest.TestCase):
          _edits(_swap("      - tasks-state:/var/lib/task-registry\n",
                       "      - type: volume\n        source: tasks-state\n"
                       "        target: /elsewhere\n"),
-                _swap("    container_name: tasks\n",
-                      "    container_name: tasks\n    labels:\n"
+                _swap('    restart: unless-stopped\n'
+                      '    # Which unlocked tmpfs generation this container holds (see tool-gateway above).\n'
+                      '    labels:\n      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"\n',
+                      "    restart: unless-stopped\n    labels:\n"
                       "      - tasks-state:/var/lib/task-registry\n")),
          _rule(TaskRegistryPlacementTests,
                "test_its_store_is_a_volume_of_its_own_where_the_store_looks")),
@@ -4016,8 +4200,11 @@ class ComposeFormTests(unittest.TestCase):
                "    labels:\n      - ${MCP_SECRETS:-./secrets}:/x\n    read_only: true\n"),
          _rule(GatewayPlacementTests, "test_no_service_mounts_the_secrets_in_the_short_form")),
         ("the secrets directory named to the registry in a label", "docker-compose.yml",
-         _swap("    container_name: tasks\n",
-               "    container_name: tasks\n    labels:\n      note: /run/dockade/secrets\n"),
+         _swap('    labels:\n      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"\n'
+               '    networks:\n      # The agent listener',
+               '    labels:\n      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"\n'
+               '      note: /run/dockade/secrets\n'
+               '    networks:\n      # The agent listener'),
          _rule(TaskRegistryPlacementTests, "test_it_is_given_its_own_secret_file_alone_read_only")),
         ("a required variable in a label", "mcp-servers.yml",
          _swap("    read_only: true\n",

@@ -35,21 +35,31 @@ SHELL := bash
 # A server outside the catalogue is that second project, never a third -f here:
 # mcp-local.example.yml.
 COMPOSE := docker compose -f docker-compose.yml -f mcp-servers.yml
-# Where MCP client credentials live: one JSON file per server, OUTSIDE this repo,
-# because a sandbox launched with dockade as its workspace bind-mounts this tree
-# read-write (DESIGN.md, "Credentials" — which also fixes the schema and the
-# derive-the-path-from-the-server-name rule). Bind-mounted READ-ONLY into the gateway,
-# which is the only container given it: the servers hold no credential of their own in
-# http mode (see mcp-servers.yml), so the gateway injects per request. Also read by
-# hand when probing a server without one:
+# Where MCP client credentials live while the stack runs: one JSON file per server,
+# OUTSIDE this repo, because a sandbox launched with dockade as its workspace
+# bind-mounts this tree read-write (DESIGN.md, "Credentials" — which also fixes the
+# schema and the derive-the-path-from-the-server-name rule). Bind-mounted READ-ONLY
+# into the gateway, which is the only container given it: the servers hold no
+# credential of their own in http mode (see mcp-servers.yml), so the gateway injects
+# per request. Also read by hand when probing a server without one:
 #   tok=$$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["token"])' \
 #            $(MCP_SECRETS)/mcp-github.json)
-MCP_SECRETS ?= $(DOCKADE_CONFIG_HOME)/secrets
+#
+# Opt-in encryption at rest (`make secrets-init`): when $(SECRETS_STORE) exists,
+# credentials rest encrypted as <server>.json.age there and MCP_SECRETS defaults to
+# the unlocked tmpfs ($XDG_RUNTIME_DIR/dockade/secrets) — or an absolute nonexistent
+# placeholder when XDG_RUNTIME_DIR is unset so compose never falls back to ./secrets.
+SECRETS_STORE = $(DOCKADE_CONFIG_HOME)/secrets-store
+MCP_SECRETS ?= $(if $(wildcard $(SECRETS_STORE)),$(if $(XDG_RUNTIME_DIR),$(XDG_RUNTIME_DIR)/dockade/secrets,/nonexistent/dockade-secrets-store-locked),$(DOCKADE_CONFIG_HOME)/secrets)
 # EXPORTED because docker-compose.yml interpolates it: the gateway bind-mounts this
 # directory read-only. Compose reads the process environment, and a plain Make
 # variable is not in it — without this the mount would silently fall back to the
 # in-repo default and every token would read as missing.
 export MCP_SECRETS
+# Re-evaluated per recipe (`=`, not `:=`) so `make secrets-unlock up` exports the
+# epoch `secrets-unlock` wrote into the tmpfs to `up`'s containers.
+DOCKADE_SECRETS_EPOCH = $(shell [ -d "$(SECRETS_STORE)" ] && [ -r "$(MCP_SECRETS)/.dockade-epoch" ] && cat "$(MCP_SECRETS)/.dockade-epoch" || true)
+export DOCKADE_SECRETS_EPOCH
 # The gateway bind-mounts that directory read-only, and the files in it are the host
 # user's, mode 0600 — which `secrets-perm-check` below exists to keep that way. A
 # container running as its image's own system uid simply cannot read them, so it runs
@@ -62,9 +72,9 @@ export DOCKADE_UID
 export DOCKADE_GID
 # Durable per-machine config lives here, OUTSIDE the repo, for the reason above:
 # this tree is bind-mounted read-write into a sandbox, so anything configured
-# from inside it is agent-writable. Holds `secrets/` (MCP credentials),
-# `marketplaces/` (plugin marketplace checkouts, mounted read-only), `plugins`
-# (which plugin@marketplace ids to enable) and a folder per tier (`claude/`,
+# from inside it is agent-writable. Holds `secrets/` or `secrets-store/` (MCP
+# credentials), `marketplaces/` (plugin marketplace checkouts, mounted read-only),
+# `plugins` (which plugin@marketplace ids to enable) and a folder per tier (`claude/`,
 # `opencode/`, `agy/`) for the operator's own additions to it.
 #
 # Spelled here AND in sandbox-lib.sh's sc_config_home, because make cannot source
@@ -106,6 +116,7 @@ LAUNCHERS := $(wildcard run-*-sandbox.sh)
 
 SCRIPTS := $(LAUNCHERS) \
            sandbox-lib.sh \
+           secrets-store.sh \
            sandbox-common/init-firewall.sh \
            sandbox-common/entrypoint.sh \
            sandbox-common/boundary-check.sh \
@@ -239,6 +250,7 @@ REFFILES := $(SCRIPTS) \
 .PHONY: help check check-strict lint consistency test verify-build \
         up down destroy audit-prune control-tool-preflight backup restore \
         tasks-tool-preflight restore-tasks secrets-dir secrets-perm-check \
+        secrets-init secrets-set secrets-unlock \
         rebuild logs-ep logs-cp logs-tg tool-outcomes tool-content \
         print-config-home \
         mcp-up mcp-down mcp-ps mcp-tools gateway-tools tasks-up tasks-down \
@@ -361,9 +373,11 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	# shipped non-executable — 755 on disk, 644 in the index, working perfectly on
 	# the machine that wrote it and dying with exit 126 on the first fresh clone
 	# (CI). Only the launchers need this: sandbox-lib.sh is sourced, and the scripts
-	# copied into images are chmod'ed by their Dockerfile.
+	# copied into images are chmod'ed by their Dockerfile. `secrets-store.sh` is
+	# invoked directly from this Makefile (`./secrets-store.sh`), so it needs 100755
+	# in the index too.
 	if git rev-parse --git-dir >/dev/null 2>&1; then
-	  for launcher in $(LAUNCHERS); do
+	  for launcher in $(LAUNCHERS) secrets-store.sh; do
 	    mode=$$(git ls-files -s -- "$$launcher" | awk '{print $$1}')
 	    if [ "$$mode" != "100755" ]; then
 	      echo "  FAIL: $$launcher is $${mode:-untracked} in the git index, not 100755"
@@ -869,6 +883,7 @@ secrets-perm-check: secrets-dir
 	    fi
 	  done
 	fi
+	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh perm-check
 
 # The one place MCP_SECRETS is made: as the invoking user, before any compose call
 # that can (re)create the gateway (directly, or through secrets-perm-check). Compose will not make it (`create_host_path:
@@ -876,11 +891,18 @@ secrets-perm-check: secrets-dir
 # without it rather than have dockerd make it as root. `-p` makes the parents too, as
 # the user at the umask's mode; only `secrets/` itself is 0700.
 #
+# When $(SECRETS_STORE) exists, this target makes nothing and refuses unless
+# MCP_SECRETS is an unlocked tmpfs holding the epoch marker (`secrets-unlock`).
+#
 # An existing directory the user cannot write (one root made before this target
 # existed) is a warning, for secrets-perm-check's reason: the gateway only reads it.
 # A parent that stops the directory being made at all fails, since compose would next.
 secrets-dir:
-	@# How to make a path writable again, by who owns it: chown needs that owner's (or
+	@if [ -d "$(SECRETS_STORE)" ]; then
+	  DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh check-unlocked
+	  exit $$?
+	fi
+	# How to make a path writable again, by who owns it: chown needs that owner's (or
 	# root's) hand, while a directory that is merely read-only to its owner needs chmod.
 	advise() {
 	  if [ "$$(stat -c %u "$$1")" = "$$(id -u)" ]; then
@@ -905,6 +927,16 @@ secrets-dir:
 	  echo "WARNING: $(MCP_SECRETS) is not writable by you (owner: $$(stat -c %U "$(MCP_SECRETS)"))."
 	  advise "$(MCP_SECRETS)"
 	fi
+
+secrets-init: ## Initialize age-encrypted MCP secrets store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (imports secrets/*.json)
+	@DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" ./secrets-store.sh init
+
+secrets-set: ## Store or rotate one MCP server secret (JSON on stdin): make secrets-set SERVER=mcp-github
+	@if [ -z "$(SERVER)" ]; then echo "usage: make secrets-set SERVER=mcp-github < secret.json"; exit 2; fi
+	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh set "$(SERVER)"
+
+secrets-unlock: ## Decrypt the secrets store into tmpfs ($XDG_RUNTIME_DIR/dockade/secrets) and reconcile bound containers
+	@DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" DOCKADE_COMPOSE="$(COMPOSE)" ./secrets-store.sh unlock
 
 up: secrets-perm-check ## Bring up the shared infra (egress proxy + control plane + UI), building if needed
 	# --wait: return when the services are HEALTHY, not merely created, so this
@@ -958,11 +990,29 @@ mcp-ps: ## Who is on mcp-net right now (should be the proxy plus enabled servers
 # and this adds it. Its secret is the one the gateway sends for server `tasks`, and
 # nobody issues it, so the first start writes one, beside the other servers' files and
 # read the same way (DESIGN.md, "The secret's path is derived from the server name"):
-# random, mode 0600, never overwritten. The registry reads it at start and the gateway
-# on every call, so rotation is deleting the file, then `make tasks-down tasks-up`.
+# random, mode 0600, never overwritten (encrypted into $(SECRETS_STORE)/tasks.json.age
+# when a store is present). The registry reads it at start and the gateway on every
+# call, so rotation is deleting the file (or running `make secrets-set SERVER=tasks`),
+# then `make tasks-down tasks-up`.
 tasks-up: secrets-perm-check ## Start the task registry and its page (optional); writes its secret on the first start
 	@secret="$(MCP_SECRETS)/tasks.json"
-	if [ ! -e "$$secret" ]; then
+	if [ -d "$(SECRETS_STORE)" ]; then
+	  if [ ! -e "$(SECRETS_STORE)/tasks.json.age" ]; then
+	    if [ ! -w "$(MCP_SECRETS)" ]; then
+	      echo "tasks-up: cannot write $$secret; make $(MCP_SECRETS) writable as above, and run this again."
+	      exit 1
+	    fi
+	    if [ -e "$$secret" ]; then
+	      DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh set tasks < "$$secret"
+	      echo "stored $$secret -> $(SECRETS_STORE)/tasks.json.age"
+	    else
+	      token=$$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')
+	      printf '{"token": "%s", "note": "written by make tasks-up"}\n' "$$token" \
+	        | DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh set tasks
+	      echo "wrote $$secret"
+	    fi
+	  fi
+	elif [ ! -e "$$secret" ]; then
 	  # Made before the file is opened, so a failure leaves no empty file behind for
 	  # the next run to keep. URL-safe, so it goes into the JSON as it is.
 	  token=$$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')
@@ -1195,8 +1245,8 @@ audit-prune: ## Trim audit rows and unspent call tokens older than AUDIT_RETENTI
 	docker exec -e AUDIT_RETENTION_DAYS=$(AUDIT_RETENTION_DAYS) control-plane \
 	  python3 audit_prune.py
 
-# Where `make backup` writes: OUTSIDE this repo, beside MCP_SECRETS and for the same
-# reason. A backup is the crown-jewel state — every host the agent has ever asked
+# Where `make backup` writes: OUTSIDE this repo, beside MCP_SECRETS and the
+# encrypted secrets store, and for the same reason. A backup is the crown-jewel state — every host the agent has ever asked
 # for, and the operator's whole policy — and a sandbox launched with dockade as its
 # workspace bind-mounts this tree read-write. A copy in the tree is one the agent
 # can read whole and edit, and `restore` checks a file's shape, not its provenance,

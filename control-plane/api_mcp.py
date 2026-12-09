@@ -642,13 +642,15 @@ def revoke_mcp_pin(pin_id: int, request: Request) -> JSONResponse:
 
 
 # ── Policy export ────────────────────────────────────────────────────────────
-# The tool rules and server registrations as one file (control-plane/DESIGN.md, "The
-# policy export"). Each pattern below is the shape a stored value must have whole to
-# be exported; the reasons for withholding at all are there.
+# The server registrations, tool rules and permanent pins as one file
+# (control-plane/DESIGN.md, "The policy export"). Each pattern below is the shape a
+# stored value must have whole to be exported; the reasons for withholding at all are
+# there.
 
 _EXPORT_FORMAT = "dockade-policy"
 # 2: each tool rule carries `run_first`.
-_EXPORT_VERSION = 2
+# 3: `tool_pins`, the permanent pinned allows.
+_EXPORT_VERSION = 3
 
 # A word of a header name or a path: ASCII letters only, at most 16. Long enough for
 # `Authorization` (13) and `Subscription` (12); a run of 17 letters, or any digit, is
@@ -669,6 +671,19 @@ _EXPORT_HEADER_RE = re.compile(rf"{_EXPORT_WORD}(?:-{_EXPORT_WORD})*")
 # separator, so a failed match stays linear in the path's length.
 _EXPORT_SEGMENT = rf"(?:v[0-9]{{1,3}}|{_EXPORT_WORD}(?:[-_.]{_EXPORT_WORD})*)"
 _EXPORT_PATH_RE = re.compile(rf"/(?:{_EXPORT_SEGMENT}(?:/{_EXPORT_SEGMENT})*/?)?")
+# A piece of a pinned string value: 1-23 ASCII letters, 1-23 digits, or a version
+# (`v` and 1-3 digits, as in `_EXPORT_SEGMENT`). 24 is `policy._TOKEN_RUN_MIN`'s
+# pasted token; any other mixed letter-and-digit piece (hex, base64, alphanumeric
+# keys, UUIDs) is withheld.
+_EXPORT_PIN_PIECE = r"(?:v[0-9]{1,3}|[A-Za-z]{1,23}|[0-9]{1,23})"
+# Empty string, `/` alone, or pieces joined by single separators from `-_./:@#`, led
+# by at most one of `/`, `#`, `@`, `.`, `./`, `../`, `~/` or a 1-23 letter scheme and
+# `://`, with an optional trailing `/`. Every split is fixed by a separator, so a
+# failed match stays linear in the value's length.
+_EXPORT_PIN_VALUE_RE = re.compile(
+    rf"|/|(?:[A-Za-z]{{1,23}}://|\.\./|\./|~/|[/.#@])?{_EXPORT_PIN_PIECE}"
+    rf"(?:[-_./:@#]{_EXPORT_PIN_PIECE})*/?"
+)
 
 
 def _withheld(value, pattern) -> tuple:
@@ -697,13 +712,52 @@ def _export_server(row) -> dict:
             "created_at": row["created_at"]}
 
 
+def _export_pin_value(value: object) -> tuple:
+    """``value`` and False if it is a bool, an integer of at most 23 digits, or a
+    string matching ``_EXPORT_PIN_VALUE_RE``; else None and True."""
+    # `bool` subclasses `int` in Python, so check it before `int`.
+    if isinstance(value, bool):
+        return value, False
+    if isinstance(value, int):
+        return (value, False) if abs(value) < 10**23 else (None, True)
+    if isinstance(value, str) and _EXPORT_PIN_VALUE_RE.fullmatch(value):
+        return value, False
+    return None, True
+
+
+def _export_pin(row) -> dict:
+    """One permanent pin row, with ``schema_digest`` and each pinned value checked
+    by shape and flagged when withheld."""
+    digest, digest_withheld = _withheld(row["schema_digest"], inventory._DIGEST_RE)
+    # Read as policy reads it (a BLOB of valid JSON included). A token-shaped field
+    # name withholds the whole `pins` list rather than dropping one entry, which
+    # would widen the pin.
+    parsed = policy._parse_pins(row["pins_json"])
+    if parsed is None or any(
+        policy._token_run(field, policy._HEADER_TOKEN_CHARS) is not None
+        for field in parsed
+    ):
+        pins, pins_withheld = None, True
+    else:
+        pins_withheld = False
+        pins = []
+        for field in sorted(parsed):
+            val, withheld = _export_pin_value(parsed[field])
+            pins.append({"field": field, "value": val, "withheld": withheld})
+    return {"server": row["server"], "tool": row["tool"],
+            "pins": pins, "pins_withheld": pins_withheld,
+            "schema_digest": digest, "schema_digest_withheld": digest_withheld,
+            "created_at": row["created_at"]}
+
+
 def _policy_export(conn) -> dict:
     """The export document, read from ``conn``, which must have no transaction open.
 
-    Both reads in one deferred transaction, so a rule written between them cannot
-    land in a file whose servers were read before its server was registered. Here
-    rather than in the route, so every caller gets the one snapshot. A rule carries no
-    `id`: ids are local to a store, and (server, tool) is its key."""
+    All reads in one deferred transaction, so a rule or pin written between them
+    cannot land in a file whose servers were read before its server was registered.
+    Here rather than in the route, so every caller gets the one snapshot. A rule
+    carries no `id`: ids are local to a store, and (server, tool) is its key; a
+    permanent pin's key is (server, tool, pins_json)."""
     conn.execute("BEGIN")
     try:
         servers = conn.execute(
@@ -712,6 +766,10 @@ def _policy_export(conn) -> dict:
         rules = conn.execute(
             "SELECT server, tool, action, source, created_at, run_first "
             "FROM tool_rules ORDER BY server, tool").fetchall()
+        pins = conn.execute(
+            "SELECT server, tool, pins_json, schema_digest, created_at "
+            "FROM tool_pins WHERE expires_at IS NULL AND sandbox = '' "
+            "ORDER BY server, tool, pins_json").fetchall()
     finally:
         conn.rollback()
     return {"format": _EXPORT_FORMAT, "format_version": _EXPORT_VERSION,
@@ -719,7 +777,8 @@ def _policy_export(conn) -> dict:
             "tool_rules": [{"server": r["server"], "tool": r["tool"],
                             "action": r["action"], "run_first": r["run_first"] == 1,
                             "source": r["source"],
-                            "created_at": r["created_at"]} for r in rules]}
+                            "created_at": r["created_at"]} for r in rules],
+            "tool_pins": [_export_pin(r) for r in pins]}
 
 
 def _export_bytes(doc: dict) -> bytes:
@@ -730,7 +789,8 @@ def _export_bytes(doc: dict) -> bytes:
 
 @router.get("/api/mcp/export")
 def api_mcp_export() -> Response:
-    """Every tool rule and server registration, as the file the page downloads.
+    """Every server registration, tool rule and permanent pin, as the file the page
+    downloads.
 
     Served as bytes rather than a dict, so the file is exactly what ``_export_bytes``
     wrote and the page saves it unchanged."""

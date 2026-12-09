@@ -5192,6 +5192,12 @@ class McpToolRuleRevokeTests(_CPTestCase):
 _HEX_KEY = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b"
 _UUID_KEY = "5a1f3c2e-9b7d-4e0f-8a6c-1d2b3e4f5a6b"
 _ALNUM_KEY = "Q7xK2mP9vR4tL8nW3hJ6cB1z"
+_TOKEN_KEY = "ghp_" + "f" * 36
+_PIN_DIGEST = "5c" * 32
+_BAD_DIGEST = "bad-" + _HEX_KEY
+_PIN_APPROVAL = "appr-export-secret-id"
+_PIN_GRANTER = "operator-export-granter-agent"
+_PIN_SBX = "fedcba9876543210fedcba9876543210"
 
 
 class McpPolicyExportShapeTests(unittest.TestCase):
@@ -5208,7 +5214,7 @@ class McpPolicyExportShapeTests(unittest.TestCase):
 
     def test_a_null_is_exported_as_null_and_not_flagged(self):
         for pattern in (cp.api_mcp._EXPORT_TEMPLATE_RE, cp.api_mcp._EXPORT_HEADER_RE,
-                        cp.api_mcp._EXPORT_PATH_RE):
+                        cp.api_mcp._EXPORT_PATH_RE, cp.inventory._DIGEST_RE):
             self.assertEqual(cp.api_mcp._withheld(None, pattern), (None, False))
 
     def test_template(self):
@@ -5254,10 +5260,69 @@ class McpPolicyExportShapeTests(unittest.TestCase):
                       "mcp", "", "//mcp", "/mcp//", "/a--b", "/a-_b", "/-a", "/a-",
                       "/a~b"])
 
+    def test_pin_value(self):
+        kept = [
+            True, False, 0, 42, -7, 10**23 - 1, -(10**23 - 1), "",
+            "a" * 23, "9" * 23, "a" * 23 + "://x",
+            "acme/widgets", "/workspace/src/app.py", "https://acme.dev/x",
+            "https://acme.dev:8443/x", "acme/widgets#42", "my_branch",
+            "getUserPreferences", "2025-06-18", "#general", "ops@acme.dev",
+            ".github/workflows/ci.yml", "../lib", "~/x", "src/", "/", "./x",
+            "@acme", "v1.2.3", "v999",
+        ]
+        withheld = [
+            10**23, -(10**23), "a" * 24, "9" * 24, "a" * 24 + "://x",
+            "v1000", _HEX_KEY, _UUID_KEY, _TOKEN_KEY, _ALNUM_KEY,
+            "user123", "has space", "a--b", "a//b", "a-", "a:", "café",
+            "../../lib", "-1", "https://", None, 1.5, b"acme",
+        ]
+        for value in kept:
+            with self.subTest(kept=value):
+                self.assertEqual(cp.api_mcp._export_pin_value(value), (value, False))
+        for value in withheld:
+            with self.subTest(withheld=value):
+                self.assertEqual(cp.api_mcp._export_pin_value(value), (None, True))
+
+    def test_pin_field_name(self):
+        def row_for(field):
+            return {"server": "mcp-github", "tool": "get_me",
+                    "pins_json": json.dumps({field: "acme/widgets"}),
+                    "schema_digest": _PIN_DIGEST, "created_at": 1767225710.0}
+        for field in ("a" * 23, "very_long_snake_case_field_name_over_24", "sha256", "repo"):
+            with self.subTest(kept=field):
+                out = cp.api_mcp._export_pin(row_for(field))
+                self.assertFalse(out["pins_withheld"])
+                self.assertEqual(out["pins"], [{"field": field, "value": "acme/widgets",
+                                                "withheld": False}])
+        for field in ("a" * 24, _TOKEN_KEY, _ALNUM_KEY):
+            with self.subTest(withheld=field):
+                out = cp.api_mcp._export_pin(row_for(field))
+                self.assertTrue(out["pins_withheld"])
+                self.assertIsNone(out["pins"])
+        # Multi-field pin with one normal key and one token-shaped key: whole pin withheld.
+        multi = {"server": "mcp-github", "tool": "get_me",
+                 "pins_json": json.dumps({"repo": "acme/widgets", _TOKEN_KEY: "x"}),
+                 "schema_digest": _PIN_DIGEST, "created_at": 1767225710.0}
+        out = cp.api_mcp._export_pin(multi)
+        self.assertTrue(out["pins_withheld"])
+        self.assertIsNone(out["pins"])
+
+    def test_invalid_pins_json_rejected_by_parse_pins_is_withheld(self):
+        for raw in ('{"bad-field": "x"}', '{"repo": null}', '{"repo": 1.5}',
+                    "[1]", "{}", "not-json"):
+            with self.subTest(raw=raw):
+                out = cp.api_mcp._export_pin({
+                    "server": "mcp-github", "tool": "get_me",
+                    "pins_json": raw, "schema_digest": _PIN_DIGEST,
+                    "created_at": 1767225710.0,
+                })
+                self.assertTrue(out["pins_withheld"])
+                self.assertIsNone(out["pins"])
+
 
 class McpPolicyExportTests(_CPTestCase):
     """``GET /api/mcp/export``: the file, byte for byte, from rows written by SQL as
-    a store could hold them from before the write-time checks refused them."""
+    a store could hold them (registrations, tool rules and permanent pins)."""
 
     #: (server, enabled, auth_type, auth_header, auth_template, port, path,
     #: created_at), inserted and created out of name order, so neither the insert nor
@@ -5282,144 +5347,257 @@ class McpPolicyExportTests(_CPTestCase):
         ("mcp-github", "get_me", "allow", "operator", 1767225702.25, 0),
         ("mcp-github", "create_pull_request", "ask", "operator", 1767225703.0, 2),
     ]
+    #: (server, tool, pins_json, approval_id, created_at, granted_by, expires_at,
+    #: schema_digest, sandbox), inserted out of (server, tool, pins_json) order. The
+    #: timed pin on get_me must stay out of the export.
+    PINS: ClassVar[list] = [
+        ("mcp-github", "get_me", '{"repo":"acme/widgets","owner":"acme"}',
+         _PIN_APPROVAL, 1767225710.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
+        ("mcp-github", "get_me", '{"repo":"acme/timed"}',
+         _PIN_APPROVAL, 1767225709.0, _PIN_GRANTER, 1767229999.0, _PIN_DIGEST,
+         _PIN_SBX),
+        ("mcp-github", "create_pull_request", f'{{"{_TOKEN_KEY}":"acme/widgets"}}',
+         _PIN_APPROVAL, 1767225713.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
+        ("mcp-github", "create_pull_request", '{"title":"acme"}',
+         _PIN_APPROVAL, 1767225715.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
+        ("mcp-azure", "query", f'{{"env":"prod","secret":"{_ALNUM_KEY}"}}',
+         _PIN_APPROVAL, 1767225712.0, _PIN_GRANTER, None, _BAD_DIGEST, ""),
+        ("mcp-github", "get_me", '{"repo":"acme/other"}',
+         _PIN_APPROVAL, 1767225711.0, _PIN_GRANTER, None, None, ""),
+        ("mcp-azure", "list", "not-json",
+         _PIN_APPROVAL, 1767225714.0, _PIN_GRANTER, None, None, ""),
+    ]
 
-    EXPECTED = """\
-{
+    EXPECTED = f"""\
+{{
   "format": "dockade-policy",
-  "format_version": 2,
+  "format_version": 3,
   "mcp_servers": [
-    {
+    {{
       "server": "mcp-azure",
       "enabled": true,
-      "auth": {
+      "auth": {{
         "type": "header",
         "header": "Authorization",
         "header_withheld": false,
-        "template": "SharedAccessSignature {secret}",
+        "template": "SharedAccessSignature {{secret}}",
         "template_withheld": false
-      },
-      "endpoint": {
+      }},
+      "endpoint": {{
         "port": 8082,
         "path": "/mcp",
         "path_withheld": false
-      },
+      }},
       "created_at": 1767225604.0
-    },
-    {
+    }},
+    {{
       "server": "mcp-github",
       "enabled": false,
-      "auth": {
+      "auth": {{
         "type": "none",
         "header": null,
         "header_withheld": false,
         "template": null,
         "template_withheld": false
-      },
-      "endpoint": {
+      }},
+      "endpoint": {{
         "port": 8082,
         "path": "/mcp",
         "path_withheld": false
-      },
+      }},
       "created_at": 1767225601.5
-    },
-    {
+    }},
+    {{
       "server": "mcp-hexheader",
       "enabled": true,
-      "auth": {
+      "auth": {{
         "type": "header",
         "header": null,
         "header_withheld": true,
-        "template": "{secret}",
+        "template": "{{secret}}",
         "template_withheld": false
-      },
-      "endpoint": {
+      }},
+      "endpoint": {{
         "port": 8082,
         "path": "/v1/mcp",
         "path_withheld": false
-      },
+      }},
       "created_at": 1767225602.0
-    },
-    {
+    }},
+    {{
       "server": "mcp-hexpath",
       "enabled": false,
-      "auth": {
+      "auth": {{
         "type": "header",
         "header": "X-API-Key",
         "header_withheld": false,
-        "template": "{secret}",
+        "template": "{{secret}}",
         "template_withheld": false
-      },
-      "endpoint": {
+      }},
+      "endpoint": {{
         "port": 3000,
         "path": null,
         "path_withheld": true
-      },
+      }},
       "created_at": 1767225603.0
-    },
-    {
+    }},
+    {{
       "server": "mcp-tailtoken",
       "enabled": true,
-      "auth": {
+      "auth": {{
         "type": "header",
         "header": "Authorization",
         "header_withheld": false,
         "template": null,
         "template_withheld": true
-      },
-      "endpoint": {
+      }},
+      "endpoint": {{
         "port": 8082,
         "path": "/api/mcp/",
         "path_withheld": false
-      },
+      }},
       "created_at": 1767225600.0
-    }
+    }}
   ],
   "tool_rules": [
-    {
+    {{
       "server": "mcp-azure",
       "tool": "query",
       "action": "ask",
       "run_first": true,
       "source": "operator",
       "created_at": 1767225701.0
-    },
-    {
+    }},
+    {{
       "server": "mcp-github",
       "tool": "create_pull_request",
       "action": "ask",
       "run_first": false,
       "source": "operator",
       "created_at": 1767225703.0
-    },
-    {
+    }},
+    {{
       "server": "mcp-github",
       "tool": "get_me",
       "action": "allow",
       "run_first": false,
       "source": "operator",
       "created_at": 1767225702.25
-    },
-    {
+    }},
+    {{
       "server": "mcp-github",
       "tool": "list_commits",
       "action": "deny",
       "run_first": false,
       "source": "operator",
       "created_at": 1767225700.0
-    }
+    }}
+  ],
+  "tool_pins": [
+    {{
+      "server": "mcp-azure",
+      "tool": "list",
+      "pins": null,
+      "pins_withheld": true,
+      "schema_digest": null,
+      "schema_digest_withheld": false,
+      "created_at": 1767225714.0
+    }},
+    {{
+      "server": "mcp-azure",
+      "tool": "query",
+      "pins": [
+        {{
+          "field": "env",
+          "value": "prod",
+          "withheld": false
+        }},
+        {{
+          "field": "secret",
+          "value": null,
+          "withheld": true
+        }}
+      ],
+      "pins_withheld": false,
+      "schema_digest": null,
+      "schema_digest_withheld": true,
+      "created_at": 1767225712.0
+    }},
+    {{
+      "server": "mcp-github",
+      "tool": "create_pull_request",
+      "pins": null,
+      "pins_withheld": true,
+      "schema_digest": "{_PIN_DIGEST}",
+      "schema_digest_withheld": false,
+      "created_at": 1767225713.0
+    }},
+    {{
+      "server": "mcp-github",
+      "tool": "create_pull_request",
+      "pins": [
+        {{
+          "field": "title",
+          "value": "acme",
+          "withheld": false
+        }}
+      ],
+      "pins_withheld": false,
+      "schema_digest": "{_PIN_DIGEST}",
+      "schema_digest_withheld": false,
+      "created_at": 1767225715.0
+    }},
+    {{
+      "server": "mcp-github",
+      "tool": "get_me",
+      "pins": [
+        {{
+          "field": "repo",
+          "value": "acme/other",
+          "withheld": false
+        }}
+      ],
+      "pins_withheld": false,
+      "schema_digest": null,
+      "schema_digest_withheld": false,
+      "created_at": 1767225711.0
+    }},
+    {{
+      "server": "mcp-github",
+      "tool": "get_me",
+      "pins": [
+        {{
+          "field": "owner",
+          "value": "acme",
+          "withheld": false
+        }},
+        {{
+          "field": "repo",
+          "value": "acme/widgets",
+          "withheld": false
+        }}
+      ],
+      "pins_withheld": false,
+      "schema_digest": "{_PIN_DIGEST}",
+      "schema_digest_withheld": false,
+      "created_at": 1767225710.0
+    }}
   ]
-}
+}}
 """
 
-    #: Every key the file may hold, level by level. A field added to a registration or
-    #: a rule fails here until it is declared, so a secret, or a reference to where one
-    #: is kept, cannot reach the file unreviewed.
+    #: Every key the file may hold, level by level. A field added to a registration,
+    #: a rule or a pin fails here until it is declared, so a secret, or a reference
+    #: to where one is kept, cannot reach the file unreviewed.
     KEYS: ClassVar[dict] = {
-        "top": {"format", "format_version", "mcp_servers", "tool_rules"},
+        "top": {"format", "format_version", "mcp_servers", "tool_rules", "tool_pins"},
         "server": {"server", "enabled", "auth", "endpoint", "created_at"},
         "auth": {"type", "header", "header_withheld", "template", "template_withheld"},
         "endpoint": {"port", "path", "path_withheld"},
         "rule": {"server", "tool", "action", "run_first", "source", "created_at"},
+        "pin": {"server", "tool", "pins", "pins_withheld", "schema_digest",
+                "schema_digest_withheld", "created_at"},
+        "pin_entry": {"field", "value", "withheld"},
     }
 
     def _store(self):
@@ -5431,6 +5609,10 @@ class McpPolicyExportTests(_CPTestCase):
             conn.executemany(
                 "INSERT INTO tool_rules(server, tool, action, source, created_at, "
                 "run_first) VALUES (?,?,?,?,?,?)", self.RULES)
+            conn.executemany(
+                "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES (?,?,?,?,?,?,?,?,?)", self.PINS)
             conn.commit()
 
     def _export(self) -> bytes:
@@ -5459,7 +5641,8 @@ class McpPolicyExportTests(_CPTestCase):
     def test_no_secret_or_credential_field_reaches_the_file(self):
         self._store()
         body = self._export()
-        for key in (_HEX_KEY, _ALNUM_KEY):
+        for key in (_HEX_KEY, _ALNUM_KEY, _TOKEN_KEY, _BAD_DIGEST,
+                    _PIN_APPROVAL, _PIN_GRANTER, _PIN_SBX):
             self.assertNotIn(key.encode(), body)
         doc = json.loads(body)
         self.assertEqual(set(doc), self.KEYS["top"])
@@ -5470,6 +5653,32 @@ class McpPolicyExportTests(_CPTestCase):
                              server["server"])
         for rule in doc["tool_rules"]:
             self.assertEqual(set(rule), self.KEYS["rule"], rule["tool"])
+        for pin in doc["tool_pins"]:
+            self.assertEqual(set(pin), self.KEYS["pin"], pin["tool"])
+            if pin["pins"] is not None:
+                for entry in pin["pins"]:
+                    self.assertEqual(set(entry), self.KEYS["pin_entry"], pin["tool"])
+
+    def test_a_blob_in_pins_json_is_exported_if_valid_and_withheld_otherwise(self):
+        with cp.store._connect() as conn:
+            conn.executemany(
+                "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                [("mcp-github", "blob_valid", b'{"repo":"acme/widgets"}',
+                  _PIN_APPROVAL, 1767225720.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
+                 ("mcp-github", "blob_bad", b"not-json",
+                  _PIN_APPROVAL, 1767225721.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
+                 ("mcp-github", "blob_empty", b"{}",
+                  _PIN_APPROVAL, 1767225722.0, _PIN_GRANTER, None, _PIN_DIGEST, "")])
+            conn.commit()
+        by_tool = {p["tool"]: p for p in json.loads(self._export())["tool_pins"]}
+        self.assertFalse(by_tool["blob_valid"]["pins_withheld"])
+        self.assertEqual(by_tool["blob_valid"]["pins"],
+                         [{"field": "repo", "value": "acme/widgets", "withheld": False}])
+        for bad in ("blob_bad", "blob_empty"):
+            self.assertTrue(by_tool[bad]["pins_withheld"])
+            self.assertIsNone(by_tool[bad]["pins"])
 
     def test_a_blob_in_a_withheld_field_is_withheld_not_a_failure(self):
         # SQLite keeps a BLOB in a TEXT column as given; the export still succeeds.
@@ -5493,10 +5702,11 @@ class McpPolicyExportTests(_CPTestCase):
         self.assertEqual(cp.api_mcp._export_bytes({"tool": "café"}),
                          b'{\n  "tool": "caf\\u00e9"\n}\n')
 
-    def test_an_empty_store_exports_both_sections_empty(self):
+    def test_an_empty_store_exports_every_section_empty(self):
         self.assertEqual(self._export(),
-                         b'{\n  "format": "dockade-policy",\n  "format_version": 2,\n'
-                         b'  "mcp_servers": [],\n  "tool_rules": []\n}\n')
+                         b'{\n  "format": "dockade-policy",\n  "format_version": 3,\n'
+                         b'  "mcp_servers": [],\n  "tool_rules": [],\n'
+                         b'  "tool_pins": []\n}\n')
 
     def test_the_same_store_gives_the_same_bytes(self):
         self._store()
@@ -5513,7 +5723,7 @@ class McpPolicyExportTests(_CPTestCase):
         self.assertEqual([(b, a) for b, a in zip(before, after) if b != a],
                          [('      "action": "allow",', '      "action": "deny",')])
 
-    def test_a_rule_written_between_the_two_reads_is_not_in_the_file(self):
+    def test_a_rule_written_between_the_reads_is_not_in_the_file(self):
         # One snapshot: the servers were read before the rule landed, so the file
         # must not carry it, and the write must have landed rather than been locked
         # out, or this shows nothing.
@@ -5530,6 +5740,22 @@ class McpPolicyExportTests(_CPTestCase):
         self.assertNotIn("late", [r["tool"] for r in doc["tool_rules"]])
         self.assertIn("late", [r["tool"] for r in json.loads(self._export())
                                ["tool_rules"]])
+
+    def test_a_pin_written_after_the_rules_read_is_not_in_the_file(self):
+        self._store()
+        late = ("INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES ('mcp-azure', 'late_pin', '{\"repo\":\"acme/late\"}', "
+                "'appr-late', 1767225801.0, 'operator', NULL, NULL, '')")
+        with (_write_after_the_read("SELECT server, tool, action", late) as landed,
+              cp.store._connect() as conn):
+            doc = cp.api_mcp._policy_export(conn)
+            self.assertFalse(conn.in_transaction)
+        self.assertEqual(landed, [True], "the write was locked out, or the hook never "
+                                         "saw the rules read")
+        self.assertNotIn("late_pin", [p["tool"] for p in doc["tool_pins"]])
+        self.assertIn("late_pin", [p["tool"] for p in json.loads(self._export())
+                                   ["tool_pins"]])
 
     def test_the_builder_refuses_a_connection_already_in_a_transaction(self):
         # Its snapshot would be the caller's, begun who knows when.

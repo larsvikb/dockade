@@ -600,8 +600,9 @@ export function mountMcp() {
 }
 
 // ── the policy export ────────────────────────────────────────────────────────
-// Every tool rule and registration as a file (control-plane/DESIGN.md, "The policy
-// export"). Saved as the bytes served, never parsed and re-serialized.
+// Every server registration, tool rule and permanent pin as a file
+// (control-plane/DESIGN.md, "The policy export"). Saved as the bytes served, never
+// parsed and re-serialized.
 let exportButton, exportStatus;
 
 async function exportPolicy() {

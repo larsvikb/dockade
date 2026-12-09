@@ -18,6 +18,11 @@ task in words, as `Registry task N.`: a squash merge drops the branch, a subject
 `(#N)` reads as a PR number, which shares the task ids' range, and the review's record
 sits on that task (step 6).
 
+Every agent-authored commit ends with a `Co-authored-by:` trailer for the CLI that
+helped write it (for example `Co-authored-by: Antigravity <noreply@google.com>` for
+`agy`, `Co-authored-by: Claude <noreply@anthropic.com>` for Claude Code), across every
+CLI rather than relying on a client setting.
+
 ## 2. Pick the tier
 
 - **Full** — schema and migrations, policy, containment (firewall, proxy, launcher,

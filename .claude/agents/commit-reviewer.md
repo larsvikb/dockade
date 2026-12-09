@@ -80,8 +80,12 @@ production runs, what was tested where — check it.
    backslash-u escape typed into a tool parameter arrives as the character").
 8. **Writing:** placement per "Where writing goes"; a comment that narrates instead of
    recording a hard-won fact; the same reasoning in two places.
+9. **Commit trailer:** every commit in this repo is agent-written, so flag any
+   reviewed commit that carries no `Co-authored-by:` trailer (matched
+   case-insensitively, so both `Co-authored-by:` and `Co-Authored-By:` pass — e.g.
+   `git -C D log -1 --format='%(trailers:key=Co-authored-by)'` is non-empty).
 
-By tier: **Light** covers 2, 3, 4, 7 and 8; **Standard** all eight; **Full** all eight,
+By tier: **Light** covers 2, 3, 4, 7, 8 and 9; **Standard** all nine; **Full** all nine,
 and also runs whatever of the host-check plan can run in your clone: a step that runs
 there did not need the host.
 

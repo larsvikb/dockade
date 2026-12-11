@@ -227,6 +227,7 @@ REFFILES := $(SCRIPTS) \
             tasks-ui/requirements.txt \
             tasks-ui/index.html \
             tasks-ui/app.js \
+            tasks-ui/claims.js \
             tasks-ui/diff.js \
             tasks-ui/markdown.js \
             tasks-ui/moves.js \

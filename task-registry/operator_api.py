@@ -351,6 +351,11 @@ def inbox() -> JSONResponse:
     return _reply(read(operator_moves.inbox))
 
 
+@app.get("/api/claims")
+def claims(repo: str | None = None) -> JSONResponse:
+    return _reply(read(operator_moves.all_claims, repo))
+
+
 # --- repos ------------------------------------------------------------------------
 
 @app.get("/api/repos")

@@ -57,7 +57,7 @@ class RelayTests(unittest.TestCase):
     def test_the_reads_reach_the_registry(self):
         for path in ("api/repos", "api/tasks", "api/tasks/12",
                      "api/tasks/12/history", "api/tasks/12/plans", "api/inbox",
-                     "api/notes/flagged", "api/search"):
+                     "api/claims", "api/notes/flagged", "api/search"):
             with self.subTest(path=path):
                 resp = self._proxy(path)
                 self.assertNotEqual(resp.status_code, 403)
@@ -99,6 +99,7 @@ class RelayTests(unittest.TestCase):
                              ("api/notes/3/hide", "POST"), ("api/notes/3", "GET"),
                              ("api/notes/flagged", "POST"),
                              ("api/tasks/12/plans", "POST"), ("api/inbox", "POST"),
+                             ("api/claims", "POST"), ("api/claims/12", "GET"),
                              # A repo's writes by GET; add's path by GET is the list.
                              ("api/repos/acme/rename", "GET"),
                              ("api/repos/acme/remote", "GET"),

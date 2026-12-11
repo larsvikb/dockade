@@ -20,6 +20,9 @@
  * No DOM at import, so the unit tests import this file under node
  * (tests/test_tasks_ui_js.py).
  */
+import {
+  claimHooks, claimsRepo, fillClaimsRepos, mountClaims, renderClaims,
+} from "./claims.js";
 import { lineDiff, wordDiff } from "./diff.js";
 import { escapeNonAscii, isHidden, NON_ASCII_RE } from "./escape.js";
 import { highlightRuns, tokenize } from "./markdown.js";
@@ -250,7 +253,7 @@ export const INBOX_SECTIONS = [
   ["triage", "To triage",
    "A plan an agent had reviewed and handed in, for you to approve or send back."],
   ["drifting", "Drifting",
-   "A claim that ran out and nobody swept, or a task nobody holds that went quiet."],
+   "A claim that ran out with nothing after it, or a task nobody holds that went quiet."],
 ];
 
 // "2 decisions", "no decisions", or nothing when the count is missing. The registry
@@ -328,7 +331,7 @@ function inIdRange(digits) {
 // digits, as the relay takes one, without leading zeros, as a row names it, from 1 to
 // ID_MAX. A task parameter that is anything else names none, and `bad` carries it, so
 // the page says the link named no task rather than show the list as if it were asked.
-export const VIEWS = ["inbox", "all", "repos"];
+export const VIEWS = ["inbox", "claims", "all", "repos"];
 export function parseHash(hash) {
   const q = new URLSearchParams(String(hash ?? "").replace(/^#/, ""));
   const named = q.get("view");
@@ -933,7 +936,8 @@ export const TASKS_POLL_MS = 15000;
 let tasksDown, tasksUp, tasksRepo, tasksState, tasksSearch, tasksBody, tasksEmpty,
   tasksOlder, tasksNewest, taskCountEl, taskDetail, listView, taskView, taskBack,
   listNotice, inboxEl, inboxEmpty,
-  inboxCountEl, viewInbox, viewAll, viewRepos, inboxView, allView, reposSection,
+  inboxCountEl, viewInbox, viewClaims, viewAll, viewRepos, inboxView, claimsSection,
+  allView, reposSection,
   flaggedEl, flaggedLineEl,
   flaggedBody, flaggedEmpty, flaggedAll, flaggedHandle, flaggedLeftOut, flaggedOutcomeEl,
   createOpen, createForm, createOutcomeEl;
@@ -954,6 +958,11 @@ let lastTotal = 0;
 let inboxFailed = false;
 let inboxLoaded = false;
 let lastInbox = null;
+let claimsAsks = 0;        // reads of the claims asked
+let claimsFailed = false;
+let claimsLoaded = false;
+let lastClaims = null;
+let claimsReadRepo = "";   // the repo lastClaims was read for, "" for every repo
 let view = "inbox";
 let openTask = null;       // the id whose detail is shown, as the hash names it
 let lastRead = null;       // the id last drawn, whose row stays marked back on the list
@@ -1045,6 +1054,7 @@ async function probe() {
     await refreshRepos();
     refreshInbox();
     refreshTasks();
+    refreshClaims();
     applyHash();
   }
 }
@@ -1096,6 +1106,7 @@ function drawRepos(list, renamed) {
   if (kept !== null) tasksRepo.value = kept;
   else if (chosen) resetList();
   renderRepos(repos);
+  fillClaimsRepos(repos);
   // A repo retired since is offered no more.
   if (createDraft !== null) {
     const repo = followedRepo(createDraft.repo, renamed, repos);
@@ -1193,6 +1204,40 @@ export async function refreshInbox() {
   if (!registryIsRunning()) return;
   renderInbox(lastInbox);
   await readFlagged(false);
+}
+
+// The Claims view's read (claims.js), in its repo or every one: only while it is the
+// list's view, on entering it, on a change of its repo, and on each poll, since nothing
+// in it is a control a redraw could move under the pointer but the row's open. An
+// answer a later read overtook, one for the repo chosen before, is dropped; and once
+// the repo changed, the last repo's claims are forgotten before the read, so a failed
+// one draws none of them.
+export async function refreshClaims() {
+  if (!registryIsRunning() || view !== "claims") return;
+  const asked = ++claimsAsks;
+  const repo = claimsRepo();
+  if (repo !== claimsReadRepo) {
+    claimsReadRepo = repo;
+    lastClaims = null;
+    claimsLoaded = false;
+  }
+  const q = new URLSearchParams();
+  if (repo) q.set("repo", repo);
+  let read = null;
+  try {
+    read = await registryJson(await fetch(`/api/claims?${q}`));
+  } catch (e) {
+    read = null;
+  }
+  // Checked again: a 502 hides the page, and a view left meanwhile is not drawn.
+  if (asked !== claimsAsks || !registryIsRunning() || view !== "claims") return;
+  claimsFailed = read === null;
+  if (read !== null) {
+    lastClaims = read;
+    claimsLoaded = true;
+  }
+  renderClaims(lastClaims, claimsFailed, claimsLoaded);
+  markOpen();
 }
 
 // The newest page of the notes flagged for the operator and not handled. Its rows are
@@ -1579,6 +1624,9 @@ function renderInbox(inbox) {
     count.className = "note";
     count.textContent = sectionCount(shown.length, section.total);
     head.append(`${heading} `, count);
+    // Drifting shows a few; every lapsed claim, with the session to resume, is under
+    // Claims, opened through the hash as every view is.
+    if (key === "drifting") head.append(" ", claimsLink());
     const line = document.createElement("div");
     line.className = "empty";
     line.textContent = about;
@@ -1593,6 +1641,15 @@ function renderInbox(inbox) {
   if (inboxLoaded) document.title = pageTitle(waiting);
   renderListStatus(inboxEmpty, inboxStatus(rows, inboxFailed, inboxLoaded));
   markOpen();
+}
+
+export const CLAIMS_LINK_TEXT = "every lapsed claim, under Claims";
+function claimsLink() {
+  const a = document.createElement("a");
+  a.className = "note";
+  a.href = hashFor("claims", null);
+  a.textContent = CLAIMS_LINK_TEXT;
+  return a;
 }
 
 function inboxRow(t) {
@@ -3133,26 +3190,33 @@ function undoLeave(index) {
   else window.history.back();
 }
 
-// The three views, each on the list: the Inbox, All tasks and Repos. Back from either
-// of the other two, the flagged rows are drawn from a fresh read; a bulk's outcome lasts
-// until another view is opened. Entering Repos reads the repo list, once, never on a
-// hash change that keeps the view. The back control names the view it goes back to.
-const BACK_TEXT = { inbox: "← Inbox", all: "← All tasks", repos: "← Repos" };
+// The four views, each on the list: the Inbox, Claims, All tasks and Repos. Back from
+// any of the other three, the flagged rows are drawn from a fresh read; a bulk's outcome
+// lasts until another view is opened. Entering Repos reads the repo list, and entering
+// Claims the claims, once, never on a hash change that keeps the view; the poll reads
+// the claims again while that is the list's view. The back control names the view it
+// goes back to.
+const BACK_TEXT = { inbox: "← Inbox", claims: "← Claims", all: "← All tasks",
+                    repos: "← Repos" };
 function showView(name) {
   const back = view !== "inbox" && name === "inbox";
   const entering = view !== "repos" && name === "repos";
+  const enteringClaims = view !== "claims" && name === "claims";
   if (name !== view) sayOnList(null);
   view = name;
   inboxView.hidden = name !== "inbox";
+  claimsSection.hidden = name !== "claims";
   allView.hidden = name !== "all";
   reposSection.hidden = name !== "repos";
   viewInbox.setAttribute("aria-pressed", String(name === "inbox"));
+  viewClaims.setAttribute("aria-pressed", String(name === "claims"));
   viewAll.setAttribute("aria-pressed", String(name === "all"));
   viewRepos.setAttribute("aria-pressed", String(name === "repos"));
   taskBack.textContent = BACK_TEXT[name];
   if (name !== "inbox") flaggedOutcome = null;
   if (back) readFlagged(true);
   if (entering) refreshRepos();
+  if (enteringClaims) refreshClaims();
 }
 
 // The page as the hash names it: the view at once, the task once the registry answers
@@ -3235,9 +3299,11 @@ export function mountTasks() {
   inboxEmpty = document.getElementById("inbox-empty");
   inboxCountEl = document.getElementById("inboxcount");
   viewInbox = document.getElementById("view-inbox");
+  viewClaims = document.getElementById("view-claims");
   viewAll = document.getElementById("view-all");
   viewRepos = document.getElementById("view-repos");
   inboxView = document.getElementById("inbox-view");
+  claimsSection = document.getElementById("claims-view");
   allView = document.getElementById("all-view");
   reposSection = document.getElementById("repos-view");
   flaggedEl = document.getElementById("flagged");
@@ -3304,8 +3370,12 @@ export function mountTasks() {
   renderCreate();
   // The views are on the list, never on screen with a task open, so they name none.
   viewInbox.addEventListener("click", () => goTo("inbox", null));
+  viewClaims.addEventListener("click", () => goTo("claims", null));
   viewAll.addEventListener("click", () => goTo("all", null));
   viewRepos.addEventListener("click", () => goTo("repos", null));
+  // The Claims view: no write, its one read this page's.
+  mountClaims();
+  claimHooks({ read: refreshClaims, spell: spellHidden });
   // The Repos view, its writes under this page's one gate.
   mountRepos();
   repoHooks({ begin: beginRepoWrite, end: endRepoWrite, busy: () => writing !== null,

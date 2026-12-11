@@ -203,6 +203,9 @@ console.log(JSON.stringify({
       repos_task: t.parseHash("#view=repos&task=4"),
       repos_none: t.hashFor("repos", null),
       repos_round_trip: t.parseHash(t.hashFor("repos", "4")),
+      claims: t.parseHash("#view=claims"),
+      claims_none: t.hashFor("claims", null),
+      claims_round_trip: t.parseHash(t.hashFor("claims", "5")),
       unknown_view: t.hashFor("audit", "4"),
       views: t.VIEWS,
     },
@@ -467,8 +470,13 @@ class TaskViewTests(unittest.TestCase):
         self.assertEqual(h["repos_task"], {"view": "repos", "task": "4", "bad": None})
         self.assertEqual(h["repos_none"], "#view=repos")
         self.assertEqual(h["repos_round_trip"], {"view": "repos", "task": "4", "bad": None})
+        # Claims too, between the Inbox and All tasks.
+        self.assertEqual(h["claims"], {"view": "claims", "task": None, "bad": None})
+        self.assertEqual(h["claims_none"], "#view=claims")
+        self.assertEqual(h["claims_round_trip"],
+                         {"view": "claims", "task": "5", "bad": None})
         self.assertEqual(h["unknown_view"], "#task=4")
-        self.assertEqual(h["views"], ["inbox", "all", "repos"])
+        self.assertEqual(h["views"], ["inbox", "claims", "all", "repos"])
         # As a row names it, so the row is marked and not read twice; never through a
         # Number, which would round an id past 2^53.
         self.assertEqual(h["zeros"]["task"], "6")
@@ -2569,6 +2577,20 @@ class TaskWriteSourceTests(unittest.TestCase):
                if ln and not ln[0].isspace() and "document" in ln]
         self.assertEqual(top, [])
 
+    def test_claims_js_imports_nothing_of_tasks_js_reads_nothing_and_writes_nothing(self):
+        claims = (TASKS_DIR / "claims.js").read_text()
+        self.assertEqual(re.findall(r'^import .* from "(\./[^"]+)";$', claims, re.M),
+                         ["./list-status.js", "./time.js"])
+        # Its one read is tasks.js's, under the page's registry gate.
+        self.assertNotIn("fetch(", claims)
+        top = [ln for ln in _code(claims).splitlines()
+               if ln and not ln[0].isspace() and "document" in ln]
+        self.assertEqual(top, [])
+        # Agent text through the page's spelling: the title, and every line.
+        row = _function(claims, "claimRow")
+        self.assertIn("title.textContent = hooks.spell(c.title).text;", row)
+        self.assertIn("lines(c, hooks.spell)", _function(claims, "renderClaims"))
+
     def test_a_repo_write_goes_through_the_one_gate(self):
         # The page's own `writing`, so one write is out page-wide; the view's controls
         # among those markWriting turns off.
@@ -2861,7 +2883,23 @@ class TaskPollingSourceTests(unittest.TestCase):
             "else probeRegistry();"])
         # In turn, so a registry that stopped costs one failed call.
         self.assertIn("refreshInbox().then(() => refreshTasks()).then(() => "
-                      "refreshOpenTask());", self.APP)
+                      "refreshClaims())\n      .then(() => refreshOpenTask());", self.APP)
+
+    def test_the_claims_are_read_only_while_theirs_is_the_lists_view(self):
+        body = self._function(self.TASKS, "refreshClaims")
+        gate = 'if (!registryIsRunning() || view !== "claims") return;'
+        self.assertTrue(body.split("\n")[1].strip() == gate, body)
+        # Again after the fetch: a 502, a view left, or a later read since.
+        after = body[body.index("await fetch(`/api/claims?${q}`)"):]
+        self.assertIn('if (asked !== claimsAsks || !registryIsRunning() '
+                      '|| view !== "claims") return;', after)
+        self.assertLess(after.index("return;"), after.index("renderClaims("))
+        # Entering the view reads them, and so does the registry found back.
+        show = self._function(self.TASKS, "showView")
+        self.assertIn('const enteringClaims = view !== "claims" && name === "claims";',
+                      show)
+        self.assertIn("if (enteringClaims) refreshClaims();", show)
+        self.assertIn("refreshClaims();", self._function(self.TASKS, "probe"))
 
     def test_no_poll_reads_the_repo_list_while_the_registry_answers(self):
         # Its rows hold what is typed, so nothing redraws them unasked: the poll's
@@ -2975,7 +3013,7 @@ class TaskPollingSourceTests(unittest.TestCase):
         self.assertLess(run.index("await readFlagged(true);"), run.index("writing = null;"))
         self.assertIn('if (btn.dataset.flagged === "show") {\n      readFlagged(true);',
                       self.TASKS)
-        # Back from All tasks or Repos; and a bulk's outcome lasts until another view.
+        # Back from another view; and a bulk's outcome lasts until another view.
         view = self._function(self.TASKS, "showView")
         self.assertIn('const back = view !== "inbox" && name === "inbox";', view)
         self.assertIn('if (name !== "inbox") flaggedOutcome = null;', view)
@@ -3246,9 +3284,14 @@ class TaskRenderingSourceTests(unittest.TestCase):
                        r"|\b(?:d|decision)\.(?:question|why)\b"
                        r"|\b(?:o|option)\.(?:label|meaning)\b"
                        r"|\banswer\.(?:question|other|author)\b")
-    # `hiddenIn` counts for a warning and draws nothing.
+    # A claim in claims.js, the repo among its fields: `c.state` is the registry's word.
+    # Its own module's, since elsewhere `c` names other things.
+    CLAIM_FIELD = re.compile(r"\bc\.(?:repo|title|holder|branch|progress|footprint)\b")
+    # `hiddenIn` counts for a warning and draws nothing. claims.js spells through the
+    # function the page hands it, `spell` or `hooks.spell`, and `resumeHint` spells a
+    # holder that is not an id.
     SPELT = ("spellHidden(", "proseBlock(", "markdownBlock(", "authorCell(", "claimText(",
-             "hiddenIn(")
+             "hiddenIn(", "spell(", "resumeHint(")
 
     # Every module the page is made of, so a helper moving to another module does not
     # move out of these guards' sight.
@@ -3272,6 +3315,10 @@ class TaskRenderingSourceTests(unittest.TestCase):
         code = code.replace(mirror, kept)
         lines = [ln for ln in code.splitlines() if self.FIELD.search(ln)]
         self.assertGreater(len(lines), 10, "the field pattern found too little")
+        claims = [ln for ln in _code(self.MODULES["claims.js"]).splitlines()
+                  if self.CLAIM_FIELD.search(ln)]
+        self.assertGreaterEqual(len(claims), 6, "the claim pattern found too little")
+        lines += claims
         for ln in lines:
             if re.match(r"\s*if \(", ln):
                 continue        # a condition reads the field; it draws nothing
@@ -5205,6 +5252,151 @@ class RepoTests(unittest.TestCase):
 
     def test_no_repos_points_at_the_repos_view(self):
         self.assertIn("Add one under Repos", self.probe["no_repos"])
+
+
+_CLAIMS_PROBE = r"""
+import { pathToFileURL } from "node:url";
+const c = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/claims.js`).href);
+const t = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/tasks.js`).href);
+const ids = JSON.parse(process.env.DOCKADE_AGENT_IDS);
+const spell = t.spellHidden;
+const live = {task: 7, repo: "widgets", title: "T", state: "open", holder: "claude-x\u202e",
+              phase: "work", branch: "fix\u200b", progress: "half\u2066way",
+              footprint: ["src/a\u202e", "docs"], claimed_at: 1789466400,
+              expires_at: 1789480800};
+const lapsed = {task: 8, repo: "widgets", title: "T", state: "proposed",
+                holder: "claude-0b6f3a52-91d4-4c1e-a7e2-5d0c8e2f4b19", phase: "refine",
+                branch: null, progress: null, lapsed_at: 1789466400, ended: "lapsed"};
+console.log(JSON.stringify({
+  ids: ids.map(id => c.AGENT_ID_RE.test(id)),
+  lapsed_days: c.LAPSED_DAYS,
+  hint: {
+    claude: c.resumeHint("claude-0b6f3a52-91d4-4c1e-a7e2-5d0c8e2f4b19", spell),
+    other: c.resumeHint("agy-5d0c8e2f4b19", spell),
+    inherited: c.resumeHint("constructor-0b6f3a52-91d4-4c1e", spell),
+    not_an_id: c.resumeHint("claude-x\u202e", spell),
+    missing: c.resumeHint(undefined, spell),
+  },
+  live: c.liveLines(live, spell),
+  live_bare: c.liveLines({...live, branch: null, progress: null, footprint: []}, spell),
+  lapsed: c.lapsedLines(lapsed, spell),
+  broken: c.lapsedLines({...lapsed, ended: "broken", progress: "last\u202e",
+                         branch: "b\u200b", holder: "codex-abcdef1"}, spell),
+  none: [c.liveLines(null, spell), c.lapsedLines(undefined, spell)],
+  sections: c.CLAIM_SECTIONS.map(([key, heading]) => [key, heading]),
+  status: [c.claimsStatus(0, false, true), c.claimsStatus(2, true, true),
+           c.claimsStatus(0, true, false)],
+  drifting: t.INBOX_SECTIONS.find(([key]) => key === "drifting")[2],
+  link: [t.CLAIMS_LINK_TEXT, t.hashFor("claims", null)],
+}));
+"""
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping app.js unit tests")
+class ClaimsTests(unittest.TestCase):
+    """The Claims view's pure half (``claims.js``): each claim's lines, agent text
+    spelled, and the session to resume by the holder's kind."""
+
+    STAMP = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d"
+    # The registry's verdict on each, held against the page's.
+    IDS = ("claude-0b6f3a52-91d4-4c1e-a7e2-5d0c8e2f4b19", "agy-5d0c8e2f4b19",
+           "codex-abcdef", "codex-abcde", "x-abcdef1", "Claude-abcdef1",
+           "claude-_abcdef", "claude-a" + "b" * 63, "claude-a" + "b" * 62,
+           "a" * 16 + "-abcdef", "a" * 17 + "-abcdef", "claude-abc def", "claude-abcdef\n",
+           "operatorabcdef", "claude-abc.def")
+    probe: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        proc = subprocess.run(  # noqa: S603 (absolute path, fixed args, as _probe)
+            [_NODE, "--input-type=module", "-e", _CLAIMS_PROBE],
+            env={**os.environ, "DOCKADE_UI_DIR": str(_served_dir(TASKS_DIR)),
+                 "DOCKADE_AGENT_IDS": json.dumps(cls.IDS)},
+            capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError("importing claims.js under node failed:\\n" + proc.stderr)
+        cls.probe = json.loads(proc.stdout)
+
+    def test_an_agent_id_is_one_the_registry_takes(self):
+        def takes(agent):
+            try:
+                _reg.taskdb.check_agent(agent)
+            except _Refused:
+                return False
+            return True
+        self.assertEqual(self.probe["ids"], [takes(i) for i in self.IDS])
+
+    def test_the_window_is_the_registrys(self):
+        self.assertEqual(self.probe["lapsed_days"] * 24 * 3600,
+                         _reg.claims.LAPSED_SECONDS)
+
+    def test_the_hint_resumes_a_claude_session_and_names_the_briefing_session(self):
+        h = self.probe["hint"]
+        self.assertEqual(h["claude"], (
+            "To resume it: claude --resume 0b6f3a52-91d4-4c1e-a7e2-5d0c8e2f4b19, from the "
+            "repo's checkout in the tier it ran in. A worker's claim is held under the id "
+            "of the session that briefed it, so this resumes that session."))
+
+    def test_another_kind_gets_its_id_and_no_command(self):
+        self.assertEqual(self.probe["hint"]["other"],
+                         "Session 5d0c8e2f4b19, of kind agy: no command to resume it is "
+                         "known here.")
+        # A kind named as one of an object's inherited members is a kind like any
+        # other, and the registry takes it.
+        _reg.taskdb.check_agent("constructor-0b6f3a52-91d4-4c1e")
+        self.assertEqual(self.probe["hint"]["inherited"],
+                         "Session 0b6f3a52-91d4-4c1e, of kind constructor: no command to "
+                         "resume it is known here.")
+
+    def test_a_holder_not_in_the_shape_is_spelled_and_resumes_nothing(self):
+        h = self.probe["hint"]
+        self.assertEqual(h["not_an_id"], "claude-x\\u202e is not an agent id, so it names "
+                                         "no session to resume.")
+        self.assertEqual(h["missing"], " is not an agent id, so it names no session to "
+                                       "resume.")
+
+    def test_a_live_claims_lines_spell_agent_text(self):
+        lines = self.probe["live"]
+        self.assertEqual(lines[:4], [
+            "widgets · open · claim to do the work by claude-x\\u202e", "on fix\\u200b",
+            "progress: half\\u2066way", "footprint: src/a\\u202e, docs"])
+        self.assertRegex(lines[4], rf"^taken {self.STAMP}, runs out {self.STAMP}$")
+        self.assertEqual(len(lines), 5)
+        bare = self.probe["live_bare"]
+        self.assertEqual(bare[1], "no progress line yet")
+        self.assertEqual(len(bare), 3)
+
+    def test_a_lapsed_claims_lines_say_how_it_ended_and_how_to_resume(self):
+        lines = self.probe["lapsed"]
+        self.assertEqual(lines[:2], [
+            "widgets · proposed · claim to refine by "
+            "claude-0b6f3a52-91d4-4c1e-a7e2-5d0c8e2f4b19", "no progress line"])
+        self.assertRegex(lines[2], rf"^ran out {self.STAMP}$")
+        self.assertTrue(lines[3].startswith("To resume it: claude --resume "), lines[3])
+        broken = self.probe["broken"]
+        self.assertEqual(broken[1:3], ["on b\\u200b", "last progress: last\\u202e"])
+        self.assertRegex(broken[3], rf"^broken by you {self.STAMP}$")
+        self.assertIn("of kind codex", broken[4])
+        self.assertEqual(self.probe["none"], [[], []])
+
+    def test_live_comes_before_lapsed(self):
+        self.assertEqual(self.probe["sections"], [["live", "Live"], ["lapsed", "Lapsed"]])
+
+    def test_the_status_says_empty_stale_or_cold(self):
+        empty, stale, cold = self.probe["status"]
+        self.assertIn("No claims here", empty["text"])
+        self.assertEqual((stale["level"], cold["text"]),
+                         ("warn", "Could not load the claims."))
+
+    def test_drifting_says_what_it_holds_and_links_to_claims(self):
+        self.assertEqual(self.probe["drifting"], "A claim that ran out with nothing after "
+                         "it, or a task nobody holds that went quiet.")
+        self.assertNotIn("swept", self.probe["drifting"])
+        self.assertEqual(self.probe["link"],
+                         ["every lapsed claim, under Claims", "#view=claims"])
+        render = _function((TASKS_DIR / "tasks.js").read_text(), "renderInbox")
+        self.assertIn('if (key === "drifting") head.append(" ", claimsLink());', render)
 
 
 _REPO_RULE_PROBE = r"""

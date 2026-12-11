@@ -600,7 +600,7 @@ class RouteTests(_Store):
         ("GET", "/api/tasks/{task}/notes"), ("POST", "/api/tasks/{task}/notes"),
         ("GET", "/api/notes/flagged"), ("POST", "/api/notes/hide"),
         ("POST", "/api/notes/handle"), ("POST", "/api/notes/{note}/handle"),
-        ("GET", "/api/inbox"),
+        ("GET", "/api/inbox"), ("GET", "/api/claims"),
     })
 
     def call(self, route, *args, request=None):
@@ -763,6 +763,19 @@ class RouteTests(_Store):
                          op.notes_for_operator(before=notes[2]))
         self.assertEqual(self.call(api.inbox)[1], op.inbox())
         self.assertEqual(op.inbox()["waiting"]["total"], 1)
+
+    def test_the_claims_route_serves_every_repo_or_one(self):
+        op.add_repo("gadgets")
+        other = op.create("gadgets", "Elsewhere", "What to do.", "open")["task"]
+        agent.claim_work(ALICE, "widgets", self.task, "fix-widgets", ["src"])
+        agent.claim_work(ALICE, "gadgets", other, "fix-gadgets", ["src"])
+        status, every = self.call(api.claims)
+        self.assertEqual((status, every), (200, op.all_claims()))
+        self.assertEqual({c["task"] for c in every["live"]}, {self.task, other})
+        _, one = self.call(api.claims, "gadgets")
+        self.assertEqual(([c["task"] for c in one["live"]], one["lapsed"]), ([other], []))
+        status, refusal = self.call(api.claims, "nowhere")
+        self.assertEqual((status, refusal["ok"]), (404, False))
 
     def test_a_refusal_answers_its_reason_and_what_is_there_now(self):
         cases = [
@@ -941,6 +954,7 @@ READS = {
     "task_plans": (reads, "task_plans"),
     "history": (op, "history"), "all_notes": (op, "all_notes"),
     "notes_for_operator": (op, "notes_for_operator"), "inbox": (op, "inbox"),
+    "claims": (op, "all_claims"),
 }
 # (route, parameter): what the route turns a value into, where it does not pass it on
 # as it came.

@@ -564,7 +564,27 @@ export const STEPS = [
   ["All tasks: the new name chosen, the same tasks", async ({ page }) => {
     await page.click("#view-all");
   }],
+  // The Claims view: live and lapsed, one repo's, a row opened and back.
+  ["Claims", async ({ page }) => {
+    await ifClaims(page, () => page.click("#view-claims"));
+  }],
+  ["Claims in one repo", async ({ page }) => {
+    await ifClaims(page, () => page.selectOption("#claims-repo", "old-repo"));
+  }],
+  ["Claims in every repo", async ({ page }) => {
+    await ifClaims(page, () => page.selectOption("#claims-repo", ""));
+  }],
+  ["a lapsed claim's task opened", async ({ page }) => {
+    await ifClaims(page, () => page.click('#claims button[data-task="1"]'));
+  }],
+  ["back to Claims", async ({ page }) => {
+    await ifClaims(page, () => page.click("#task-back"));
+  }],
 ];
+
+async function ifClaims(page, act) {
+  if (await page.$("#view-claims")) await act();
+}
 
 async function ifRepos(page, act) {
   if (await page.$("#view-repos")) await act();

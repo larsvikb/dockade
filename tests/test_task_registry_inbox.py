@@ -330,19 +330,48 @@ class LapsedLandingTests(_Store):
 
 
 class DriftingTests(_Store):
-    def test_a_claim_that_ran_out_drifts_until_it_is_swept(self):
+    def test_a_claim_that_ran_out_drifts_whether_or_not_it_is_swept(self):
         task = op.create("widgets", "Held", "Do it.", "open")["task"]
         self.work(task)
         expires = reads.get_task(task)["claim"]["expires_at"]
         self.clock = expires - 1
         self.assertIsNone(self.where(task))
         self.clock = expires
+        lapsed = [{"why": "lapsed", "since": expires, "holder": ALICE,
+                   "branch": "rotate-keys"}]
         [row] = self.section("drifting")["tasks"]
-        self.assertEqual(row["reasons"], [{"why": "lapsed", "since": expires,
-                                           "holder": ALICE, "branch": "rotate-keys"}])
-        other = self.proposal()
-        self.claim(other)
+        self.assertEqual(row["reasons"], lapsed)
+        # Another task's claim sweeps it; the reason stays, with nothing after the lapse.
+        self.later()
+        self.claim(self.proposal())
+        self.assertEqual(self.rows("drifting")[task]["reasons"], lapsed)
+        agent.release(ALICE, "widgets", task, self.work(task))
         self.assertIsNone(self.where(task))
+
+    def test_a_broken_claim_is_no_reason(self):
+        # Breaking it was the operator's own act.
+        task = op.create("widgets", "Held", "Do it.", "open")["task"]
+        self.work(task)
+        op.break_claim(task, self.revision(task))
+        self.assertEqual(len(reads.lapsed_claims()), 1)
+        self.assertIsNone(self.where(task))
+
+    def test_an_untouched_lapse_drifts_until_its_listing_ends(self):
+        # A sweep is the registry's write, so it does not restart the quiet spell, and
+        # the task turns quiet before its lapse leaves the list.
+        for sweep in (None, 0, reg.claims.CLAIM_SECONDS):
+            with self.subTest(swept_after=sweep):
+                task = op.create("widgets", "Held", "Do it.", "open")["task"]
+                self.work(task)
+                expires = reads.get_task(task)["claim"]["expires_at"]
+                end = expires + reg.claims.LAPSED_SECONDS
+                for self.clock in range(int(expires), int(end) + 2 * DAY, 3600):
+                    if sweep is not None and self.clock == expires + sweep:
+                        with reg.taskdb.writing() as conn:
+                            reg.claims.sweep(conn)
+                    with self.subTest(at=self.clock - expires):
+                        self.assertEqual(self.where(task), "drifting")
+                agent.add_note(ALICE, "widgets", task, "Picked up again.")
 
     def test_a_claim_to_refine_that_ran_out_drifts_with_no_branch(self):
         task = self.proposal()
@@ -366,11 +395,20 @@ class DriftingTests(_Store):
         self.assertEqual(set(self.rows("drifting")), {proposed})
 
     def test_a_held_task_is_never_quiet(self):
+        # A claim living longer than the quiet spell, so that this can fail.
+        life = op.QUIET_SECONDS + 2 * DAY
+        self.enterContext(mock.patch.object(reg.claims, "CLAIM_SECONDS", life))
+        task = op.create("widgets", "Held", "Do it.", "open")["task"]
+        self.work(task)
+        self.later(op.QUIET_SECONDS + DAY)
+        self.assertIsNone(self.where(task))
+
+    def test_a_task_whose_claim_ran_out_is_quiet_unswept(self):
         task = op.create("widgets", "Held", "Do it.", "open")["task"]
         self.work(task)
         self.later(op.QUIET_SECONDS)
         self.assertEqual([r["why"] for r in self.rows("drifting")[task]["reasons"]],
-                         ["lapsed"])
+                         ["lapsed", "quiet"])
 
     def test_drifting_shows_the_oldest_few_with_the_total(self):
         made = []

@@ -581,6 +581,8 @@ dockade/
                             #   which a task or note offers, and what a lost answer came to
     repos.js                #   the Repos view: the repo list's writes, what each sends,
                             #   and what a lost answer came to
+    claims.js               #   the Claims view: live claims, and lapsed ones with the
+                            #   session to resume
     diff.js                 #   what changed between two plans, word by word
     markdown.js             #   agent markdown as tokens: the subset the page draws, the
                             #   rest kept as typed
@@ -611,7 +613,8 @@ dockade/
     serve.py                #   the bind check, then both listeners in one process
     taskdb.py               #   SQLite — schema, the write transaction, the history every write leaves
     tasks.py                #   fields, states, parent and blockers; the plain writes
-    claims.py               #   a claim's token, expiry and footprint; the plain claim writes
+    claims.py               #   a claim's token, expiry and footprint; the plain claim writes;
+                            #   the claims that lapsed with nothing after them
     notes.py                #   a note's bounds, the plain write, the shape a note is read in
     plans.py                #   a plan's parts and caps, its decisions and their answers,
                             #   the plain writes, the shape each is read in, overlaps
@@ -624,7 +627,7 @@ dockade/
     operator_moves.py       #   what only the operator may do or see: any edit, any move,
                             #   approve a plan, answering its decisions, break a claim,
                             #   hide or handle a note, the repo list;
-                            #   the history
+                            #   the history, the inbox, every claim
     operator_api.py         #   the operator API: those moves and the reads as JSON over
                             #   HTTP, for the UI to relay to
     backup.py               #   the store copied out and put back, for make backup and

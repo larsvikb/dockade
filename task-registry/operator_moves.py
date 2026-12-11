@@ -2,7 +2,8 @@
 """What only the operator may do or see: create and edit any task, move any task to
 any state, approve a refined one, answering its plan's decisions, re-parent, break a
 claim, note, hide and mark notes handled, keep the repo list; read the history, every
-note, the notes marked for the operator, and the inbox.
+note, the notes marked for the operator, the inbox, and the claims with a broken one's
+progress line.
 Every write is recorded under ``taskdb.OPERATOR``, with the ``actor`` the operator API
 saw (``operator_api.actor``), or null for a move called with none; and every write to
 a task's spec, state or claim names the revision the operator read.
@@ -377,15 +378,6 @@ _SECTION_OF = {why: name for name, whys in SECTIONS.items() for why in whys}
 # plans (schema 1) recorded `submit_work` as `submit`.
 _ENTERING = frozenset({"create", "submit_plan", "submit_work", "submit"})
 
-# Where `_lapsed_branch`'s walk back stops: a write that ends a claim, or one that
-# sets the state. Taking a claim also sets it, and needs no stop: no claim is live at
-# the move, so that claim's own ending comes after it and the walk reaches it first.
-# The hand-ins, `send_back` and `approve` never decide the result, but they keep each
-# set whole, so a new action that ends a claim or sets the state belongs here.
-_ENDING = frozenset({"lapse", "release", "send_back", "submit_plan", "submit_work",
-                     "submit", "break_claim"})
-_SETTING = frozenset({"create", "propose", "approve"})
-
 
 def inbox() -> dict:
     """Whose turn it is the operator's, worked out from the store as it is, never
@@ -425,17 +417,22 @@ def inbox() -> dict:
                           "review_rounds": plan["review_rounds"],
                           "decisions": len(plans.decisions(conn, plan["id"]))}
             found.setdefault(r["id"], []).append(reason)
-        for r in conn.execute("SELECT task_id, holder, branch, expires_at FROM claims "
-                              "WHERE expires_at <= ?", (now,)):
-            found.setdefault(r["task_id"], []).append(
-                {"why": "lapsed", "since": r["expires_at"], "holder": r["holder"],
-                 "branch": r["branch"]})
+        # A broken claim is the operator's own act, so not a reason to look again.
+        for lapse in claims.lapsed(conn):
+            if lapse["ended"] == "lapsed":
+                found.setdefault(lapse["task"], []).append(
+                    {"why": "lapsed", "since": lapse["lapsed_at"],
+                     "holder": lapse["holder"], "branch": lapse["branch"]})
+        # The registry's own write, a sweep, says nothing of the task, so an untouched
+        # lapsed task turns quiet while its lapse is still listed (`claims.LAPSED_SECONDS`).
         for r in conn.execute(
                 "SELECT t.id, MAX(h.ts) AS last FROM tasks t "
-                "JOIN history h ON h.task_id = t.id "
+                "JOIN history h ON h.task_id = t.id AND h.author != ? "
                 "WHERE t.state IN ('proposed', 'open') "
-                "AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id = t.id) "
-                "GROUP BY t.id HAVING last <= ?", (now - QUIET_SECONDS,)):
+                "AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id = t.id "
+                "AND c.expires_at > ?) "
+                "GROUP BY t.id HAVING last <= ?",
+                (taskdb.REGISTRY, now, now - QUIET_SECONDS)):
             found.setdefault(r["id"], []).append({"why": "quiet", "since": r["last"]})
         sections: dict[str, list] = {name: [] for name in SECTIONS}
         for task, reasons in found.items():
@@ -480,16 +477,35 @@ def _lapsed_branch(conn: sqlite3.Connection, entered: sqlite3.Row,
     if (entered["action"] != "move" or detail["before"] != "open"
             or detail.get("ended_claim")):
         return None
-    for row in conn.execute("SELECT action, detail FROM history WHERE task_id = ? "
-                            "AND id < ? ORDER BY id DESC",
-                            (entered["task_id"], entered["id"])):
-        earlier = json.loads(row["detail"])
-        if row["action"] in _ENDING:
-            return earlier.get("branch") if row["action"] == "lapse" else None
-        if (row["action"] in _SETTING
-                or (row["action"] == "move" and earlier["before"] != earlier["state"])):
-            return None
-    return None
+    # A task's first write, its create or propose, is a stop, so there is one.
+    row, earlier = claims.last_stop(conn, entered["task_id"], before=entered["id"])
+    return earlier.get("branch") if row["action"] == "lapse" else None
+
+
+# --- claims ----------------------------------------------------------------------
+
+
+def all_claims(repo: str | None = None) -> dict:
+    """Every live claim, in one repo or all, newest first: each one's task, holder,
+    phase, branch, progress line, footprint, when it was taken and when it expires;
+    and the claims nothing has followed (``claims.lapsed``), a broken one's progress
+    line with them, which ``reads.lapsed_claims`` leaves out. Whole, as the inbox is:
+    bounded by the sessions running and the window."""
+    with taskdb.reading() as conn:
+        conn.execute("BEGIN")
+        repo_id = None if repo is None else tasks.repo_id(conn, repo)
+        live = [{"task": r["task_id"], "repo": r["repo"], "title": r["title"],
+                 "state": r["state"], "holder": r["holder"],
+                 "phase": claims.PHASES[r["state"]], "branch": r["branch"],
+                 "progress": r["progress"], "footprint": json.loads(r["footprint"]),
+                 "claimed_at": r["claimed_at"], "expires_at": r["expires_at"]}
+                for r in conn.execute(
+                    "SELECT c.*, t.title, t.state, r.name AS repo FROM claims c "
+                    "JOIN tasks t ON t.id = c.task_id JOIN repos r ON r.id = t.repo_id "
+                    "WHERE c.expires_at > ? AND (? IS NULL OR t.repo_id = ?) "
+                    "ORDER BY c.claimed_at DESC, c.task_id DESC",
+                    (claims.now(), repo_id, repo_id))]
+        return {"live": live, "lapsed": claims.lapsed(conn, repo_id)}
 
 
 # --- repos -----------------------------------------------------------------------

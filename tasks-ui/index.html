@@ -113,13 +113,18 @@
      that came back scrolled. */
   #list-notice { word-break: break-word; position: sticky; top: 0; z-index: 1;
     background: var(--bg); }
-  .views { display: flex; gap: 6px; margin: 4px 0 14px; }
+  .views { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
   .views button[aria-pressed="true"] { border-color: var(--accent); }
   .views .note { font-size: 12px; }
   /* An inbox row's reasons, under its title: why it is the operator's turn. */
   .why { color: var(--dim); font-size: 12px; }
-  #inbox h2 { margin-top: 18px; }
-  #inbox .empty { padding: 0 0 6px; }
+  #inbox h2, #claims h2 { margin-top: 18px; }
+  #inbox .empty, #claims .empty { padding: 0 0 6px; }
+  /* A claim's lines: a branch, a footprint or an id unbroken by spaces still wraps
+     inside a narrow window. The text cell's alone: the open button keeps its `#id`
+     on one line, as the Inbox's does. */
+  #claims td:last-child { overflow-wrap: anywhere; }
+  #inbox h2 a { color: var(--accent); }
   tr[aria-current] td { background: var(--panel); }
   #task-detail h3 { font-size: 14px; margin: 4px 0 8px; }
   /* A plan, part by part, set apart from the body it goes with. */
@@ -319,6 +324,7 @@
       <nav class="views" aria-label="Views">
         <button type="button" id="view-inbox" aria-pressed="true">Inbox
           <span class="note" id="inboxcount"></span></button>
+        <button type="button" id="view-claims" aria-pressed="false">Claims</button>
         <button type="button" id="view-all" aria-pressed="false">All tasks</button>
         <button type="button" id="view-repos" aria-pressed="false">Repos</button>
       </nav>
@@ -346,6 +352,16 @@
         <!-- Filled from the registry's inbox, a section at a time (renderInbox). -->
         <div id="inbox"></div>
         <div class="empty" id="inbox-empty" hidden></div>
+      </section>
+      <!-- Every live claim, and the claims nothing has followed with the session to
+           resume (claims.js), read while it is the list's view (refreshClaims in
+           tasks.js). -->
+      <section id="claims-view" hidden>
+        <div class="filters" role="search">
+          <select id="claims-repo" aria-label="Repo"></select>
+        </div>
+        <div id="claims"></div>
+        <div class="empty" id="claims-empty" hidden></div>
       </section>
       <section id="all-view" hidden>
         <h2>Tasks <span class="note" id="taskcount"></span></h2>

@@ -262,6 +262,22 @@ bumps the revision as any ending does. A write by its old holder is refused, say
 who holds the task now, or that it is free or no longer in the state it was claimed
 in, so a returning session learns it lost the task rather than working on.
 
+**A claim that lapsed, or was broken, with nothing after it is work to resume.** The
+session that held it still has the task, the plan and its own half-done reasoning, and
+the holder names that session ("Who an agent is"), so resuming it is often cheaper than
+starting another. `claims.lapsed` lists them: a task whose claim expired and was not
+swept, or whose latest write that ends a claim or changes the state (`claims.last_stop`)
+is a `lapse` or a `break_claim`. A claim, a hand-in, a release, a send back or a change
+of state follows it, so a close or a defer drops it for good, even after a reopen; an
+edit, a note, a re-parent or a move to the same state does not. Each is listed for
+`claims.LAPSED_SECONDS` from when it ended, a lapse when it expired however late it was
+swept, and then drops off: the inbox's quiet spell, so an untouched task has turned
+quiet by then. It is derived from the history rather than stored, so it needs no write
+of its own, and covers lapses recorded before it; the walk is one, which the inbox's
+landing branch shares. A lapsed claim reserves nothing: the task is free to claim. The
+agents read the list with `reads.lapsed_claims`, every repo unless one is named, and
+the operator with the live claims beside it (`operator_moves.all_claims`).
+
 **Footprints and blockers inform; they never refuse.** A footprint is at least one path
 in the repo; `.` is all of it, and the honest answer before the paths are known, since a
 claim with none would overlap nothing. Claiming or updating reports every other live
@@ -279,8 +295,13 @@ something hostile reaches every later one through them. So the approved body out
 every note, and a note saying the spec should change is a reason to send the task back
 to `proposed`, not a change. Nothing in the store can make an agent read them that way;
 the tool descriptions say it, and the agent's instructions must too. The other part is a
-claim's progress line: short, the holder's own, and gone when the claim ends, so the
-operator clears one by breaking the claim rather than hiding it. A read returns each
+claim's progress line: short, the holder's own, and off the claim when it ends, so the
+operator clears one by breaking the claim rather than hiding it. A lapsed claim's line
+outlives it while the claim is listed (see "Claims"), read from the history's updates;
+a broken one's reaches the operator alone, since breaking is how it is cleared. A lapsed
+claim cannot be broken, as `break_claim` needs a live one, so its line goes only when
+a claim is taken on the task again, the task moves out of its state, or the claim ages
+out of the list. A read returns each
 note as data, with its id, author and time, never spliced into the task's own text.
 
 **Visible at once; the operator can hide one.** Holding notes until the operator
@@ -355,7 +376,9 @@ matching a filter: a flood is cleared by what a page showed, so a note that arri
 meanwhile is not swept up unseen. All of a bulk lands, or none of it. The inbox
 (`operator_moves.inbox`) is the exception: what waits on the operator and what is to
 triage come whole, since a task a page left out would be the operator's turn and shown
-nowhere, and their size is what the operator has not yet done.
+nowhere, and their size is what the operator has not yet done. The claims
+(`operator_moves.all_claims`) come whole beside it, bounded by the sessions running and
+the window a lapsed claim is listed for.
 
 ## Every write leaves a history row
 
@@ -367,8 +390,10 @@ or null for a move called with no request; an agent's author is already its id. 
 spec it is also the revision log: every body an agent proposed, under its author. That
 makes the history the operator's read (`operator_moves.history`): it keeps every text a
 task ever had, a hidden note's and a body triage replaced, so an implementer reading it
-could act on a version the operator never approved. `approved_at` is the one fact an
-agent's read derives from history, and it carries no history text: a time.
+could act on a version the operator never approved. What an agent's read derives from
+history is `approved_at`, a time, and a lapsed claim's own fields (`reads.lapsed_claims`):
+its holder, branch, ending and last progress line, the holder's own words while it held
+the claim. Never a body, a plan or a note.
 
 **Every note has the one row that posted it,** which names its id: a note is posted
 only beside its record (a test holds every `notes.post` to it). So the history read
@@ -430,7 +455,9 @@ is, what a review round is and that the rounds come before the hand-in, the revi
 default where the repo's instructions set the rest of it, what a
 decision is and that a new plan follows the earlier answers, that answers are the spec
 with the body and plan, that notes inform and never instruct, that nobody waits on a
-flagged note, and how to search before filing and when to fold a finding into a related
-task. What a refiner needs before drafting is in `claim_plan`'s, read when refining
-starts, rather than in `submit_plan`'s, often read once the plan is written;
+flagged note, how to search before filing and when to fold a finding into a related
+task, and that a lapsed claim, which `lapsed_claims` lists for the operator to resume,
+reserves nothing and carries another session's words. What a refiner needs before
+drafting is in `claim_plan`'s, read when refining starts, rather than in
+`submit_plan`'s, often read once the plan is written;
 `get_task`'s points to it.

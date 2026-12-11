@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Claims: one agent's hold on a task, to refine it while ``proposed`` or to do it while
 ``open``, the token that proves it, its expiry, the footprint it declares, and for the
-work the branch it lands on. The checks and plain writes here; the moves that take and
-end a claim are in ``agent_moves`` and ``operator_moves``."""
+work the branch it lands on. The checks and plain writes here, and the claims that
+lapsed or were broken with nothing after them, worked out from the history; the moves
+that take and end a claim are in ``agent_moves`` and ``operator_moves``."""
 from __future__ import annotations
 
 import hashlib
@@ -40,6 +41,14 @@ BRANCH_MAX = 200
 PROGRESS_MAX = 500
 FOOTPRINT_MAX = 50
 PATH_MAX = 300
+
+#: How long a claim that lapsed, or was broken, stays listed with nothing after it,
+#: counted from when it ended: the inbox's quiet spell, so an untouched task turns quiet
+#: before its listing ends (``task-registry/DESIGN.md``, "Claims").
+LAPSED_SECONDS = 14 * 24 * 3600
+
+#: Which kind of claim a task's state says a claim is (``CLAIMED_INTO``).
+PHASES = {"proposed": "refine", "open": "work"}
 
 #: The state each claim move takes a task into, by the state it was in: `claim_plan`
 #: refines a ``proposed`` task and `claim_work` does an ``open`` one, and each takes a
@@ -208,6 +217,94 @@ def sweep(conn: sqlite3.Connection) -> None:
         revision = tasks.update(conn, row["task_id"], {})
         taskdb.record(conn, taskdb.REGISTRY, "lapse", row["task_id"], revision=revision,
                       expired_at=row["expires_at"], **ended(row))
+
+
+# --- claims nothing has followed -------------------------------------------------
+
+# Where a walk back through a task's history stops: a write that ends a claim, or one
+# that sets the state. Taking a claim also sets it, and needs no stop: no claim is live
+# at the take, so that claim's own ending comes after it and the walk reaches it first.
+# A store from before plans (schema 1) recorded `submit_work` as `submit`, and history
+# is never rewritten. A new action that ends a claim or sets the state belongs here.
+_ENDING = frozenset({"lapse", "release", "send_back", "submit_plan", "submit_work",
+                     "submit", "break_claim"})
+_SETTING = frozenset({"create", "propose", "approve"})
+
+
+def last_stop(conn: sqlite3.Connection, task: int,
+              before: int | None = None) -> tuple[sqlite3.Row, dict] | None:
+    """The latest history row of ``task``, older than entry ``before`` if given, that
+    ends a claim or changes the state, with what it recorded; ``None`` for none."""
+    for row in conn.execute("SELECT id, ts, action, task_id, detail FROM history "
+                            "WHERE task_id = ? AND (? IS NULL OR id < ?) "
+                            "ORDER BY id DESC", (task, before, before)):
+        detail = json.loads(row["detail"])
+        if (row["action"] in _ENDING or row["action"] in _SETTING
+                or (row["action"] == "move" and detail["before"] != detail["state"])):
+            return row, detail
+    return None
+
+
+def lapsed(conn: sqlite3.Connection, repo_id: int | None = None) -> list[dict]:
+    """The claims that lapsed or were broken, in one repo or all, that nothing has
+    followed: no claim since, no hand-in, release or send back, no change of state.
+    That is a task whose claim expired and was not swept, or one with no claim whose
+    latest stop (``last_stop``) is a ``lapse`` or a ``break_claim``. Each ended within
+    ``LAPSED_SECONDS``, a lapse when it expired however late it was swept; newest first,
+    each with its task as it is now, the claim's holder, phase, branch and last
+    progress line, when it ended, and ``ended``: ``lapsed`` or ``broken``. From the
+    history, only a claim's own fields: never a body, a plan or a note."""
+    current = now()
+    cutoff = current - LAPSED_SECONDS
+    in_repo = "(:repo IS NULL OR t.repo_id = :repo)"
+    found = [_lapsed(row, row["holder"], row["branch"], row["progress"], row["expires_at"],
+                     "lapsed")
+             for row in conn.execute(
+                 "SELECT c.*, t.title, t.state, r.name AS repo FROM claims c "  # noqa: S608
+                 "JOIN tasks t ON t.id = c.task_id JOIN repos r ON r.id = t.repo_id "
+                 f"WHERE c.expires_at <= :now AND c.expires_at > :cutoff AND {in_repo}",
+                 {"now": current, "cutoff": cutoff, "repo": repo_id})]
+    # A lapse is swept after it expired, so its row is no older than the expiry; each
+    # task this finds has such a row, so it has a stop.
+    for row in conn.execute(
+            "SELECT t.id AS task_id, t.title, t.state, r.name AS repo "  # noqa: S608
+            "FROM tasks t JOIN repos r ON r.id = t.repo_id "
+            f"WHERE {in_repo} AND NOT EXISTS (SELECT 1 FROM claims c "
+            "WHERE c.task_id = t.id) AND EXISTS (SELECT 1 FROM history h "
+            "WHERE h.task_id = t.id AND h.action IN ('lapse', 'break_claim') "
+            "AND h.ts > :cutoff)", {"cutoff": cutoff, "repo": repo_id}):
+        entry, detail = last_stop(conn, row["task_id"])
+        if entry["action"] not in ("lapse", "break_claim"):
+            continue
+        broken = entry["action"] == "break_claim"
+        at = entry["ts"] if broken else detail["expired_at"]
+        # A refine claim's ending recorded no branch.
+        if at > cutoff:
+            found.append(_lapsed(row, detail["holder"], detail.get("branch"),
+                                 _progress(conn, entry), at,
+                                 "broken" if broken else "lapsed"))
+    return sorted(found, key=lambda e: (e["lapsed_at"], e["task"]), reverse=True)
+
+
+def _lapsed(task: sqlite3.Row, holder: str, branch: str | None, progress: str | None,
+            at: float, ended: str) -> dict:
+    return {"task": task["task_id"], "repo": task["repo"], "title": task["title"],
+            "state": task["state"], "holder": holder, "phase": PHASES[task["state"]],
+            "branch": branch, "progress": progress, "lapsed_at": at, "ended": ended}
+
+
+def _progress(conn: sqlite3.Connection, ending: sqlite3.Row) -> str | None:
+    """The last progress line the claim ``ending`` ended was given, from the updates
+    since the stop before it: that claim's own, and no earlier claim's."""
+    stop = last_stop(conn, ending["task_id"], before=ending["id"])
+    for row in conn.execute(
+            "SELECT detail FROM history WHERE task_id = ? AND action = 'update' "
+            "AND id > ? AND id < ? ORDER BY id DESC",
+            (ending["task_id"], 0 if stop is None else stop[0]["id"], ending["id"])):
+        progress = json.loads(row["detail"]).get("progress")
+        if progress is not None:
+            return progress
+    return None
 
 
 def _hash(token: str) -> str:

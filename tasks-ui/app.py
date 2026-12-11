@@ -53,8 +53,8 @@ UI_INDEX = os.environ.get("TASKS_UI_INDEX", "/opt/tasks-ui/index.html")
 # is the whole of what the script route hands out; a test holds it equal to the files
 # the image copies and to what the modules import from each other.
 UI_DIR = os.environ.get("TASKS_UI_DIR", "/opt/tasks-ui")
-UI_MODULES = frozenset({"app.js", "diff.js", "escape.js", "list-status.js", "markdown.js",
-                        "moves.js", "repos.js", "tasks.js", "time.js"})
+UI_MODULES = frozenset({"app.js", "claims.js", "diff.js", "escape.js", "list-status.js",
+                        "markdown.js", "moves.js", "repos.js", "tasks.js", "time.js"})
 # Built from the list, never from a request: the name off the URL only picks an entry.
 _UI_MODULE_PATHS = {name: os.path.join(UI_DIR, name) for name in UI_MODULES}
 
@@ -85,6 +85,8 @@ _RELAY_ROUTES = (
     ("GET", re.compile(r"^/api/tasks/[0-9]{1,19}/plans$")),
     # Whose turn it is the operator's: the page opens on it.
     ("GET", re.compile(r"^/api/inbox$")),
+    # The live claims and those nothing has followed: the Claims view.
+    ("GET", re.compile(r"^/api/claims$")),
     # The notes flagged for the operator and not handled: what a bulk handle names.
     ("GET", re.compile(r"^/api/notes/flagged$")),
     ("GET", re.compile(r"^/api/search$")),

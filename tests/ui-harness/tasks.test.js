@@ -53,7 +53,7 @@ after(async () => { await browser?.close(); });
 // `dialogs` the type of every dialog it raised, `errors` every uncaught error, all in
 // order. Dialogs are dismissed unless
 // `helpers.accept()` was called (page.js).
-async function tasksPage(t, { viewport = DESKTOP, hash = "" } = {}) {
+async function tasksPage(t, { viewport = DESKTOP, hash = "", last = () => false } = {}) {
   backend.reset();
   const reads = [];
   const writes = [];
@@ -64,6 +64,9 @@ async function tasksPage(t, { viewport = DESKTOP, hash = "" } = {}) {
       if (method === "POST") writes.push(path);
       return backend.respond(method, path, body, query);
     },
+    // Which requests are answered after every other one held (page.js), asked once as
+    // each arrives.
+    answeredLast: last,
   }, { viewport, hash });
   t.after(() => run.close());
   const { page, helpers } = run;
@@ -1527,4 +1530,166 @@ test("a search under a state lists that state's tasks alone", TIMEOUT, async t =
                                     empty: "No task matches that search." });
   assert.deepEqual(p.dialogs, []);
   assert.deepEqual(p.errors, []);
+});
+
+// ── the Claims view ─────────────────────────────────────────────────────────
+
+// The fixture's claims (tasks-backend.js): task 3's live, task 1's lapsed and task 6's
+// broken, in old-repo. Each row's lines, as claims.js draws them, inside its cell.
+async function claimsShown(page) {
+  return page.evaluate(() => {
+    const width = document.documentElement.clientWidth;
+    const rows = [...document.querySelectorAll("#claims tr")];
+    return {
+      headings: [...document.querySelectorAll("#claims h2")]
+        .map(h => h.textContent.trim()),
+      rows: rows.map(r => r.querySelector("button[data-task]").dataset.task),
+      overflow: document.documentElement.scrollWidth > width,
+      outside: rows.flatMap(r => {
+        const cell = r.querySelector("td:nth-child(2)").getBoundingClientRect();
+        return [...r.querySelectorAll(".why")].filter(l => {
+          const b = l.getBoundingClientRect();
+          return b.left < cell.left || b.right > cell.right || b.right > width;
+        }).map(l => l.textContent);
+      }),
+      // A row's open button that wraps, its number broken over lines.
+      wrapped: rows.map(r => r.querySelector("button[data-task]")).filter(b =>
+        b.getBoundingClientRect().height >= 2 * parseFloat(getComputedStyle(b).lineHeight))
+        .map(b => b.dataset.task),
+      pressed: document.getElementById("view-claims").getAttribute("aria-pressed"),
+    };
+  });
+}
+
+for (const [name, viewport] of [["1280", { width: 1280, height: 900 }], ["390", PHONE]]) {
+  test(`${name} px: Claims lists the live and the lapsed, every line in its box`,
+       TIMEOUT, async t => {
+    const p = await tasksPage(t, { viewport });
+    await p.click("#view-claims");
+    assert.equal((await p.state()).hash, "#view=claims");
+    assert.deepEqual(await claimsShown(p.page), {
+      headings: ["Live · 1", "Lapsed · 2"], rows: ["3", "1", "6"], overflow: false,
+      outside: [], wrapped: [], pressed: "true" });
+    const lines = id => p.page.locator(`${p.row("#claims", id)} .why`).allTextContents();
+    // Agent text spelled; the resume hint by the holder's kind.
+    const lapsed = await lines(1);
+    assert.equal(lapsed[1], "last progress: Half \\u202edone");
+    assert.match(lapsed[3],
+                 /^To resume it: claude --resume 3f2a9c1e-0000-4000-8000-000000000002, /);
+    const broken = await lines(6);
+    assert.match(broken[3], /^broken by you /);
+    assert.equal(broken[4],
+                 "Session 5d0c8e2f4b19, of kind agy: no command to resume it is known here.");
+    assert.deepEqual(p.errors, []);
+  });
+}
+
+test("a Claims row opens its task, and back returns to Claims", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-claims");
+  await p.click(`${p.row("#claims", 1)} td:nth-child(2)`);
+  await assertTaskAlone(p.page);
+  assert.equal((await p.state()).hash, "#view=claims&task=1");
+  assert.deepEqual(p.reads, ["1"]);
+  assert.equal(await text(p.page.locator("#task-back")), "← Claims");
+  await p.click("#task-back");
+  assert.deepEqual(await p.state(), { hash: "#view=claims", list: true, task: false, y: 0 });
+  assert.equal((await claimsShown(p.page)).rows.length, 3);
+});
+
+test("a reload of the Claims URL shows Claims", TIMEOUT, async t => {
+  const p = await tasksPage(t, { hash: "#view=claims" });
+  await p.helpers.navigate(() => p.page.reload());
+  await p.settle();
+  const shown = await claimsShown(p.page);
+  assert.deepEqual([shown.rows, shown.pressed], [["3", "1", "6"], "true"]);
+});
+
+test("a poll reads the claims while theirs is the list's view, and only then", TIMEOUT,
+     async t => {
+  const p = await tasksPage(t);
+  await p.poll();
+  assert.equal(backend.claimsReadCount(), 0);
+  await p.click("#view-claims");
+  assert.equal(backend.claimsReadCount(), 1);
+  backend.claimElsewhere();
+  await p.poll();
+  assert.equal(backend.claimsReadCount(), 2);
+  assert.deepEqual((await claimsShown(p.page)).rows, ["2", "3", "1", "6"]);
+  await p.click("#view-inbox");
+  await p.poll();
+  assert.equal(backend.claimsReadCount(), 2);
+});
+
+test("the repo select narrows Claims to one repo", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-claims");
+  await p.page.selectOption("#claims-repo", "old-repo");
+  await p.settle();
+  assert.deepEqual((await claimsShown(p.page)).rows, ["6"]);
+  await p.page.selectOption("#claims-repo", "");
+  await p.settle();
+  assert.deepEqual((await claimsShown(p.page)).rows, ["3", "1", "6"]);
+});
+
+test("a failed read after a repo change draws none of the last repo's claims",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-claims");
+  await p.page.selectOption("#claims-repo", "dockade");
+  await p.settle();
+  assert.deepEqual((await claimsShown(p.page)).rows, ["3", "1"]);
+  backend.failClaimsOf("old-repo");
+  await p.page.selectOption("#claims-repo", "old-repo");
+  await p.settle();
+  assert.deepEqual((await claimsShown(p.page)).rows, []);
+  assert.equal(await text(p.page.locator("#claims-empty")), "Could not load the claims.");
+  assert.equal(await p.page.locator("#claims-empty").isHidden(), false);
+});
+
+test("a Claims answer a later read overtook is not drawn", TIMEOUT, async t => {
+  // Armed below: the next claims read, the one for old-repo, is answered after the
+  // read for every repo that follows it.
+  let armed = false;
+  const last = (method, path) => {
+    if (!armed || method !== "GET" || path !== "/api/claims") return false;
+    armed = false;
+    return true;
+  };
+  const p = await tasksPage(t, { last });
+  await p.click("#view-claims");
+  armed = true;
+  await p.page.evaluate(() => {
+    const select = document.getElementById("claims-repo");
+    for (const repo of ["old-repo", ""]) {
+      select.value = repo;
+      select.dispatchEvent(new Event("change"));
+    }
+  });
+  await p.settle();
+  assert.equal(armed, false);
+  assert.deepEqual((await claimsShown(p.page)).rows, ["3", "1", "6"]);
+});
+
+test("the Claims repo is kept while the repo list is read again, and the new repo offered",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-claims");
+  await p.page.selectOption("#claims-repo", "old-repo");
+  await p.settle();
+  await p.click("#view-repos");
+  await p.page.fill("#repo-add-name", "widgets");
+  await p.click("#repo-add");
+  await p.click("#view-claims");
+  assert.equal(await p.page.inputValue("#claims-repo"), "old-repo");
+  assert.deepEqual(await p.page.locator("#claims-repo option").evaluateAll(
+    os => os.map(o => o.value)), ["", "dockade", "old-repo", "widgets"]);
+  assert.deepEqual((await claimsShown(p.page)).rows, ["6"]);
+});
+
+test("Drifting's heading links to Claims", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#inbox h2 a");
+  assert.deepEqual(await p.state(), { hash: "#view=claims", list: true, task: false, y: 0 });
+  assert.equal((await claimsShown(p.page)).pressed, "true");
 });

@@ -920,7 +920,8 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
         real_readlink = shutil.which("readlink")
         real_rm = shutil.which("rm")
         real_chmod = shutil.which("chmod")
-        self.assertTrue(all([real_cp, real_find, real_sha, real_sort, real_mktemp, real_readlink, real_rm, real_chmod]))
+        real_dirname = shutil.which("dirname")
+        self.assertTrue(all([real_cp, real_find, real_sha, real_sort, real_mktemp, real_readlink, real_rm, real_chmod, real_dirname]))
 
         for missing_tool in ("sha256sum", "find"):
             with self.subTest(missing=missing_tool):
@@ -931,12 +932,13 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
                 for name, target in (
                     ("find", real_find), ("sha256sum", real_sha), ("sort", real_sort),
                     ("mktemp", real_mktemp), ("readlink", real_readlink),
-                    ("rm", real_rm), ("chmod", real_chmod),
+                    ("rm", real_rm), ("chmod", real_chmod), ("dirname", real_dirname),
                 ):
                     if name != missing_tool:
                         os.symlink(target, tdir / name)
                 proc = self.fix.run_gate_non_tty(self.bash, path_override=str(tdir))
                 self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertNotIn("command not found", proc.stderr)
                 self.assertIn(f"{missing_tool} is required", proc.stderr)
                 self.assertFalse(cp_log.exists())
                 self.assertEqual(self.fix.leftover_snapshots(), [])

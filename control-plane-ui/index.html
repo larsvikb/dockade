@@ -560,6 +560,14 @@
       the seed file, and by the form below; operator rules can be revoked here, seed
       rules only by editing <code>policies/egress-allowlist.txt</code>.
     </div>
+    <!-- Every server registration, tool rule, permanent pin, and standing egress and
+         repo rule as a JSON file (control-plane/DESIGN.md, "The policy export").
+         Above the form, as on the Tools tab. Its status line says only why an
+         export failed. -->
+    <div class="ruleform">
+      <button type="button" id="policy-export">Export policy (JSON)</button>
+      <span class="note" id="policy-export-status" role="status"></span>
+    </div>
     <!-- Config-first policy: state a position about a host BEFORE anything asks for
          it. Everything else that writes a rule is downstream of a request the agent
          already made, which made pre-authorizing a registry cost one blocked build and
@@ -621,9 +629,10 @@
       enabling does not permit: a server with no tool rules denies every call, because
       an unconfigured tool is denied rather than held.
     </div>
-    <!-- Every server registration, tool rule and permanent pin as a JSON file
-         (control-plane/DESIGN.md, "The policy export"). Above the forms, since it is
-         about the whole tab. Its status line says only why an export failed. -->
+    <!-- Every server registration, tool rule, permanent pin, and standing egress and
+         repo rule as a JSON file (control-plane/DESIGN.md, "The policy export").
+         Above the forms, since it is about the whole policy. Its status line says only
+         why an export failed. -->
     <div class="ruleform">
       <button type="button" id="mcp-export">Export policy (JSON)</button>
       <span class="note" id="mcp-export-status" role="status"></span>

@@ -192,6 +192,7 @@ REFFILES := $(SCRIPTS) \
             control-plane/api_egress.py \
             control-plane/api_repos.py \
             control-plane/api_mcp.py \
+            control-plane/api_export.py \
             control-plane/api_views.py \
             control-plane/requirements.txt \
             tool-gateway/app.py \
@@ -215,6 +216,7 @@ REFFILES := $(SCRIPTS) \
             control-plane-ui/leases.js \
             control-plane-ui/mcp.js \
             control-plane-ui/payload.js \
+            control-plane-ui/policy-export.js \
             control-plane-ui/provenance.js \
             control-plane-ui/saturation.js \
             control-plane-ui/status.js \

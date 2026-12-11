@@ -89,7 +89,8 @@ UI_INDEX = os.environ.get("CONTROL_UI_INDEX", "/opt/control-plane-ui/index.html"
 UI_DIR = os.environ.get("CONTROL_UI_DIR", "/opt/control-plane-ui")
 UI_MODULES = frozenset({"app.js", "audit.js", "dom.js", "egress-rules.js", "escape.js",
                         "holds.js", "leases.js", "list-status.js", "mcp.js", "payload.js",
-                        "provenance.js", "saturation.js", "status.js", "time.js"})
+                        "policy-export.js", "provenance.js", "saturation.js", "status.js",
+                        "time.js"})
 # The path behind each name, built here from the list and never from a request: the
 # name off the URL only picks an entry, so no string a caller sent reaches the
 # filesystem — which is also what lets a scanner see it, rather than having to trust
@@ -185,10 +186,6 @@ _RELAY_ROUTES = (
     # from, and a server that invents one gets it listed, never permitted.
     ("GET", re.compile(r"^/api/mcp/inventory$")),
     ("GET", re.compile(r"^/api/mcp/rules$")),
-    # The registrations, tool rules and permanent pins as a file to save
-    # (control-plane/DESIGN.md, "The policy export"). A read, and anchored as the
-    # views above are.
-    ("GET", re.compile(r"^/api/mcp/export$")),
     # This one GRANTS, and it is the widest thing on this list by consequence: an
     # `allow` here lets the agent call that tool with no hold and no click, on a
     # surface whose payloads are arbitrary JSON. Same class as `POST
@@ -209,6 +206,11 @@ _RELAY_ROUTES = (
     # it answered go back to their rule's card.
     ("GET", re.compile(r"^/api/mcp/pins$")),
     ("POST", re.compile(r"^/api/mcp/pins/[0-9]{1,19}/revoke$")),
+    # Whole standing policy across every surface as one JSON file
+    # (control-plane/DESIGN.md, "The policy export"). A read, anchored as the views
+    # above are, and surface-unprefixed because it spans egress, repo and MCP policy
+    # together.
+    ("GET", re.compile(r"^/api/policy/export$")),
     ("GET", re.compile(r"^/api/config$")),
     ("POST", re.compile(r"^/api/saturation/ack$")),
 )

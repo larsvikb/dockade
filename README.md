@@ -516,6 +516,7 @@ dockade/
     api_egress.py           #   standing egress rules, and leases
     api_repos.py            #   standing repo rules for the git surface, and leases
     api_mcp.py              #   MCP servers and tool rules
+    api_export.py           #   whole-policy JSON export across every surface
     api_views.py            #   the audit record, the UI's settings, /status — grants nothing
     provenance.py           #   who performed a privileged act, for the record
     store.py                #   SQLite — schema, the audit write, the policy seed
@@ -559,6 +560,7 @@ dockade/
                             #   records, the tool picker, what a tool rule will do — and
                             #   the MCP tab itself, which start() mounts
     payload.js              #   a tool ask's payload and held result as the operator sees them — imported by app.js
+    policy-export.js        #   whole-policy JSON download across the Policy and Tools tabs
     provenance.js           #   who acted, cut to what a table cell can hold
     saturation.js           #   hold-cap pressure: when requests are being refused unheard,
                             #   the banner, and what dismissing it acknowledges

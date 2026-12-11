@@ -36,6 +36,7 @@ COPY control-plane-ui/leases.js ./leases.js
 COPY ui-common/list-status.js ./list-status.js
 COPY control-plane-ui/mcp.js ./mcp.js
 COPY control-plane-ui/payload.js ./payload.js
+COPY control-plane-ui/policy-export.js ./policy-export.js
 COPY control-plane-ui/provenance.js ./provenance.js
 COPY control-plane-ui/saturation.js ./saturation.js
 COPY control-plane-ui/status.js ./status.js

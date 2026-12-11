@@ -37,6 +37,7 @@ import {
 import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload,
          resultDisclosure }
   from "./payload.js";
+import { mountPolicyExport } from "./policy-export.js";
 import { saturationState, ackCount } from "./saturation.js";
 import { fmtTime } from "./time.js";
 
@@ -1439,6 +1440,9 @@ function start() {
 
   // ── MCP servers, tool policy and pinned allows: mcp.js ────────────────────
   mountMcp();
+
+  // ── whole-policy export: policy-export.js ─────────────────────────────────
+  mountPolicyExport();
 
   // ── the tasks UI's address, for the header's link ─────────────────────────
   // Asked once: it is configuration (CONTROL_UI_TASKS_LINK), not state. Without an

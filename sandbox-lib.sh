@@ -1193,6 +1193,566 @@ sc_overlay_guard() (
 )
 
 # ---------------------------------------------------------------------------
+# Overlay build gate  ->  sets SC_OVERLAY_SNAPSHOT, SC_OVERLAY_HASH,
+#                         SC_OVERLAY_MANIFEST
+# ---------------------------------------------------------------------------
+# Answers the sibling-write risk left open in DESIGN.md, "Operator customization":
+# a sandbox launched with ALLOW_UNSAFE_WORKSPACE, from an older checkout or under
+# another config home can write a tier file linked into its workspace. Unlike an
+# instructions or settings file, an overlay Dockerfile and its build context run as
+# root in `docker build` on the host's network at that tier's next launch.
+#
+# Called by task 427's prepare step (must be called in the caller's main shell,
+# not inside a subshell: both functions return via globals and save/restore traps
+# with `trap -p`, which inside a bash subshell still prints the parent's EXIT trap
+# and would re-arm it there):
+# - sc_overlay_gate <dir> <dockerfile> <recorded_hash> <recorded_manifest> [left_out...]
+#   Manifests the build context (excluding top-level left-out names and the
+#   Dockerfile's own name) and the Dockerfile through its links. Equal to
+#   <recorded_hash> allows unasked with SC_OVERLAY_SNAPSHOT empty; otherwise copies
+#   to a host temp snapshot via cp, shows the hash, escaped Dockerfile text and
+#   changed paths on stderr, and asks [y/N] on a terminal (or honours
+#   SANDBOX_OVERLAY_ALLOW=<snapshot_hash>). Returns the snapshot on yes.
+# - sc_overlay_snapshot <dir> <dockerfile> <recorded_hash> [left_out...]
+#   Unasked snapshot for rebuilding an already-allowed context; refuses and
+#   removes the snapshot unless its hash equals <recorded_hash>.
+_SC_OVERLAY_OWNED_SNAP=""
+_SC_OVERLAY_TRAPS_ARMED=false
+_SC_SAVED_TRAP_EXIT=""
+_SC_SAVED_TRAP_INT=""
+_SC_SAVED_TRAP_TERM=""
+_SC_SAVED_TRAP_HUP=""
+_SC_DIGEST=""
+_SC_MANIFEST_TEXT=""
+_SC_MANIFEST_HASH=""
+
+_sc_overlay_cleanup_snap() {
+    if [[ -n "${_SC_OVERLAY_OWNED_SNAP:-}" ]]; then
+        chmod -R u+rwX -- "$_SC_OVERLAY_OWNED_SNAP" 2>/dev/null || true
+        rm -rf -- "$_SC_OVERLAY_OWNED_SNAP" 2>/dev/null || true
+        _SC_OVERLAY_OWNED_SNAP=""
+    fi
+}
+
+_sc_overlay_extract_trap_cmd() {
+    local line="$1"
+    [[ -n "$line" ]] || return 1
+    eval "set -- $line"
+    printf '%s' "${3-}"
+}
+
+_sc_overlay_restore_traps() {
+    local sig var line
+    for sig in EXIT INT TERM HUP; do
+        var="_SC_SAVED_TRAP_$sig"
+        line="${!var-}"
+        if [[ -n "$line" ]]; then
+            eval "$line"
+        else
+            trap - "$sig"
+        fi
+    done
+    _SC_OVERLAY_TRAPS_ARMED=false
+}
+
+_sc_overlay_disarm_traps() {
+    if [[ "${_SC_OVERLAY_TRAPS_ARMED:-false}" == "true" ]]; then
+        _sc_overlay_restore_traps
+    fi
+}
+
+_sc_overlay_hand_off() {
+    _SC_OVERLAY_OWNED_SNAP=""
+    _sc_overlay_disarm_traps
+}
+
+_sc_overlay_on_exit() {
+    local rc=$?
+    _sc_overlay_cleanup_snap
+    _sc_overlay_disarm_traps
+    if [[ -n "${_SC_SAVED_TRAP_EXIT:-}" ]]; then
+        local cmd
+        cmd="$(_sc_overlay_extract_trap_cmd "$_SC_SAVED_TRAP_EXIT" || true)"
+        [[ -z "$cmd" ]] || eval "$cmd"
+    fi
+    return "$rc"
+}
+
+_sc_overlay_on_signal() {
+    local sig="$1" num="$2" var line cmd=""
+    _sc_overlay_cleanup_snap
+    _sc_overlay_disarm_traps
+    var="_SC_SAVED_TRAP_$sig"
+    line="${!var-}"
+    if [[ -n "$line" ]]; then
+        cmd="$(_sc_overlay_extract_trap_cmd "$line" || true)"
+    fi
+    if [[ -n "$cmd" ]]; then
+        eval "$cmd" || true
+    fi
+    exit $((128 + num))
+}
+
+# Must be called from the main shell, not a subshell (see sc_overlay_gate comment).
+_sc_overlay_arm_traps() {
+    local sig var
+    for sig in EXIT INT TERM HUP; do
+        var="_SC_SAVED_TRAP_$sig"
+        printf -v "$var" '%s' "$(trap -p "$sig")"
+    done
+    _SC_OVERLAY_TRAPS_ARMED=true
+    trap '_sc_overlay_on_exit' EXIT
+    [[ "$_SC_SAVED_TRAP_INT" == "trap -- '' "* ]] || trap '_sc_overlay_on_signal INT 2' INT
+    [[ "$_SC_SAVED_TRAP_TERM" == "trap -- '' "* ]] || trap '_sc_overlay_on_signal TERM 15' TERM
+    [[ "$_SC_SAVED_TRAP_HUP" == "trap -- '' "* ]] || trap '_sc_overlay_on_signal HUP 1' HUP
+}
+
+_sc_overlay_die() {
+    echo "REFUSING overlay build: $1" >&2
+    _sc_overlay_cleanup_snap
+    _sc_overlay_disarm_traps
+    exit 1
+}
+
+_sc_overlay_printable_ascii() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[[:print:]]+$ ]]
+}
+
+_sc_overlay_escape_glob() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\*/\\*}"
+    s="${s//\?/\\?}"
+    s="${s//\[/\\[}"
+    printf '%s' "$s"
+}
+
+_sc_overlay_sha256_file() {
+    local path="$1" out digest
+    if ! out="$(sha256sum -- "$path")"; then
+        _sc_overlay_die "sha256sum failed on '$path'."
+    fi
+    digest="${out%% *}"
+    # GNU sha256sum prefixes the line with '\' when $path holds a backslash.
+    [[ "$digest" != \\* ]] || digest="${digest#\\}"
+    if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+        _sc_overlay_die "sha256sum returned an unexpected digest for '$path'."
+    fi
+    _SC_DIGEST="$digest"
+}
+
+_sc_overlay_sha256_str() {
+    local str="$1" out digest
+    if ! out="$(printf '%s' "$str" | sha256sum)"; then
+        _sc_overlay_die "sha256sum failed."
+    fi
+    digest="${out%% *}"
+    if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+        _sc_overlay_die "sha256sum returned an unexpected digest."
+    fi
+    _SC_DIGEST="$digest"
+}
+
+_sc_overlay_build_prune_args() {
+    local dir_prefix="$1"
+    shift
+    local -a patterns=()
+    local excl esc i
+    _SC_PRUNE_ARGS=()
+    for excl in "$@"; do
+        [[ -n "$excl" && "$excl" != */* ]] || continue
+        esc="$(_sc_overlay_escape_glob "$dir_prefix/$excl")"
+        patterns+=(-path "$esc")
+    done
+    if ((${#patterns[@]} > 0)); then
+        _SC_PRUNE_ARGS+=("(" "${patterns[0]}" "${patterns[1]}")
+        for ((i = 2; i < ${#patterns[@]}; i += 2)); do
+            _SC_PRUNE_ARGS+=(-o "${patterns[i]}" "${patterns[i+1]}")
+        done
+        _SC_PRUNE_ARGS+=(")" -prune -o)
+    fi
+}
+
+_sc_overlay_manifest() {
+    local dir="$1" dockerfile="$2" route_override="$3"
+    shift 3
+    local -a left_out=("$@")
+
+    command -v sha256sum >/dev/null 2>&1 || _sc_overlay_die "sha256sum is required."
+    command -v find >/dev/null 2>&1 || _sc_overlay_die "find is required."
+
+    [[ -d "$dir" && -r "$dir" && -x "$dir" ]] || _sc_overlay_die "context directory '$dir' is missing or unreadable."
+    local dir_clean="${dir%/}" dir_prefix
+    [[ -n "$dir_clean" ]] || dir_clean="/"
+    dir_prefix="$dir_clean"
+    [[ "$dir_prefix" != "/" ]] || dir_prefix=""
+
+    local df_name="${dockerfile##*/}"
+    [[ -n "$df_name" ]] || _sc_overlay_die "invalid Dockerfile path '$dockerfile'."
+    _sc_overlay_printable_ascii "$df_name" || _sc_overlay_die "Dockerfile name holds non-printable or non-ASCII bytes."
+    [[ -e "$dockerfile" ]] || _sc_overlay_die "Dockerfile '$dockerfile' does not exist."
+    [[ -f "$dockerfile" ]] || _sc_overlay_die "Dockerfile '$dockerfile' is not a regular file."
+    [[ -r "$dockerfile" ]] || _sc_overlay_die "Dockerfile '$dockerfile' is not readable."
+
+    _sc_overlay_build_prune_args "$dir_prefix" "$df_name" ${left_out[@]+"${left_out[@]}"}
+
+    local rec type mode relpath find_rc=99
+    local -a entries=()
+    while IFS= read -r -d '' rec; do
+        if [[ "$rec" == __SC_FIND_RC__$'\t'* ]]; then
+            find_rc="${rec#__SC_FIND_RC__$'\t'}"
+            continue
+        fi
+        type="${rec%%$'\t'*}"
+        rec="${rec#*$'\t'}"
+        mode="${rec%%$'\t'*}"
+        relpath="${rec#*$'\t'}"
+        case "$type" in
+            f|d|l) ;;
+            *) _sc_overlay_die "unsupported entry type '$type' in '$dir'." ;;
+        esac
+        if ! _sc_overlay_printable_ascii "$relpath"; then
+            _sc_overlay_die "entry name in '$dir' holds non-printable or non-ASCII bytes."
+        fi
+        if [[ "$type" == "f" && ! -r "$dir_clean/$relpath" ]]; then
+            _sc_overlay_die "unreadable file '$relpath' in '$dir'."
+        fi
+        if [[ "$type" == "d" && ( ! -r "$dir_clean/$relpath" || ! -x "$dir_clean/$relpath" ) ]]; then
+            _sc_overlay_die "unreadable directory '$relpath' in '$dir'."
+        fi
+        entries+=("$type"$'\t'"$mode"$'\t'"$relpath")
+    done < <(
+        rc=0
+        LC_ALL=C find -H "$dir" -mindepth 1 ${_SC_PRUNE_ARGS[@]+"${_SC_PRUNE_ARGS[@]}"} -printf '%y\t%04m\t%P\0' 2>/dev/null || rc=$?
+        printf '__SC_FIND_RC__\t%d\0' "$rc"
+    )
+    if [[ "$find_rc" != "0" ]]; then
+        _sc_overlay_die "failed to scan '$dir' (find exited $find_rc)."
+    fi
+
+    local -a sorted_entries=()
+    local line sort_rc=99
+    if ((${#entries[@]} > 0)); then
+        while IFS= read -r line; do
+            if [[ "$line" == __SC_SORT_RC__$'\t'* ]]; then
+                sort_rc="${line#__SC_SORT_RC__$'\t'}"
+                continue
+            fi
+            sorted_entries+=("$line")
+        done < <(
+            rc=0
+            printf '%s\n' "${entries[@]}" | LC_ALL=C sort -t $'\t' -k3,3 || rc=$?
+            printf '__SC_SORT_RC__\t%d\n' "$rc"
+        )
+        if [[ "$sort_rc" != "0" ]]; then
+            _sc_overlay_die "failed to sort entries in '$dir'."
+        fi
+    fi
+
+    local df_mode df_digest df_route df_route_digest
+    if ! df_mode="$(LC_ALL=C find -L "$dockerfile" -maxdepth 0 -printf '%04m' 2>/dev/null)" || [[ ! "$df_mode" =~ ^[0-7]{4}$ ]]; then
+        _sc_overlay_die "failed to read mode of Dockerfile '$dockerfile'."
+    fi
+    _sc_overlay_sha256_file "$dockerfile"
+    df_digest="$_SC_DIGEST"
+    if [[ -n "$route_override" ]]; then
+        df_route="$route_override"
+    elif [[ -L "$dockerfile" ]]; then
+        if ! df_route="$(readlink -f -- "$dockerfile"; printf x)"; then
+            _sc_overlay_die "failed to resolve link target of Dockerfile '$dockerfile'."
+        fi
+        df_route="${df_route%$'\nx'}"
+    else
+        df_route="file"
+    fi
+    _sc_overlay_sha256_str "$df_route"
+    df_route_digest="$_SC_DIGEST"
+
+    local -a lines=(
+        "dockerfile"$'\t'"$df_mode"$'\t'"$df_digest"$'\t'"$df_name"
+        "dockerfile-link"$'\t'"-"$'\t'"$df_route_digest"$'\t'"$df_name (link)"
+    )
+    local entry target
+    for entry in ${sorted_entries[@]+"${sorted_entries[@]}"}; do
+        type="${entry%%$'\t'*}"
+        entry="${entry#*$'\t'}"
+        mode="${entry%%$'\t'*}"
+        relpath="${entry#*$'\t'}"
+        case "$type" in
+            f)
+                _sc_overlay_sha256_file "$dir_clean/$relpath"
+                lines+=("file"$'\t'"$mode"$'\t'"$_SC_DIGEST"$'\t'"$relpath")
+                ;;
+            d)
+                lines+=("dir"$'\t'"$mode"$'\t'"-"$'\t'"$relpath")
+                ;;
+            l)
+                if ! target="$(readlink -- "$dir_clean/$relpath"; printf x)"; then
+                    _sc_overlay_die "failed to read symlink '$relpath' in '$dir'."
+                fi
+                target="${target%$'\nx'}"
+                _sc_overlay_sha256_str "$target"
+                lines+=("link"$'\t'"$mode"$'\t'"$_SC_DIGEST"$'\t'"$relpath")
+                ;;
+        esac
+    done
+
+    local manifest=""
+    for line in "${lines[@]}"; do
+        manifest="${manifest:+$manifest$'\n'}$line"
+    done
+    _sc_overlay_sha256_str "$manifest"
+    _SC_MANIFEST_TEXT="$manifest"
+    _SC_MANIFEST_HASH="$_SC_DIGEST"
+}
+
+_sc_overlay_create_snapshot() {
+    local dir="$1" dockerfile="$2"
+    shift 2
+    local -a left_out=("$@")
+
+    local snap
+    if ! snap="$(mktemp -d "${TMPDIR:-/tmp}/dockade-overlay.XXXXXX" 2>/dev/null)"; then
+        _sc_overlay_die "failed to create temporary snapshot directory."
+    fi
+    _SC_OVERLAY_OWNED_SNAP="$snap"
+    _sc_overlay_arm_traps
+
+    local dir_clean="${dir%/}" dir_prefix
+    [[ -n "$dir_clean" ]] || dir_clean="/"
+    dir_prefix="$dir_clean"
+    [[ "$dir_prefix" != "/" ]] || dir_prefix=""
+    local df_name="${dockerfile##*/}"
+
+    _sc_overlay_build_prune_args "$dir_prefix" "$df_name" ${left_out[@]+"${left_out[@]}"}
+
+    local -a top_entries=()
+    local entry find_rc=99
+    while IFS= read -r -d '' entry; do
+        if [[ "$entry" == __SC_FIND_RC__$'\t'* ]]; then
+            find_rc="${entry#__SC_FIND_RC__$'\t'}"
+            continue
+        fi
+        top_entries+=("$entry")
+    done < <(
+        rc=0
+        LC_ALL=C find -H "$dir" -mindepth 1 -maxdepth 1 ${_SC_PRUNE_ARGS[@]+"${_SC_PRUNE_ARGS[@]}"} -print0 2>/dev/null || rc=$?
+        printf '__SC_FIND_RC__\t%d\0' "$rc"
+    )
+    if [[ "$find_rc" != "0" ]]; then
+        _sc_overlay_die "failed to list '$dir' for snapshot."
+    fi
+    if ((${#top_entries[@]} > 0)); then
+        if ! cp -RPp -- "${top_entries[@]}" "$snap/"; then
+            _sc_overlay_die "failed to copy overlay context from '$dir'."
+        fi
+    fi
+
+    [[ -e "$dockerfile" && -f "$dockerfile" && -r "$dockerfile" ]] || _sc_overlay_die "Dockerfile '$dockerfile' is unreadable or not a regular file."
+    local df_route
+    if [[ -L "$dockerfile" ]]; then
+        if ! df_route="$(readlink -f -- "$dockerfile"; printf x)"; then
+            _sc_overlay_die "failed to resolve link target of Dockerfile '$dockerfile'."
+        fi
+        df_route="${df_route%$'\nx'}"
+    else
+        df_route="file"
+    fi
+    if ! cp -Lp -- "$dockerfile" "$snap/$df_name"; then
+        _sc_overlay_die "failed to copy Dockerfile '$dockerfile'."
+    fi
+
+    _sc_overlay_manifest "$snap" "$snap/$df_name" "$df_route" ${left_out[@]+"${left_out[@]}"}
+}
+
+_sc_overlay_print_escaped_file() {
+    local path="$1"
+    if ! (
+        set -o pipefail
+        LC_ALL=C od -An -tx1 -v -- "$path" | LC_ALL=C awk '
+        BEGIN {
+            for (i = 0; i < 256; i++) {
+                hex = sprintf("%02x", i)
+                if (i == 9 || i == 10 || (i >= 32 && i <= 126))
+                    tbl[hex] = sprintf("%c", i)
+                else
+                    tbl[hex] = "\\x" hex
+            }
+        }
+        {
+            for (i = 1; i <= NF; i++) {
+                printf "%s", tbl[$i]
+                last = $i
+                seen = 1
+            }
+        }
+        END {
+            if (seen && last != "0a") printf "\n"
+        }'
+    ); then
+        _sc_overlay_die "failed to read Dockerfile '$path' for display."
+    fi
+}
+
+_sc_overlay_print_summary() {
+    local snap_hash="$1" snap_manifest="$2" snap_df="$3" recorded_hash="$4" recorded_manifest="$5"
+    local effective_recorded=""
+    if [[ -n "$recorded_hash" && -n "$recorded_manifest" ]]; then
+        _sc_overlay_sha256_str "$recorded_manifest"
+        if [[ "$_SC_DIGEST" == "$recorded_hash" ]]; then
+            effective_recorded="$recorded_manifest"
+        fi
+    fi
+
+    local -A snap_lines=() rec_lines=() key_display=()
+    local line kind display key
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        kind="${line%%$'\t'*}"
+        display="${line##*$'\t'}"
+        case "$kind" in
+            dockerfile) key="D:$display" ;;
+            dockerfile-link) key="L:$display" ;;
+            *) key="E:$display" ;;
+        esac
+        snap_lines["$key"]="$line"
+        key_display["$key"]="$display"
+    done <<< "$snap_manifest"
+
+    if [[ -n "$effective_recorded" ]]; then
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            kind="${line%%$'\t'*}"
+            display="${line##*$'\t'}"
+            case "$kind" in
+                dockerfile) key="D:$display" ;;
+                dockerfile-link) key="L:$display" ;;
+                *) key="E:$display" ;;
+            esac
+            rec_lines["$key"]="$line"
+            key_display["$key"]="$display"
+        done <<< "$effective_recorded"
+    fi
+
+    local -a changed_lines=()
+    local -a all_keys=("${!key_display[@]}")
+    if ((${#all_keys[@]} > 0)); then
+        while IFS= read -r key; do
+            [[ -n "$key" ]] || continue
+            display="${key_display[$key]}"
+            if [[ -z "${rec_lines[$key]+x}" ]]; then
+                changed_lines+=("  added: $display")
+            elif [[ -z "${snap_lines[$key]+x}" ]]; then
+                changed_lines+=("  removed: $display")
+            elif [[ "${snap_lines[$key]}" != "${rec_lines[$key]}" ]]; then
+                changed_lines+=("  changed: $display")
+            fi
+        done < <(printf '%s\n' "${all_keys[@]}" | LC_ALL=C sort -u)
+    fi
+
+    echo "Overlay build context changed (snapshot hash: $snap_hash)." >&2
+    if ((${#changed_lines[@]} > 0)); then
+        echo "Changed paths:" >&2
+        printf '%s\n' "${changed_lines[@]}" >&2
+    fi
+    echo "--- Dockerfile ($snap_hash) ---" >&2
+    _sc_overlay_print_escaped_file "$snap_df" >&2
+    echo "--- end Dockerfile ---" >&2
+}
+
+# shellcheck disable=SC2034  # the globals are consumed by the sourcing launcher
+sc_overlay_gate() {
+    local dir="${1:?sc_overlay_gate needs a context directory}"
+    local dockerfile="${2:?sc_overlay_gate needs a Dockerfile path}"
+    local recorded_hash="${3-}"
+    local recorded_manifest="${4-}"
+    shift 4 || _sc_overlay_die "sc_overlay_gate requires 4 arguments."
+    local -a left_out=("$@")
+
+    _sc_overlay_manifest "$dir" "$dockerfile" "" ${left_out[@]+"${left_out[@]}"}
+    if [[ -n "$recorded_hash" && "$_SC_MANIFEST_HASH" == "$recorded_hash" ]]; then
+        SC_OVERLAY_SNAPSHOT=""
+        SC_OVERLAY_HASH="$_SC_MANIFEST_HASH"
+        SC_OVERLAY_MANIFEST="$_SC_MANIFEST_TEXT"
+        return 0
+    fi
+
+    _sc_overlay_create_snapshot "$dir" "$dockerfile" ${left_out[@]+"${left_out[@]}"}
+    local snap="$_SC_OVERLAY_OWNED_SNAP"
+    local snap_hash="$_SC_MANIFEST_HASH"
+    local snap_manifest="$_SC_MANIFEST_TEXT"
+    local snap_df="$snap/${dockerfile##*/}"
+
+    if [[ -n "$recorded_hash" && "$snap_hash" == "$recorded_hash" ]]; then
+        _sc_overlay_cleanup_snap
+        _sc_overlay_disarm_traps
+        SC_OVERLAY_SNAPSHOT=""
+        SC_OVERLAY_HASH="$snap_hash"
+        SC_OVERLAY_MANIFEST="$snap_manifest"
+        return 0
+    fi
+
+    if [[ -n "${SANDBOX_OVERLAY_ALLOW:-}" ]]; then
+        if [[ "$SANDBOX_OVERLAY_ALLOW" == "$snap_hash" ]]; then
+            _sc_overlay_hand_off
+            SC_OVERLAY_SNAPSHOT="$snap"
+            SC_OVERLAY_HASH="$snap_hash"
+            SC_OVERLAY_MANIFEST="$snap_manifest"
+            return 0
+        fi
+        _sc_overlay_print_summary "$snap_hash" "$snap_manifest" "$snap_df" "$recorded_hash" "$recorded_manifest"
+        _sc_overlay_die "SANDBOX_OVERLAY_ALLOW does not match snapshot hash '$snap_hash'."
+    fi
+
+    _sc_overlay_print_summary "$snap_hash" "$snap_manifest" "$snap_df" "$recorded_hash" "$recorded_manifest"
+    if [[ ! -t 0 || ! -t 2 ]]; then
+        _sc_overlay_die "stdin and stderr must both be terminals to confirm, or set SANDBOX_OVERLAY_ALLOW=$snap_hash."
+    fi
+
+    local reply=""
+    printf 'Build overlay with this context? [y/N] ' >&2
+    if ! IFS= read -r reply; then
+        reply=""
+    fi
+    case "$reply" in
+        y|Y|yes) ;;
+        *) _sc_overlay_die "operator declined." ;;
+    esac
+
+    _sc_overlay_hand_off
+    SC_OVERLAY_SNAPSHOT="$snap"
+    SC_OVERLAY_HASH="$snap_hash"
+    SC_OVERLAY_MANIFEST="$snap_manifest"
+}
+
+# shellcheck disable=SC2034  # the globals are consumed by the sourcing launcher
+sc_overlay_snapshot() {
+    local dir="${1:?sc_overlay_snapshot needs a context directory}"
+    local dockerfile="${2:?sc_overlay_snapshot needs a Dockerfile path}"
+    local recorded_hash="${3-}"
+    shift 3 || _sc_overlay_die "sc_overlay_snapshot requires 3 arguments."
+    local -a left_out=("$@")
+
+    [[ -n "$recorded_hash" ]] || _sc_overlay_die "no recorded overlay hash to match."
+    _sc_overlay_manifest "$dir" "$dockerfile" "" ${left_out[@]+"${left_out[@]}"}
+
+    _sc_overlay_create_snapshot "$dir" "$dockerfile" ${left_out[@]+"${left_out[@]}"}
+    local snap="$_SC_OVERLAY_OWNED_SNAP"
+    local snap_hash="$_SC_MANIFEST_HASH"
+    local snap_manifest="$_SC_MANIFEST_TEXT"
+
+    if [[ "$snap_hash" != "$recorded_hash" ]]; then
+        _sc_overlay_die "overlay context changed (expected '$recorded_hash', got '$snap_hash')."
+    fi
+
+    _sc_overlay_hand_off
+    SC_OVERLAY_SNAPSHOT="$snap"
+    SC_OVERLAY_HASH="$snap_hash"
+    SC_OVERLAY_MANIFEST="$snap_manifest"
+}
+
+# ---------------------------------------------------------------------------
 # Plugin allowlist  ->  sets SC_PLUGIN_ARGS (array), SC_PLUGINS_DESC
 # ---------------------------------------------------------------------------
 # WHICH plugins are enabled is a separate decision from which marketplaces are

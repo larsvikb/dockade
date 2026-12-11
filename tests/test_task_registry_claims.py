@@ -2,12 +2,14 @@
 """The task registry's claims (``task-registry/claims.py`` and the claim moves in
 ``agent_moves.py`` and ``operator_moves.py``): which move takes which state, one holder,
 the token, expiry and its sweep, the branch only the work has, the footprint and its
-overlaps, the ready queue, and which writes move a task's revision. Each test gets a store of its own, and a clock it moves by hand."""
+overlaps, the ready queue, which writes move a task's revision, and the claims that
+lapsed or were broken with nothing after them. Each test gets a store of its own, and a clock it moves by hand."""
 from __future__ import annotations
 
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -477,6 +479,203 @@ class OperatorTests(_Store):
         self.work(task)
         op.move(task, self.revision(task), "open")
         self.assertEqual(reads.get_task(task)["claim"]["holder"], ALICE)
+
+
+class LapsedTests(_Store):
+    """``claims.lapsed``, through ``reads.lapsed_claims``: the claims that lapsed or were
+    broken with nothing after them, by real moves; and the operator's read of them with
+    the live claims (``operator_moves.all_claims``)."""
+
+    def setUp(self):
+        super().setUp()
+        # A history row's clock too: a break is dated by its row.
+        self.enterContext(mock.patch.object(time, "time", lambda: self.clock))
+
+    def ran_out(self, task=None, who=ALICE, repo="widgets"):
+        """``task``, or a new open one, with a work claim that has just expired."""
+        task = self.open_task(repo=repo) if task is None else task
+        self.clock = self.work(task, who=who, repo=repo)["expires_at"]
+        return task
+
+    def sweep(self):
+        with reg.taskdb.writing() as conn:
+            claims.sweep(conn)
+
+    def listed(self, repo=None):
+        return {c["task"]: c for c in reads.lapsed_claims(repo)}
+
+    def test_a_lapse_is_listed_from_its_expiry_for_one_window(self):
+        task = self.open_task()
+        expires = self.work(task)["expires_at"]
+        self.clock = expires - 1
+        self.assertEqual(self.listed(), {})
+        self.clock = expires
+        self.assertEqual(self.listed(), {task: {
+            "task": task, "repo": "widgets", "title": "A task", "state": "open",
+            "holder": ALICE, "phase": "work", "branch": "fix-widgets", "progress": None,
+            "lapsed_at": expires, "ended": "lapsed"}})
+        self.clock = expires + claims.LAPSED_SECONDS - 1
+        self.assertEqual(list(self.listed()), [task])
+        self.clock = expires + claims.LAPSED_SECONDS
+        self.assertEqual(self.listed(), {})
+
+    def test_a_lapse_swept_late_is_dated_by_its_expiry(self):
+        task = self.ran_out()
+        expires = self.clock
+        self.clock += 24 * 3600
+        self.sweep()
+        self.assertEqual(self.history(task)[-1]["action"], "lapse")
+        self.assertEqual(self.listed()[task]["lapsed_at"], expires)
+        self.clock = expires + claims.LAPSED_SECONDS - 1
+        self.assertEqual(list(self.listed()), [task])
+        self.clock = expires + claims.LAPSED_SECONDS
+        self.assertEqual(self.listed(), {})
+
+    def test_a_lapse_swept_after_its_window_is_not_listed(self):
+        task = self.ran_out()
+        self.clock += claims.LAPSED_SECONDS
+        self.sweep()
+        self.assertEqual(self.history(task)[-1]["action"], "lapse")
+        self.assertEqual(self.listed(), {})
+
+    def test_whatever_follows_a_lapse_takes_it_off_the_list(self):
+        def again(task):
+            return self.work(task, who=BOB)["token"]
+
+        def plan_again(task):
+            agent.submit_plan(BOB, "widgets", task, self.refine(task, who=BOB)["token"],
+                              **PLAN)
+
+        def defer_and_reopen(task):
+            for state in ("deferred", "open"):
+                op.move(task, self.revision(task), state)
+
+        follows = {
+            "a new claim": again,
+            "submit_work": lambda t: agent.submit_work(BOB, "widgets", t, again(t)),
+            "release": lambda t: agent.release(BOB, "widgets", t, again(t)),
+            "send_back": lambda t: agent.send_back(BOB, "widgets", t, again(t), "Unclear."),
+            "close": lambda t: op.move(t, self.revision(t), "closed"),
+            "defer and reopen": defer_and_reopen,
+        }
+        for name, follow in follows.items():
+            for swept in (False, True):
+                with self.subTest(follow=name, swept=swept):
+                    task = self.ran_out()
+                    if swept:
+                        self.sweep()
+                    self.assertEqual(self.listed()[task]["ended"], "lapsed")
+                    follow(task)
+                    self.assertNotIn(task, self.listed())
+        with self.subTest(follow="submit_plan"):
+            task = self.proposal()
+            self.clock = self.refine(task)["expires_at"]
+            self.assertIn(task, self.listed())
+            plan_again(task)
+            self.assertNotIn(task, self.listed())
+
+    def test_a_claim_broken_after_a_lapse_is_listed_as_broken(self):
+        task = self.ran_out()
+        self.work(task, who=BOB)
+        self.clock += 60
+        op.break_claim(task, self.revision(task))
+        got = self.listed()[task]
+        self.assertEqual((got["holder"], got["ended"], got["lapsed_at"]),
+                         (BOB, "broken", self.clock))
+
+    def test_a_broken_claim_is_listed_for_one_window_from_the_break(self):
+        task = self.open_task()
+        self.work(task)
+        broke = self.clock = self.clock + 60
+        op.break_claim(task, self.revision(task))
+        self.assertEqual(self.listed()[task]["ended"], "broken")
+        self.clock = broke + claims.LAPSED_SECONDS - 1
+        self.assertIn(task, self.listed())
+        self.clock = broke + claims.LAPSED_SECONDS
+        self.assertEqual(self.listed(), {})
+
+    def test_a_write_that_ends_no_claim_and_keeps_the_state_leaves_it_listed(self):
+        parent = self.open_task("Parent")
+        writes = {
+            "a move to the same state": lambda t: op.move(t, self.revision(t), "open"),
+            "an edit": lambda t: op.edit(t, self.revision(t), title="Renamed"),
+            "a note": lambda t: agent.add_note(BOB, "widgets", t, "Still on it?"),
+            "a reparent": lambda t: op.reparent(t, self.revision(t), parent),
+        }
+        for name, write in writes.items():
+            with self.subTest(write=name):
+                task = self.ran_out()
+                self.sweep()
+                write(task)
+                self.assertEqual(self.listed()[task]["ended"], "lapsed")
+
+    def test_the_progress_is_the_lapsed_claims_own_last(self):
+        task = self.open_task()
+        token = self.work(task)["token"]
+        agent.update(ALICE, "widgets", task, token, progress="Half done")
+        agent.update(ALICE, "widgets", task, token)  # a renewal, which says nothing
+        self.clock = reads.get_task(task)["claim"]["expires_at"]
+        self.assertEqual(self.listed()[task]["progress"], "Half done")
+        self.sweep()
+        self.assertEqual(self.listed()[task]["progress"], "Half done")
+        # The next claim's lapse is listed with its own progress, none, never this one.
+        self.ran_out(task, who=BOB)
+        self.sweep()
+        self.assertEqual((self.listed()[task]["holder"], self.listed()[task]["progress"]),
+                         (BOB, None))
+
+    def test_a_claim_to_refine_is_listed_with_no_branch(self):
+        task = self.proposal()
+        self.clock = self.refine(task)["expires_at"]
+        for swept in (False, True):
+            if swept:
+                self.sweep()
+            with self.subTest(swept=swept):
+                got = self.listed()[task]
+                self.assertEqual((got["state"], got["phase"], got["branch"]),
+                                 ("proposed", "refine", None))
+
+    def test_one_repo_or_every_repo_newest_first(self):
+        swept = {repo: self.ran_out(repo=repo) for repo in ("widgets", "gadgets")}
+        self.sweep()
+        unswept = {repo: self.ran_out(repo=repo) for repo in ("widgets", "gadgets")}
+        self.assertEqual([c["task"] for c in reads.lapsed_claims()],
+                         [unswept["gadgets"], unswept["widgets"], swept["gadgets"],
+                          swept["widgets"]])
+        for repo in ("widgets", "gadgets"):
+            with self.subTest(repo=repo):
+                self.assertEqual(list(self.listed(repo)), [unswept[repo], swept[repo]])
+        self.assertIsInstance(self.refused(reads.lapsed_claims, "nowhere"),
+                              reg.taskdb.Missing)
+
+    def test_the_operators_read_lists_the_live_claims_newest_first_and_the_lapsed(self):
+        ran_out = self.ran_out()
+        refining = self.proposal()
+        self.refine(refining, footprint=["docs"])
+        self.clock += 60
+        working = self.open_task("Elsewhere", repo="gadgets")
+        token = self.work(working, who=BOB, repo="gadgets", footprint=["src"])["token"]
+        agent.update(BOB, "gadgets", working, token, progress="Tests next")
+        got = op.all_claims()
+        self.assertEqual(got["live"], [
+            {"task": working, "repo": "gadgets", "title": "Elsewhere", "state": "open",
+             "holder": BOB, "phase": "work", "branch": "fix-widgets",
+             "progress": "Tests next", "footprint": ["src"], "claimed_at": self.clock,
+             "expires_at": self.clock + claims.CLAIM_SECONDS},
+            {"task": refining, "repo": "widgets", "title": "A proposal",
+             "state": "proposed", "holder": ALICE, "phase": "refine", "branch": None,
+             "progress": None, "footprint": ["docs"], "claimed_at": self.clock - 60,
+             "expires_at": self.clock - 60 + claims.CLAIM_SECONDS}])
+        self.assertEqual(got["lapsed"], reads.lapsed_claims())
+        self.assertEqual([c["task"] for c in got["lapsed"]], [ran_out])
+        self.assertEqual(op.all_claims("gadgets"), {"live": got["live"][:1], "lapsed": []})
+        self.assertIsInstance(self.refused(op.all_claims, "nowhere"), reg.taskdb.Missing)
+
+    def test_an_expired_claim_nobody_swept_is_lapsed_not_live(self):
+        task = self.ran_out()
+        got = op.all_claims()
+        self.assertEqual(([c["task"] for c in got["live"]],
+                          [c["task"] for c in got["lapsed"]]), ([], [task]))
 
 
 if __name__ == "__main__":

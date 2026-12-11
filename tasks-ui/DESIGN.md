@@ -200,7 +200,12 @@ One row per task, in the highest section any of its reasons puts it, with every 
 and since when (`operator_moves.SECTIONS`). Only what the operator alone can act on is
 in it, a flagged note, work to land, a plan to triage, so a fresh claim or an open task
 is not; what goes wrong slowly, a claim that ran out or a task gone quiet, sits lower and
-a few at a time, so it shows without burying the rest. What waits and what is to triage
+a few at a time, so it shows without burying the rest, its heading a link to Claims
+(below), where every lapsed claim is. A claim that ran out stays a reason while nothing
+has followed it, as Claims lists it (`claims.lapsed`), not only until a sweep; a claim
+the operator broke is not one, since breaking it was the operator's own act. A task goes
+quiet by its last write that is not the registry's, so a sweep does not restart it, and
+an untouched lapsed task is quiet before its claim leaves the list. What waits and what is to triage
 come whole, never a page of them. A deferred or closed task is out of it: deferring or
 closing is the operator's own decision, so it is nobody's turn until reopened, and a
 flagged note on it waits with it and comes back when it is. Every
@@ -237,13 +242,29 @@ them" when any is. The block sits above the sections the poll redraws, its rows 
 of fixed height, so neither moves the other. A note handled or hidden elsewhere stays
 drawn until a draw; handling it again only marks it again, a second entry in its
 history. A bulk's outcome stays over the list until the next bulk or another view; back
-from All tasks or Repos, the rows are drawn from a fresh read.
+from another view, the rows are drawn from a fresh read.
+
+**Claims: what each agent holds, and what a session left.** A view of its own, between
+the Inbox and All tasks, since neither answers it: the inbox shows a lapse among a few
+drifting tasks and no live claim, and All tasks a claim per task, one state at a time.
+It lists every live claim, and every claim that lapsed or was broken with nothing after
+it (`task-registry/DESIGN.md`, "Claims"), in every repo or the one its select names,
+read whole (`operator_moves.all_claims`) on entering the view and on each poll while it
+is the list's view, since nothing in it is typed into. A row is a task, opened as any list's row is,
+its claim's fields stacked as lines under the title so a row fits a phone's width, agent
+text spelled. A lapsed row says how to resume the session that held it, from the
+holder's kind (`resumeHint` in `claims.js`): for Claude Code, `claude --resume` and the
+id, from the repo's checkout in the tier it ran in, and that a worker's claim is held
+under its briefing session's id, so that is the session it resumes; for any other kind,
+the id and that no command is known. A hint and no button: the page cannot start a
+session. Claude Code prunes old transcripts, so an old hint can fail. A broken claim's
+progress line is shown here, the operator's alone to see.
 
 **The list or one task, on the whole page, and the hash names which.** Long bodies,
 plans with decisions, timelines and the spec form do not fit a pane beside the list, so
 at every width the page shows the list or the open task, never both, and the task takes
-the window's width. The list has three views, the Inbox, All tasks and Repos, which the
-hash names too. A click on a row opens its task, but on the row's own controls, a
+the window's width. The list has four views, the Inbox, Claims, All tasks and Repos,
+which the hash names too. A click on a row opens its task, but on the row's own controls, a
 flagged note's box or its cell, or a drag that selected text; the `#id` button is the
 keyboard's way. Back is a control in a strip kept atop the task at any scroll, Esc
 outside a text field, or the browser's back, and the list comes back as it was left: it
@@ -416,7 +437,7 @@ own name, allowlist, address and network. `tests/test_tasks_ui_js.py` holds the 
 every structural check the approval page has (`PageChecks`: markup and script, the
 module list against the Dockerfile and the imports, fetches against the relay, free
 names), the writes' methods against the relay, the pure halves of `tasks.js`,
-`moves.js`, `repos.js`, `diff.js` and `markdown.js` under node, the approve's rule and
+`moves.js`, `repos.js`, `claims.js`, `diff.js` and `markdown.js` under node, the approve's rule and
 body against the registry's own (`ApproveRuleTests`), the edit's, the create's, the
 reparent's and the repo writes' bodies on a scratch store (`EditRuleTests`,
 `CreateRuleTests`, `ReparentRuleTests`, `RepoRuleTests`),
@@ -427,7 +448,8 @@ sends its writes, draws agent text and decisions, and fills the line atop the de
 posted it. `make ui-test` runs `tests/ui-harness/tasks.test.js` in a browser against
 expected values, beside the approval page's: opening a task, each way back, a task URL
 loaded or reloaded, a hash naming no task, leaving with an edit open, agent
-markdown drawn and shown as typed, a search under a state filter, and the spec editor:
+markdown drawn and shown as typed, a search under a state filter, the Claims view at a
+desktop width and a phone's, and the spec editor:
 its field's height against its mirror's, the mirror drawn as text, the caret kept out
 from under the bands atop the page, and the save row. Unlike the approval page's, these read layout boxes
 and scroll offsets, since where the list and the task are is what they hold; still never

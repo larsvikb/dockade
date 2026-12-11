@@ -7,7 +7,7 @@
  * document, so the unit tests can import every module (tests/test_tasks_ui_js.py).
  */
 import {
-  mountTasks, probeRegistry, refreshTasks, refreshInbox, refreshOpenTask,
+  mountTasks, probeRegistry, refreshTasks, refreshInbox, refreshClaims, refreshOpenTask,
   registryIsRunning, TASKS_POLL_MS,
 } from "./tasks.js";
 
@@ -15,10 +15,11 @@ export function start() {
   mountTasks();
   // `visibilityState` is absent in some non-browser hosts; unknown counts as visible.
   const visible = () => document.visibilityState !== "hidden";
-  // The inbox, the task list and the open task, in turn, so a registry that
-  // stopped meanwhile costs one failed call, not three.
+  // The inbox, the task list, the claims while theirs is the list's view, and the open
+  // task, in turn, so a registry that stopped meanwhile costs one failed call, not four.
   const readRegistry = () =>
-    refreshInbox().then(() => refreshTasks()).then(() => refreshOpenTask());
+    refreshInbox().then(() => refreshTasks()).then(() => refreshClaims())
+      .then(() => refreshOpenTask());
 
   // Once at load, through this container, which answers whether the registry does:
   // nothing here calls it unless it did.

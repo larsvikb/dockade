@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """What any surface may read, agents' included: a repo's tasks, one task in full with its
 latest notes, its plan and the operator's answers to its plans' decisions, older notes
-page by page, every plan a task had, a search, and the repo list. Nothing here
-writes, and nothing here returns what the operator alone may see: a hidden note, or the
-history, which keeps every text a task ever had."""
+page by page, every plan a task had, a search, the claims that lapsed with nothing
+after them, and the repo list. Nothing here writes, and nothing here returns what the
+operator alone may see: a hidden note, or the history, which keeps every text a task
+ever had. What a read takes from the history is a plan's approval time and an ended
+claim's own fields, its progress line among them: never a body, a plan or a note."""
 from __future__ import annotations
 
 import json
@@ -145,6 +147,18 @@ def _hit(conn: sqlite3.Connection, row: sqlite3.Row, text: str) -> dict:
         {"task": row["id"], "text": text})]
     return _summary(conn, row) | {"matched_notes": matched[-notes.IN_READ:],
                                   "matched_notes_total": len(matched)}
+
+
+def lapsed_claims(repo: str | None = None) -> list[dict]:
+    """The claims that lapsed or were broken with nothing after them
+    (``claims.lapsed``), in one repo or all, whole. A broken claim's progress line is
+    left out: breaking is how the operator clears one (``task-registry/DESIGN.md``,
+    "Notes")."""
+    with taskdb.reading() as conn:
+        conn.execute("BEGIN")
+        repo_id = None if repo is None else tasks.repo_id(conn, repo)
+        return [entry | {"progress": None} if entry["ended"] == "broken" else entry
+                for entry in claims.lapsed(conn, repo_id)]
 
 
 def repos() -> list[dict]:

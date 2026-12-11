@@ -841,6 +841,53 @@ let READ = { 1: SENT_BACK, 2: UNPLANNED, 7: PARKED, 14: CLOSED_ANSWERED,
 // A task whose read the registry fails, as an error it did not mean would.
 const FAILING = "13";
 
+// The claims, as `operator_moves.all_claims` reads them: task 3's claim live, task 1's
+// a claim to refine that ran out, and task 6's, in another repo, broken. A path and a
+// branch longer than a phone's width with no place a browser would break them, no
+// hyphen or space, so only the view's own rule keeps them in the window at 390 px.
+const LONG_BRANCH = "task_1_a_branch_name_long_enough_to_run_past_a_phone_screen_unbroken";
+const LONG_PATH = "tests/test_task_registry_agent_api_lapsed_claims_through_the_wire.py";
+let CLAIMS = {
+  live: [{ task: 3, repo: "dockade", title: TASKS[0].title, state: "open",
+           holder: claim.holder, phase: "work", branch: claim.branch,
+           progress: claim.progress, footprint: [...claim.footprint, LONG_PATH],
+           claimed_at: NOW - 600, expires_at: claim.expires_at }],
+  lapsed: [{ task: 1, repo: "dockade", title: "Plain one", state: "proposed",
+             holder: "claude-3f2a9c1e-0000-4000-8000-000000000002", phase: "refine",
+             branch: null, progress: `Half ${RLO}done`, lapsed_at: NOW - 4000,
+             ended: "lapsed" },
+           { task: 6, repo: "old-repo", title: "Refined one", state: "open",
+             holder: "agy-5d0c8e2f4b19", phase: "work", branch: LONG_BRANCH,
+             progress: null, lapsed_at: NOW - 9000, ended: "broken" }],
+};
+// How many times the page read the claims: only while theirs is the list's view.
+let claimsReads = 0;
+export function claimsReadCount() { return claimsReads; }
+
+// Another session claims task 2, as a poll would next see it.
+export function claimElsewhere() {
+  CLAIMS = { ...CLAIMS, live: [{ task: 2, repo: "dockade", title: "Back up the store",
+                                 state: "open", holder: claim.holder, phase: "work",
+                                 branch: "backups", progress: null, footprint: ["."],
+                                 claimed_at: NOW, expires_at: NOW + 14400 },
+                               ...CLAIMS.live] };
+}
+
+// A step makes the claims of one repo fail to read, as an internal error would.
+let failingClaims = null;
+export function failClaimsOf(repo) { failingClaims = repo; }
+
+function claimsNow(params) {
+  claimsReads++;
+  const repo = params.get("repo");
+  if (repo !== null && repo === failingClaims) {
+    return { status: 500, json: { ok: false, current: null, detail: "internal error" } };
+  }
+  const mine = c => !repo || c.repo === repo;
+  return { status: 200,
+           json: { live: CLAIMS.live.filter(mine), lapsed: CLAIMS.lapsed.filter(mine) } };
+}
+
 // The inbox as `operator_moves.inbox` has it after a step moved a task: a deferred or
 // closed task is nobody's turn, so it is in no section.
 function inboxNow() {
@@ -889,6 +936,7 @@ export function respond(method, path, body, params) {
   }
   if (path === "/api/search") return { status: 200, json: search(params) };
   if (path === "/api/inbox") return { status: 200, json: inboxNow() };
+  if (path === "/api/claims") return claimsNow(params);
   if (path === "/api/notes/flagged") return { status: 200, json: flaggedPage(params) };
   return null;
 }
@@ -899,10 +947,12 @@ export function respond(method, path, body, params) {
 // list share stays one note. ui-diff never calls it, so a step's writes still carry to
 // the next there.
 const START = structuredClone({ WRITTEN, HISTORIES, NOTES, PLANS, READ, REPOS, home,
-                                nextNote, nextEntry, nextTask });
+                                nextNote, nextEntry, nextTask, CLAIMS });
 export function reset() {
-  ({ WRITTEN, HISTORIES, NOTES, PLANS, READ, REPOS, home, nextNote, nextEntry, nextTask }
-    = structuredClone(START));
+  ({ WRITTEN, HISTORIES, NOTES, PLANS, READ, REPOS, home, nextNote, nextEntry, nextTask,
+     CLAIMS } = structuredClone(START));
+  claimsReads = 0;
+  failingClaims = null;
   registryUp = true;
   loseNext = false;
   holdNext = false;

@@ -9,6 +9,7 @@ import inspect
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -167,12 +168,21 @@ class HidingTests(_Store):
         agent.release(ALICE, "widgets", self.task, token, "SECRET-MOVE-NOTE")
         for note in op.all_notes(self.task)["notes"]:
             op.hide_note(note["id"])
+        # A claim taken after the hidden note and lapsed, swept, so that it is listed
+        # from the history that holds the note.
+        agent.claim_work(BOB, "widgets", self.task, "fix", ["."])
+        lapse = time.time() + reg.claims.CLAIM_SECONDS
+        self.enterContext(mock.patch.object(time, "time", lambda: lapse))
+        other = op.create("widgets", "Another", "What to do.", "open")["task"]
+        agent.claim_work(ALICE, "widgets", other, "other", ["."])
+        self.assertEqual([c["holder"] for c in reads.lapsed_claims()], [BOB])
         calls = {"list_tasks": lambda: reads.list_tasks("widgets", None),
                  "get_task": lambda: reads.get_task(self.task),
                  "task_notes": lambda: reads.task_notes(self.task),
                  "task_plans": lambda: reads.task_plans(self.task),
                  "search_tasks": lambda: reads.search_tasks("SECRET"),
                  "search_every_state": lambda: reads.search_every_state("SECRET"),
+                 "lapsed_claims": reads.lapsed_claims,
                  "repos": reads.repos, "detail": self.detail}
         defined = {name for name, value in inspect.getmembers(reads, callable)
                    if not name.startswith("_") and not inspect.ismodule(value)}
@@ -180,9 +190,30 @@ class HidingTests(_Store):
         for name, call in calls.items():
             with self.subTest(read=name):
                 self.assertNotIn("SECRET", repr(call()))
+        # The operator's read of the claims takes nothing from the history either.
+        self.assertNotIn("SECRET", repr(op.all_claims()))
         # A hit would say what the hidden text holds without returning it.
         self.assertEqual(reads.search_tasks("SECRET")["total"], 0)
         self.assertIn("SECRET-MOVE-NOTE", repr(op.history(self.task)["history"]))
+
+    def test_a_broken_claims_progress_is_the_operators_alone(self):
+        # Breaking is how the operator clears a progress line, as hiding clears a note.
+        token = agent.claim_work(ALICE, "widgets", self.task, "fix", ["."])["token"]
+        agent.update(ALICE, "widgets", self.task, token, progress="Run the wiper")
+        op.break_claim(self.task, reads.get_task(self.task)["revision"])
+        [agents] = reads.lapsed_claims()
+        [operators] = op.all_claims()["lapsed"]
+        self.assertEqual((agents["ended"], agents["progress"]), ("broken", None))
+        self.assertEqual(operators["progress"], "Run the wiper")
+        self.assertEqual(agents, operators | {"progress": None})
+
+    def test_a_lapsed_claims_progress_reaches_agents(self):
+        token = agent.claim_work(ALICE, "widgets", self.task, "fix", ["."])["token"]
+        agent.update(ALICE, "widgets", self.task, token, progress="Half done")
+        lapse = time.time() + reg.claims.CLAIM_SECONDS
+        with mock.patch.object(time, "time", lambda: lapse):
+            [listed] = reads.lapsed_claims()
+        self.assertEqual((listed["ended"], listed["progress"]), ("lapsed", "Half done"))
 
     def test_the_operator_can_put_one_back(self):
         note = self.note()

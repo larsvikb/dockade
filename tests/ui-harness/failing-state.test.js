@@ -12,12 +12,11 @@
 // closes it, the button that asks for it, and the notice the stream raises once it has
 // been down past a dwell, closed when it is heard again. Every expected value is worked
 // out by hand from that spec, app.js's comments on lampState, backoffDelay and
-// STREAM_SILENT_MS, saturation.js's saturationState and ackCount with renderSaturation
-// and the Dismiss handler in app.js, status.js's sentences, audit.js's outageSummary,
-// renderGrouped, renderEvents and renderOutage, holds.js's approvalNotices,
-// shouldNotify and notifyButton with app.js's notifyArrivals and closeNotice, app.js's
-// streamDownNoticeDue and STREAM_DOWN_DWELL_MS, and backend.js's fixture; none is
-// copied from a run.
+// STREAM_SILENT_MS, saturation.js's saturationState, ackCount, renderSaturation and
+// Dismiss handler, status.js's sentences, audit.js's outageSummary, renderGrouped,
+// renderEvents and renderOutage, holds.js's approvalNotices, shouldNotify,
+// notifyButton, notifyArrivals and closeNotice, app.js's streamDownNoticeDue and
+// STREAM_DOWN_DWELL_MS, and backend.js's fixture; none is copied from a run.
 //
 //   node failing-state.test.js <served dir>
 //
@@ -809,9 +808,9 @@ test("the record view marks only the raw fail-closed event and says 1 request; t
 // ── the desktop notification ────────────────────────────────────────────────
 
 // The one indicator that reaches an operator looking elsewhere
-// (control-plane-ui/DESIGN.md, "Tabbed views + traffic-light favicon"): app.js's
-// notifyArrivals and closeNotice over holds.js's approvalNotices and shouldNotify, and
-// the header button over notifyButton. Titles and bodies are approvalNotices' with
+// (control-plane-ui/DESIGN.md, "Tabbed views + traffic-light favicon"): holds.js's
+// notifyArrivals and closeNotice over its approvalNotices and shouldNotify, and the
+// header button over notifyButton. Titles and bodies are approvalNotices' with
 // cardSubject's subjects of backend.js's holds; the button's words are notifyButton's
 // table.
 //

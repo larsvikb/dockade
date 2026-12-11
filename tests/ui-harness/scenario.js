@@ -7,8 +7,9 @@
 // A PR that moves a surface out of `start()` adds the steps that exercise it here,
 // in the PR that moves it.
 
-import { HOLDS, NOW_MS, RULES, STALE_HOLD, abortConfig, answerConfig, answerOrder,
-         answerToolRulesLast, failRules, serveOutcomeWait, setRules } from "./backend.js";
+import { HOLDS, LOAD, NOW_MS, RULES, SATURATION, STALE_HOLD, abortConfig, answerConfig,
+         answerOrder, answerToolRulesLast, failRules, serveOutcomeWait, setRules }
+  from "./backend.js";
 
 const egressCard = page => page.locator("#pending .card:not(.tool)");
 const toolCard = page => page.locator("#pending .card.tool");
@@ -409,4 +410,19 @@ export const STEPS = [
     await clock(120000);
   }],
   ["the unclaimed card goes", async ({ clock }) => { await clock(8000); }],
+
+  // The saturation banner (saturation.js). Last, as the record is stamped against the
+  // page's clock as it stands here, paused at GRANT_AT plus the steps since: its last
+  // refusal 55 s back, so recent, until the clock passes the 60 s window. No card is on
+  // screen by now, so the pushes carry no holds.
+  ["requests are refused unheard", async ({ page }) => {
+    const now = await page.evaluate(() => Date.now() / 1000);
+    await page.evaluate(s => window.__harnessPush({ holds: [], saturation: s }),
+                        { ...SATURATION, last_ts: now - 55 });
+  }],
+  ["the refusals are no longer recent", async ({ clock }) => { await clock(6000); }],
+  ["the banner is dismissed", async ({ page }) => { await page.click("#sat-dismiss"); }],
+  ["the holds near the cap", async ({ page }) => {
+    await page.evaluate(s => window.__harnessPush({ holds: [], saturation: s }), LOAD);
+  }],
 ];

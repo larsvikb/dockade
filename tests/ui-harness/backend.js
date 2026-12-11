@@ -163,8 +163,8 @@ export const HOLDS = [
     } },
 ];
 
-// The saturation banner's two readings, for failing-state.test.js to push on the
-// stream, shaped as holds._saturation sends them; scenario.js pushes neither. A record
+// The saturation banner's two readings, for failing-state.test.js and scenario.js to
+// push on the stream, shaped as holds._saturation sends them. A record
 // of three rejections none acknowledged, the last stamped 55 s before NOW at the per-
 // client card cap, the count kept since an hour before NOW; and a load with no
 // rejections, 12 of 16 requests held on 3 of 8 cards, the requests at the 75% that

@@ -268,7 +268,8 @@ const owner = {
              "toolChoices", "toolRulePreview", "toolEditPreview", "toolRevokePreview",
              "pinText", "pinState", "pinReach", "pinExpiry", "pinLapsesDue",
              "toolArgsChanged", "toolPick", "toolPreviewShown", "toolRulesShown",
-             "exportFileName", "runFirstState", "runFirstPreview"],
+             "runFirstState", "runFirstPreview"],
+  "policy-export.js": ["exportFileName"],
   "leases.js": ["leaseLabel", "leaseRemaining", "leaseCountdown", "leaseDomain",
                 "groupLeases"],
   "status.js": ["auditStatus", "rulesStatus", "toolRulesStatus", "toolPinsStatus",
@@ -4007,7 +4008,7 @@ class ToolArgsChangedTests(unittest.TestCase):
 
 _EXPORT_NAME_PROBE = r"""
 import { pathToFileURL } from "node:url";
-const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/mcp.js`).href);
+const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/policy-export.js`).href);
 console.log(JSON.stringify({
   // 23:30 UTC on 1 January is 00:30 on the 2nd in Stockholm.
   across: m.exportFileName(Date.UTC(2026, 0, 1, 23, 30)),
@@ -4033,8 +4034,8 @@ class ExportFileNameTests(unittest.TestCase):
         if proc.returncode != 0:
             raise AssertionError(f"node could not run the export probe:\n{proc.stderr}")
         self.assertEqual(json.loads(proc.stdout),
-                         {"across": "dockade-mcp-policy-2026-01-02.json",
-                          "late": "dockade-mcp-policy-2026-11-21.json"})
+                         {"across": "dockade-policy-2026-01-02.json",
+                          "late": "dockade-policy-2026-11-21.json"})
 
 
 #: Every file whose code puts a value in the audit table's `stage` column: the callers

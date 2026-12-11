@@ -5200,26 +5200,27 @@ _PIN_GRANTER = "operator-export-granter-agent"
 _PIN_SBX = "fedcba9876543210fedcba9876543210"
 
 
-class McpPolicyExportShapeTests(unittest.TestCase):
+class PolicyExportShapeTests(unittest.TestCase):
     """What the export withholds, field by field: each pattern alone, at its bounds,
     and against the keys a token-shaped value takes."""
 
     def _check(self, pattern, kept, withheld):
         for value in kept:
             with self.subTest(kept=value):
-                self.assertEqual(cp.api_mcp._withheld(value, pattern), (value, False))
+                self.assertEqual(cp.api_export._withheld(value, pattern), (value, False))
         for value in withheld:
             with self.subTest(withheld=value):
-                self.assertEqual(cp.api_mcp._withheld(value, pattern), (None, True))
+                self.assertEqual(cp.api_export._withheld(value, pattern), (None, True))
 
     def test_a_null_is_exported_as_null_and_not_flagged(self):
-        for pattern in (cp.api_mcp._EXPORT_TEMPLATE_RE, cp.api_mcp._EXPORT_HEADER_RE,
-                        cp.api_mcp._EXPORT_PATH_RE, cp.inventory._DIGEST_RE):
-            self.assertEqual(cp.api_mcp._withheld(None, pattern), (None, False))
+        for pattern in (cp.api_export._EXPORT_TEMPLATE_RE,
+                        cp.api_export._EXPORT_HEADER_RE,
+                        cp.api_export._EXPORT_PATH_RE, cp.inventory._DIGEST_RE):
+            self.assertEqual(cp.api_export._withheld(None, pattern), (None, False))
 
     def test_template(self):
         self._check(
-            cp.api_mcp._EXPORT_TEMPLATE_RE,
+            cp.api_export._EXPORT_TEMPLATE_RE,
             kept=["{secret}", "Bearer {secret}", "Basic {secret}",
                   "SharedAccessSignature {secret}", "Zoho-oauthtoken {secret}",
                   "Klaviyo-API-Key {secret}",
@@ -5236,7 +5237,7 @@ class McpPolicyExportShapeTests(unittest.TestCase):
 
     def test_header_name(self):
         self._check(
-            cp.api_mcp._EXPORT_HEADER_RE,
+            cp.api_export._EXPORT_HEADER_RE,
             kept=["Authorization", "X-API-Key", "PRIVATE-TOKEN", "X-Goog-Api-Key",
                   "Ocp-Apim-Subscription-Key",
                   # A word of 16, alone and joined.
@@ -5249,7 +5250,7 @@ class McpPolicyExportShapeTests(unittest.TestCase):
 
     def test_path(self):
         self._check(
-            cp.api_mcp._EXPORT_PATH_RE,
+            cp.api_export._EXPORT_PATH_RE,
             kept=["/", "/mcp", "/v1/mcp", "/api/mcp/", "/v999/mcp", "/mcp/v1",
                   "/a_b.c-d/mcp", "/Abcdefghijklmnop", "/x-Abcdefghijklmnop/mcp"],
             withheld=["/" + _HEX_KEY + "/mcp", "/mcp/" + _UUID_KEY,
@@ -5278,10 +5279,10 @@ class McpPolicyExportShapeTests(unittest.TestCase):
         ]
         for value in kept:
             with self.subTest(kept=value):
-                self.assertEqual(cp.api_mcp._export_pin_value(value), (value, False))
+                self.assertEqual(cp.api_export._export_pin_value(value), (value, False))
         for value in withheld:
             with self.subTest(withheld=value):
-                self.assertEqual(cp.api_mcp._export_pin_value(value), (None, True))
+                self.assertEqual(cp.api_export._export_pin_value(value), (None, True))
 
     def test_pin_field_name(self):
         def row_for(field):
@@ -5290,20 +5291,20 @@ class McpPolicyExportShapeTests(unittest.TestCase):
                     "schema_digest": _PIN_DIGEST, "created_at": 1767225710.0}
         for field in ("a" * 23, "very_long_snake_case_field_name_over_24", "sha256", "repo"):
             with self.subTest(kept=field):
-                out = cp.api_mcp._export_pin(row_for(field))
+                out = cp.api_export._export_pin(row_for(field))
                 self.assertFalse(out["pins_withheld"])
                 self.assertEqual(out["pins"], [{"field": field, "value": "acme/widgets",
                                                 "withheld": False}])
         for field in ("a" * 24, _TOKEN_KEY, _ALNUM_KEY):
             with self.subTest(withheld=field):
-                out = cp.api_mcp._export_pin(row_for(field))
+                out = cp.api_export._export_pin(row_for(field))
                 self.assertTrue(out["pins_withheld"])
                 self.assertIsNone(out["pins"])
         # Multi-field pin with one normal key and one token-shaped key: whole pin withheld.
         multi = {"server": "mcp-github", "tool": "get_me",
                  "pins_json": json.dumps({"repo": "acme/widgets", _TOKEN_KEY: "x"}),
                  "schema_digest": _PIN_DIGEST, "created_at": 1767225710.0}
-        out = cp.api_mcp._export_pin(multi)
+        out = cp.api_export._export_pin(multi)
         self.assertTrue(out["pins_withheld"])
         self.assertIsNone(out["pins"])
 
@@ -5311,7 +5312,7 @@ class McpPolicyExportShapeTests(unittest.TestCase):
         for raw in ('{"bad-field": "x"}', '{"repo": null}', '{"repo": 1.5}',
                     "[1]", "{}", "not-json"):
             with self.subTest(raw=raw):
-                out = cp.api_mcp._export_pin({
+                out = cp.api_export._export_pin({
                     "server": "mcp-github", "tool": "get_me",
                     "pins_json": raw, "schema_digest": _PIN_DIGEST,
                     "created_at": 1767225710.0,
@@ -5320,9 +5321,10 @@ class McpPolicyExportShapeTests(unittest.TestCase):
                 self.assertIsNone(out["pins"])
 
 
-class McpPolicyExportTests(_CPTestCase):
-    """``GET /api/mcp/export``: the file, byte for byte, from rows written by SQL as
-    a store could hold them (registrations, tool rules and permanent pins)."""
+class PolicyExportTests(_CPTestCase):
+    """``GET /api/policy/export``: the file, byte for byte, from rows written by SQL
+    as a store could hold them (registrations, tool rules, permanent pins, and
+    standing egress and repo rules)."""
 
     #: (server, enabled, auth_type, auth_header, auth_template, port, path,
     #: created_at), inserted and created out of name order, so neither the insert nor
@@ -5367,11 +5369,35 @@ class McpPolicyExportTests(_CPTestCase):
         ("mcp-azure", "list", "not-json",
          _PIN_APPROVAL, 1767225714.0, _PIN_GRANTER, None, None, ""),
     ]
+    #: (pattern, action, source, created_at, client_class), inserted out of order:
+    #: one pattern under two classes, a seed and an operator rule, `created_at`
+    #: descending within each class and interleaved across them (`created_at` and
+    #: `client_class, created_at` fail), `allow` before `block` in `agent` and
+    #: `block` before `allow` in `mcp-server` (`action DESC` and `action` fail), and
+    #: `mcp-server`'s `a-host.example` before `agent`'s `alpha.example`
+    #: (pattern-first fails).
+    EGRESS_RULES: ClassVar[list] = [
+        ("z-host.example", "block", "operator", 1767225500.0, "agent"),
+        (".example.org", "block", "operator", 1767225503.0, "mcp-server"),
+        ("a-host.example", "allow", "operator", 1767225501.0, "mcp-server"),
+        ("alpha.example", "allow", "operator", 1767225502.0, "agent"),
+        (".example.org", "allow", "seed", 1767225504.0, "agent"),
+    ]
+    #: (pattern, action, source, created_at, client_class), inserted out of order,
+    #: with the same class-first, `created_at`, `action`, and `action DESC` ordering
+    #: checks.
+    REPO_RULES: ClassVar[list] = [
+        ("github.com/zeta/*", "block", "operator", 1767225650.0, "agent"),
+        ("github.com/acme/widgets", "allow", "operator", 1767225651.0, "mcp-server"),
+        ("github.com/acme/repo", "block", "operator", 1767225653.0, "mcp-server"),
+        ("github.com/acme/widgets", "allow", "operator", 1767225652.0, "agent"),
+        ("github.com/acme/alpha", "allow", "operator", 1767225654.0, "agent"),
+    ]
 
     EXPECTED = f"""\
 {{
   "format": "dockade-policy",
-  "format_version": 3,
+  "format_version": 4,
   "mcp_servers": [
     {{
       "server": "mcp-azure",
@@ -5582,6 +5608,80 @@ class McpPolicyExportTests(_CPTestCase):
       "schema_digest_withheld": false,
       "created_at": 1767225710.0
     }}
+  ],
+  "egress_rules": [
+    {{
+      "pattern": ".example.org",
+      "client_class": "agent",
+      "action": "allow",
+      "source": "seed",
+      "created_at": 1767225504.0
+    }},
+    {{
+      "pattern": "alpha.example",
+      "client_class": "agent",
+      "action": "allow",
+      "source": "operator",
+      "created_at": 1767225502.0
+    }},
+    {{
+      "pattern": "z-host.example",
+      "client_class": "agent",
+      "action": "block",
+      "source": "operator",
+      "created_at": 1767225500.0
+    }},
+    {{
+      "pattern": ".example.org",
+      "client_class": "mcp-server",
+      "action": "block",
+      "source": "operator",
+      "created_at": 1767225503.0
+    }},
+    {{
+      "pattern": "a-host.example",
+      "client_class": "mcp-server",
+      "action": "allow",
+      "source": "operator",
+      "created_at": 1767225501.0
+    }}
+  ],
+  "repo_rules": [
+    {{
+      "pattern": "github.com/acme/alpha",
+      "client_class": "agent",
+      "action": "allow",
+      "source": "operator",
+      "created_at": 1767225654.0
+    }},
+    {{
+      "pattern": "github.com/acme/widgets",
+      "client_class": "agent",
+      "action": "allow",
+      "source": "operator",
+      "created_at": 1767225652.0
+    }},
+    {{
+      "pattern": "github.com/zeta/*",
+      "client_class": "agent",
+      "action": "block",
+      "source": "operator",
+      "created_at": 1767225650.0
+    }},
+    {{
+      "pattern": "github.com/acme/repo",
+      "client_class": "mcp-server",
+      "action": "block",
+      "source": "operator",
+      "created_at": 1767225653.0
+    }},
+    {{
+      "pattern": "github.com/acme/widgets",
+      "client_class": "mcp-server",
+      "action": "allow",
+      "source": "operator",
+      "created_at": 1767225651.0
+    }}
   ]
 }}
 """
@@ -5590,7 +5690,8 @@ class McpPolicyExportTests(_CPTestCase):
     #: a rule or a pin fails here until it is declared, so a secret, or a reference
     #: to where one is kept, cannot reach the file unreviewed.
     KEYS: ClassVar[dict] = {
-        "top": {"format", "format_version", "mcp_servers", "tool_rules", "tool_pins"},
+        "top": {"format", "format_version", "mcp_servers", "tool_rules", "tool_pins",
+                "egress_rules", "repo_rules"},
         "server": {"server", "enabled", "auth", "endpoint", "created_at"},
         "auth": {"type", "header", "header_withheld", "template", "template_withheld"},
         "endpoint": {"port", "path", "path_withheld"},
@@ -5598,6 +5699,7 @@ class McpPolicyExportTests(_CPTestCase):
         "pin": {"server", "tool", "pins", "pins_withheld", "schema_digest",
                 "schema_digest_withheld", "created_at"},
         "pin_entry": {"field", "value", "withheld"},
+        "class_rule": {"pattern", "client_class", "action", "source", "created_at"},
     }
 
     def _store(self):
@@ -5613,10 +5715,16 @@ class McpPolicyExportTests(_CPTestCase):
                 "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
                 "created_at, granted_by, expires_at, schema_digest, sandbox) "
                 "VALUES (?,?,?,?,?,?,?,?,?)", self.PINS)
+            conn.executemany(
+                "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+                "VALUES (?,?,?,?,?)", self.EGRESS_RULES)
+            conn.executemany(
+                "INSERT INTO repo_rules(pattern, action, source, created_at, "
+                "client_class) VALUES (?,?,?,?,?)", self.REPO_RULES)
             conn.commit()
 
     def _export(self) -> bytes:
-        resp = cp.api_mcp.api_mcp_export()
+        resp = cp.api_export.api_policy_export()
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.kwargs["media_type"], "application/json")
         return resp.body
@@ -5658,6 +5766,26 @@ class McpPolicyExportTests(_CPTestCase):
             if pin["pins"] is not None:
                 for entry in pin["pins"]:
                     self.assertEqual(set(entry), self.KEYS["pin_entry"], pin["tool"])
+        for rule in doc["egress_rules"]:
+            self.assertEqual(set(rule), self.KEYS["class_rule"], rule["pattern"])
+        for rule in doc["repo_rules"]:
+            self.assertEqual(set(rule), self.KEYS["class_rule"], rule["pattern"])
+
+    def test_leases_and_repo_leases_are_not_exported(self):
+        self._store()
+        with cp.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO leases(host, client_class, approval_id, created_at, "
+                "expires_at, granted_by) VALUES (?,?,?,?,?,?)",
+                ("lease.example", "agent", "appr-lease", 1767225750.0,
+                 1767229999.0, "operator"))
+            conn.execute(
+                "INSERT INTO repo_leases(repo, client_class, approval_id, created_at, "
+                "expires_at, granted_by) VALUES (?,?,?,?,?,?)",
+                ("github.com/acme/leased", "agent", "repo-lease", 1767225750.0,
+                 1767229999.0, "operator"))
+            conn.commit()
+        self.assertEqual(self._export().decode("ascii"), self.EXPECTED)
 
     def test_a_blob_in_pins_json_is_exported_if_valid_and_withheld_otherwise(self):
         with cp.store._connect() as conn:
@@ -5699,14 +5827,15 @@ class McpPolicyExportTests(_CPTestCase):
     def test_the_file_is_ascii_whatever_the_store_holds(self):
         # A tool name is the server's text: escaped, the file stays ASCII and reads
         # the same under any encoding a reader assumes.
-        self.assertEqual(cp.api_mcp._export_bytes({"tool": "café"}),
+        self.assertEqual(cp.api_export._export_bytes({"tool": "café"}),
                          b'{\n  "tool": "caf\\u00e9"\n}\n')
 
     def test_an_empty_store_exports_every_section_empty(self):
         self.assertEqual(self._export(),
-                         b'{\n  "format": "dockade-policy",\n  "format_version": 3,\n'
+                         b'{\n  "format": "dockade-policy",\n  "format_version": 4,\n'
                          b'  "mcp_servers": [],\n  "tool_rules": [],\n'
-                         b'  "tool_pins": []\n}\n')
+                         b'  "tool_pins": [],\n  "egress_rules": [],\n'
+                         b'  "repo_rules": []\n}\n')
 
     def test_the_same_store_gives_the_same_bytes(self):
         self._store()
@@ -5722,6 +5851,22 @@ class McpPolicyExportTests(_CPTestCase):
         self.assertEqual(len(before), len(after))
         self.assertEqual([(b, a) for b, a in zip(before, after) if b != a],
                          [('      "action": "allow",', '      "action": "deny",')])
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE rules SET action='block' WHERE pattern='alpha.example'")
+            conn.commit()
+        flipped = self._export().decode("ascii").splitlines()
+        self.assertEqual(len(after), len(flipped))
+        self.assertEqual([(a, f) for a, f in zip(after, flipped) if a != f],
+                         [('      "action": "allow",', '      "action": "block",')])
+        with cp.store._connect() as conn:
+            conn.execute(
+                "UPDATE repo_rules SET action='block' "
+                "WHERE pattern='github.com/acme/alpha'")
+            conn.commit()
+        repo_flipped = self._export().decode("ascii").splitlines()
+        self.assertEqual(len(flipped), len(repo_flipped))
+        self.assertEqual([(f, r) for f, r in zip(flipped, repo_flipped) if f != r],
+                         [('      "action": "allow",', '      "action": "block",')])
 
     def test_a_rule_written_between_the_reads_is_not_in_the_file(self):
         # One snapshot: the servers were read before the rule landed, so the file
@@ -5732,7 +5877,7 @@ class McpPolicyExportTests(_CPTestCase):
                 "VALUES ('mcp-azure', 'late', 'allow', 'operator', 1767225800.0)")
         with (_write_after_the_read("SELECT server, enabled", late) as landed,
               cp.store._connect() as conn):
-            doc = cp.api_mcp._policy_export(conn)
+            doc = cp.api_export._policy_export(conn)
             # Ended by the builder, not left for the caller's context manager.
             self.assertFalse(conn.in_transaction)
         self.assertEqual(landed, [True], "the write was locked out, or the hook never "
@@ -5749,7 +5894,7 @@ class McpPolicyExportTests(_CPTestCase):
                 "'appr-late', 1767225801.0, 'operator', NULL, NULL, '')")
         with (_write_after_the_read("SELECT server, tool, action", late) as landed,
               cp.store._connect() as conn):
-            doc = cp.api_mcp._policy_export(conn)
+            doc = cp.api_export._policy_export(conn)
             self.assertFalse(conn.in_transaction)
         self.assertEqual(landed, [True], "the write was locked out, or the hook never "
                                          "saw the rules read")
@@ -5757,12 +5902,76 @@ class McpPolicyExportTests(_CPTestCase):
         self.assertIn("late_pin", [p["tool"] for p in json.loads(self._export())
                                    ["tool_pins"]])
 
+    def test_an_egress_rule_written_after_the_first_read_is_not_in_the_file(self):
+        self._store()
+        late = ("INSERT INTO rules(pattern, action, source, created_at, client_class) "
+                "VALUES ('late.example', 'allow', 'operator', 1767225802.0, 'agent')")
+        with (_write_after_the_read("SELECT server, enabled", late) as landed,
+              cp.store._connect() as conn):
+            doc = cp.api_export._policy_export(conn)
+            self.assertFalse(conn.in_transaction)
+        self.assertEqual(landed, [True], "the write was locked out, or the hook never "
+                                         "saw the servers read")
+        self.assertNotIn("late.example", [r["pattern"] for r in doc["egress_rules"]])
+        self.assertIn("late.example", [r["pattern"] for r in json.loads(self._export())
+                                       ["egress_rules"]])
+
+    def test_a_repo_rule_written_after_the_first_read_is_not_in_the_file(self):
+        self._store()
+        late = ("INSERT INTO repo_rules(pattern, action, source, created_at, "
+                "client_class) VALUES ('github.com/acme/late', 'allow', 'operator', "
+                "1767225803.0, 'agent')")
+        with (_write_after_the_read("SELECT server, enabled", late) as landed,
+              cp.store._connect() as conn):
+            doc = cp.api_export._policy_export(conn)
+            self.assertFalse(conn.in_transaction)
+        self.assertEqual(landed, [True], "the write was locked out, or the hook never "
+                                         "saw the servers read")
+        self.assertNotIn("github.com/acme/late",
+                         [r["pattern"] for r in doc["repo_rules"]])
+        self.assertIn("github.com/acme/late",
+                      [r["pattern"] for r in json.loads(self._export())["repo_rules"]])
+
+    def test_a_tool_rule_written_after_the_egress_read_is_not_in_the_file(self):
+        self._store()
+        late = ("INSERT INTO tool_rules(server, tool, action, source, created_at) "
+                "VALUES ('mcp-azure', 'after_egress', 'allow', 'operator', "
+                "1767225804.0)")
+        with (_write_after_the_read(
+                "SELECT pattern, client_class, action, source, created_at FROM rules",
+                late) as landed,
+              cp.store._connect() as conn):
+            doc = cp.api_export._policy_export(conn)
+            self.assertFalse(conn.in_transaction)
+        self.assertEqual(landed, [True], "the write was locked out, or the hook never "
+                                         "saw the egress read")
+        self.assertNotIn("after_egress", [r["tool"] for r in doc["tool_rules"]])
+        self.assertIn("after_egress", [r["tool"] for r in json.loads(self._export())
+                                       ["tool_rules"]])
+
+    def test_a_tool_rule_written_after_the_repo_read_is_not_in_the_file(self):
+        self._store()
+        late = ("INSERT INTO tool_rules(server, tool, action, source, created_at) "
+                "VALUES ('mcp-azure', 'after_repo', 'allow', 'operator', 1767225805.0)")
+        with (_write_after_the_read(
+                "SELECT pattern, client_class, action, source, created_at "
+                "FROM repo_rules",
+                late) as landed,
+              cp.store._connect() as conn):
+            doc = cp.api_export._policy_export(conn)
+            self.assertFalse(conn.in_transaction)
+        self.assertEqual(landed, [True], "the write was locked out, or the hook never "
+                                         "saw the repo read")
+        self.assertNotIn("after_repo", [r["tool"] for r in doc["tool_rules"]])
+        self.assertIn("after_repo", [r["tool"] for r in json.loads(self._export())
+                                     ["tool_rules"]])
+
     def test_the_builder_refuses_a_connection_already_in_a_transaction(self):
         # Its snapshot would be the caller's, begun who knows when.
         with cp.store._connect() as conn:
             conn.execute("BEGIN")
             with self.assertRaises(sqlite3.OperationalError):
-                cp.api_mcp._policy_export(conn)
+                cp.api_export._policy_export(conn)
             conn.rollback()
 
 
@@ -11392,7 +11601,7 @@ class ApiSurfaceSplitTests(unittest.TestCase):
         # be able to read them either.
         for path in ("/approvals", "/approvals/stream", "/api/audit",
                      "/api/audit/events", "/api/egress/rules", "/api/mcp/servers",
-                     "/api/mcp/rules", "/api/mcp/pins", "/api/mcp/export",
+                     "/api/mcp/rules", "/api/mcp/pins", "/api/policy/export",
                      "/api/git/rules", "/api/git/leases", "/api/config",
                      "/status"):
             self.assertIn(("GET", path), _routes(cp.app), path)
@@ -11402,6 +11611,8 @@ class ApiSurfaceSplitTests(unittest.TestCase):
             # operator's view, and one of them is a read on the operator's own
             # pending decisions.
             self.assertNotIn(("GET", path), _routes(cp.tool_app), path)
+        for listener in (cp.app, cp.authorize_app, cp.tool_app):
+            self.assertNotIn(("GET", "/api/mcp/export"), _routes(listener))
 
 
 class ListenerSeparationTests(unittest.TestCase):

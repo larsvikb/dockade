@@ -3,7 +3,8 @@
  * two pushes, when a departed card may be swept, how a hold's countdown reads, what a
  * persist or pin click is about to write, and how an arrival is announced. Everything here
  * decides whether a hold reaches a human and what they are told; the DOM work that
- * draws the answer is in app.js.
+ * draws the cards is in app.js. Below them, the desktop notifications themselves,
+ * which `mountNotify` wires when `start()` calls it.
  *
  * No DOM at import, so the unit tests import this file under node
  * (tests/test_control_plane_ui_js.py).
@@ -562,3 +563,116 @@ const NOTIFY_BUTTON = {
 export function notifyButton(state) {
   return NOTIFY_BUTTON[state] || NOTIFY_BUTTON.unavailable;
 }
+
+// ── the notices themselves ───────────────────────────────────────────────────
+// The one indicator that reaches OUTSIDE the tab. Everything else on the page needs
+// it to be looked at; see `approvalNotices` for why this one exists and
+// `shouldNotify` for when it fires, and `streamDownNoticeDue` in app.js for the second
+// notice, on the stream being down.
+//
+// The DOM half of this surface, wired by `mountNotify`, which `start()` calls. The
+// button is looked up there rather than at import, so the node tests can still import
+// this file with no DOM.
+let notifyEl;
+// tag (an approval id) -> the live Notification, so a hold that leaves the queue
+// takes its notice with it.
+const notices = new Map();
+let notifyPrimed = false;
+// Latched by a constructor that throws: some browsers expose `Notification` but
+// allow only the service-worker form, and a page that has no worker cannot get
+// there. One failure is enough to know the rest will fail the same way.
+let notifyBroken = false;
+
+export function notifyState() {
+  if (typeof Notification === "undefined" || !window.isSecureContext
+      || notifyBroken) {
+    return "unavailable";
+  }
+  return Notification.permission;
+}
+
+export function syncNotifyButton() {
+  const b = notifyButton(notifyState());
+  notifyEl.hidden = b.hidden;
+  notifyEl.disabled = b.disabled;
+  notifyEl.textContent = b.text;
+  notifyEl.title = b.title;
+}
+
+export function mountNotify() {
+  notifyEl = document.getElementById("notify");
+  notifyEl.addEventListener("click", async () => {
+    await Notification.requestPermission();
+    syncNotifyButton();
+  });
+}
+
+// A notice raised, or null, with notifications latched off, if the constructor threw.
+export function raiseNotice(n) {
+  let note;
+  try {
+    // Deliberately NOT `requireInteraction`. Pinning the toast on screen until it is
+    // dealt with reads like the right call for a hold with a ~120s fuse, but Chrome
+    // answers a persistent notification with a Close button of its own — unlabelable
+    // from here, and a second way to dismiss next to the one the toast already has.
+    // An ordinary notification fades after a few seconds into the OS notification
+    // centre, which is where an operator who was away from the desk looks anyway;
+    // `closeNotice`, and `heard` in app.js, take it back out of there once what it
+    // says is over.
+    note = new Notification(n.title, { body: n.body, tag: n.tag || undefined });
+  } catch (e) {
+    notifyBroken = true;
+    syncNotifyButton();
+    return null;
+  }
+  note.onclick = () => {
+    // Bring the console forward AND land on the queue: a notification that raises
+    // the window on whatever view was last open has done half its job.
+    window.focus();
+    location.hash = "approvals";
+    note.close();
+  };
+  return note;
+}
+
+export function notifyArrivals(added, total) {
+  if (!shouldNotify(notifyState(), notifyPrimed, visible(),
+                    approvalsShown() ? "approvals" : null)) return;
+  for (const n of approvalNotices(added, total)) {
+    const note = raiseNotice(n);
+    if (!note) return;
+    // Kept until the HOLD departs rather than until the toast does. Dropping the
+    // reference on the notification's own `close` event looks tidier and is wrong:
+    // a toast that has merely faded into the notification centre is still there to
+    // be read, and whether that fires a close event is the browser's business.
+    // `close()` on an already-closed notification does nothing, so holding the
+    // reference costs nothing and never misses.
+    if (n.tag) notices.set(n.tag, note);
+  }
+}
+
+// A notice is closed by its hold LEAVING the queue, whichever way it went — the
+// operator's own click from this page, a resolve from somewhere else, or the
+// expiry that default-denied it. All three make the question moot, and only the
+// first is one the operator already knows about. This reaches further than the
+// screen: a faded toast is still sitting in the OS notification centre, and that
+// is exactly where a stale one would be read hours later as a live question.
+export function closeNotice(id) {
+  const note = notices.get(id);
+  if (!note) return;
+  notices.delete(id);
+  note.close();
+}
+
+// What `renderPending` in app.js calls once a push has been rendered (see there).
+export function primeNotices() {
+  notifyPrimed = true;
+}
+
+// Whether the Approvals view is on screen, read from the section `showView` hides
+// rather than from a copy of the current view.
+const approvalsShown = () => !document.getElementById("view-approvals").hidden;
+
+// app.js's `visible`, which gates the polls, written again: an unknown visibility
+// state reads as visible here as there.
+const visible = () => document.visibilityState !== "hidden";

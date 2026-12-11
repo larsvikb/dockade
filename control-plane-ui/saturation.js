@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 /* Hold-cap pressure as the operator sees it: when the control plane is refusing
  * requests unheard, the banner that says so, and what dismissing it acknowledges.
+ * Below them, the banner itself, which `mountSaturation` wires when `start()` calls it.
  *
  * No DOM at import, so the unit tests import this file under node
  * (tests/test_control_plane_ui_js.py).
  */
+
+import { fmtTime } from "./time.js";
 
 // Hold-cap pressure, as a banner state. Over any of the four hold caps (cards and
 // blocked requests, each global and per client — see holds.py) the control plane fails
@@ -125,8 +128,81 @@ export function saturationState(sat, nowMs, dismissedCount = 0) {
 // with the number written twice, the two can disagree, and the failure is silent —
 // the banner hides, the POST returns 200, and the dismissal simply does not persist.
 // As a pure function it is also the only part of the dismiss path a unit test can
-// reach; the handler in `start()` has browser tests instead
+// reach; the click handler in `mountSaturation`, below, has browser tests instead
 // (tests/ui-harness/failing-state.test.js).
 export function ackCount(sat) {
   return sat ? Math.max(0, Number(sat.rejections) || 0) : 0;
+}
+
+// ── the banner ───────────────────────────────────────────────────────────────
+// The DOM half of this surface, wired by `mountSaturation`, which `start()` calls. The
+// elements are looked up there rather than at import, so the node tests can still
+// import this file with no DOM.
+let satEl, satText, satDetail, satDismiss;
+// The push's `saturation`, set by `receiveSaturation`.
+let lastSaturation = null;
+// Optimistic acknowledgement, held only until the stream echoes the backend's own.
+// The POST plus the next push is up to a second, and a banner that lingers after the
+// click reads as a button that did not work.
+let localAck = 0;
+
+export function mountSaturation() {
+  satEl = document.getElementById("saturation");
+  satText = document.getElementById("sat-text");
+  satDetail = document.getElementById("sat-detail");
+  satDismiss = document.getElementById("sat-dismiss");
+
+  satDismiss.addEventListener("click", async () => {
+    // One expression for both the optimistic hide and the POST body, so they cannot
+    // disagree. Acknowledging a COUNT rather than sending a "dismiss" is what lets a
+    // rejection that landed between the render and the click survive as unread.
+    const n = ackCount(lastSaturation);
+    localAck = n;
+    renderSaturation();
+    try {
+      const r = await fetch("/api/saturation/ack", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ count: n }),
+      });
+      if (!r.ok) throw new Error(String(r.status));
+      // Take the acknowledgement the backend actually RECORDED, not the one we hoped
+      // to send — the same reason a resolved card reports `d.pattern` from the
+      // response. If this page ever sends the wrong count, the banner reappears
+      // immediately instead of the dismissal quietly failing to persist.
+      localAck = Number((await r.json()).acknowledged) || 0;
+      renderSaturation();
+    } catch (e) {
+      // The POST is the whole point — it is what survives a reload. If it failed, put
+      // the banner back rather than leaving the operator believing it stuck.
+      localAck = 0;
+      renderSaturation();
+    }
+  });
+}
+
+export function renderSaturation() {
+  // Whichever acknowledgement is further along: the backend's, or the click we have
+  // not had confirmed yet.
+  const acked = Math.max(
+    localAck, lastSaturation ? Number(lastSaturation.acknowledged) || 0 : 0);
+  const s = saturationState(lastSaturation, Date.now(), acked);
+  satEl.hidden = !s.show;
+  if (!s.show) return;
+  satEl.className = "saturation " + s.level;
+  satText.textContent = s.text;
+  // The time is formatted HERE rather than in the pure helper, which returns the raw
+  // stamp: locale formatting is not something a unit test should have to pin down.
+  satDetail.textContent = s.lastTs
+    ? `${s.detail} at ${fmtTime(s.lastTs)} · counted since ${fmtTime(lastSaturation.since)}`
+    : s.detail;
+  // Only the acknowledgeable state offers the button; a load warning clears itself
+  // when the holds drain, so dismissing it would mean nothing.
+  satDismiss.hidden = s.level === "load";
+}
+
+// What the `pending` handler in app.js hands over: the push's `saturation`, or null.
+export function receiveSaturation(sat) {
+  lastSaturation = sat;
+  renderSaturation();
 }

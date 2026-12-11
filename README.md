@@ -553,6 +553,7 @@ dockade/
                             #   which start() mounts
     holds.js                #   the pending queue's decisions: what a push changes, when a
                             #   card may go, how a countdown reads, how an arrival is announced
+                            #   — and the desktop notifications, which start() mounts
     leases.js               #   timed grants as shown: the button label, each lease's countdown,
                             #   sibling hosts folded into one line — and the live leases
                             #   table itself, which start() mounts
@@ -563,7 +564,8 @@ dockade/
     policy-export.js        #   whole-policy JSON download across the Policy and Tools tabs
     provenance.js           #   who acted, cut to what a table cell can hold
     saturation.js           #   hold-cap pressure: when requests are being refused unheard,
-                            #   the banner, and what dismissing it acknowledges
+                            #   and what dismissing it acknowledges — and the banner itself,
+                            #   which start() mounts
     status.js               #   what each polled table says about itself: its sentences for
                             #   empty, stale, or not yet loaded
     index.html              #   static shell + styles for the SSE approval console

@@ -32,13 +32,14 @@ import {
   toolRemaining, toolOutcomeMessage, grantedStep, holdRemaining, countdownState,
   departure, conflictDeparture,
   COUNTDOWN_URGENT_S, persistPreview, pinPreview, requestsLabel,
-  pendingAnnouncement, approvalNotices, shouldNotify, notifyButton,
+  pendingAnnouncement, closeNotice, mountNotify, notifyArrivals, notifyState,
+  primeNotices, raiseNotice, syncNotifyButton,
 } from "./holds.js";
 import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload,
          resultDisclosure }
   from "./payload.js";
 import { mountPolicyExport } from "./policy-export.js";
-import { saturationState, ackCount } from "./saturation.js";
+import { mountSaturation, receiveSaturation, renderSaturation } from "./saturation.js";
 import { fmtTime } from "./time.js";
 
 // ── pure decision helpers (unit-tested) ─────────────────────────────────────
@@ -228,103 +229,16 @@ function start() {
     pa.classList.toggle("hot", pendingCount > 0);
   }
 
-  // ── desktop notifications ─────────────────────────────────────────────────
-  // The one indicator that reaches OUTSIDE the tab. Everything above it needs the
-  // page to be looked at; see `approvalNotices` for why this one exists and
-  // `shouldNotify` for when it fires, and `streamDownNoticeDue` for the second notice,
-  // on the stream being down.
-  const notifyEl = document.getElementById("notify");
-  // tag (an approval id) -> the live Notification, so a hold that leaves the queue
-  // takes its notice with it.
-  const notices = new Map();
-  let notifyPrimed = false;
-  // Latched by a constructor that throws: some browsers expose `Notification` but
-  // allow only the service-worker form, and a page that has no worker cannot get
-  // there. One failure is enough to know the rest will fail the same way.
-  let notifyBroken = false;
+  // ── desktop notifications: holds.js ───────────────────────────────────────
+  mountNotify();
 
-  function notifyState() {
-    if (typeof Notification === "undefined" || !window.isSecureContext
-        || notifyBroken) {
-      return "unavailable";
-    }
-    return Notification.permission;
-  }
-
-  function syncNotifyButton() {
-    const b = notifyButton(notifyState());
-    notifyEl.hidden = b.hidden;
-    notifyEl.disabled = b.disabled;
-    notifyEl.textContent = b.text;
-    notifyEl.title = b.title;
-  }
-
-  notifyEl.addEventListener("click", async () => {
-    await Notification.requestPermission();
-    syncNotifyButton();
-  });
-
-  // A notice raised, or null, with notifications latched off, if the constructor threw.
-  function raiseNotice(n) {
-    let note;
-    try {
-      // Deliberately NOT `requireInteraction`. Pinning the toast on screen until it is
-      // dealt with reads like the right call for a hold with a ~120s fuse, but Chrome
-      // answers a persistent notification with a Close button of its own — unlabelable
-      // from here, and a second way to dismiss next to the one the toast already has.
-      // An ordinary notification fades after a few seconds into the OS notification
-      // centre, which is where an operator who was away from the desk looks anyway;
-      // `closeNotice` and `heard` take it back out of there once what it says is over.
-      note = new Notification(n.title, { body: n.body, tag: n.tag || undefined });
-    } catch (e) {
-      notifyBroken = true;
-      syncNotifyButton();
-      return null;
-    }
-    note.onclick = () => {
-      // Bring the console forward AND land on the queue: a notification that raises
-      // the window on whatever view was last open has done half its job.
-      window.focus();
-      location.hash = "approvals";
-      note.close();
-    };
-    return note;
-  }
-
-  function notifyArrivals(added, total) {
-    if (!shouldNotify(notifyState(), notifyPrimed, visible(), current)) return;
-    for (const n of approvalNotices(added, total)) {
-      const note = raiseNotice(n);
-      if (!note) return;
-      // Kept until the HOLD departs rather than until the toast does. Dropping the
-      // reference on the notification's own `close` event looks tidier and is wrong:
-      // a toast that has merely faded into the notification centre is still there to
-      // be read, and whether that fires a close event is the browser's business.
-      // `close()` on an already-closed notification does nothing, so holding the
-      // reference costs nothing and never misses.
-      if (n.tag) notices.set(n.tag, note);
-    }
-  }
-
-  // A notice is closed by its hold LEAVING the queue, whichever way it went — the
-  // operator's own click from this page, a resolve from somewhere else, or the
-  // expiry that default-denied it. All three make the question moot, and only the
-  // first is one the operator already knows about. This reaches further than the
-  // screen: a faded toast is still sitting in the OS notification centre, and that
-  // is exactly where a stale one would be read hours later as a live question.
-  function closeNotice(id) {
-    const note = notices.get(id);
-    if (!note) return;
-    notices.delete(id);
-    note.close();
-  }
-
-  // The stream-down notice (`streamDownNoticeDue`), kept out of `notices` so that no
-  // hold's leaving closes it. `downSince` is when the stream last went down, set on the
-  // edge only, so an error repeated while down does not restart the dwell; the stream
-  // starts down, so a page that never reaches it notifies too. `downRaised` holds until
-  // the stream is heard: one notice per outage. A stream heard for a moment at least
-  // once a dwell never notifies, each hearing ending the outage.
+  // The stream-down notice (`streamDownNoticeDue`), kept out of holds.js's `notices`
+  // so that no hold's leaving closes it. `downSince` is when the stream last went
+  // down, set on the edge only, so an error repeated while down does not restart the
+  // dwell; the stream starts down, so a page that never reaches it notifies too.
+  // `downRaised` holds until the stream is heard: one notice per outage. A stream
+  // heard for a moment at least once a dwell never notifies, each hearing ending the
+  // outage.
   let downSince = performance.now();
   let downNotice = null;
   let downRaised = false;
@@ -1122,64 +1036,8 @@ function start() {
     emptyEl.hidden = cards.size > 0;
   }
 
-  // ── saturation banner ─────────────────────────────────────────────────────
-  const satEl = document.getElementById("saturation");
-  const satText = document.getElementById("sat-text");
-  const satDetail = document.getElementById("sat-detail");
-  const satDismiss = document.getElementById("sat-dismiss");
-  let lastSaturation = null;
-  // Optimistic acknowledgement, held only until the stream echoes the backend's own.
-  // The POST plus the next push is up to a second, and a banner that lingers after the
-  // click reads as a button that did not work.
-  let localAck = 0;
-
-  satDismiss.addEventListener("click", async () => {
-    // One expression for both the optimistic hide and the POST body, so they cannot
-    // disagree. Acknowledging a COUNT rather than sending a "dismiss" is what lets a
-    // rejection that landed between the render and the click survive as unread.
-    const n = ackCount(lastSaturation);
-    localAck = n;
-    renderSaturation();
-    try {
-      const r = await fetch("/api/saturation/ack", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ count: n }),
-      });
-      if (!r.ok) throw new Error(String(r.status));
-      // Take the acknowledgement the backend actually RECORDED, not the one we hoped
-      // to send — the same reason a resolved card reports `d.pattern` from the
-      // response. If this page ever sends the wrong count, the banner reappears
-      // immediately instead of the dismissal quietly failing to persist.
-      localAck = Number((await r.json()).acknowledged) || 0;
-      renderSaturation();
-    } catch (e) {
-      // The POST is the whole point — it is what survives a reload. If it failed, put
-      // the banner back rather than leaving the operator believing it stuck.
-      localAck = 0;
-      renderSaturation();
-    }
-  });
-
-  function renderSaturation() {
-    // Whichever acknowledgement is further along: the backend's, or the click we have
-    // not had confirmed yet.
-    const acked = Math.max(
-      localAck, lastSaturation ? Number(lastSaturation.acknowledged) || 0 : 0);
-    const s = saturationState(lastSaturation, Date.now(), acked);
-    satEl.hidden = !s.show;
-    if (!s.show) return;
-    satEl.className = "saturation " + s.level;
-    satText.textContent = s.text;
-    // The time is formatted HERE rather than in the pure helper, which returns the raw
-    // stamp: locale formatting is not something a unit test should have to pin down.
-    satDetail.textContent = s.lastTs
-      ? `${s.detail} at ${fmtTime(s.lastTs)} · counted since ${fmtTime(lastSaturation.since)}`
-      : s.detail;
-    // Only the acknowledgeable state offers the button; a load warning clears itself
-    // when the holds drain, so dismissing it would mean nothing.
-    satDismiss.hidden = s.level === "load";
-  }
+  // ── saturation banner: saturation.js ──────────────────────────────────────
+  mountSaturation();
 
   // `withdrawn`: ids of tool asks the agent withdrew while pending, from the same push.
   // `grants`: the push's `granted`, how the tool asks allowed lately stand.
@@ -1250,7 +1108,7 @@ function start() {
     // Set AFTER the first push has been rendered, never at load: until a list has
     // arrived there is nothing to distinguish "the queue was already this long" from
     // "these just came in", and only the second is worth a notification.
-    notifyPrimed = true;
+    primeNotices();
   }
 
   // Every allowed tool card's words, on each push and each tick: a deadline passes
@@ -1398,8 +1256,7 @@ function start() {
     es.addEventListener("pending", e => {
       heard();
       const d = JSON.parse(e.data);
-      lastSaturation = d.saturation || null;
-      renderSaturation();
+      receiveSaturation(d.saturation || null);
       // Empty from a backend that predates the key: those cards keep the hedge. The
       // same for `granted`, whose cards then read "waiting for its result" and point
       // at the record at their deadline.

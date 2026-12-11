@@ -259,9 +259,10 @@ Not audited, deliberately: the rejections are already in the audit table with th
 reasons, and acknowledging one changes what the banner displays while touching no
 evidence. A row here would put a non-decision in the decisions log.
 
-The dismiss path also reaches into `start()`, which `make test` cannot run; its browser
-tests are in `make ui-test` (`tests/ui-harness/failing-state.test.js`), and it is built
-to make its own mistakes loud all the same. `ackCount()` is a pure function purely so
+The dismiss path also reaches into the page's DOM code, `mountSaturation` in
+`control-plane-ui/saturation.js`, which `make test` cannot run; its browser tests are in
+`make ui-test` (`tests/ui-harness/failing-state.test.js`), and it is built to make its
+own mistakes loud all the same. `ackCount()` is a pure function purely so
 the optimistic hide and the POST body are *one expression* and cannot disagree, and the
 handler adopts the acknowledgement the backend **echoes back** rather than assuming its
 own number stuck, so a wrong count re-raises the banner immediately instead of failing

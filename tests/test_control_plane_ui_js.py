@@ -57,6 +57,8 @@ MCP_JS = UI_DIR / "mcp.js"
 AUDIT_JS = UI_DIR / "audit.js"
 LEASES_JS = UI_DIR / "leases.js"
 EGRESS_RULES_JS = UI_DIR / "egress-rules.js"
+HOLDS_JS = UI_DIR / "holds.js"
+SATURATION_JS = UI_DIR / "saturation.js"
 PAYLOAD_JS = UI_DIR / "payload.js"
 INDEX_HTML = UI_DIR / "index.html"
 
@@ -241,7 +243,8 @@ _NODE = shutil.which("node")
 # Missing node SKIPS on a dev machine — running the checks you can run beats running
 # none — but FAILS under DOCKADE_REQUIRE_TOOLS, which CI sets. A silently skipped
 # test that still reports success is how coverage shrinks without anyone noticing;
-# these ten tests are the only coverage app.js has. Mirrors the Makefile's strict mode.
+# these tests are the only coverage the page's pure helpers get. Mirrors the Makefile's
+# strict mode.
 _STRICT = bool(os.environ.get("DOCKADE_REQUIRE_TOOLS"))
 
 # Import the modules and report a fixed set of calls. Deliberately data-only: no
@@ -2779,7 +2782,7 @@ class PageScriptTests(unittest.TestCase):
         be silent: the banner hides, the POST returns 200, and the dismissal simply
         does not persist — which is the bug server-side acknowledgement was added to
         fix. It is also the only part of the dismiss path a unit test can reach, since
-        the click handler lives in `start()`."""
+        the click handler is DOM code, in saturation.js's `mountSaturation`."""
         ack = self.probe["saturation"]["ack"]
         self.assertEqual(ack["counts_what_happened"], 7)
         # Nothing on screen, nothing to acknowledge — and never a number the backend
@@ -4618,9 +4621,13 @@ class PollGatingSourceTests(unittest.TestCase):
 
     def test_an_unknown_visibility_state_keeps_polling(self):
         # Fail toward the OLD behaviour: a host without the API must not silently stop
-        # updating the page.
-        self.assertRegex(
-            self.src, r'visible = \(\) => document\.visibilityState !== "hidden"')
+        # updating the page. holds.js keeps its own copy, for the hold notices, which
+        # must read an unknown state the same way.
+        for path in (APP_JS, HOLDS_JS):
+            with self.subTest(module=path.name):
+                self.assertRegex(
+                    path.read_text(),
+                    r'visible = \(\) => document\.visibilityState !== "hidden"')
 
 
 _WATCHDOG_PROBE = r"""
@@ -4867,9 +4874,10 @@ class StreamWatchdogSourceTests(unittest.TestCase):
 
 
 class NotificationWiringSourceTests(unittest.TestCase):
-    """The notification plumbing lives inside `start()`, so what the pure helpers
-    cannot cover is asserted against the source, for the hold notices; the stream-down
-    notice's wiring has its tests in a browser, `failing-state.test.js`.
+    """The notification plumbing is DOM code, in holds.js's `mountNotify` half and in
+    `renderPending` in `start()`, so what the pure helpers cannot cover is asserted
+    against the source, for the hold notices; the stream-down notice's wiring has its
+    tests in a browser, `failing-state.test.js`.
 
     All three failures here are silent ones. A permission requested outside a click is
     refused by Firefox and Safari and never asked again — with no error, and a button
@@ -4880,18 +4888,20 @@ class NotificationWiringSourceTests(unittest.TestCase):
 
     def setUp(self):
         self.src = APP_JS.read_text()
+        self.holds = HOLDS_JS.read_text()
         self.render = re.search(
             r"\n  function renderPending\(list, withdrawn, grants\) \{[\s\S]*?\n  \}\n",
             self.src)
         self.assertIsNotNone(self.render, "renderPending is gone — renamed?")
 
     def test_permission_is_requested_only_from_a_click(self):
-        asked = re.findall(r"Notification\.requestPermission\(", self.src)
+        asked = re.findall(r"Notification\.requestPermission\(",
+                           "\n".join(_module_texts().values()))
         self.assertEqual(len(asked), 1,
                          "permission is requested from more than one place; only the "
                          "button's click carries the user gesture the API needs")
         click = re.search(r'notifyEl\.addEventListener\("click"[\s\S]*?\n  \}\);',
-                          self.src)
+                          self.holds)
         self.assertIsNotNone(click, "the notify button's click handler is gone")
         self.assertIn("Notification.requestPermission(", click.group(0))
 
@@ -4912,14 +4922,15 @@ class NotificationWiringSourceTests(unittest.TestCase):
         self.assertIn("closeNotice(id)", gone.group(0))
 
     def test_the_first_render_primes_rather_than_notifies(self):
-        self.assertRegex(self.src, r"let notifyPrimed = false;")
-        self.assertIn("notifyPrimed = true", self.render.group(0))
+        self.assertRegex(self.holds, r"\nlet notifyPrimed = false;")
+        self.assertIn("notifyPrimed = true", _fn_body(self.holds, "primeNotices()", ""))
+        self.assertIn("primeNotices()", self.render.group(0))
 
     def test_the_secure_context_check_survives(self):
         """Dropping it does nothing visible on 127.0.0.1 — which is where this is
         developed — and silently leaves an operator on another origin with a button
         that asks for a permission the browser will not grant."""
-        self.assertIn("window.isSecureContext", self.src)
+        self.assertIn("window.isSecureContext", self.holds)
 
 
 class LeaseTableSourceTests(unittest.TestCase):
@@ -6098,7 +6109,8 @@ class MarkupTemplateSourceTests(unittest.TestCase):
 
 
 class CallSiteSourceTests(unittest.TestCase):
-    """Two call sites in app.js whose argument or order the unit probes cannot see."""
+    """Two call sites whose argument or order the unit probes cannot see: the sweep's in
+    app.js and the dismiss handler's in saturation.js."""
 
     def test_the_sweep_call_site_passes_a_per_card_dwell(self):
         """`shouldSweep` grew a minimum dwell because the `expired — default-denied`
@@ -6120,7 +6132,7 @@ class CallSiteSourceTests(unittest.TestCase):
         self.assertIn("dwell", sites[0])
 
     def test_the_dismiss_handler_acknowledges_and_then_believes_the_backend(self):
-        """Two lines in `start()` that unit tests cannot reach, and they are each
+        """Two lines in `mountSaturation` that unit tests cannot reach, and they are each
         other's safety net — which is exactly why both are asserted here.
 
         The click must acknowledge via `ackCount`. A hardcoded number there hides the
@@ -6133,7 +6145,7 @@ class CallSiteSourceTests(unittest.TestCase):
         Source-level and ugly, for the reason the sweep guard above is: the honest
         alternative is making omission impossible, and a call site passing the wrong
         literal cannot be designed away."""
-        js = APP_JS.read_text()
+        js = SATURATION_JS.read_text()
         handler = re.search(r"satDismiss\.addEventListener\(.*?\n  \}\);", js, re.S)
         self.assertIsNotNone(handler, "dismiss handler not found — did the wiring move?")
         body = handler.group(0)

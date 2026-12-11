@@ -780,7 +780,7 @@ learn "except the expired ones" (`store._step_2_leases`). A timed pin is the sam
 predicate under the same ceiling as a permanent one and differs only in how long
 and for which sandbox it answers (its `sandbox`, set exactly when it is timed), and the
 readers that must know are few and name it: the decision (`policy._pins_met`), the
-pins view, the rule revoke's pin check, the policy export (`api_mcp._policy_export`),
+pins view, the rule revoke's pin check, the policy export (`api_export._policy_export`),
 and the write that extends, rebinds, promotes
 or revokes a pin set's rows (`holds._resolve_tool_ask_pinned`). The
 cost is a reader that cannot learn: code from before v8 reads every timed pin as
@@ -917,39 +917,52 @@ names the rule it was created as, so a revoke needs no "as the page showed it"
 expectation (`api_repos.revoke_repo_rule`), and a change is a revoke and a create until
 something needs it as one operation.
 
+## The policy export
+
 **The policy export is one builder, for the page and any later export.**
-`GET /api/mcp/export` serves `api_mcp._policy_export` through `_export_bytes`, and the
-MCP view's button saves those bytes unchanged. The file is the backend's rather than
-assembled in the page from `/api/mcp/rules` and `/api/mcp/servers`, whose views can be
-filtered or sorted for reading. Every caller gets one snapshot (`_policy_export`'s
-docstring says how). A wider export (egress rules)
-adds its sections inside this builder rather than writing a second tool-rule format.
+`GET /api/policy/export` serves `api_export._policy_export` through `_export_bytes`,
+and both the Policy and Tools tabs' buttons save those bytes unchanged. The file is the
+backend's rather than assembled in the page from the per-surface views
+(`/api/egress/rules`, `/api/mcp/servers`, `/api/mcp/rules`, `/api/mcp/pins`,
+`/api/git/rules`), whose views can be filtered or sorted for reading. Every caller
+gets one snapshot (`_policy_export`'s docstring says how). The route carries no
+surface prefix — the exception to `"URLs carry the surface"` below — because the
+document spans every surface (MCP, egress and repo) in one snapshot, and any later
+surface adds its section inside this builder rather than writing a second format.
 
 The format is written to be read back by an import that does not exist yet. Import
-grants tools, so it is its own task with its own design. What the file commits to:
+grants egress, repo and tools, so it is its own task with its own design. What the file
+commits to:
 
 - **A name and a version.** `format: "dockade-policy"` and `format_version`; a
   change an older reader would misread raises the version.
 - **Every field a row is recreated from, and no id.** An id is local to one store; a
-  rule is keyed by (server, tool), its `UNIQUE` key, a registration by its name, and
-  a permanent pin by `(server, tool, pins_json)` (with `created_at` kept — the row's,
-  preserved when a timed pin is made permanent — `approval_id` omitted as store-local,
-  `granted_by` omitted as provenance an import cannot carry truthfully, holding a
-  User-Agent no shape covers, and `schema_digest` exported so an import recreates the
-  pin's exact binding rather than binding to a moved schema). Timed pins are excluded:
-  each is a short-lived grant for one sandbox, like a lease, not standing policy.
+  tool rule is keyed by `(server, tool)`, its `UNIQUE` key, a registration by its
+  name, a permanent pin by `(server, tool, pins_json)` (with `created_at` kept — the
+  row's, preserved when a timed pin is made permanent — `approval_id` omitted as
+  store-local, `granted_by` omitted as provenance an import cannot carry truthfully,
+  holding a User-Agent no shape covers, and `schema_digest` exported so an import
+  recreates the pin's exact binding rather than binding to a moved schema), and an
+  egress or repo rule by `(pattern, client_class)` (`pattern`, `client_class`,
+  `action`, `source`, `created_at`, with no `id` and no derived `scope`). Seed rows in
+  `rules` are included, with `source` (`"seed"` vs `"operator"`) telling them apart:
+  omitting them would produce a partial section, which the format cannot express.
+  Timed pins and leases (`leases` and `repo_leases`) are excluded: each is a
+  short-lived grant, not standing policy.
 - **An absent section means "not exported", never "empty".** A later section is
   added beside the sections here, so an import must not read a missing key as "delete
   all".
-- **Natural-key order, no timestamp.** Servers by name, rules by server then tool,
-  and permanent pins by `(server, tool, pins_json)` with each pin's entries sorted by
-  field name, so one store gives byte-identical files and an action edit changes one
-  line of a diff. The date is in the file name.
+- **Natural-key order, no timestamp.** Servers by name, tool rules by `(server, tool)`,
+  permanent pins by `(server, tool, pins_json)` with each pin's entries sorted by field
+  name, and egress and repo rules by `(client_class, pattern)` — grouped by class as
+  the views group them, with allows and blocks interleaved so an action edit changes
+  one line of a diff. One store gives byte-identical files, and the date is in the
+  file name (`dockade-policy-YYYY-MM-DD.json`).
 - **Withheld, not refused.** The file reports what the store holds, including rows
   written before the write-time checks refused token-shaped values. A header name,
   auth template or path that does not have the shape of configuration is exported as
   null with a `..._withheld` flag. Each pinned value is checked alone by shape
-  (`api_mcp._export_pin_value`): a failing value stays in `pins` as `null` with
+  (`api_export._export_pin_value`): a failing value stays in `pins` as `null` with
   `withheld: true` — never dropped, because a pin with fewer fields answers more calls,
   and `policy._parse_pins` rejects `null` so an import cannot widen it. Because pin
   field names come from the call rather than the server's schema, a name holding a 24+
@@ -959,9 +972,15 @@ grants tools, so it is its own task with its own design. What the file commits t
   it, `null` when NULL, and `null` with `schema_digest_withheld: true` otherwise. The
   export still succeeds, and the flag tells the operator which registration or pin
   the file cannot recreate. Each shape and why it is that narrow is in the comments on
-  the patterns in `control-plane/api_mcp.py`. Server and tool names are exported as
+  the patterns in `control-plane/api_export.py`. Server and tool names are exported as
   stored, as every view, audit row and backup already shows them; a tool name is
-  picked from what the server reported.
+  picked from what the server reported. Egress and repo patterns are exported as stored
+  too: the operator forms and repo routes validate them (`policy._rule_error`,
+  `policy._normalize_repo_pattern`), a card's persist picks from derived candidates,
+  seeds come from the committed allowlist, and the views and audit already show them
+  all. A BLOB in a field the export copies as stored rather than checking by shape
+  (such as a tool rule, egress rule or repo rule pattern) still fails the export with a
+  500.
 
 ## The store, and the URLs
 
@@ -995,7 +1014,8 @@ states it is usable before anything consumes it. `/api/git/rules` and
 bare `/api/rules` would be a generic name on a specific thing. The lifecycle endpoints
 keep unprefixed names (`/approvals`, `/approvals/stream`, `/approvals/{id}/resolve`), so
 the URL shape states the split itself: prefixed is per-surface policy, unprefixed is
-the one queue every surface feeds (see "`approvals` splits the same way" above). The
+the one queue every surface feeds (see "`approvals` splits the same way" above) and
+cross-surface endpoints such as `/api/policy/export` (see "The policy export" above). The
 shape rejected is `/api/rules?surface=…`, a discriminator over a single path
 — the storage mistake "Tool policy gets its own table" above turns down, wearing an API
 hat.

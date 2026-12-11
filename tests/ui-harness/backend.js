@@ -93,13 +93,13 @@ const PINS = [
     sandbox_prefix: null },
 ];
 
-// The policy export, as `api_mcp._export_bytes` writes it: answered as raw bytes, not
+// The policy export, as `api_export._export_bytes` writes it: answered as raw bytes, not
 // JSON, since the page must save exactly these. The whole-second stamps carry Python's
 // `.0`, which `JSON.stringify` drops, so a page that parsed and re-serialized the body
 // would save other bytes.
 export const POLICY_EXPORT = `{
   "format": "dockade-policy",
-  "format_version": 1,
+  "format_version": 4,
   "mcp_servers": [
     {
       "server": "mcp-github",
@@ -124,10 +124,22 @@ export const POLICY_EXPORT = `{
       "server": "mcp-github",
       "tool": "get_me",
       "action": "allow",
+      "run_first": false,
       "source": "operator",
       "created_at": ${NOW - 7200}.0
     }
-  ]
+  ],
+  "tool_pins": [],
+  "egress_rules": [
+    {
+      "pattern": ".github.com",
+      "client_class": "agent",
+      "action": "allow",
+      "source": "seed",
+      "created_at": ${NOW - 86400}.0
+    }
+  ],
+  "repo_rules": []
 }
 `;
 
@@ -378,7 +390,7 @@ export function respond(method, path, body, query) {
       ? { status: 404, json: { ok: false, detail: "unknown lease" } }
       : { status: 200, json: { ok: true } };
   }
-  if (method === "GET" && path === "/api/mcp/export") {
+  if (method === "GET" && path === "/api/policy/export") {
     if (exportAnswer === "drop") return { abort: true };
     return exportAnswer === "fail"
       ? { status: 500, json: { detail: "internal error" } }

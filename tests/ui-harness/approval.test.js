@@ -654,11 +654,11 @@ for (const [why, wait] of [["absent", undefined], ["zero", 0]]) {
   });
 }
 
-// ── the MCP tab's policy export ─────────────────────────────────────────────
+// ── the policy export across the Policy and Tools tabs ──────────────────────
 
-// The page on its MCP tab in a window `viewport` sizes, page.js's 1280 px desktop by
-// default, every download it starts kept in `downloads`.
-async function toolsTab(t, { viewport } = {}) {
+// The page on `tab` (`#tab-policy` or `#tab-tools`) in a window `viewport` sizes,
+// page.js's 1280 px desktop by default, every download it starts kept in `downloads`.
+async function openTab(t, tab, { viewport } = {}) {
   backend.reset();
   const run = await openPage(browser, uiDir, backend, viewport ? { viewport } : {});
   t.after(() => run.close());
@@ -667,49 +667,59 @@ async function toolsTab(t, { viewport } = {}) {
   page.on("download", d => downloads.push(d));
   await helpers.load();
   await helpers.settle();
-  await page.click("#tab-tools");
+  await page.click(tab);
   await helpers.settle();
   return { page, helpers, downloads };
 }
 
-test("the export saves the backend's bytes, unchanged, under the day's name", TIMEOUT,
-     async t => {
-  const { page, helpers } = await toolsTab(t);
-  const saved = page.waitForEvent("download");
-  await page.click("#mcp-export");
-  await helpers.settle();
-  const download = await saved;
-  // backend.js's NOW is 15 September 2026, the same day in the harness's zone.
-  assert.equal(download.suggestedFilename(), "dockade-mcp-policy-2026-09-15.json");
-  assert.equal(await readFile(await download.path(), "utf8"), backend.POLICY_EXPORT);
-  assert.equal(await page.locator("#mcp-export").isDisabled(), false);
-  assert.equal(await text(page.locator("#mcp-export-status")), "");
-});
+const toolsTab = (t, opts) => openTab(t, "#tab-tools", opts);
 
-for (const [how, status] of [
-  ["fail", "Could not export: the control plane answered HTTP 500."],
-  ["drop", "Could not export: the control plane is unreachable."],
+for (const [name, tab, button, statusEl, otherStatus] of [
+  ["Policy", "#tab-policy", "#policy-export", "#policy-export-status", "#mcp-export-status"],
+  ["Tools", "#tab-tools", "#mcp-export", "#mcp-export-status", "#policy-export-status"],
 ]) {
-  test(`an export the backend does not answer (${how}) says so and saves nothing`,
+  test(`the ${name} tab export saves the backend's bytes, unchanged, under the day's name`,
        TIMEOUT, async t => {
-    const { page, helpers, downloads } = await toolsTab(t);
-    backend.answerExport(how);
-    await page.click("#mcp-export");
-    await helpers.settle();
-    // A download is started by the click's own turn, so by now it would have arrived.
-    await new Promise(r => setTimeout(r, 500));
-    assert.equal(downloads.length, 0);
-    assert.equal(await text(page.locator("#mcp-export-status")), status);
-    assert.equal(await page.locator("#mcp-export").isDisabled(), false);
-    // Tried again once the backend answers: the old failure goes with it.
-    backend.answerExport("ok");
+    const { page, helpers } = await openTab(t, tab);
     const saved = page.waitForEvent("download");
-    await page.click("#mcp-export");
+    await page.click(button);
     await helpers.settle();
-    await saved;
-    assert.equal(downloads.length, 1);
-    assert.equal(await text(page.locator("#mcp-export-status")), "");
+    const download = await saved;
+    // backend.js's NOW is 15 September 2026, the same day in the harness's zone.
+    assert.equal(download.suggestedFilename(), "dockade-policy-2026-09-15.json");
+    assert.equal(await readFile(await download.path(), "utf8"), backend.POLICY_EXPORT);
+    assert.equal(await page.locator(button).isDisabled(), false);
+    assert.equal(await text(page.locator(statusEl)), "");
+    assert.equal(await text(page.locator(otherStatus)), "");
   });
+
+  for (const [how, status] of [
+    ["fail", "Could not export: the control plane answered HTTP 500."],
+    ["drop", "Could not export: the control plane is unreachable."],
+  ]) {
+    test(`on the ${name} tab, an export the backend does not answer (${how}) says so, `
+         + "saves nothing, and leaves the other tab's status empty", TIMEOUT, async t => {
+      const { page, helpers, downloads } = await openTab(t, tab);
+      backend.answerExport(how);
+      await page.click(button);
+      await helpers.settle();
+      // A download is started by the click's own turn, so by now it would have arrived.
+      await new Promise(r => setTimeout(r, 500));
+      assert.equal(downloads.length, 0);
+      assert.equal(await text(page.locator(statusEl)), status);
+      assert.equal(await text(page.locator(otherStatus)), "");
+      assert.equal(await page.locator(button).isDisabled(), false);
+      // Tried again once the backend answers: the old failure goes with it.
+      backend.answerExport("ok");
+      const saved = page.waitForEvent("download");
+      await page.click(button);
+      await helpers.settle();
+      await saved;
+      assert.equal(downloads.length, 1);
+      assert.equal(await text(page.locator(statusEl)), "");
+      assert.equal(await text(page.locator(otherStatus)), "");
+    });
+  }
 }
 
 // ── the MCP tab's tables on a phone-width window ────────────────────────────

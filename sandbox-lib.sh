@@ -772,6 +772,427 @@ _sc_custom_add() {
 }
 
 # ---------------------------------------------------------------------------
+# Operator image guard
+# ---------------------------------------------------------------------------
+# sc_overlay_guard <base> <derived>
+#
+# Compares an operator-built overlay image against its tier base image (ids or
+# tags) and prints each difference on the boundary to stdout, returning 1 when
+# any is found, 0 when none, and 2 when the comparison could not run (docker
+# failure or unreadable archive; error on stderr, stdout holding only any
+# differences already found). Never `exit`s, tags, builds or changes a launcher,
+# and checks every command's status so callers without `set -e` see errors too.
+#
+# What is compared and why:
+# - RootFS.Layers: base layers must be a prefix of derived's (same base image).
+# - Config.Entrypoint, Config.User, Config.Healthcheck: HEALTHCHECK runs via
+#   docker exec as Config.User with the run's capabilities after the privilege
+#   drop (moby's daemon/health.go).
+# - /usr/local/bin (mode, numeric uid, numeric gid) and the four boundary scripts
+#   entrypoint.sh, init-firewall.sh, boundary-check.sh and tier-setup.sh
+#   (presence, type, mode, numeric uid, numeric gid, link target, bytes; mtime
+#   ignored): tier-setup.sh runs as root before the firewall arms, and a script
+#   or directory writable by the sandbox user lets the agent replace
+#   boundary-check.sh, which `make boundary` runs as that user. Read from a
+#   single `docker cp` tar archive of /usr/local/bin per container (never
+#   extracted to disk, so the host umask and user play no part).
+# - Config.Env: any derived entry whose name is read by the four base scripts
+#   as `$NAME` or `${NAME`, or by bash at startup (BASH_ENV, ENV, SHELLOPTS,
+#   BASHOPTS, POSIXLY_CORRECT, BASH_FUNC_*), must match an identical entry in
+#   base.
+#
+# Catches an operator's mistake, not an adversary: the firewall, the non-root
+# agent and the dropped capabilities hold either way.
+#
+# Raise SC_OVERLAY_GUARD_VERSION with any change to what is compared or how;
+# the overlay build records it so a changed guard rebuilds stale overlays.
+# shellcheck disable=SC2034  # consumed by the overlay launcher (task 427)
+SC_OVERLAY_GUARD_VERSION=1
+
+_sc_overlay_cleanup() {
+    trap - EXIT
+    trap '' INT TERM
+    local base_cid="$1" derived_cid="$2" tmp_dir="$3"
+    [[ -z "$base_cid" ]] || docker rm -v "$base_cid" >/dev/null 2>&1 || true
+    [[ -z "$derived_cid" ]] || docker rm -v "$derived_cid" >/dev/null 2>&1 || true
+    [[ -z "$tmp_dir" ]] || rm -rf "$tmp_dir"
+}
+
+_sc_overlay_layers_prefix() {
+    local base_json="$1" derived_json="$2"
+    local b_str d_str i b_item d_item
+    local -a b_layers=() d_layers=()
+    if [[ "$base_json" != "null" && ( "$base_json" != "["* || "$base_json" != *"]" ) ]]; then
+        return 2
+    fi
+    if [[ "$derived_json" != "null" && ( "$derived_json" != "["* || "$derived_json" != *"]" ) ]]; then
+        return 2
+    fi
+    b_str="${base_json#[}"
+    b_str="${b_str%]}"
+    d_str="${derived_json#[}"
+    d_str="${d_str%]}"
+    if [[ "$base_json" != "null" && -n "${b_str// /}" ]]; then
+        IFS=',' read -ra b_layers <<< "$b_str"
+    fi
+    if [[ "$derived_json" != "null" && -n "${d_str// /}" ]]; then
+        IFS=',' read -ra d_layers <<< "$d_str"
+    fi
+    if (( ${#d_layers[@]} < ${#b_layers[@]} )); then
+        return 1
+    fi
+    for (( i = 0; i < ${#b_layers[@]}; i++ )); do
+        b_item="${b_layers[i]// /}"
+        d_item="${d_layers[i]// /}"
+        if [[ "$b_item" != "$d_item" ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+_sc_overlay_tar_entry() {
+    local toc="$1" want="$2"
+    SC_TAR_WANT="$want" awk '
+        match($0, /[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(:[0-9]{2})? /) {
+            perms = $1
+            split($2, og, "/")
+            uid = og[1]
+            gid = og[2]
+            tchar = substr(perms, 1, 1)
+            mode = substr(perms, 2, 9)
+            rest = substr($0, RSTART + RLENGTH)
+            target = ""
+            path = rest
+            if (tchar == "l") {
+                idx = index(rest, " -> ")
+                if (idx > 0) {
+                    path = substr(rest, 1, idx - 1)
+                    target = substr(rest, idx + 4)
+                }
+            } else if (tchar == "h") {
+                idx = index(rest, " link to ")
+                if (idx > 0) {
+                    path = substr(rest, 1, idx - 1)
+                }
+            }
+            raw = path
+            sub(/^\.\//, "", path)
+            sub(/\/$/, "", path)
+            if (path == ENVIRON["SC_TAR_WANT"]) {
+                if (path == "bin") {
+                    etype = (tchar == "d") ? "dir" : "other"
+                } else {
+                    etype = (tchar == "-") ? "file" : ((tchar == "l") ? "link" : "other")
+                }
+                found = 1
+                out_type = etype
+                out_mode = mode
+                out_uid = uid
+                out_gid = gid
+                out_raw = raw
+                out_target = target
+            }
+        }
+        END {
+            if (found) {
+                printf "%s\n%s\n%s\n%s\n%s\n%s\n", out_type, out_mode, out_uid, out_gid, out_raw, out_target
+            }
+        }
+    ' <<< "$toc"
+}
+
+sc_overlay_guard() (
+    local base="${1:-}" derived="${2:-}"
+    if [[ $# -ne 2 || -z "$base" || -z "$derived" ]]; then
+        echo "ERROR: sc_overlay_guard requires <base> and <derived> image arguments." >&2
+        return 2
+    fi
+
+    local base_cid="" derived_cid="" tmp_dir=""
+    trap '_sc_overlay_cleanup "$base_cid" "$derived_cid" "$tmp_dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if ! tmp_dir="$(mktemp -d)"; then
+        echo "ERROR: could not create temporary directory for image comparison." >&2
+        return 2
+    fi
+
+    # 1. Inspect both images once: id, layers, Entrypoint, User, Healthcheck,
+    #    and Env one JSON-encoded entry per line (keeps embedded newlines on one line).
+    local fmt
+    fmt='{{.Id}}
+{{json .RootFS.Layers}}
+{{json .Config.Entrypoint}}
+{{json .Config.User}}
+{{json .Config.Healthcheck}}
+{{range .Config.Env}}{{json .}}
+{{end}}'
+
+    local base_inspect derived_inspect
+    if ! base_inspect="$(docker image inspect -f "$fmt" "$base")"; then
+        echo "ERROR: failed to inspect base image '$base'." >&2
+        return 2
+    fi
+    if ! derived_inspect="$(docker image inspect -f "$fmt" "$derived")"; then
+        echo "ERROR: failed to inspect derived image '$derived'." >&2
+        return 2
+    fi
+
+    local base_id="" base_layers="" base_entrypoint="" base_user="" base_healthcheck=""
+    {
+        IFS= read -r base_id || true
+        IFS= read -r base_layers || true
+        IFS= read -r base_entrypoint || true
+        IFS= read -r base_user || true
+        IFS= read -r base_healthcheck || true
+        cat > "$tmp_dir/base.env"
+    } <<< "$base_inspect"
+    if [[ -z "$base_id" || -z "$base_layers" || -z "$base_entrypoint" || -z "$base_user" || -z "$base_healthcheck" ]]; then
+        echo "ERROR: unexpected docker image inspect output for '$base'." >&2
+        return 2
+    fi
+
+    local derived_id="" derived_layers="" derived_entrypoint="" derived_user="" derived_healthcheck=""
+    {
+        IFS= read -r derived_id || true
+        IFS= read -r derived_layers || true
+        IFS= read -r derived_entrypoint || true
+        IFS= read -r derived_user || true
+        IFS= read -r derived_healthcheck || true
+        cat > "$tmp_dir/derived.env"
+    } <<< "$derived_inspect"
+    if [[ -z "$derived_id" || -z "$derived_layers" || -z "$derived_entrypoint" || -z "$derived_user" || -z "$derived_healthcheck" ]]; then
+        echo "ERROR: unexpected docker image inspect output for '$derived'." >&2
+        return 2
+    fi
+
+    local diffs=0 rc=0
+
+    # 2. Cheap metadata checks first.
+    _sc_overlay_layers_prefix "$base_layers" "$derived_layers" || rc=$?
+    if (( rc == 2 )); then
+        echo "ERROR: could not parse RootFS.Layers from docker image inspect output." >&2
+        return 2
+    elif (( rc != 0 )); then
+        printf 'RootFS.Layers: base layers are not a prefix of derived layers\n'
+        diffs=$((diffs + 1))
+    fi
+    if [[ "$base_entrypoint" != "$derived_entrypoint" ]]; then
+        printf 'Config.Entrypoint: %s vs %s\n' "$base_entrypoint" "$derived_entrypoint"
+        diffs=$((diffs + 1))
+    fi
+    if [[ "$base_user" != "$derived_user" ]]; then
+        printf 'Config.User: %s vs %s\n' "$base_user" "$derived_user"
+        diffs=$((diffs + 1))
+    fi
+    if [[ "$base_healthcheck" != "$derived_healthcheck" ]]; then
+        printf 'Config.Healthcheck: %s vs %s\n' "$base_healthcheck" "$derived_healthcheck"
+        diffs=$((diffs + 1))
+    fi
+
+    # 3. Create never-started containers by inspected id (not mutable tag) and
+    #    copy /usr/local/bin once per container as a tar archive.
+    if ! base_cid="$(docker create "$base_id" true)" || [[ -z "$base_cid" ]]; then
+        echo "ERROR: failed to create container from base image '$base_id'." >&2
+        return 2
+    fi
+    if ! derived_cid="$(docker create "$derived_id" true)" || [[ -z "$derived_cid" ]]; then
+        echo "ERROR: failed to create container from derived image '$derived_id'." >&2
+        return 2
+    fi
+
+    if ! docker cp "$base_cid:/usr/local/bin" - > "$tmp_dir/base.tar"; then
+        echo "ERROR: failed to copy /usr/local/bin from base container '$base_cid'." >&2
+        return 2
+    fi
+    if ! docker cp "$derived_cid:/usr/local/bin" - > "$tmp_dir/derived.tar"; then
+        echo "ERROR: failed to copy /usr/local/bin from derived container '$derived_cid'." >&2
+        return 2
+    fi
+
+    local base_toc derived_toc
+    if ! base_toc="$(LC_ALL=C tar --numeric-owner -tvf "$tmp_dir/base.tar")"; then
+        echo "ERROR: could not read /usr/local/bin archive from base image '$base_id'." >&2
+        return 2
+    fi
+    if ! derived_toc="$(LC_ALL=C tar --numeric-owner -tvf "$tmp_dir/derived.tar")"; then
+        echo "ERROR: could not read /usr/local/bin archive from derived image '$derived_id'." >&2
+        return 2
+    fi
+
+    local b_meta d_meta
+    local b_type="" b_mode="" b_uid="" b_gid="" b_raw="" b_target=""
+    local d_type="" d_mode="" d_uid="" d_gid="" d_raw="" d_target=""
+
+    b_meta="$(_sc_overlay_tar_entry "$base_toc" "bin")"
+    d_meta="$(_sc_overlay_tar_entry "$derived_toc" "bin")"
+    if [[ -z "$b_meta" || -z "$d_meta" ]]; then
+        echo "ERROR: /usr/local/bin entry missing from archive." >&2
+        return 2
+    fi
+    {
+        IFS= read -r b_type || true
+        IFS= read -r b_mode || true
+        IFS= read -r b_uid || true
+        IFS= read -r b_gid || true
+        IFS= read -r b_raw || true
+        IFS= read -r b_target || true
+    } <<< "$b_meta"
+    {
+        IFS= read -r d_type || true
+        IFS= read -r d_mode || true
+        IFS= read -r d_uid || true
+        IFS= read -r d_gid || true
+        IFS= read -r d_raw || true
+        IFS= read -r d_target || true
+    } <<< "$d_meta"
+
+    if [[ "$b_type" != "$d_type" ]]; then
+        printf '/usr/local/bin: type (%s vs %s)\n' "$b_type" "$d_type"
+        diffs=$((diffs + 1))
+    else
+        if [[ "$b_mode" != "$d_mode" ]]; then
+            printf '/usr/local/bin: mode (%s vs %s)\n' "$b_mode" "$d_mode"
+            diffs=$((diffs + 1))
+        fi
+        if [[ "$b_uid" != "$d_uid" ]]; then
+            printf '/usr/local/bin: uid (%s vs %s)\n' "$b_uid" "$d_uid"
+            diffs=$((diffs + 1))
+        fi
+        if [[ "$b_gid" != "$d_gid" ]]; then
+            printf '/usr/local/bin: gid (%s vs %s)\n' "$b_gid" "$d_gid"
+            diffs=$((diffs + 1))
+        fi
+    fi
+
+    local script entry full_path
+    : > "$tmp_dir/env_reads.txt"
+    for script in entrypoint.sh init-firewall.sh boundary-check.sh tier-setup.sh; do
+        entry="bin/$script"
+        full_path="/usr/local/bin/$script"
+        b_meta="$(_sc_overlay_tar_entry "$base_toc" "$entry")"
+        d_meta="$(_sc_overlay_tar_entry "$derived_toc" "$entry")"
+
+        b_type="" b_mode="" b_uid="" b_gid="" b_raw="" b_target=""
+        d_type="" d_mode="" d_uid="" d_gid="" d_raw="" d_target=""
+        if [[ -n "$b_meta" ]]; then
+            {
+                IFS= read -r b_type || true
+                IFS= read -r b_mode || true
+                IFS= read -r b_uid || true
+                IFS= read -r b_gid || true
+                IFS= read -r b_raw || true
+                IFS= read -r b_target || true
+            } <<< "$b_meta"
+            if [[ "$b_type" == "file" ]]; then
+                if ! tar -xO -f "$tmp_dir/base.tar" -- "$b_raw" > "$tmp_dir/scan_$script"; then
+                    echo "ERROR: could not read $full_path from base archive." >&2
+                    return 2
+                fi
+                {
+                    grep -oE '\$[A-Za-z_][A-Za-z0-9_]*' "$tmp_dir/scan_$script" | sed 's/^\$//' || true
+                    grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*' "$tmp_dir/scan_$script" | sed 's/^\${//' || true
+                } | sort -u | while IFS= read -r vname; do
+                    [[ -z "$vname" ]] || printf '%s %s\n' "$vname" "$script"
+                done >> "$tmp_dir/env_reads.txt"
+            fi
+        fi
+        if [[ -n "$d_meta" ]]; then
+            {
+                IFS= read -r d_type || true
+                IFS= read -r d_mode || true
+                IFS= read -r d_uid || true
+                IFS= read -r d_gid || true
+                IFS= read -r d_raw || true
+                IFS= read -r d_target || true
+            } <<< "$d_meta"
+        fi
+
+        if [[ -z "$b_meta" && -z "$d_meta" ]]; then
+            continue
+        elif [[ -n "$b_meta" && -z "$d_meta" ]]; then
+            printf '%s: absent in derived (was %s)\n' "$full_path" "$b_type"
+            diffs=$((diffs + 1))
+        elif [[ -z "$b_meta" && -n "$d_meta" ]]; then
+            printf '%s: added in derived (%s, was absent)\n' "$full_path" "$d_type"
+            diffs=$((diffs + 1))
+        elif [[ "$b_type" != "$d_type" ]]; then
+            printf '%s: type (%s vs %s)\n' "$full_path" "$b_type" "$d_type"
+            diffs=$((diffs + 1))
+        else
+            if [[ "$b_mode" != "$d_mode" ]]; then
+                printf '%s: mode (%s vs %s)\n' "$full_path" "$b_mode" "$d_mode"
+                diffs=$((diffs + 1))
+            fi
+            if [[ "$b_uid" != "$d_uid" ]]; then
+                printf '%s: uid (%s vs %s)\n' "$full_path" "$b_uid" "$d_uid"
+                diffs=$((diffs + 1))
+            fi
+            if [[ "$b_gid" != "$d_gid" ]]; then
+                printf '%s: gid (%s vs %s)\n' "$full_path" "$b_gid" "$d_gid"
+                diffs=$((diffs + 1))
+            fi
+            if [[ "$b_type" == "link" ]]; then
+                if [[ "$b_target" != "$d_target" ]]; then
+                    printf '%s: link target (%s vs %s)\n' "$full_path" "$b_target" "$d_target"
+                    diffs=$((diffs + 1))
+                fi
+            elif [[ "$b_type" == "file" ]]; then
+                if ! tar -xO -f "$tmp_dir/derived.tar" -- "$d_raw" > "$tmp_dir/d_script"; then
+                    echo "ERROR: could not read $full_path from derived archive." >&2
+                    return 2
+                fi
+                if ! cmp -s "$tmp_dir/scan_$script" "$tmp_dir/d_script"; then
+                    printf '%s: content differs\n' "$full_path"
+                    diffs=$((diffs + 1))
+                fi
+            fi
+        fi
+    done
+
+    # 4. Config.Env: check variables read by base's boundary scripts ($NAME or
+    #    ${NAME) and variables bash honours at startup.
+    local line raw ename reason readers
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        raw="${line#\"}"
+        raw="${raw%\"}"
+        if [[ "$raw" == *=* ]]; then
+            ename="${raw%%=*}"
+        else
+            ename="$raw"
+        fi
+
+        reason=""
+        case "$ename" in
+            BASH_ENV|ENV|SHELLOPTS|BASHOPTS|POSIXLY_CORRECT|BASH_FUNC_*)
+                reason="bash at startup"
+                ;;
+            *)
+                readers="$(SC_ENAME="$ename" awk '$1 == ENVIRON["SC_ENAME"] { if (s != "") s = s ", "; s = s $2 } END { print s }' "$tmp_dir/env_reads.txt")"
+                if [[ -n "$readers" ]]; then
+                    reason="read by $readers"
+                fi
+                ;;
+        esac
+
+        if [[ -n "$reason" ]]; then
+            if ! grep -Fxq -- "$line" "$tmp_dir/base.env"; then
+                printf 'ENV %s: %s\n' "$ename" "$reason"
+                diffs=$((diffs + 1))
+            fi
+        fi
+    done < "$tmp_dir/derived.env"
+
+    if (( diffs > 0 )); then
+        return 1
+    fi
+    return 0
+)
+
+# ---------------------------------------------------------------------------
 # Plugin allowlist  ->  sets SC_PLUGIN_ARGS (array), SC_PLUGINS_DESC
 # ---------------------------------------------------------------------------
 # WHICH plugins are enabled is a separate decision from which marketplaces are

@@ -130,7 +130,10 @@ failure it warns about.
   description and fix the check in the same PR.
 - **Touching the boundary?** Run `make check-boundary` before and after. It stands the
   infra up, launches a throwaway tier-1 sandbox and runs `boundary-check.sh` inside it,
-  exiting non-zero on any violation — a regression baseline, not a demo. It keeps your
+  exiting non-zero on any violation — a regression baseline, not a demo. If
+  `~/.config/dockade/claude/Dockerfile` exists on the machine, it builds and checks that
+  overlay image instead (and may ask on a changed build context, or require
+  `SANDBOX_OVERLAY_ALLOW` off a terminal). It keeps your
   volumes, but infra whose image changed is recreated, and the throwaway sandbox's boot
   rewrites the config volume running sessions share, as launching another session
   would. CI runs the same target, so a boundary regression fails the PR. Use

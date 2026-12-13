@@ -22,17 +22,22 @@
 # mounted READ-ONLY at /operator/<name>; at boot the first is appended to the baked
 # user-scope CLAUDE.md and the second merged over the baked settings.json
 # (sandbox-lib.sh, sc_operator_config; sandbox-common/operator-instructions.sh and
-# operator-settings.sh).
+# operator-settings.sh). ~/.config/dockade/claude/Dockerfile, when it exists, is
+# built FROM ${BASE_IMAGE} on top of the tier image as <base>-operator, gated on
+# context changes and checked by the post-build guard (sc_operator_image_prepare,
+# sc_operator_image).
 #
 # --build-only builds the image and exits WITHOUT launching (no workspace mount,
-# no network) — a headless way to assert the image still builds (used by
-# `make check`); implies a rebuild.
+# no network, no operator overlay) — a headless way to assert the base image still
+# builds (used by `make check`); implies a rebuild.
 # --no-cache forces a from-scratch build (bypasses the layer cache); implies a
 # rebuild. Combine with --build-only for a clean headless rebuild (`make rebuild`).
 # --boundary-check launches the container exactly as normal — same network, caps,
 # mounts, firewall, privilege drop — but runs boundary-check.sh instead of a shell
-# and exits with its verdict. Needs no TTY, so it is how `make check-boundary` (and
-# therefore CI) asserts containment; see .github/workflows/check.yml.
+# and exits with its verdict. Needs no TTY for the default image (with a tier
+# Dockerfile, a changed build context asks on a terminal or requires
+# SANDBOX_OVERLAY_ALLOW), so it is how `make check-boundary` (and therefore CI)
+# asserts containment; see .github/workflows/check.yml.
 #
 # Shared plumbing (workspace guard, image build, naming, git identity, DNS) lives
 # in sandbox-lib.sh and is identical for every tier, as does the wiring a governed
@@ -115,10 +120,12 @@ WORKSPACE="$SC_WORKSPACE"
 sc_workspace_mount "$WORKSPACE"
 sc_refs
 sc_operator_config claude "$WORKSPACE" CLAUDE.md settings.json
+sc_operator_image_prepare claude "$WORKSPACE" "$IMAGE_NAME" CLAUDE.md settings.json
 
 if [[ "$REBUILD" == "true" ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     sc_build_image "$IMAGE_NAME" "$IMAGE_DIR" "$CACHE_FLAG" ${SC_BUILD_ARGS[@]+"${SC_BUILD_ARGS[@]}"}
 fi
+sc_operator_image "$REBUILD" "$CACHE_FLAG"
 
 # Claude's tier permits the standalone fallback: with no compose infra, a plain
 # non-internal bridge still gives direct (firewall-allowlisted, unaudited) egress,
@@ -146,7 +153,7 @@ sc_marketplaces "$WORKSPACE"
 sc_plugin_allowlist
 
 echo "Sandbox:   $SC_CONTAINER_NAME (tier 1 — Claude)"
-echo "Image:     $IMAGE_NAME"
+echo "Image:     $SC_RUN_IMAGE"
 echo "Workspace: $WORKSPACE -> $SC_WORKSPACE_MOUNT"
 echo "Refs:      $SC_REFS_DESC"
 [[ -z "$SC_CUSTOM_DESC" ]] || echo "Custom:    $SC_CUSTOM_DESC"
@@ -256,4 +263,4 @@ docker run "${RUN_MODE_ARGS[@]}" \
     ${SC_PROXY_ENV_ARGS[@]+"${SC_PROXY_ENV_ARGS[@]}"} \
     ${SC_GIT_ID_ARGS[@]+"${SC_GIT_ID_ARGS[@]}"} \
     \
-    "$IMAGE_NAME" ${RUN_CMD_ARGS[@]+"${RUN_CMD_ARGS[@]}"}
+    "$SC_RUN_IMAGE" ${RUN_CMD_ARGS[@]+"${RUN_CMD_ARGS[@]}"}

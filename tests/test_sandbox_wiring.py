@@ -574,8 +574,8 @@ class JdkVariantWiringTests(unittest.TestCase):
                   if line.strip().startswith("sc_build_image")]
         self.assertEqual(builds, [self.BUILD, self.BUILD])
         self.assertIn('! docker image inspect "$IMAGE_NAME"', LAUNCHER)
-        self.assertIn('"$IMAGE_NAME" ${RUN_CMD_ARGS[@]+"${RUN_CMD_ARGS[@]}"}', LAUNCHER)
-        self.assertIn('echo "Image:     $IMAGE_NAME"', LAUNCHER)
+        self.assertIn('"$SC_RUN_IMAGE" ${RUN_CMD_ARGS[@]+"${RUN_CMD_ARGS[@]}"}', LAUNCHER)
+        self.assertIn('echo "Image:     $SC_RUN_IMAGE"', LAUNCHER)
 
     def test_opencode_never_takes_the_variant(self):
         opencode = (ROOT / "run-opencode-sandbox.sh").read_text()
@@ -840,6 +840,38 @@ class OperatorSettingsWiringTests(unittest.TestCase):
                 spec = [line for line in code if line.startswith("OPERATOR_SETTINGS_SPEC=")]
                 self.assertEqual(len(spec), 1, spec)
                 self.assertLess(code.index(spec[0]), code.index(merge))
+
+
+class OperatorImageWiringTests(unittest.TestCase):
+    """The operator's image overlay, from each launcher's prepare/build calls to
+    ``SC_RUN_IMAGE`` in ``docker run`` and the ``Image:`` banner."""
+
+    PREPARE = re.compile(
+        r'^sc_operator_image_prepare (\S+) "\$WORKSPACE" "\$IMAGE_NAME" (\S+) (\S+)$',
+        re.M)
+
+    def test_each_launcher_prepares_after_build_only_and_builds_after_base(self):
+        for path in launchers(ROOT):
+            text = path.read_text()
+            with self.subTest(launcher=path.name):
+                config_calls = OperatorInstructionsWiringTests.CALL.findall(text)
+                prep_calls = self.PREPARE.findall(text)
+                self.assertEqual(len(config_calls), 1, config_calls)
+                self.assertEqual(prep_calls, config_calls)
+                build_only_exit = text.index('echo "Built $IMAGE_NAME; not launching (--build-only)."')
+                prep_pos = self.PREPARE.search(text).start()
+                base_build = text.index('sc_build_image "$IMAGE_NAME" "$IMAGE_DIR"', build_only_exit)
+                overlay_build = text.index('sc_operator_image "$REBUILD" "$CACHE_FLAG"')
+                run_pos = text.index("\ndocker run ")
+                self.assertLess(build_only_exit, prep_pos)
+                self.assertLess(prep_pos, base_build)
+                self.assertLess(base_build, overlay_build)
+                self.assertLess(overlay_build, run_pos)
+                self.assertIn('"$SC_RUN_IMAGE"', text[run_pos:])
+                self.assertNotIn('"$IMAGE_NAME"', text[run_pos:])
+                if 'echo "Image:' in text:
+                    self.assertIn('echo "Image:     $SC_RUN_IMAGE"', text)
+                    self.assertNotIn('echo "Image:     $IMAGE_NAME"', text)
 
 
 if __name__ == "__main__":

@@ -17,7 +17,10 @@
 # mounted READ-ONLY at /operator/<name>; at boot the first is appended to the baked
 # ~/.gemini/AGENTS.md and the second merged over agy's baked settings.json
 # (sandbox-lib.sh, sc_operator_config; sandbox-common/operator-instructions.sh and
-# operator-settings.sh).
+# operator-settings.sh). ~/.config/dockade/agy/Dockerfile, when it exists, is
+# built FROM ${BASE_IMAGE} on top of the tier image as <base>-operator, gated on
+# context changes and checked by the post-build guard (sc_operator_image_prepare,
+# sc_operator_image).
 #
 # The flags are run-claude-sandbox.sh's, and that file's comments say what each does
 # and why --boundary-check runs the check as the container's command.
@@ -81,10 +84,12 @@ WORKSPACE="$SC_WORKSPACE"
 sc_workspace_mount "$WORKSPACE"
 sc_refs
 sc_operator_config agy "$WORKSPACE" AGENTS.md settings.json
+sc_operator_image_prepare agy "$WORKSPACE" "$IMAGE_NAME" AGENTS.md settings.json
 
 if [[ "$REBUILD" == "true" ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     sc_build_image "$IMAGE_NAME" "$IMAGE_DIR" "$CACHE_FLAG"
 fi
+sc_operator_image "$REBUILD" "$CACHE_FLAG"
 
 # No standalone fallback: that mode's firewall allowlist is Anthropic's, so this tier
 # would have no model to reach, and creating a non-internal bridge would hand it
@@ -105,7 +110,7 @@ sc_git_identity
 sc_host_timezone
 
 echo "Sandbox:   $SC_CONTAINER_NAME (tier 1 — Antigravity)"
-echo "Image:     $IMAGE_NAME"
+echo "Image:     $SC_RUN_IMAGE"
 echo "Workspace: $WORKSPACE -> $SC_WORKSPACE_MOUNT"
 echo "Refs:      $SC_REFS_DESC"
 [[ -z "$SC_CUSTOM_DESC" ]] || echo "Custom:    $SC_CUSTOM_DESC"
@@ -159,4 +164,4 @@ docker run "${RUN_MODE_ARGS[@]}" \
     ${SC_PROXY_ENV_ARGS[@]+"${SC_PROXY_ENV_ARGS[@]}"} \
     ${SC_GIT_ID_ARGS[@]+"${SC_GIT_ID_ARGS[@]}"} \
     \
-    "$IMAGE_NAME" ${RUN_CMD_ARGS[@]+"${RUN_CMD_ARGS[@]}"}
+    "$SC_RUN_IMAGE" ${RUN_CMD_ARGS[@]+"${RUN_CMD_ARGS[@]}"}

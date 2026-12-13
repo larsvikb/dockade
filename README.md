@@ -174,6 +174,9 @@ the measured throughput behind those decisions.
   settings*.
 - **Adds a JDK** when `SANDBOX_JDK` is set, under its own image tag — see
   *Java in the sandbox* below.
+- **Builds your own image layer** when `~/.config/dockade/<tier>/Dockerfile`
+  exists (`<base>-operator`), gated on context changes and checked against the
+  base image — see *Your own tools in the image* below.
 - **Forwards your host git identity** into the container (it is not baked into
   the image).
 - **Runs the agent** as non-root — the container starts as root only to arm the
@@ -387,7 +390,59 @@ builds the variant. After pulling, rebuild it yourself with
 `SANDBOX_JDK=21 ./run-claude-sandbox.sh --build-only`, which rebuilds without
 launching; until then it keeps the
 firewall and boundary scripts it was built with. `SANDBOX_JDK=21 make
-check-boundary` asserts containment from inside the variant.
+check-boundary` asserts containment from inside the variant (or its overlay if
+`~/.config/dockade/claude/Dockerfile` exists, which may ask on a changed context).
+
+## Your own tools in the image
+
+To add packages or binaries to a tier's image without editing the repo, put a
+`Dockerfile` starting `FROM ${BASE_IMAGE}` in that tier's folder (`claude/`,
+`opencode/`, or `agy/`):
+
+```bash
+mkdir -p ~/.config/dockade/claude
+printf 'ARG BASE_IMAGE=claude-sandbox\nFROM ${BASE_IMAGE}\nRUN apt-get update && apt-get install -y jq\n' \
+  > ~/.config/dockade/claude/Dockerfile
+./run-claude-sandbox.sh       # Custom: .../claude/Dockerfile -> claude-sandbox-operator (built)
+```
+
+The launcher builds it as `<base>-operator` (so `SANDBOX_JDK=21` builds
+`claude-sandbox-jdk21-operator`, and `SANDBOX_IMAGE=custom` builds
+`custom-operator`) and names it in the `Custom:` and `Image:` lines. `--build-only`
+ignores the overlay, so `make verify-build` and `make rebuild` still build only the
+default images. Removing `Dockerfile` switches back to the base image.
+
+- **Build context and network.** The tier folder itself is the build context (so
+  you can `COPY` helper files in), except the tier's instructions and settings
+  files (`CLAUDE.md`, `AGENTS.md`, `settings.json`, `opencode.json`), which stay on
+  their own boot-time routes and cannot be `COPY`'d. Credential directories
+  (`.ssh`, `.aws`, etc.) anywhere in the folder are refused, and any `ENV` or `ARG`
+  whose name looks like a credential draws a warning on every launch: nothing
+  secret belongs in the image. `docker build` runs as root on the host's network;
+  at runtime the container's egress still routes through the governed proxy.
+- **Confirmation on a changed context (`sc_overlay_gate`).** When the build
+  context has no matching `dockade.overlay.context` label on `<base>-operator` (on
+  first build or after an edit), the launcher snapshots it, prints the snapshot
+  hash, the escaped `Dockerfile`, and the names of any other added, changed, or
+  removed paths — **without their contents**, so read those paths on the host
+  before answering — and asks `[y/N]` on a terminal. Off a terminal (such as
+  `make check-boundary` with a tier `Dockerfile` present), it refuses and prints the
+  hash; set `SANDBOX_OVERLAY_ALLOW=<hash>` in the host environment to approve it.
+  When the base image, guard version, `--rebuild`, or `--no-cache` requires a
+  rebuild of an already-allowed context, it rebuilds silently.
+- **Post-build guard (`sc_overlay_guard`).** Before tagging `<base>-operator`,
+  the launcher checks that `RootFS.Layers` keeps the base as a prefix and that
+  `Config.Entrypoint`, `Config.User`, `Config.Healthcheck`, `/usr/local/bin` and
+  its four boundary scripts (`entrypoint.sh`, `init-firewall.sh`,
+  `boundary-check.sh`, `tier-setup.sh`), and `Config.Env` entries read by those
+  scripts or bash at startup still match the base image. Any difference refuses the
+  launch and leaves the image untagged. The guard deliberately leaves out `PATH`,
+  `LD_*`, the CLI wrapper, `/usr/local/lib/dockade`, baked settings and
+  instructions (such as `/etc/claude-code/user-settings.json` and
+  `CLAUDE.md.template`), `CMD`, and setuid/setgid bits — overwriting the baked
+  settings or instructions bypasses merge and append-only rules, while the
+  firewall, non-root drop, and dropped capabilities hold either way. Design:
+  DESIGN.md, "Operator customization".
 
 ## Plugins and marketplaces
 
@@ -440,7 +495,7 @@ is still shared, so:
 | `~/.config/dockade/secrets/` | MCP client credentials (`MCP_SECRETS`, plaintext default) |
 | `~/.config/dockade/secrets-store/` | opt-in age-encrypted MCP credentials (`make secrets-init`, unlocked to `$XDG_RUNTIME_DIR/dockade/secrets`) |
 | `~/.config/dockade/mcp-local/` | a folder per MCP server outside the catalogue, each holding a copy of `mcp-local.example.yml` |
-| `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions*; `settings.json` for claude and agy, `opencode.json` for opencode — see *Your own settings* |
+| `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions*; `settings.json` for claude and agy, `opencode.json` for opencode — see *Your own settings*; `Dockerfile` — see *Your own tools in the image* |
 
 Durable per-machine config lives **outside this repo** on purpose: a sandbox
 pointed at dockade as its workspace bind-mounts this tree read-write, so anything

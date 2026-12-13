@@ -11,11 +11,11 @@
 // and the desktop notification: when an arrival raises one, when its hold's leaving
 // closes it, the button that asks for it, and the notice the stream raises once it has
 // been down past a dwell, closed when it is heard again. Every expected value is worked
-// out by hand from that spec, app.js's comments on lampState, backoffDelay and
+// out by hand from that spec, stream.js's comments on lampState, backoffDelay and
 // STREAM_SILENT_MS, saturation.js's saturationState, ackCount, renderSaturation and
 // Dismiss handler, status.js's sentences, audit.js's outageSummary, renderGrouped,
 // renderEvents and renderOutage, holds.js's approvalNotices, shouldNotify,
-// notifyButton, notifyArrivals and closeNotice, app.js's streamDownNoticeDue and
+// notifyButton, notifyArrivals and closeNotice, stream.js's streamDownNoticeDue and
 // STREAM_DOWN_DWELL_MS, and backend.js's fixture; none is copied from a run.
 //
 //   node failing-state.test.js <served dir>
@@ -58,7 +58,7 @@ before(async () => { browser = await launch(); });
 after(async () => { await browser?.close(); });
 
 // The lamp lit in a favicon: the colour of each circle at full opacity, by name. The
-// colours are the three app.js draws (LAMPS) and index.html carries; anything else lit
+// colours are the three stream.js draws (LAMPS) and index.html carries; anything else lit
 // reads as its own markup, so it fails the comparison rather than passing as a name.
 const LAMP_COLOURS = { "#d1242f": "red", "#d29922": "amber", "#2ea043": "green" };
 const SVG_URI = "data:image/svg+xml,";
@@ -1074,7 +1074,7 @@ test("a constructor that throws is tried once for a push of two arrivals, the bu
 // ── the stream-down notice ──────────────────────────────────────────────────
 
 // The second desktop notice (control-plane-ui/DESIGN.md, "Tabbed views + traffic-light
-// favicon"): app.js's streamDownNoticeDue, checked on the watchdog's tick, due once the
+// favicon"): stream.js's streamDownNoticeDue, checked on the watchdog's tick, due once the
 // stream has been down STREAM_DOWN_DWELL_MS, 45 s, from the edge that took it down, on
 // any view whatever the visibility, and closed by the stream being heard again. Each case
 // silences the stream first, so no reconnect is heard unless it says so, and the stream

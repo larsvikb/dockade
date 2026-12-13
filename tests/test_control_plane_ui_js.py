@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for the control-plane-ui PAGE SCRIPT (``control-plane-ui/app.js``).
+"""Unit tests for the control-plane-ui page modules (``control-plane-ui/*.js``).
 
 The frontend had no tests at all while it grew the two behaviours that most decide
 whether governance actually reaches a human: which lamp the traffic light shows, and
-how the pending-approval list is rebuilt when the feed pushes. Both are now pure
-functions at the top of ``app.js`` — for exactly this reason — and this module asserts
-them, mirroring the split the Python side already uses (assert the decision functions;
-leave the I/O to the integration checks).
+how the pending-approval list is rebuilt when the feed pushes. Both live in pure
+functions at the top of their modules (``stream.js`` and ``holds.js``) — for exactly
+this reason — and this module asserts them, mirroring the split the Python side already
+uses (assert the decision functions; leave the I/O to the integration checks).
 
 Two groups:
 
@@ -45,6 +45,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.parse
 from pathlib import Path
 from typing import ClassVar
 from unittest import mock
@@ -59,6 +60,7 @@ LEASES_JS = UI_DIR / "leases.js"
 EGRESS_RULES_JS = UI_DIR / "egress-rules.js"
 HOLDS_JS = UI_DIR / "holds.js"
 SATURATION_JS = UI_DIR / "saturation.js"
+STREAM_JS = UI_DIR / "stream.js"
 PAYLOAD_JS = UI_DIR / "payload.js"
 INDEX_HTML = UI_DIR / "index.html"
 
@@ -260,7 +262,8 @@ const dir = process.env.DOCKADE_UI_DIR;
 const load = name => import(pathToFileURL(`${dir}/${name}`).href);
 // Which module owns each helper: a helper that moves shows up here, as a rename would.
 const owner = {
-  "app.js": ["lampState", "backoffDelay"],
+  "stream.js": ["lampState", "backoffDelay", "shouldRetire", "streamDownNoticeDue",
+                "faviconURI"],
   "saturation.js": ["capScope", "saturationState", "ackCount"],
   "audit.js": ["auditRow", "repeatCount", "timeWindow", "filterActive", "auditQuery",
                "eventRow", "resultFacts", "historyPager"],
@@ -597,6 +600,13 @@ console.log(JSON.stringify({
     down_busy: m.lampState(false, 3),
     up_idle: m.lampState(true, 0),
     up_busy: m.lampState(true, 2),
+  },
+  favicon: {
+    lamp_dim: m.LAMP_DIM,
+    lamps: m.LAMPS,
+    red: m.faviconURI("red"),
+    amber: m.faviconURI("amber"),
+    green: m.faviconURI("green"),
   },
   backoff: [0, 1, 2, 3, 4, 5, 6, 20].map(n => m.backoffDelay(n)),
   backoff_negative: m.backoffDelay(-1),
@@ -1596,8 +1606,9 @@ def _probe() -> dict:
     if not _NODE:
         raise AssertionError(
             "node is not installed and DOCKADE_REQUIRE_TOOLS is set — refusing to "
-            "report success for the app.js tests, which are the only coverage that "
-            "file has. Install node, or drop strict mode to skip them knowingly.")
+            "report success for the control-plane-ui JS tests, which are the only unit "
+            "coverage those modules get. Install node, or drop strict mode to skip them "
+            "knowingly.")
     # _NODE comes from shutil.which (absolute path, no shell), and both arguments
     # are repo paths — no untrusted input reaches the command line.
     # TZ is PINNED, and not to UTC. The formatters render LOCAL time, so a UTC
@@ -1644,9 +1655,9 @@ def _facts_under_locale(locale: str) -> dict:
 
 
 @unittest.skipIf(not _NODE and not _STRICT,
-                 "node is not installed — skipping app.js unit tests")
+                 "node is not installed — skipping control-plane-ui unit tests")
 class PageScriptTests(unittest.TestCase):
-    """The pure decision helpers in app.js."""
+    """The pure decision helpers across the control-plane-ui modules."""
 
     probe: dict
 
@@ -2124,6 +2135,24 @@ class PageScriptTests(unittest.TestCase):
         self.assertEqual(lamp["down_busy"], "red")
         self.assertEqual(lamp["up_busy"], "amber")
         self.assertEqual(lamp["up_idle"], "green")
+
+    def test_favicon_uri_lights_only_the_active_lamp(self):
+        fav = self.probe["favicon"]
+        dim = fav["lamp_dim"]
+        self.assertLess(dim, 1)
+        prefix = "data:image/svg+xml,"
+        for state in ("red", "amber", "green"):
+            uri = fav[state]
+            self.assertTrue(uri.startswith(prefix))
+            # A raw '#' starts a URL fragment and truncates the SVG.
+            self.assertNotIn("#", uri)
+            svg = urllib.parse.unquote(uri[len(prefix):])
+            circles = re.findall(r"<circle\b[^>]*>", svg)
+            self.assertEqual(len(circles), len(fav["lamps"]))
+            for circle, (name, _cy, colour) in zip(circles, fav["lamps"], strict=True):
+                self.assertIn(f'fill="{colour}"', circle)
+                expected = "1" if name == state else str(dim)
+                self.assertIn(f'fill-opacity="{expected}"', circle)
 
     def test_backoff_doubles_from_one_second_and_caps(self):
         limits = self.probe["limits"]
@@ -4545,15 +4574,16 @@ class McpTabStartupSourceTests(unittest.TestCase):
         self.src = APP_JS.read_text()
 
     def test_the_stream_opening_does_not_load_the_mcp_tab(self):
-        onopen = re.search(r"es\.onopen = \(\) => \{(.*?)\n    \};", self.src, re.S)
-        self.assertIsNotNone(onopen, "es.onopen not found — did it move?")
+        onopen = re.search(r"onOpen:\s*\(\) => \{(.*?)\n    \},", self.src, re.S)
+        self.assertIsNotNone(onopen, "mountStream onOpen handler not found — did it move?")
         for call in self.LOADS:
             with self.subTest(call=call):
                 self.assertNotIn(call, onopen.group(1))
+        self.assertNotIn("mcp.js", _imports(STREAM_JS.read_text()))
 
     def test_the_page_loads_the_mcp_tab_at_startup(self):
-        # Between `connect();` and the first poll timer: the startup calls.
-        startup = self.src.split("\n  connect();\n", 1)[1].split("setInterval", 1)[0]
+        # Between `connectStream();` and the first poll timer: the startup calls.
+        startup = self.src.split("\n  connectStream();\n", 1)[1].split("setInterval", 1)[0]
         for call in self.LOADS:
             with self.subTest(call=call):
                 self.assertIn(f"\n  {call}", startup)
@@ -4585,9 +4615,9 @@ class PollGatingSourceTests(unittest.TestCase):
         its window elapses, so arrivals must keep landing whether or not the tab is in
         front — the title prefix is how they get noticed. Asserted because "gate the
         pollers" reads like advice that ought to apply to everything."""
-        self.assertRegex(self.src, r"\n  connect\(\);",
+        self.assertRegex(self.src, r"\n  connectStream\(\);",
                          "the stream is no longer started unconditionally")
-        self.assertNotRegex(self.src, r"if \(visible\(\)\) connect\(\)")
+        self.assertNotRegex(self.src, r"if \(visible\(\)\) connectStream\(\)")
 
     def test_returning_to_the_tab_refreshes_immediately(self):
         """Without this the operator faces up to four seconds of stale data at exactly
@@ -4632,7 +4662,7 @@ class PollGatingSourceTests(unittest.TestCase):
 
 _WATCHDOG_PROBE = r"""
 import { pathToFileURL } from "node:url";
-const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/app.js`).href);
+const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/stream.js`).href);
 const N = m.STREAM_SILENT_MS;
 console.log(JSON.stringify({
   helper: typeof m.shouldRetire,
@@ -4705,7 +4735,7 @@ class StreamWatchdogTests(unittest.TestCase):
 
 _STREAM_DOWN_PROBE = r"""
 import { pathToFileURL } from "node:url";
-const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/app.js`).href);
+const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/stream.js`).href);
 const D = m.STREAM_DOWN_DWELL_MS;
 const due = (permission, up, raised, now) =>
   m.streamDownNoticeDue(permission, up, 5000, now, raised);
@@ -4802,14 +4832,14 @@ def _connect_timeout(path: Path) -> float:
 
 
 class StreamWatchdogSourceTests(unittest.TestCase):
-    """The watchdog's wiring lives in `start()`, so what would fail silently is
+    """The watchdog's wiring lives in `stream.js`, so what would fail silently is
     asserted on the source: a gated watchdog stops in a hidden tab, which is where a
     hold is most likely to burn unseen; a green lamp on open shows a stream that sends
     headers and nothing else as live; and a backoff reset on open retries a backend
     that accepts and never delivers every 16 s forever."""
 
     def setUp(self):
-        self.src = _code(APP_JS.read_text())
+        self.src = _code(STREAM_JS.read_text())
 
     def _watchdog(self) -> str:
         m = re.search(r"setInterval\(\(\) => \{((?:(?!setInterval)[\s\S])*?shouldRetire"
@@ -4830,10 +4860,11 @@ class StreamWatchdogSourceTests(unittest.TestCase):
         self.assertNotIn("retryTimer", body)
 
     def test_open_is_not_delivery(self):
-        onopen = re.search(r"es\.onopen = \(\) => \{([\s\S]*?)\n    \};", self.src)
+        onopen = re.search(r"es\.onopen = \(\) => \{([\s\S]*?)\n  \};", self.src)
         self.assertIsNotNone(onopen, "es.onopen is gone")
         self.assertNotRegex(onopen.group(1), r"streamUp\s*=")
         self.assertNotRegex(onopen.group(1), r"\battempt\b")
+        self.assertRegex(onopen.group(1), r"\bonOpenHandler\(\);")
 
     def test_the_lamp_goes_green_only_on_the_edge(self):
         # Not once a second: a heartbeat on a live stream redraws nothing.
@@ -4845,14 +4876,14 @@ class StreamWatchdogSourceTests(unittest.TestCase):
     def test_a_retry_closes_the_connection_first(self):
         # Left open, a retired stream stays outstanding: every tick retires it again
         # and clears the pending retry, so it never reconnects.
-        retry = re.search(r"function retry\(why\) \{([\s\S]*?)\n  \}", self.src)
+        retry = re.search(r"function retry\(why\) \{([\s\S]*?)\n\}", self.src)
         self.assertIsNotNone(retry, "retry() is gone")
         self.assertRegex(retry.group(1), r"^\s*es\.close\(\);")
 
     def test_delivery_resets_the_backoff(self):
         # On the edge with the lamp: a stream that came back retries from 1 s the next
         # time, not from wherever the last outage left the backoff.
-        heard = re.search(r"function heard\(\) \{([\s\S]*?)\n  \}", self.src)
+        heard = re.search(r"function heard\(\) \{([\s\S]*?)\n\}", self.src)
         self.assertIsNotNone(heard, "heard() is gone")
         self.assertRegex(heard.group(1),
                          r"if \(!streamUp\) \{\s*streamUp = true;\s*attempt = 0;")
@@ -4861,16 +4892,22 @@ class StreamWatchdogSourceTests(unittest.TestCase):
         self.assertRegex(self.src, r'es\.addEventListener\("heartbeat", heard\);')
         self.assertRegex(self.src,
                          r'es\.addEventListener\("pending", e => \{\s*heard\(\);')
-        heard = re.search(r"function heard\(\) \{([\s\S]*?)\n  \}", self.src)
+        heard = re.search(r"function heard\(\) \{([\s\S]*?)\n\}", self.src)
         self.assertIsNotNone(heard, "heard() is gone")
         self.assertRegex(heard.group(1), r"^\s*lastHeard = performance\.now\(\);")
 
     def test_a_connection_is_timed_from_its_connect(self):
-        connect = re.search(r"function connect\(\) \{([\s\S]*?)\n  \}", self.src)
-        self.assertIsNotNone(connect, "connect() is gone")
+        connect = re.search(r"function connectStream\(\) \{([\s\S]*?)\n\}", self.src)
+        self.assertIsNotNone(connect, "connectStream() is gone")
         self.assertRegex(connect.group(1),
                          r'es = new EventSource\("/approvals/stream"\);\s*'
                          r"lastHeard = performance\.now\(\);")
+
+    def test_both_error_and_silence_mark_the_stream_lost(self):
+        self.assertRegex(self._watchdog(), r"\bstreamLost\(\);")
+        onerror = re.search(r"es\.onerror = \(\) => \{([\s\S]*?)\n  \};", self.src)
+        self.assertIsNotNone(onerror, "es.onerror is gone")
+        self.assertRegex(onerror.group(1), r"^\s*streamLost\(\);")
 
 
 class NotificationWiringSourceTests(unittest.TestCase):
@@ -5656,9 +5693,12 @@ class WithdrawnDepartureSourceTests(unittest.TestCase):
         self.assertIn("markStale(entry, conflictDeparture(d.status))", branch.group(1))
 
     def test_the_stream_hands_the_withdrawn_ids_to_the_render(self):
-        handler = re.search(r'es\.addEventListener\("pending"[\s\S]*?\n    \}\);',
-                            self.src)
-        self.assertIsNotNone(handler, "the pending handler is gone")
+        self.assertRegex(
+            STREAM_JS.read_text(),
+            r'es\.addEventListener\("pending",\s*e => \{\s*heard\(\);\s*'
+            r"onPendingHandler\(JSON\.parse\(e\.data\)\);")
+        handler = re.search(r"onPending:\s*d => \{[\s\S]*?\n    \},", self.src)
+        self.assertIsNotNone(handler, "the mountStream onPending handler is gone")
         self.assertIn("renderPending(renderableHolds(d.holds), new Set(d.withdrawn || []),",
                       handler.group(0))
 
@@ -5756,7 +5796,7 @@ class DuplicateBadgeSourceTests(unittest.TestCase):
         self.assertIn('entry.state === "confirming"', body)
 
 
-# Paths app.js actually requests, with each `${...}` interpolation replaced by a
+# Paths the UI modules actually request, with each `${...}` interpolation replaced by a
 # stand-in — and by MORE THAN ONE, because the ids in this app are not all the same
 # shape. An approval id is a uuid4 and its route accepts `[A-Za-z0-9._-]`; a rule id
 # is an integer and its route is bounded to digits, deliberately, since that segment
@@ -6209,7 +6249,7 @@ def _free_names(paths: list[Path]) -> dict[str, set[str]]:
 
 
 @unittest.skipIf(not _NODE and not _STRICT,
-                 "node is not installed — skipping app.js unit tests")
+                 "node is not installed — skipping control-plane-ui unit tests")
 class FreeNameTests(unittest.TestCase):
     """`_free_names`, which PageChecks runs over each page, shown to find a free name
     where a move leaves one."""
@@ -6487,7 +6527,7 @@ class PageChecks:
             names = [n.strip() for block in re.findall(r"^let ([\w\s,]+);$", js, re.M)
                      for n in block.split(",")]
             mounts = "\n".join(re.findall(
-                r"^(?:export )?function mount\w*\(\) \{\n(.*?)^\}", js, re.M | re.S))
+                r"^(?:export )?function mount\w*\([^)]*\) \{\n(.*?)^\}", js, re.M | re.S))
             for name in names:
                 declared_anywhere = True
                 lookup = rf"^\s+{name} = document\.getElementById\("
@@ -6564,9 +6604,24 @@ class ApprovalPageTests(PageChecks, unittest.TestCase):
         self.assertIn("pending-empty", ids)  # the keyed-render empty state
         return ids
 
+    def test_only_stream_js_assigns_stream_state(self):
+        # Assigning an imported binding fails only at run time (TypeError), which
+        # link-time import/export checks miss. Keep streamUp and pendingCount writable
+        # in stream.js alone, ignoring == / === comparisons.
+        assign = re.compile(
+            r"\b(?:streamUp|pendingCount)\s*(?:=(?!=)|[+-]=|\+\+|--)"
+            r"|(?:[+-]{2})\s*\b(?:streamUp|pendingCount)\b")
+        for name, js in self.texts().items():
+            if name == "stream.js":
+                continue
+            with self.subTest(module=name):
+                self.assertEqual(
+                    assign.findall(_code(js)), [],
+                    f"{name} assigns streamUp or pendingCount outside stream.js")
+
 
 @unittest.skipIf(not _NODE and not _STRICT,
-                 "node is not installed — skipping app.js unit tests")
+                 "node is not installed — skipping control-plane-ui unit tests")
 class PinnedAllowViewTests(unittest.TestCase):
     """How the MCP tab shows a pin: as stored, every non-ASCII character spelled out,
     and in words when it decides nothing."""
@@ -7514,7 +7569,7 @@ _INDENT_ORIGINALS = {
 
 
 @unittest.skipIf(not _NODE and not _STRICT,
-                 "node is not installed — skipping app.js unit tests")
+                 "node is not installed — skipping control-plane-ui unit tests")
 class PayloadIndentTests(unittest.TestCase):
     """The card shows the payload one field per line, and adds nothing but whitespace.
 
@@ -7623,7 +7678,7 @@ class PayloadIndentTests(unittest.TestCase):
 
 
 @unittest.skipIf(not _NODE and not _STRICT,
-                 "node is not installed — skipping app.js unit tests")
+                 "node is not installed — skipping control-plane-ui unit tests")
 class PayloadColourTests(unittest.TestCase):
     """The card colours the payload by kind, and colouring changes no text.
 

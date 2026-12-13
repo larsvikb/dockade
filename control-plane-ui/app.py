@@ -90,7 +90,7 @@ UI_DIR = os.environ.get("CONTROL_UI_DIR", "/opt/control-plane-ui")
 UI_MODULES = frozenset({"app.js", "audit.js", "dom.js", "egress-rules.js", "escape.js",
                         "holds.js", "leases.js", "list-status.js", "mcp.js", "payload.js",
                         "policy-export.js", "provenance.js", "saturation.js", "status.js",
-                        "time.js"})
+                        "stream.js", "time.js"})
 # The path behind each name, built here from the list and never from a request: the
 # name off the URL only picks an entry, so no string a caller sent reaches the
 # filesystem — which is also what lets a scanner see it, rather than having to trust
@@ -123,8 +123,8 @@ ALLOWED_HOSTNAMES = guards.allowed_hostnames("CONTROL_UI_ALLOWED_HOSTS",
 #
 # Both remain reachable on control-net for `docker exec` debugging, which is what they
 # are for; only the BROWSER's path to them is gone. Add a route here when a fetch needs
-# it, never in anticipation of one — a test asserts this list and app.js agree in both
-# directions.
+# it, never in anticipation of one — a test asserts this list and the UI modules agree
+# in both directions.
 _RELAY_ROUTES = (
     ("GET", re.compile(r"^/approvals/stream$")),
     ("POST", re.compile(r"^/approvals/[A-Za-z0-9_-]{1,128}/resolve$")),
@@ -372,7 +372,7 @@ async def proxy(path: str, request: Request) -> Response:
         # This is load-bearing for the SSE feed, not just tidiness. An EventSource
         # treats ANY non-200 as a PERMANENT close (readyState CLOSED, no built-in
         # retry), so a backend restart used to leave the page silently blind while its
-        # status line still read "reconnecting…". app.js now reconnects by hand from
+        # status line still read "reconnecting…". stream.js now reconnects by hand from
         # CLOSED with backoff; a legible 502 is what it reconnects from.
         return PlainTextResponse(
             f"control-plane backend unreachable: {type(exc).__name__}\n",

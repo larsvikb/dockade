@@ -115,7 +115,7 @@ function pinClause(pin) {
 //   prev     this function's last result for the card, or null;
 //   g        the card's entry in the last push, or undefined if it had none;
 //   leftS    seconds to the card's deadline;
-//   live     whether the stream is delivering (app.js's `streamUp`), since a kept
+//   live     whether the stream is delivering (stream.js's `streamUp`), since a kept
 //            entry is only current while it is;
 //   card     { id, pin, ranFirst }: the approval id the record files the call under,
 //            the pin the allow's answer reported, if any, and whether the call ran
@@ -567,7 +567,7 @@ export function notifyButton(state) {
 // ── the notices themselves ───────────────────────────────────────────────────
 // The one indicator that reaches OUTSIDE the tab. Everything else on the page needs
 // it to be looked at; see `approvalNotices` for why this one exists and
-// `shouldNotify` for when it fires, and `streamDownNoticeDue` in app.js for the second
+// `shouldNotify` for when it fires, and `streamDownNoticeDue` in stream.js for the second
 // notice, on the stream being down.
 //
 // The DOM half of this surface, wired by `mountNotify`, which `start()` calls. The
@@ -617,7 +617,7 @@ export function raiseNotice(n) {
     // from here, and a second way to dismiss next to the one the toast already has.
     // An ordinary notification fades after a few seconds into the OS notification
     // centre, which is where an operator who was away from the desk looks anyway;
-    // `closeNotice`, and `heard` in app.js, take it back out of there once what it
+    // `closeNotice`, and `heard` in stream.js, take it back out of there once what it
     // says is over.
     note = new Notification(n.title, { body: n.body, tag: n.tag || undefined });
   } catch (e) {

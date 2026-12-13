@@ -108,7 +108,7 @@ cross-cutting points are kept here.
 
 - **Reconnect.** An `EventSource` retries itself only from `CONNECTING`; a non-200 (the
   relay's 502 during a backend restart) puts it in `CLOSED` for good. So the relay
-  returns a clean 502 and `app.js` reconnects by hand with bounded backoff, instead of
+  returns a clean 502 and `stream.js` reconnects by hand with bounded backoff, instead of
   sitting on "reconnecting…" while blind — the exact failure the traffic light exists for.
   Silence past the watchdog's threshold, measured on the server's heartbeat interval,
   also reconnects, because a half-open socket behind the relay never errors.
@@ -241,7 +241,10 @@ it in beside these, so the page imports it as `./time.js` like any other; the te
 
 A surface's DOM code sits in its own module below the pure half, and `start()` mounts
 it. Its `mount…()` functions look up its elements into module-level `let`s and wire
-its listeners, since a lookup at import would fail under node. Its state lives in the
+its listeners, since a lookup at import would fail under node. When what a mounted
+surface drives still lives in `start()`'s locals (as `mountStream` receives `onOpen`
+and `onPending`), `mount…()` takes those callbacks as arguments so `start()` keeps its
+locals without adding exports. Its state lives in the
 module that writes it, and what other modules call is a named export, so a misspelling
 stops the page at link time, where the import test sees it, not at a click. A module
 that needs to know whether its view is up reads its section's `hidden`, which
@@ -387,7 +390,7 @@ must not fetch its own control logic or icons per page load) whose lit lamp mean
 after `CONTROL_HOLD_TIMEOUT`) rather than red = denied, with the
 pre-JS fallback amber ("unknown", not "all clear") and a `(n)` title prefix so the
 background tab nobody watches still shows the count. Rendering specifics (lamp opacity,
-`href`-reassignment throttling) are in `app.js`. Past the tab strip, **an opt-in desktop
+`href`-reassignment throttling) are in `stream.js`. Past the tab strip, **an opt-in desktop
 notification** is the only indicator that reaches an operator who is looking at
 something else — which a ~120s fuse makes the case worth covering, since the tab is not
 what they are watching while the hold burns. Opt-in literally: the Notification API
@@ -398,6 +401,6 @@ a notice when its hold leaves the queue however it left. The rules are `approval
 / `shouldNotify` in `holds.js`. A second notice fires on the stream being down past a
 dwell, on any view whatever the visibility, since an outage has no card on screen and a
 visible console can be an unwatched one, and withdraws itself when the stream is heard
-again; its rule is `streamDownNoticeDue` in `app.js`. The notifications' one
+again; its rule is `streamDownNoticeDue` in `stream.js`. The notifications' one
 environmental dependency: a secure context, which `127.0.0.1` satisfies over plain HTTP
 and another origin would not — so the button says so rather than going quiet.

@@ -88,7 +88,7 @@ PIN_ACTIONS = ("allow_pinned", "allow_pinned_lease")
 
 #: Seconds between the approvals stream's polls, which is also its heartbeat interval:
 #: a tick that finds nothing changed sends a heartbeat. The page's watchdog
-#: (``HEARTBEAT_MS`` in ``control-plane-ui/app.js``) is held equal to it by a test.
+#: (``HEARTBEAT_MS`` in ``control-plane-ui/stream.js``) is held equal to it by a test.
 STREAM_TICK_S = 1.0
 
 #: Where ``approvals_stream`` builds its payload, instead of the loop's default

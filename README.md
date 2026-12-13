@@ -541,8 +541,8 @@ dockade/
                             #   built from the root, for ui-common/
     app.py                  #   static UI at / + streaming reverse proxy to the backend,
                             #   and the address of the tasks UI for the header's link
-    app.js                  #   the approval console's behaviour — a file so the CSP can
-                            #   say script-src 'self'; pure helpers unit-tested under node
+    app.js                  #   the approval console's entry: mounts the surfaces and wires
+                            #   the pending queue — a file so the CSP can say script-src 'self'
     audit.js                #   the record as browsed: what a row says, how rows fold, the
                             #   filters and their query, the pager, coverage and outage summaries
                             #   — and the decisions view itself, which start() mounts
@@ -568,6 +568,8 @@ dockade/
                             #   which start() mounts
     status.js               #   what each polled table says about itself: its sentences for
                             #   empty, stale, or not yet loaded
+    stream.js               #   the SSE feed, bounded reconnect, silence watchdog, outage notice,
+                            #   and the traffic-light lamp and favicon they drive
     index.html              #   static shell + styles for the SSE approval console
     DESIGN.md               #   the browser boundary and the page's mechanics
     requirements.txt        #   pinned deps (fastapi, uvicorn, httpx, starlette) and their resolved closure

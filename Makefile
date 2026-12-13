@@ -220,6 +220,7 @@ REFFILES := $(SCRIPTS) \
             control-plane-ui/provenance.js \
             control-plane-ui/saturation.js \
             control-plane-ui/status.js \
+            control-plane-ui/stream.js \
             ui-common/escape.js \
             ui-common/list-status.js \
             ui-common/time.js \

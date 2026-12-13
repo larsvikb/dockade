@@ -1,21 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-/* dockade control-plane UI — page behaviour.
+/* dockade control-plane UI — entry module.
  *
- * Split out of index.html rather than left inline for two substantive reasons:
- *   - it lets the Content-Security-Policy this app now sends say `script-src 'self'`
- *     instead of `'unsafe-inline'`, which is the difference between a CSP that
- *     constrains an injection and one that merely decorates the response headers;
- *   - it makes the logic testable. `tests/test_control_plane_ui_js.py` runs the pure
- *     helpers below under node; script inline in an HTML file cannot be reached at all.
+ * Split out of index.html rather than left inline so the Content-Security-Policy can
+ * say `script-src 'self'` instead of `'unsafe-inline'`, which is the difference
+ * between a CSP that constrains an injection and one that merely decorates the
+ * response headers.
  *
- * The structure follows that second point, and mirrors the split the Python side
- * already uses: everything that DECIDES something is a pure function at the top,
- * exported for the tests; everything that TOUCHES THE DOM runs from `start()`,
- * which only a browser calls. Importing this file under node must therefore have
- * no side effects — if DOM work ever migrates to import time, the node test fails
- * at `import`, which is the intended alarm.
- *
- * This is the entry module; a surface with its own file is imported below.
+ * Each surface's pure helpers and DOM wiring live in the modules imported below;
+ * `start()` wires the remaining page shell and runs only in a browser. Importing this
+ * file under node must still have no side effects — if DOM work ever migrates to
+ * import time, the node test fails at `import`, which is the intended alarm.
  */
 
 import { mountAudit, refreshAudit } from "./audit.js";
@@ -32,82 +26,22 @@ import {
   toolRemaining, toolOutcomeMessage, grantedStep, holdRemaining, countdownState,
   departure, conflictDeparture,
   COUNTDOWN_URGENT_S, persistPreview, pinPreview, requestsLabel,
-  pendingAnnouncement, closeNotice, mountNotify, notifyArrivals, notifyState,
-  primeNotices, raiseNotice, syncNotifyButton,
+  pendingAnnouncement, closeNotice, mountNotify, notifyArrivals,
+  primeNotices, syncNotifyButton,
 } from "./holds.js";
 import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload,
          resultDisclosure }
   from "./payload.js";
 import { mountPolicyExport } from "./policy-export.js";
 import { mountSaturation, receiveSaturation, renderSaturation } from "./saturation.js";
+import {
+  connectStream, mountStream, setPendingCount, streamUp, updateIndicators,
+} from "./stream.js";
 import { fmtTime } from "./time.js";
-
-// ── pure decision helpers (unit-tested) ─────────────────────────────────────
-
-// Which traffic-light lamp is lit. RED is the stream being down, not a denial:
-// being blind is worth more alarm than being busy, because a hold nobody sees
-// default-denies when CONTROL_HOLD_TIMEOUT elapses.
-function lampState(streamUp, pendingCount) {
-  return !streamUp ? "red" : pendingCount ? "amber" : "green";
-}
-
-// Reconnect delay for the approvals stream: doubling from 1s, capped at 30s.
-// No jitter on purpose — jitter exists to de-synchronise a fleet of clients, and
-// this page has exactly one operator, so determinism is worth more than herd
-// avoidance (and makes the delay assertable).
-const RECONNECT_MIN_MS = 1000;
-const RECONNECT_MAX_MS = 30000;
-function backoffDelay(attempt) {
-  return Math.min(RECONNECT_MIN_MS * 2 ** Math.max(0, attempt), RECONNECT_MAX_MS);
-}
-
-// The server's heartbeat interval: STREAM_TICK_S in api_approvals.py, held equal by a
-// test. A healthy stream sends an event at least this often.
-const HEARTBEAT_MS = 1000;
-// How long the stream may be silent before the watchdog retires the connection. A
-// slow legitimate tick is the sleep plus a payload build that takes holds._LOCK twice,
-// each able to wait out the store's 5 s busy timeout: 11 s. Past this, holds are
-// stalled too, so red is honest.
-const STREAM_SILENT_MS = 15 * HEARTBEAT_MS;
-// Whether the watchdog retires the current connection: one is outstanding (open, or
-// the browser's own retry) and nothing was heard from it, or since connecting, for
-// STREAM_SILENT_MS. With no connection outstanding a retry is already pending, and
-// acting would postpone it. Times are monotonic milliseconds.
-function shouldRetire(lastHeard, now, outstanding) {
-  return outstanding && now - lastHeard >= STREAM_SILENT_MS;
-}
-
-// How long the stream may stay down before the page raises a desktop notice saying it
-// cannot see approvals. Counted from a 502 (the relay while the backend restarts),
-// backoffDelay retries at 1, 3, 7, 15 and 31 s and then at 61 s: a restart the 31 s
-// retry rides out never notifies, and an outage still standing after it is reported
-// 16 s before the 61 s retry could end it.
-const STREAM_DOWN_DWELL_MS = 45 * 1000;
-// The notice. Its tag is no approval id (those are hex), so it and a hold's notice
-// never replace each other.
-const STREAM_DOWN_NOTICE = {
-  title: "Dockade cannot see approvals",
-  body: "The approvals stream is down, so a hold raised meanwhile default-denies "
-      + "unseen.",
-  tag: "stream-down",
-};
-// Whether the stream-down notice is due: notifications granted, the stream down since
-// `downSince` for the dwell, and none raised in this outage yet (`raised`), so a
-// dismissed notice is not raised again until the stream has been heard. On any view,
-// visible or not: a visible console can be an unwatched one, and an outage has no card
-// on screen to spare it, as an arrival on the Approvals view has. Times are monotonic
-// milliseconds.
-function streamDownNoticeDue(permission, streamUp, downSince, now, raised) {
-  return permission === "granted" && !streamUp && !raised
-    && now - downSince >= STREAM_DOWN_DWELL_MS;
-}
 
 // ── the page ────────────────────────────────────────────────────────────────
 
 function start() {
-  // ── state the indicators read ─────────────────────────────────────────────
-  let pendingCount = 0;      // approvals waiting on a human
-  let streamUp = false;      // is the SSE feed actually delivering?
   // Seconds a hold waits before it default-denies, from GET /api/config. Stays null
   // until the backend says, and the page works without it — one fewer thing that can
   // stop an approval from reaching a human.
@@ -180,88 +114,8 @@ function start() {
     document.getElementById("tab-" + next).focus();
   });
 
-  // ── indicators (favicon + title + badges) ─────────────────────────────────
-  // A traffic light whose three lamps map onto the three states that matter (see
-  // lampState). All three keep their OWN colour at every state and only the
-  // brightness moves: with the inactive lamps greyed out the icon is a dark
-  // rectangle carrying one small coloured dot and stops reading as a traffic light
-  // at 16px, which is the size that actually matters. The cost is honest —
-  // dim-to-bright is a weaker peripheral signal than grey-to-colour, so the `(n)`
-  // title prefix does most of the work of catching the eye in a background tab.
-  const LAMP_DIM = 0.26;
-  const LAMPS = [["red", 9, "#d1242f"], ["amber", 16, "#d29922"],
-                 ["green", 23, "#2ea043"]];
-  const favicon = document.getElementById("favicon");
-
-  function faviconURI(state) {
-    const svg =
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">` +
-      `<rect x="8" y="1" width="16" height="30" rx="5" fill="#0f1115"` +
-      ` stroke="#39404e" stroke-width="1.5"/>` +
-      LAMPS.map(([name, cy, colour]) =>
-        `<circle cx="16" cy="${cy}" r="4" fill="${colour}"` +
-        ` fill-opacity="${state === name ? 1 : LAMP_DIM}"/>`).join("") +
-      `</svg>`;
-    // encodeURIComponent, not raw: '#' in the colours would otherwise start a
-    // fragment and truncate the SVG.
-    return "data:image/svg+xml," + encodeURIComponent(svg);
-  }
-
-  let faviconState = null;
-
-  function updateIndicators() {
-    const state = lampState(streamUp, pendingCount);
-    // Only touch the <link> when the state actually CHANGES. This runs on every
-    // poll (~15x a minute, forever), and browsers treat each href assignment as a
-    // fresh favicon load — which is wasted work at best and a visibly flickering
-    // tab icon at worst.
-    if (state !== faviconState) {
-      faviconState = state;
-      favicon.href = faviconURI(state);
-    }
-    // Title prefix so a BACKGROUND tab shows the count in the tab strip — the
-    // case that matters, since nobody watches this page while working.
-    document.title = (pendingCount ? `(${pendingCount}) ` : "") +
-      "dockade control plane";
-
-    const pa = document.getElementById("badge-approvals");
-    pa.textContent = String(pendingCount);
-    pa.classList.toggle("hot", pendingCount > 0);
-  }
-
   // ── desktop notifications: holds.js ───────────────────────────────────────
   mountNotify();
-
-  // The stream-down notice (`streamDownNoticeDue`), kept out of holds.js's `notices`
-  // so that no hold's leaving closes it. `downSince` is when the stream last went
-  // down, set on the edge only, so an error repeated while down does not restart the
-  // dwell; the stream starts down, so a page that never reaches it notifies too.
-  // `downRaised` holds until the stream is heard: one notice per outage. A stream
-  // heard for a moment at least once a dwell never notifies, each hearing ending the
-  // outage.
-  let downSince = performance.now();
-  let downNotice = null;
-  let downRaised = false;
-
-  function streamLost() {
-    if (streamUp) downSince = performance.now();
-    streamUp = false;
-    updateIndicators();
-  }
-
-  function notifyStreamDown() {
-    if (!streamDownNoticeDue(notifyState(), streamUp, downSince, performance.now(),
-                             downRaised)) return;
-    downRaised = true;
-    downNotice = raiseNotice(STREAM_DOWN_NOTICE);
-  }
-
-  function closeStreamDownNotice() {
-    downRaised = false;
-    if (!downNotice) return;
-    downNotice.close();
-    downNotice = null;
-  }
 
   // ── pending approvals, keyed by approval id ───────────────────────────────
   const pendingEl = document.getElementById("pending");
@@ -1043,7 +897,7 @@ function start() {
   // `grants`: the push's `granted`, how the tool asks allowed lately stand.
   function renderPending(list, withdrawn, grants) {
     granted = new Map(grants.map(g => [g.id, g]));
-    pendingCount = list.length;
+    setPendingCount(list.length);
     const { add, gone } = diffPending([...cards.keys()], list);
     // Before the DOM work, so the announcement reflects what is arriving rather than
     // racing the cards that carry it.
@@ -1201,99 +1055,23 @@ function start() {
   // ── the live leases: leases.js ────────────────────────────────────────────
   mountLeases();
 
-  // ── the approvals feed, and the reconnect it used to lack ─────────────────
-  const conn = document.getElementById("conn");
-  let es = null;
-  let attempt = 0;
-  let retryTimer = null;
-  // When the stream was last heard from, or when it was opened if not since: what the
-  // watchdog measures silence from. performance.now(), not Date.now(), so a wall-clock
-  // step cannot fake or hide a silence.
-  let lastHeard = 0;
-
-  function setConn(text, cls) { conn.textContent = text; conn.className = cls; }
-
-  // An event arrived, a heartbeat or a pending payload. Green means delivering, not
-  // open: a payload build stuck in its worker thread sends the headers and then
-  // nothing. So the lamp, the "live" text and the backoff reset are here rather than in
-  // onopen, and only on the edge, so a heartbeat a second does not redraw the page.
-  function heard() {
-    lastHeard = performance.now();
-    if (!streamUp) {
-      streamUp = true;
-      attempt = 0;
-      setConn("live", "up");
-      updateIndicators();
-      closeStreamDownNotice();
-    }
-  }
-
-  // Close the connection and try again after the backoff: from CLOSED after an error,
-  // and from a silence the watchdog caught.
-  function retry(why) {
-    es.close();
-    // Defensive: connect() clears it too, and nothing arms one while one is pending.
-    clearTimeout(retryTimer);
-    const delay = backoffDelay(attempt++);
-    setConn(`${why} — retrying in ${Math.round(delay / 1000)}s`, "down");
-    retryTimer = setTimeout(connect, delay);
-  }
-
-  function connect() {
-    clearTimeout(retryTimer);
-    // Defensive: its callers find es null (first load) or closed (the retry).
-    if (es) es.close();
-    es = new EventSource("/approvals/stream");
-    lastHeard = performance.now();
-    es.onopen = () => {
-      setConn("connecting…", "down");
+  // ── the approvals feed, reconnect, watchdog and lamp: stream.js ───────────
+  mountStream({
+    onOpen: () => {
       // Re-read the config on every (re)connect rather than once at load: a card can
       // only exist because this stream delivered it, so this is the earliest useful
       // moment — and a reconnect may be a restarted backend with a different window.
       refreshConfig();
-    };
-    es.addEventListener("heartbeat", heard);
-    es.addEventListener("pending", e => {
-      heard();
-      const d = JSON.parse(e.data);
+    },
+    onPending: d => {
       receiveSaturation(d.saturation || null);
       // Empty from a backend that predates the key: those cards keep the hedge. The
       // same for `granted`, whose cards then read "waiting for its result" and point
       // at the record at their deadline.
       renderPending(renderableHolds(d.holds), new Set(d.withdrawn || []),
                     Array.isArray(d.granted) ? d.granted : []);
-    });
-    es.onerror = () => {
-      // The feed is the only thing that tells us about pending approvals, so losing
-      // it means we are blind, not idle — say so in the light rather than sitting on
-      // a stale green.
-      streamLost();
-      // The distinction the old code missed: EventSource retries BY ITSELF only from
-      // CONNECTING. A non-200 response or a wrong MIME type puts it in CLOSED for
-      // good — and that is reachable in ordinary operation, because the relay answers
-      // 502 while the backend restarts. The page then sat on "reconnecting…"
-      // indefinitely: blind, and claiming otherwise. Reconnect by hand from CLOSED.
-      if (es.readyState !== EventSource.CLOSED) {
-        setConn("reconnecting…", "down");
-        return;
-      }
-      retry("stream closed");
-    };
-  }
-
-  // The watchdog. A half-open socket behind the relay never fires onerror, and a stuck
-  // payload build sends nothing at all, so silence is the only sign of either; it gets
-  // the same reconnect as an error. Not gated on visibility, as the stream is not.
-  // Only a connection still outstanding is retired: a closed one has its retry
-  // pending already. Its tick raises the stream-down notice too, ahead of that early
-  // return, which an outage mostly takes, its connection closed with a retry pending.
-  setInterval(() => {
-    notifyStreamDown();
-    const outstanding = es !== null && es.readyState !== EventSource.CLOSED;
-    if (!shouldRetire(lastHeard, performance.now(), outstanding)) return;
-    streamLost();
-    retry("stream silent");
-  }, HEARTBEAT_MS);
+    },
+  });
 
   // ── MCP servers, tool policy and pinned allows: mcp.js ────────────────────
   mountMcp();
@@ -1325,7 +1103,7 @@ function start() {
   showView(current);
   syncNotifyButton();
   showTasksLink();
-  connect();
+  connectStream();
   refreshAudit();
   refreshRules();
   refreshLeases();
@@ -1384,9 +1162,6 @@ function start() {
   });
 }
 
-// Browser: run the page. Node (the unit tests): import the pure helpers and touch
-// nothing — see the header comment on why importing this file must be side-effect free.
+// Browser: run the page. Node (the free-name check): import with no side effects —
+// see the header comment on why DOM work stays inside `start()`.
 if (typeof document !== "undefined") { start(); }
-export { lampState, backoffDelay, RECONNECT_MIN_MS, RECONNECT_MAX_MS, shouldRetire,
-         HEARTBEAT_MS, STREAM_SILENT_MS, streamDownNoticeDue, STREAM_DOWN_DWELL_MS,
-         STREAM_DOWN_NOTICE };

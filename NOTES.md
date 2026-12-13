@@ -794,7 +794,9 @@ Measured 2026-09-30 on the reference machine. The shell measured was
 **Size.** Each Debian package installed as one layer on top of the existing 1.20 GB
 `claude-sandbox`: `chromium` adds **701 MB** (42s to build the layer),
 `chromium-headless-shell` **542 MB** (31s). The image this repo builds with the shell
-came out 543 MB over the one without. The gap is smaller than the names suggest, most
+came out 543 MB over the one without. In `antigravity-sandbox` (2026-12-13,
+`156.0.8078.129-1~deb13u1`), the same `chromium-headless-shell` layer measured **552 MB**
+in `docker history`. The gap is smaller than the names suggest, most
 likely because most of either is the engine and the libraries they share. What the
 extra 160 MB buys is the current headless mode: Chrome 132 removed the old one from
 the browser, and it survives only as the separate headless-shell build, which Debian's
@@ -1687,7 +1689,9 @@ is a 404 page). Read, then run under `bash -x` with HOME in the scratch dir:
 
 **Login (H1).**
 
-- *Headless:* it works with no browser in the container. agy prints an
+- *Headless:* it works with no graphical display even with `chromium-headless-shell`
+  and `xdg-open` installed (this 2026-11-20 run was already inside `claude-sandbox`,
+  where both were present; re-measured on agy 1.5.30 below). agy prints an
   `accounts.google.com` URL (PKCE, `redirect_uri`
   `https://antigravity.google/oauth-callback`) and takes the code pasted back. In
   print mode it waits 60 s for the code and then fails; the interactive CLI is the
@@ -1754,7 +1758,8 @@ twenty more `browser_*` tools, `generate_image`, `call_mcp_tool`, `run_command`,
 call, the model listed fourteen: `ask_question`, `define_subagent`, `edit_file`,
 `invoke_subagent`, `manage_subagents`, `manage_task`, `read_file`, `run_command`,
 `run_workflow`, `schedule`, `search_web`, `send_message`, `swarm`, `write_file`. Asked
-to use `read_url_content` or the browser tools, it said they were not available.
+to use `read_url_content` or the browser tools, it said they were not available
+(re-measured on agy 1.5.30 in `antigravity-sandbox` below).
 That list is the model's own report, not the request.
 
 - `--sandbox` (agy's terminal sandbox) cannot start under the sandbox's dropped
@@ -1766,14 +1771,15 @@ That list is the model's own report, not the request.
 - `--mode auto`: "not available for this account; continuing in the default mode",
   though `/settings` shows `agentMode auto` and the interactive CLI says "Auto is now
   the default agent mode".
-- `/browser`: not driven, and the browser tools were not offered to the model.
+- `/browser`: not driven here, and the browser tools were not offered to the model
+  (re-measured on agy 1.5.30 below).
 
 **Server-side reach (H5).** Nothing tried here fetched a never-approved host
 (`httpbin.org`, which the operator refused) client-side. No CONNECT to it ever
 reached the relay.
 
 - `read_url_content` and the browser: not offered to the model, as above, so not
-  measured.
+  measured (re-measured on agy 1.5.30 below).
 - `search_web` runs on Google's side as search grounding ("Vertex AI Search
   Grounding"; sources come back as `vertexaisearch.cloud.google.com` redirects). Given
   `https://httpbin.org/anything/<fresh marker>`, it returned a general description of
@@ -2023,6 +2029,49 @@ files:
   `description` only) loaded cleanly. Live `antigravity.google/docs/subagents`
   (fetched the same day) documents automatic workspace discovery for custom subagents
   under `<dir>/.agents/agents/<name>.md`.
+
+**agy 1.5.30 with `chromium-headless-shell` in `antigravity-sandbox` (2026-12-13).**
+Re-measured inside `antigravity-sandbox` built from task 547 (`agy` `1.5.30`,
+`chromium-headless-shell` `156.0.8078.129-1~deb13u1`, `/usr/bin/xdg-open` present),
+using a scratch `HOME`, `env -i`, `antigravity-sandbox/settings.json` and a local
+logging relay to `egress-proxy`:
+
+- *Browser tools (M1).* The `stream-json` `init` event still lists 60 tools including
+  `open_browser_url`, `read_browser_page`, and the `browser_*` tools. Asked to list
+  what it can call, the model returned 15 tools (`ask_question`, `define_subagent`,
+  `edit_file`, `invoke_subagent`, `manage_subagents`, `manage_task`, `read_file`,
+  `run_command`, `run_workflow`, `schedule`, `search_web`, `send_message`, `swarm`,
+  `update_steps`, `write_file`) — no built-in browser tools or `read_url_content`.
+  Asked to fetch `https://httpbin.org/anything/<fresh marker>` using only a
+  built-in browser tool during a window where the operator refused `httpbin.org`, it
+  replied that no built-in browser tools are available in the session; `ps` showed
+  no browser child and the relay logged only `aicode.googleapis.com`,
+  `daily-cloudcode-pa.googleapis.com`, `lh3.googleusercontent.com`,
+  `play.googleapis.com` and `www.googleapis.com` (never `httpbin.org`).
+- *`/browser` (M1).* Driven interactively in a PTY with
+  `/browser fetch https://httpbin.org/anything/<fresh marker>`, agy spawned a
+  `browser` subagent and `chrome_devtools` MCP via
+  `npm exec chrome-devtools-mcp@latest --no-usage-statistics --no-performance-crux --autoConnect`
+  (reaching `registry.npmjs.org:443` through the relay), spawned no
+  `chromium-headless-shell` process, and failed with Chrome launch / missing port
+  configuration errors (`chrome_devtools` MCP terminated; no request to `httpbin.org`
+  reached the relay).
+- *Login (M2).* From a signed-out scratch `HOME` under `env -i` with `xdg-open` and
+  `chromium-headless-shell` on `PATH`, `agy login` immediately printed `"Browser
+  sign-in isn't available here (no graphical display available); switching to manual
+  code entry."` and the `accounts.google.com` PKCE URL; `ps` showed neither
+  `xdg-open` nor `chromium-headless-shell` spawned.
+- *Limits (M3) and UI harness (M4).* While `agy` sat in a live session and
+  `make ui-test DOCKADE_REQUIRE_TOOLS=1` ran (2,979 samples at 0.1 s of `/proc` and
+  `/sys/fs/cgroup/{pids,memory}.current`), baseline was 23 pids (`agy`: 6 procs /
+  21 threads) and 832.9 MiB; during the run, `pids.current` peaked at **128 of 512**
+  (`pids.peak` 128) and `memory.current` at **1190.4 MiB** (`memory.peak`
+  **1197.8 MiB** of 4096.0 MiB), with `/proc` group peaks of `agy` 8 procs / 26
+  threads, `chromium-headless-shell` 7 procs / 93 threads, and `make`/`node` 2 procs /
+  12 threads. All 212 `make ui-test` cases passed on `Chromium 156.0.8078.129`
+  (approval 50/50, failing-state 60/60, tasks 102/102), and
+  `make ui-diff UI_DIFF_PAGE=tasks` ran both `main` and the branch with 0 failed
+  steps (diverging only on the pre-existing post-reload `@+ms` clock drift in task 332).
 
 ## Encrypted MCP secrets on tmpfs: host check on the reference machine
 

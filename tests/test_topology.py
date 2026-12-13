@@ -2859,12 +2859,14 @@ class EveryMultiHomedServiceForwardsNothingTests(unittest.TestCase):
 class SandboxToolchainPinsAgreeTests(unittest.TestCase):
     """Each sandbox image that copies claude-sandbox/Dockerfile's toolchain copies its
     pins too: the hadolint ARGs, which CI reads from Claude's file alone, and the
-    NodeSource major. A copy left behind on a bump would lint, or run node, with
-    another version than CI and the other images, and nothing at build time says so.
-    The apt set and the pipx installs are unpinned in every image, so there is nothing
-    of theirs to hold equal."""
+    NodeSource major. Both tier-1 images also share the ``chromium-headless-shell``
+    ``RUN`` layer (package, flags and build-time render check), so a copy left behind
+    or edited alone would build with another render check, silently. The baseline apt
+    set and the pipx installs are unpinned in every image, so there is nothing of
+    theirs to hold equal."""
 
     CLAUDE = "claude-sandbox/Dockerfile"
+    TIER_1 = (CLAUDE, "antigravity-sandbox/Dockerfile")
     HADOLINT = re.compile(r"^ARG (HADOLINT_[A-Z0-9_]+)=(\S+)$", re.M)
     NODESOURCE = re.compile(r"deb\.nodesource\.com/setup_(\d+)\.x")
 
@@ -2897,6 +2899,22 @@ class SandboxToolchainPinsAgreeTests(unittest.TestCase):
         for name, found in majors.items():
             with self.subTest(dockerfile=name):
                 self.assertEqual(found, majors[self.CLAUDE])
+
+    def test_tier_1_images_share_chromium_headless_shell_layer(self):
+        files = self._dockerfiles()
+        layers = {}
+        for name in self.TIER_1:
+            found = [
+                instr for _, instr in _dockerfile_instructions(files[name])
+                if instr.split(None, 1)[0].upper() == "RUN"
+                and "chromium-headless-shell" in instr
+            ]
+            self.assertEqual(
+                len(found), 1,
+                f"{name} should have one chromium-headless-shell RUN layer",
+            )
+            layers[name] = found[0]
+        self.assertEqual(layers["antigravity-sandbox/Dockerfile"], layers[self.CLAUDE])
 
 
 class EveryImageIsBuiltTests(unittest.TestCase):

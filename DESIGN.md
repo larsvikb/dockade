@@ -156,9 +156,10 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
 - local scratch DB, cache, docs mirror
 - headless browser **only if** its egress is forced through the governed proxy
   (otherwise it is an ungoverned egress hole — treat as governed). The one in
-  Claude's image qualifies without being a service: it runs inside the sandbox, so its
-  egress is the sandbox's — the proxy in governed mode, and in the standalone fallback
-  the same direct allowlist as every other process there.
+  either tier-1 image (`claude-sandbox` and `antigravity-sandbox`) qualifies without
+  being a service: it runs inside the sandbox, so its egress is the sandbox's — the
+  proxy in governed mode, and in Claude's standalone fallback the same direct
+  allowlist as every other process there.
 
 ## Networks
 
@@ -919,7 +920,7 @@ spot is less acceptable than WebSearch's.
 
 ### Antigravity (`run-antigravity-sandbox.sh`)
 
-Measured in a tier-1 sandbox on agy 1.5.13 and 1.5.16 (`NOTES.md` → "agy behind
+Measured in a tier-1 sandbox on agy 1.5.13, 1.5.16 and 1.5.30 (`NOTES.md` → "agy behind
 dockade's proxy, measured before its tier"); re-test when agy adds or changes tools.
 Vendor console: Gemini Enterprise, for business accounts only, so a personal account
 has no switch for any row below.
@@ -930,7 +931,7 @@ has no switch for any row below.
 | `read_url_content` | unmeasured: the model was never offered it | **No**, if server-side | if it fetches on Google's side, a GET to a URL the agent chooses: an ungoverned egress path, not only intake. **Accepted** by the operator's decision, not on WebSearch's terms |
 | Remote agents (`--remote-agent`) | server-side (Google-hosted agents) | **No** | whatever the account has connected at Google, such as GitHub repos and Drive files. **Accepted**; connect nothing there. The measured Starter account did not offer them |
 | Remote control (`--remote-control`, `agy remote-control`) | client-side, over a host of its own, `jetski-webchannel.googleapis.com` | at the transport, if refusing that host switches it off | a remote UI that prompts and approves in the sandbox. **Accepted**; the host stays unapproved. Whether refusing it switches remote control off is unmeasured, and if it does not, that hole is accepted for the tier's first version |
-| Browser tools (`open_browser_url`, `read_browser_page`, `browser_*`) | not offered to the model | — | none while not offered; the image has no browser |
+| Browser tools (`open_browser_url`, `read_browser_page`, `browser_*`) | not offered to the model (in 1.5.13 or in 1.5.30 with `chromium-headless-shell` installed); `/browser` runs `npm exec chrome-devtools-mcp --autoConnect` through the governed proxy and fails with no running Chrome | — | none while built-in browser tools are not offered and `/browser` cannot attach |
 | `run_command` / file / subagent tools | client-side | Yes | — (local, firewall-governed) |
 | MCP tools via the gateway | client-side | Yes | — (the gateway is the choke point; see "MCP gateway") |
 

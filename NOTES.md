@@ -877,6 +877,10 @@ tests pass on the tier-1 image's Debian shell, since moved to 156.0.8078.79, so 
 versions of skew changed no verdict. The tests assert on DOM, text and requests, never
 pixels.
 
+Measured 2026-12-13: `playwright-core` 1.65.2 (Chromium 159.0.8154.6) drives Debian's
+`chromium-headless-shell` 156.0.8078.129 through `make ui-test` with all tests passing,
+showing the driver three majors ahead of the browser works for this harness as well.
+
 ## The UI harness had three races, all between it and the page
 
 Measured 2026-11-04 and again 2026-11-05 on `playwright-core` 1.63.0 and the Debian

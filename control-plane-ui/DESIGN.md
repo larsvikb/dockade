@@ -331,8 +331,9 @@ not available" in `DESIGN.md`.
 **Why the browser tests are a target of their own, `make ui-test`.** A hand-rolled stub
 DOM would catch the value-flow class but largely asserts its own shape and needs editing
 on every markup change; a headless browser runs the page itself. In `make test` it would
-break the property that this suite runs identically on a host, in CI **and inside the
-sandbox image**: the image carries a headless browser (`claude-sandbox/Dockerfile`), but
+break the property that this suite runs identically on a host, in CI **and inside a
+tier-1 sandbox image**: either tier-1 image carries a headless browser
+(`claude-sandbox/Dockerfile` and `antigravity-sandbox/Dockerfile`), but
 a host without one would skip such a test, and CI's strict mode (`DOCKADE_REQUIRE_TOOLS`)
 would fail it, which is the "silently checks nothing" failure that mode exists to
 prevent. So `make ui-test` SKIPs without node or a browser, FAILs under strict mode, and
@@ -351,7 +352,7 @@ oracle is the previous page, so there are no expected values to keep up, and the
 question only has an answer on a branch — which is what keeps it out of `check`. The
 page's expected values are `make ui-test`'s, above; the two share the harness's page
 setup (`tests/ui-harness/page.js`).
-Neither the host nor CI runs it; a move PR runs it in Claude's tier-1 image.
+Neither the host nor CI runs it; a move PR runs it in either tier-1 image.
 Each move PR adds the steps that exercise its surface to
 `tests/ui-harness/scenario.js`; the tasks page has its own
 (`tests/ui-harness/tasks-scenario.js`, `make ui-diff UI_DIFF_PAGE=tasks`).

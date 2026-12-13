@@ -13,14 +13,16 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 #
 # Mirrors claude-sandbox/ on purpose: same base, same non-root user, same capability
 # model, the SAME shared boundary scripts from sandbox-common/, and the same lint
-# toolchain, so an agy session can run this repo's `make lint consistency test` as a
-# Claude session can. What differs is the CLI, its config and its credential: a
-# Google session login, kept in this tier's own config volume. No browser: agy's
-# browser tools were not offered to the model when they were measured (NOTES.md,
-# "agy behind dockade's proxy, measured before its tier"), and a test that drives a
-# page in a real browser engine runs in Claude's image.
+# toolchain, so an agy session can run this repo's `make lint consistency test ui-test`
+# as a Claude session can. What differs is the CLI, its config and its credential: a
+# Google session login, kept in this tier's own config volume. Installs
+# chromium-headless-shell for `make ui-test`/`ui-diff`; agy's own browser tools were
+# not offered to the model in 1.5.13 or in 1.5.30 with this shell installed (and
+# `/browser` spawns `chrome-devtools-mcp --autoConnect`, which fails with no Chrome
+# remote-debugging port), see NOTES.md, "agy behind dockade's proxy, measured before
+# its tier".
 
-# Baseline Linux + dev stack: claude-sandbox/Dockerfile's set, without the browser.
+# Baseline Linux + dev stack: claude-sandbox/Dockerfile's set.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl wget ca-certificates gnupg \
     git openssh-client \
@@ -32,6 +34,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     shellcheck \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && update-alternatives --set editor /usr/bin/vim.basic
+
+# chromium-headless-shell — copied verbatim from claude-sandbox/Dockerfile (see its
+# comment there for package choice, flags and build-time render check), and held equal
+# across both tier-1 images by tests/test_topology.py.
+RUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* \
+    && dpkg-query -W chromium-headless-shell \
+    && profile="$(mktemp -d)" \
+    && out="$(timeout 60 chromium-headless-shell --headless --no-sandbox \
+              --disable-dev-shm-usage --user-data-dir="$profile" \
+              --dump-dom 'data:text/html,<p>ok</p>' 2>"$profile.err" || true)" \
+    && if [[ "$out" != *'<p>ok</p>'* ]]; then \
+         echo "chromium-headless-shell did not render within 60s; stderr ends:" >&2; \
+         tail -n 20 "$profile.err" >&2; exit 1; \
+       fi \
+    && rm -rf "$profile" "$profile.err"
 
 # Node.js — the same LTS line as claude-sandbox/Dockerfile, held equal by
 # tests/test_topology.py.

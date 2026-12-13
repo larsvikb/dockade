@@ -42,6 +42,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # browser's wrapper, nothing adds it for the shell. The build renders a page with both.
 # To keep it off the proxy, pass --proxy-server=direct://: the shell takes its proxy
 # from https_proxy and ignores --no-proxy-server (NOTES.md).
+#
+# antigravity-sandbox/Dockerfile copies this RUN layer verbatim, held equal by
+# tests/test_topology.py.
 RUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && dpkg-query -W chromium-headless-shell \

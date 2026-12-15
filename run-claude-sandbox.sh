@@ -57,6 +57,11 @@ source "$SCRIPT_DIR/sandbox-lib.sh"
 
 # Image tag to build/run. Override with SANDBOX_IMAGE to A/B-test a variant
 # (e.g. an alternate base image) without clobbering the default `claude-sandbox`.
+# `make rebuild` and `make verify-build` ignore it (and neither rebuilds an
+# operator overlay, `<tag>-operator`), rebuilding only the default tag:
+# `SANDBOX_IMAGE=<tag> ./run-claude-sandbox.sh --build-only` rebuilds this
+# checkout's Dockerfile under that tag; an image built elsewhere is rebuilt where
+# it was built.
 # SANDBOX_JDK=21 adds a JDK and suffixes the tag (`claude-sandbox-jdk21`); see
 # sc_jdk_variant and README.md, "Java in the sandbox".
 sc_jdk_variant "${SANDBOX_IMAGE:-claude-sandbox}"

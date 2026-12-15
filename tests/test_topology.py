@@ -2917,6 +2917,26 @@ class SandboxToolchainPinsAgreeTests(unittest.TestCase):
         self.assertEqual(layers["antigravity-sandbox/Dockerfile"], layers[self.CLAUDE])
 
 
+def _launcher_image_tags() -> dict[str, tuple[str, str]]:
+    """Each sandbox launcher's ``(image_env_var, default_tag)``, derived from its
+    ``${NAME:-default}`` expansion rather than hardcoded."""
+    launchers = sorted(ROOT.glob("run-*-sandbox.sh"))
+    if not launchers:
+        raise AssertionError("no run-*-sandbox.sh launcher found")
+    tags: dict[str, tuple[str, str]] = {}
+    for launcher in launchers:
+        matches = re.findall(
+            r'^(?:IMAGE_NAME=|sc_jdk_variant )"\$\{([A-Z0-9_]+):-([^}]+)\}"$',
+            launcher.read_text(), re.M)
+        if len(matches) != 1:
+            raise AssertionError(
+                f"{launcher.name} should read its image tag once as ${{NAME:-default}}, "
+                f"got {matches!r}")
+        var, default = matches[0]
+        tags[launcher.name] = (var, default)
+    return tags
+
+
 class EveryImageIsBuiltTests(unittest.TestCase):
     """`make verify-build` is the one check that a Dockerfile still builds, and compose
     builds only the services its active profiles enable. So a profile-gated service
@@ -2936,9 +2956,12 @@ class EveryImageIsBuiltTests(unittest.TestCase):
                     self.assertIn(f"--profile {profile} build", recipe)
 
     def test_the_sandbox_builds_are_the_default_images(self):
-        # Neither target builds the JDK variant, so a SANDBOX_JDK exported for a Java
-        # project must not reach a launcher there and build it in the default's place.
+        # Neither target builds the JDK variant or a derived tag, so an exported
+        # SANDBOX_JDK or tier image variable must not reach a launcher there.
         makefile = (ROOT / "Makefile").read_text()
+        tags = _launcher_image_tags()
+        expected = {var for var, _ in tags.values()} | {"SANDBOX_JDK"}
+        env_def = re.search(r"^DEFAULT_IMAGE_ENV\s*:=\s*(.*)$", makefile, re.M)
         for target in ("verify-build", "rebuild"):
             recipe = re.search(rf"^{target}:.*?(?=\n\S)", makefile, re.M | re.S).group(0)
             runs = [line for line in recipe.splitlines()
@@ -2946,7 +2969,15 @@ class EveryImageIsBuiltTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertTrue(runs, f"{target} no longer runs the launchers")
                 for line in runs:
-                    self.assertIn('SANDBOX_JDK= "./$$launcher" --build-only', line)
+                    if "$(DEFAULT_IMAGE_ENV)" in line:
+                        self.assertIsNotNone(env_def, "DEFAULT_IMAGE_ENV is not defined")
+                        line = line.replace("$(DEFAULT_IMAGE_ENV)", env_def.group(1))
+                    m = re.search(r'(?:^.*\bdo\s+|^\s*)([^"]*?)\s*"./\$\$launcher" --build-only', line)
+                    self.assertIsNotNone(m, f"launcher line does not run --build-only: {line}")
+                    cleared = set(m.group(1).split())
+                    for var in sorted(expected):
+                        self.assertIn(f"{var}=", cleared,
+                                      f"{target} does not clear {var}: {line}")
 
 
 class _MakeRun(unittest.TestCase):
@@ -4856,6 +4887,62 @@ if [ -n "$text" ]; then printf '%s\\n' "$text" > "$3"; fi
     def test_a_term_to_make_leaves_nothing(self):
         # `kill <make pid>`: make passes TERM on to the recipe's shell alone.
         self.interrupted(signal.SIGTERM, group=False)
+
+
+class DefaultSandboxBuildEnvTests(_MakeRun):
+    """``make verify-build`` and ``make rebuild`` clear ``SANDBOX_JDK`` and every
+    tier's image variable, so exported values never build a JDK variant or
+    overwrite a derived tag."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = self.tmp / "docker-calls"
+        stub = self.tmp / "bin"
+        stub.mkdir()
+        (stub / "docker").write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            f'with open({str(self.calls)!r}, "a", encoding="utf-8") as f:\n'
+            '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+        )
+        (stub / "docker").chmod(0o755)
+        self.path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+
+    def test_verify_build_and_rebuild_ignore_exported_jdk_and_image_vars(self):
+        tags = _launcher_image_tags()
+        env = {"SANDBOX_JDK": "21"}
+        for var, default in tags.values():
+            env[var] = f"acme-{default}"
+        expected_tags = [default for _, default in tags.values()]
+        for target in ("verify-build", "rebuild"):
+            with self.subTest(target=target):
+                self.calls.unlink(missing_ok=True)
+                run = self.make(target, path=self.path, env=env)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertNotIn("command not found", run.stderr)
+                calls = [json.loads(line)
+                         for line in self.calls.read_text().splitlines()]
+                self.assertTrue(
+                    any(args and args[0] == "compose" and "build" in args for args in calls),
+                    calls)
+                if target == "rebuild":
+                    self.assertTrue(
+                        any(args and args[0] == "compose" and "up" in args for args in calls),
+                        calls)
+                builds = [args for args in calls if args and args[0] == "build"]
+                self.assertTrue(builds, f"{target} ran no sandbox builds: {calls}")
+                built_tags = []
+                for args in builds:
+                    self.assertIn("-t", args, args)
+                    tag = args[args.index("-t") + 1]
+                    built_tags.append(tag)
+                    self.assertNotIn("acme", tag, args)
+                    self.assertFalse(any(a.startswith("JDK=") for a in args), args)
+                    if target == "rebuild":
+                        self.assertIn("--no-cache", args, args)
+                    else:
+                        self.assertNotIn("--no-cache", args, args)
+                self.assertCountEqual(built_tags, expected_tags)
 
 
 if __name__ == "__main__":

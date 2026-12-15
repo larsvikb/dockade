@@ -2,7 +2,7 @@
 """Tasks: their fields and states, how they relate, and the plain writes.
 
 The checks here hold for every writer. The writes (``insert``, ``update``,
-``set_blockers``) check nothing but one invariant of state, that no task opens with
+``set_blockers``, ``add_blockers``) check nothing but one invariant of state, that no task opens with
 its plan's decisions unanswered: ``agent_moves`` and ``operator_moves`` call them after
 their checks, and a surface for agents calls ``agent_moves`` and ``reads``, never
 these."""
@@ -253,3 +253,14 @@ def set_blockers(conn: sqlite3.Connection, task: int, blockers: list[int]) -> No
     conn.execute("DELETE FROM blockers WHERE task_id = ?", (task,))
     conn.executemany("INSERT INTO blockers(task_id, blocker_id) VALUES (?, ?)",
                      [(task, b) for b in dict.fromkeys(blockers)])
+
+
+def add_blockers(conn: sqlite3.Connection, task: int,
+                 blockers: list[int] | tuple[int, ...]) -> None:
+    """Add ``blockers`` to ``task``, keeping any already set."""
+    if not blockers:
+        return
+    existing = {r[0] for r in conn.execute(
+        "SELECT blocker_id FROM blockers WHERE task_id = ?", (task,))}
+    conn.executemany("INSERT INTO blockers(task_id, blocker_id) VALUES (?, ?)",
+                     [(task, b) for b in dict.fromkeys(blockers) if b not in existing])

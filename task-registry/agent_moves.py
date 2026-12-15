@@ -168,11 +168,12 @@ def submit_plan(agent: str, repo: str, task: int, token: str, approach: str,
                 footprint: list[str] | tuple[str, ...], tests: str, out_of_scope: str,
                 risks: str, review_rounds: int, review_verdict: str,
                 decisions: list[dict] | tuple[dict, ...] = (),
+                blocked_by: list[int] | tuple[int, ...] = (),
                 note: str | None = None) -> dict:
-    """The proposal is refined: its plan is written with its decisions, the task waits
-    in ``refined`` for the operator to approve the two together, answering the
-    decisions, and the claim ends. The reply names the live claims and current plans
-    the footprint overlaps; none is refused."""
+    """The proposal is refined: its plan is written with its decisions, any blockers
+    named are added to the task, the task waits in ``refined`` for the operator to
+    approve the two together, answering the decisions, and the claim ends. The reply
+    names the live claims and current plans the footprint overlaps; none is refused."""
     taskdb.check_agent(agent)
     paths = plans.check(approach, footprint, tests, out_of_scope, risks, review_rounds,
                         review_verdict)
@@ -183,11 +184,15 @@ def submit_plan(agent: str, repo: str, task: int, token: str, approach: str,
               "review_verdict": review_verdict}
     with taskdb.writing() as conn:
         row, held, revision = _close(conn, agent, repo, task, token, "submit_plan")
+        tasks.check_blockers(conn, row["repo_id"], blocked_by, task)
+        tasks.add_blockers(conn, task, blocked_by)
+        blockers = list(dict.fromkeys(blocked_by))
         plan = plans.insert(conn, task, revision, agent, fields, paths, asked)
         note_id = (None if note is None
                    else notes.post(conn, task, agent, note, move="submit_plan"))
         taskdb.record(conn, agent, "submit_plan", task, revision=revision, note=note,
                       note_id=note_id, plan=plan, plan_footprint=paths, decisions=asked,
+                      **tasks.given(blocked_by=blockers or None),
                       **fields, **claims.ended(held))
         reply = {"task": task, "revision": revision, "plan": plan,
                  "overlaps": claims.overlaps(conn, row["repo_id"], task, paths),

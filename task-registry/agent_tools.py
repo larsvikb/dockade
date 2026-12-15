@@ -79,6 +79,8 @@ BRANCH = Param("branch", "string", (
 FOOTPRINT = Param("footprint", "array", (
     "The paths in the repo you expect to change, files or directories; `[\".\"]` while "
     "you do not know yet."), items="string")
+BLOCKED_BY = Param("blocked_by", "array", (
+    "Tasks in the same repo that must close before this one is ready."), items="integer")
 
 
 # What a claim is, said by both claim tools.
@@ -252,8 +254,7 @@ TOOLS: dict[str, Tool] = {
         AGENT, REPO, _required(TITLE), _required(BODY), SEVERITY, KIND,
         Param("parent", "integer", "The objective this task is part of, in the same "
               "repo.", nullable=True),
-        Param("blocked_by", "array", "Tasks in the same repo that must close before this "
-              "one is ready.", items="integer"))),
+        BLOCKED_BY)),
 
     "edit_proposal": Tool(agent_moves.edit_proposal, (
         "Change a proposed task's title, body, severity, kind or blockers, as of the "
@@ -266,8 +267,8 @@ TOOLS: dict[str, Tool] = {
         Param("revision", "integer", "The revision you read, from `get_task`.",
               required=True),
         _unchanged(TITLE), _unchanged(BODY), _unchanged(SEVERITY), _unchanged(KIND),
-        _unchanged(Param("blocked_by", "array", "The whole new list of blockers.",
-                         items="integer")),
+        _unchanged(dataclasses.replace(BLOCKED_BY,
+                                       description="The whole new list of blockers.")),
         Param("token", "string", "Your claim's token, if you hold the task.",
               nullable=True))),
 
@@ -283,7 +284,9 @@ TOOLS: dict[str, Tool] = {
         f"the review it had, its rounds and the last verdict, "
         f"{_capped('review_verdict')}. Plan the shape, not the implementation: the "
         f"modules and patterns, and what the tests prove, never the code or the test "
-        f"bodies. The operator should be able to judge the plan in minutes.\n\n"
+        f"bodies. The operator should be able to judge the plan in minutes. Name any "
+        f"same-repo tasks the plan needs closed first in `blocked_by`; they are added "
+        f"to the task's blockers and approved with the plan.\n\n"
         f"A plan may also carry decisions, at most {plans.DECISIONS_MAX} and most often "
         f"none: what the body, the repo and its design do not settle, and only the "
         f"operator can. Each has a question, why you could not settle it, "
@@ -349,10 +352,12 @@ TOOLS: dict[str, Tool] = {
         "Hand in the plan for a proposed task you hold: it moves to `refined` for the "
         "operator to approve with its body, answering its decisions, and your claim "
         "ends. Every part is required; write \"None.\" where one has nothing; "
-        "`decisions` may be left out when there are none. What a plan holds, its caps, "
-        "and the review it needs first are in `claim_plan`'s description: read it "
-        "again if it is no longer in your context. The reply names the live claims and "
-        "other plans the footprint overlaps: information, not refusals."), (
+        "`decisions` and `blocked_by` may be left out when there are none, and "
+        "`blocked_by` adds same-repo tasks the plan needs closed first. What a plan "
+        "holds, its caps, and the review it needs first are in `claim_plan`'s "
+        "description: read it again if it is no longer in your context. The reply names "
+        "the live claims and other plans the footprint overlaps: information, not "
+        "refusals."), (
         AGENT, REPO, TASK, TOKEN,
         Param("approach", "string", "The change's structure and the requirements it "
               "meets: what goes where, and why that way.", required=True,
@@ -375,6 +380,10 @@ TOOLS: dict[str, Tool] = {
         Param("review_verdict", "string", "The last round's verdict, in its words.",
               required=True, max_length=plans.TEXTS["review_verdict"]),
         DECISIONS,
+        dataclasses.replace(BLOCKED_BY, description=(
+            "Tasks in the same repo the plan needs closed first, added to the task's "
+            "blockers and approved with the plan; a refused one refuses the hand-in "
+            "and keeps the claim.")),
         _note(False, "Posted on the task for the operator: what the operator should "
               "know, and the last round's open findings. A question for the operator "
               "goes in decisions, not here."))),

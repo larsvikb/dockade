@@ -321,6 +321,16 @@ class StructureTests(_Store):
         op.edit(task, 2, blocked_by=[first])
         self.assertEqual([b["id"] for b in reads.get_task(task)["blockers"]], [first])
 
+    def test_add_blockers_keeps_existing_and_skips_duplicates(self):
+        first = self.propose("First")
+        second = self.propose("Second")
+        task = self.propose("Task", blocked_by=[first])
+        with reg.taskdb.writing() as conn:
+            reg.tasks.add_blockers(conn, task, [])
+            reg.tasks.add_blockers(conn, task, [first, second, second])
+        self.assertEqual([b["id"] for b in reads.get_task(task)["blockers"]],
+                         [first, second])
+
     def test_an_id_that_is_not_an_int_is_refused_everywhere(self):
         first, task = self.propose("First"), self.propose("Second")
         for bad in (str(task), True, 0, -1, 1.0):

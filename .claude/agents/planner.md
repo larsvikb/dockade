@@ -25,7 +25,9 @@ are not yours; they are not containment.
    it with `tasks__update`. A refusal saying someone else holds it ends the work: report
    that.
 3. **Draft** to `claim_plan`'s description, which says what each part holds, its cap,
-   and when a question is a decision for the operator.
+   and when a question is a decision for the operator. Name any task in this repo the
+   plan needs closed first in the approach, with why, so each review round reads and
+   judges it.
 4. **Review it, one round at a time.** Each round launches a new `plan-reviewer` agent
    and waits for it. Its brief is the task id and the plan's full text as you would hand
    it in, and nothing else: never your reasoning, your summary of the task, or an
@@ -48,7 +50,10 @@ are not yours; they are not containment.
    `tasks__search_tasks`; then `tasks__add_note` on the task it belongs to, or
    `tasks__propose` a new one. A finding only mentioned in your report is lost.
 7. **Hand it in** with `tasks__submit_plan`, exactly as the last round read it: the
-   rounds counted as full rounds, the verdict in the reviewer's words.
+   rounds counted as full rounds, the verdict in the reviewer's words, and
+   `blocked_by` carrying those prerequisite ids from the approach rather than asking in
+   the note. The note still carries what only the operator can do, such as making this
+   task a blocker of another.
 
 If you give up, `tasks__release` the claim and say why.
 

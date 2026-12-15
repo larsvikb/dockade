@@ -175,6 +175,14 @@ class EditWhileHeldTests(_Store):
                                self.got()["revision"], body="Changed.")
         self.assertEqual(refusal.current, {"state": "refined"})
 
+    def test_a_refined_tasks_blockers_are_frozen_to_agents(self):
+        blocker = agent.propose(ALICE, "widgets", "First", "Before.")["task"]
+        self.plan(blocked_by=[blocker])
+        refusal = self.refused(agent.edit_proposal, ALICE, "widgets", self.task,
+                               self.got()["revision"], blocked_by=[])
+        self.assertEqual(refusal.current, {"state": "refined"})
+        self.assertEqual([b["id"] for b in self.got()["blockers"]], [blocker])
+
 
 class SupersedingTests(_Store):
     def test_claiming_a_refined_task_takes_it_back_and_supersedes_its_plan(self):
@@ -428,6 +436,66 @@ class DecisionTests(_Store):
         got = self.got()["plan"]
         self.assertEqual((got["id"], got["decisions"]), (first, [shown(DECISION)]))
         self.assertIsNotNone(got["superseded_at"])
+
+
+class BlockerTests(_Store):
+    def test_a_blocker_given_at_hand_in_is_set_and_recorded(self):
+        blocker = agent.propose(ALICE, "widgets", "First", "Before.")["task"]
+        self.plan(blocked_by=[blocker])
+        self.assertEqual([b["id"] for b in self.got()["blockers"]], [blocker])
+        last = op.history(self.task)["history"][-1]
+        self.assertEqual((last["action"], last["detail"]["blocked_by"]),
+                         ("submit_plan", [blocker]))
+
+    def test_none_given_leaves_existing_blockers_and_records_no_key(self):
+        existing = agent.propose(ALICE, "widgets", "First", "Before.")["task"]
+        task = agent.propose(ALICE, "widgets", "Second", "After.",
+                             blocked_by=[existing])["task"]
+        for extra in ({}, {"blocked_by": []}):
+            with self.subTest(extra=extra):
+                self.plan(task, **extra)
+                self.assertEqual([b["id"] for b in self.got(task)["blockers"]],
+                                 [existing])
+                last = op.history(task)["history"][-1]
+                self.assertEqual(last["action"], "submit_plan")
+                self.assertNotIn("blocked_by", last["detail"])
+
+    def test_hand_in_blockers_are_add_only_re_givable_and_deduplicated(self):
+        first = agent.propose(ALICE, "widgets", "First", "Before.")["task"]
+        second = agent.propose(ALICE, "widgets", "Second", "Also before.")["task"]
+        third = agent.propose(ALICE, "widgets", "Third", "Duplicate.")["task"]
+        task = agent.propose(ALICE, "widgets", "Target", "Work.",
+                             blocked_by=[first])["task"]
+        self.plan(task, blocked_by=[second])
+        self.assertEqual([b["id"] for b in self.got(task)["blockers"]],
+                         [first, second])
+        self.plan(task, who=BOB, blocked_by=[first, third, third])
+        self.assertEqual([b["id"] for b in self.got(task)["blockers"]],
+                         [first, second, third])
+        self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"],
+                         [first, third])
+
+    def test_a_refused_blocker_keeps_the_claim_and_writes_nothing(self):
+        op.add_repo("gadgets")
+        elsewhere = agent.propose(ALICE, "gadgets", "Elsewhere", "Other repo.")["task"]
+        existing = agent.propose(ALICE, "widgets", "Existing", "Already set.")["task"]
+        task = agent.propose(ALICE, "widgets", "Target", "Work.",
+                             blocked_by=[existing])["task"]
+        waiting = agent.propose(ALICE, "widgets", "Waiting", "Blocks on target.",
+                                blocked_by=[task])["task"]
+        good = agent.propose(ALICE, "widgets", "Good", "Valid blocker.")["task"]
+        token = self.claim(task)
+        for bad in ([elsewhere], [task], [waiting], ["1"], 7, [good, 999]):
+            with self.subTest(blocked_by=bad):
+                self.refused(agent.submit_plan, ALICE, "widgets", task, token,
+                             **(PLAN | {"blocked_by": bad, "note": "Should not post."}))
+                got = self.got(task)
+                self.assertEqual((got["state"], got["claim"]["holder"], got["plan"],
+                                  got["notes"], [b["id"] for b in got["blockers"]]),
+                                 ("proposed", ALICE, None, [], [existing]))
+        agent.submit_plan(ALICE, "widgets", task, token, **(PLAN | {"blocked_by": [good]}))
+        self.assertEqual([b["id"] for b in self.got(task)["blockers"]],
+                         [existing, good])
 
 
 class OverlapTests(_Store):

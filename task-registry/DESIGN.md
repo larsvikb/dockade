@@ -213,7 +213,9 @@ not landed.
 Both stay inside one repo, and neither may loop: a re-parent that would make a task its
 own ancestor is refused, and so is a blocker that already waits on the task. Blockers
 freeze for agents at `refined` with the rest of the spec, since the order is part of the
-plan the operator approves. Strict for now; loosening a rule later is cheaper than
+plan the operator approves. A planner may add blockers at hand-in (`submit_plan`),
+add-only and in the same write, so the order the operator approves arrives with the
+plan. Strict for now; loosening a rule later is cheaper than
 tightening one under data that broke it.
 
 ## Claims

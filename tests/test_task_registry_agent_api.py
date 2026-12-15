@@ -290,6 +290,12 @@ class ListingTests(unittest.TestCase):
         self.assertEqual(properties["severity"]["enum"], [*reg.tasks.SEVERITIES, None])
         self.assertEqual(properties["title"]["maxLength"], reg.tasks.TITLE_MAX)
         self.assertEqual(properties["blocked_by"]["items"], {"type": "integer"})
+        submit_plan = next(t for t in tools.listing() if t["name"] == "submit_plan")
+        plan_schema = submit_plan["inputSchema"]
+        self.assertNotIn("blocked_by", plan_schema["required"])
+        self.assertEqual(plan_schema["properties"]["blocked_by"]["type"], "array")
+        self.assertEqual(plan_schema["properties"]["blocked_by"]["items"],
+                         {"type": "integer"})
 
 
 class DescriptionTests(unittest.TestCase):
@@ -438,7 +444,12 @@ class DescriptionTests(unittest.TestCase):
                       "with it, null if none did", said)
         self.assertIn("An answer stands over that plan and over the body; only a later "
                       "answer changes it", said)
-        self.assertNotIn("must decide", tools.TOOLS["submit_plan"].params[-1].description)
+        [note] = [p for p in tools.TOOLS["submit_plan"].params if p.name == "note"]
+        self.assertNotIn("must decide", note.description)
+
+    def test_claim_plan_and_submit_plan_name_blocked_by(self):
+        self.assertIn("`blocked_by`", self.described("claim_plan"))
+        self.assertIn("`blocked_by`", self.described("submit_plan"))
 
 
 class SurfaceTests(unittest.TestCase):
@@ -719,6 +730,19 @@ class CallTests(_Store):
         self.ok("submit_work", agent=BOB, repo="widgets", task=task,
                 token=claimed["token"])
         self.assertEqual(self.ok("get_task", task=task)["state"], "landing")
+
+    def test_submit_plan_adds_blockers_through_the_wire(self):
+        task = self.ok("propose", agent=ALICE, repo="widgets", title="Rotate keys",
+                       body="Every 90 days.")["task"]
+        token = self.ok("claim_plan", agent=ALICE, repo="widgets", task=task,
+                        footprint=["src"])["token"]
+        self.refused("submit_plan", {"agent": ALICE, "repo": "widgets", "task": task,
+                                     "token": token, **PLAN, "blocked_by": [task]})
+        self.assertEqual(self.ok("get_task", task=task)["state"], "proposed")
+        self.ok("submit_plan", agent=ALICE, repo="widgets", task=task, token=token,
+                **PLAN, blocked_by=[self.task])
+        self.assertEqual([b["id"] for b in self.ok("get_task", task=task)["blockers"]],
+                         [self.task])
 
     def test_a_plans_decisions_go_in_and_come_back_through_the_wire(self):
         task = self.ok("propose", agent=ALICE, repo="widgets", title="Rotate keys",

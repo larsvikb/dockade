@@ -114,6 +114,15 @@ REQUIRE_TOOLS ?= $(DOCKADE_REQUIRE_TOOLS)
 # would leave it unchecked, and the control-net guard is security-load-bearing.
 LAUNCHERS := $(wildcard run-*-sandbox.sh)
 
+# Cleared on verify-build and rebuild's launcher calls, because those two targets
+# build only the default sandbox images under their default tags. An exported
+# SANDBOX_JDK would build the JDK variant in the default's place; an exported
+# image variable would build this checkout's Dockerfile under the operator's
+# derived tag, overwriting it silently while the default tag goes unbuilt.
+# Empty rather than `env -u` because every launcher reads its variable with
+# `${NAME:-default}`, where empty means the default.
+DEFAULT_IMAGE_ENV := SANDBOX_JDK= SANDBOX_IMAGE= ANTIGRAVITY_SANDBOX_IMAGE= OPENCODE_SANDBOX_IMAGE=
+
 SCRIPTS := $(LAUNCHERS) \
            sandbox-lib.sh \
            secrets-store.sh \
@@ -855,13 +864,13 @@ verify-build: ## Assert every default image still builds (skipped if docker unav
 	# task registry and its page are the profile-gated services built here
 	# (tests/test_topology.py holds this to every such profile).
 	#
-	# SANDBOX_JDK is cleared because the JDK variant is never built here: a value
-	# exported for a Java project would build it in the default image's place.
+	# Default sandbox images only: DEFAULT_IMAGE_ENV clears SANDBOX_JDK and every
+	# tier's image variable (see its comment above).
 	echo "== docker compose build (the compose services) =="
 	$(COMPOSE) --profile tasks build
 	for launcher in $(LAUNCHERS); do
 	  echo "== sandbox image build ($$launcher --build-only) =="
-	  SANDBOX_JDK= "./$$launcher" --build-only
+	  $(DEFAULT_IMAGE_ENV) "./$$launcher" --build-only
 	done
 
 # ── shared infrastructure (docker-compose.yml) ──────────────────────────────
@@ -1509,10 +1518,11 @@ rebuild: secrets-dir ## Rebuild every default image from scratch — proxy, cont
 	# The task registry's and its page's images too (see verify-build for the profile).
 	# The `up` below leaves them alone; `make tasks-up` recreates both on the new images.
 	#
-	# Default sandbox images only, SANDBOX_JDK cleared as in verify-build: a JDK
-	# variant is rebuilt by hand (README.md, "Java in the sandbox").
+	# Default sandbox images only, DEFAULT_IMAGE_ENV cleared as in verify-build (see
+	# its comment above): a JDK variant or derived tag is rebuilt by hand (README.md,
+	# "Java in the sandbox", and the launcher's SANDBOX_IMAGE comment).
 	$(COMPOSE) --profile tasks build --no-cache
-	for launcher in $(LAUNCHERS); do SANDBOX_JDK= "./$$launcher" --build-only --no-cache; done
+	for launcher in $(LAUNCHERS); do $(DEFAULT_IMAGE_ENV) "./$$launcher" --build-only --no-cache; done
 	$(COMPOSE) up -d --wait --wait-timeout 120
 
 logs-ep: ## Follow the egress-proxy log — the live per-connection audit stream

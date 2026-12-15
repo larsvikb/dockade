@@ -877,6 +877,29 @@ export function claimElsewhere() {
 let failingClaims = null;
 export function failClaimsOf(repo) { failingClaims = repo; }
 
+// A step makes the list reads (`/api/tasks` and `/api/search`) of one repo fail, as an
+// internal error would.
+let failingTasks = null;
+export function failTasksOf(repo) { failingTasks = repo; }
+
+// A step makes one repo's open list a full page (`PAGE` tasks) with one more behind it,
+// so Older shows.
+let fullOpenRepo = null;
+export function fillOpenOf(repo) { fullOpenRepo = repo; }
+const EXTRA_OPEN = Array.from({ length: PAGE + 1 }, (_, i) => ({
+  id: 1000 + PAGE - i,
+  title: `Open task ${PAGE + 1 - i}`,
+  state: "open",
+  notes_total: 0,
+}));
+
+function tasksFail(params) {
+  const repo = params.get("repo");
+  return repo !== null && repo === failingTasks
+    ? { status: 500, json: { ok: false, current: null, detail: "internal error" } }
+    : null;
+}
+
 function claimsNow(params) {
   claimsReads++;
   const repo = params.get("repo");
@@ -926,15 +949,23 @@ export function respond(method, path, body, params) {
   }
   if (what === "plans" && PLANS[id]) return { status: 200, json: PLANS[id] };
   if (path === "/api/repos") return { status: 200, json: REPOS };
-  if (path === "/api/tasks" && params.get("state") === "all") {
-    return { status: 200, json: everyState(params.get("repo")) };
-  }
   if (path === "/api/tasks") {
-    const rows = params.get("repo") === home && params.get("state") === "open"
-      ? TASKS : [];
+    const fail = tasksFail(params);
+    if (fail) return fail;
+    const repo = params.get("repo");
+    const state = params.get("state");
+    if (state === "all") return { status: 200, json: everyState(repo) };
+    if (state === "open" && repo === fullOpenRepo) {
+      const before = Number(params.get("before") || Infinity);
+      const older = EXTRA_OPEN.filter(t => t.id < before);
+      return { status: 200, json: { tasks: older.slice(0, PAGE), total: EXTRA_OPEN.length } };
+    }
+    const rows = repo === home && state === "open" ? TASKS : [];
     return { status: 200, json: { tasks: rows, total: rows.length } };
   }
-  if (path === "/api/search") return { status: 200, json: search(params) };
+  if (path === "/api/search") {
+    return tasksFail(params) || { status: 200, json: search(params) };
+  }
   if (path === "/api/inbox") return { status: 200, json: inboxNow() };
   if (path === "/api/claims") return claimsNow(params);
   if (path === "/api/notes/flagged") return { status: 200, json: flaggedPage(params) };
@@ -953,6 +984,8 @@ export function reset() {
      CLAIMS } = structuredClone(START));
   claimsReads = 0;
   failingClaims = null;
+  failingTasks = null;
+  fullOpenRepo = null;
   registryUp = true;
   loseNext = false;
   holdNext = false;

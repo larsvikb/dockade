@@ -1185,10 +1185,13 @@ export async function refreshTasks() {
   tasksNewest.hidden = listPages.length === 0;
 }
 
+// Forget the last page too, so a failed read after a change draws none of its rows.
 function resetList() {
   listPages = [];
   listSeen = 0;
   listLoaded = false;
+  lastTasks = [];
+  lastTotal = 0;
 }
 
 export async function refreshInbox() {

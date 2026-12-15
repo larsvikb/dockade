@@ -1693,3 +1693,90 @@ test("Drifting's heading links to Claims", TIMEOUT, async t => {
   assert.deepEqual(await p.state(), { hash: "#view=claims", list: true, task: false, y: 0 });
   assert.equal((await claimsShown(p.page)).pressed, "true");
 });
+
+// ── a failed All tasks read after a change of selection ───────────────────────
+
+async function tasksShown(page) {
+  return {
+    rows: await page.locator("#tasks button[data-task]").evaluateAll(
+      bs => bs.map(b => b.dataset.task)),
+    count: await text(page.locator("#taskcount")),
+    emptyHidden: await page.locator("#tasks-empty").isHidden(),
+    emptyText: await text(page.locator("#tasks-empty")),
+    olderHidden: await page.locator("#tasks-older").isHidden(),
+    newestHidden: await page.locator("#tasks-newest").isHidden(),
+  };
+}
+
+test("a failed All tasks read after a repo change draws none of the last repo's rows "
+     + "and no paging", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  backend.fillOpenOf("old-repo");
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "old-repo");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  const before = await tasksShown(p.page);
+  assert.equal(before.rows.length, 50);
+  assert.equal(before.rows[0], "1050");
+  assert.equal(before.rows[49], "1001");
+  assert.equal(before.count, "· 51 in all");
+  assert.equal(before.olderHidden, false);
+  assert.equal(before.newestHidden, true);
+
+  backend.failTasksOf("dockade");
+  await p.page.selectOption("#tasks-repo", "dockade");
+  await p.settle();
+  assert.deepEqual(await tasksShown(p.page), {
+    rows: [],
+    count: "",
+    emptyHidden: false,
+    emptyText: "Could not load the tasks.",
+    olderHidden: true,
+    newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});
+
+test("a failed All tasks read after a filter change draws none of the previous filter's rows",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  assert.deepEqual((await tasksShown(p.page)).rows, ["3", "2", "1"]);
+
+  backend.failTasksOf("dockade");
+  await p.page.selectOption("#tasks-state", "proposed");
+  await p.settle();
+  assert.deepEqual(await tasksShown(p.page), {
+    rows: [],
+    count: "",
+    emptyHidden: false,
+    emptyText: "Could not load the tasks.",
+    olderHidden: true,
+    newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});
+
+test("a failed All tasks poll without a selection change keeps the rows under the stale line",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  assert.deepEqual((await tasksShown(p.page)).rows, ["3", "2", "1"]);
+
+  backend.failTasksOf("dockade");
+  await p.poll();
+  assert.deepEqual(await tasksShown(p.page), {
+    rows: ["3", "2", "1"],
+    count: "· 3 in all",
+    emptyHidden: false,
+    emptyText: "Could not refresh — these are the last tasks loaded and may be out of date.",
+    olderHidden: true,
+    newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});

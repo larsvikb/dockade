@@ -12,11 +12,14 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import logging
 import os
 import tempfile
 import threading
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from _loader import ROOT, load_egress_addon
@@ -432,11 +435,14 @@ class AuditFileRotationTests(unittest.TestCase):
 
     def test_installs_a_rotating_handler_with_the_configured_caps(self):
         with mock.patch.object(addon.os, "makedirs"), \
-                mock.patch.object(addon.logger, "addHandler"), \
+                mock.patch.object(addon.audit_logger, "addHandler") as audit_add, \
+                mock.patch.object(addon.logger, "addHandler") as log_add, \
                 mock.patch.multiple(addon, AUDIT_MAX_BYTES=4096, AUDIT_BACKUPS=3), \
                 mock.patch.object(addon, "_LoudFileHandler") as rfh:
             addon._setup_audit_file()
         self.assertTrue(rfh.called)
+        audit_add.assert_called_once_with(rfh.return_value)
+        log_add.assert_not_called()
         self.assertTrue(issubclass(addon._LoudFileHandler,
                                    logging.handlers.RotatingFileHandler))
         _, kwargs = rfh.call_args
@@ -452,6 +458,97 @@ class AuditFileRotationTests(unittest.TestCase):
                 mock.patch.object(addon, "logger", log):
             addon._setup_audit_file()
         self.assertTrue(log.warning.called)
+
+
+class AuditFileHoldsOnlyJsonTests(unittest.TestCase):
+    """``audit.jsonl`` receives only ``_audit``'s JSON lines; plain-text warnings and
+    info stay on ``egress`` (stdout only), while ``egress.audit`` still propagates to
+    root so stdout carries every audit line too."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.audit_path = Path(self.tmpdir.name) / "audit.jsonl"
+
+        prev_level = addon.logger.level
+        addon.logger.setLevel(logging.INFO)
+        self.addCleanup(addon.logger.setLevel, prev_level)
+
+        before = set(addon.audit_logger.handlers)
+        with mock.patch.object(addon, "AUDIT_PATH", str(self.audit_path)):
+            addon._setup_audit_file()
+        added = [h for h in addon.audit_logger.handlers if h not in before]
+        self.assertEqual(len(added), 1)
+        self.handler = added[0]
+        self.addCleanup(self._remove_handler, self.handler)
+
+    def _remove_handler(self, handler: logging.Handler) -> None:
+        addon.audit_logger.removeHandler(handler)
+        handler.close()
+
+    def test_plain_text_warnings_and_info_stay_out_of_audit_file(self):
+        @addon._fail_closed("http", lambda _obj: None)
+        def _failing_hook(_obj):
+            raise RuntimeError("boom")
+
+        flow = SimpleNamespace(
+            request=SimpleNamespace(
+                pretty_host="boom.example",
+                host="boom.example",
+                port=80,
+                method="GET",
+                pretty_url="http://boom.example/",
+            ),
+            client_conn=SimpleNamespace(peername=("172.30.0.130", 5000)),
+        )
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(addon.socket, "create_connection",
+                                   return_value=mock.Mock()):
+                addon._probe_metadata_reachable()
+            with mock.patch.object(addon.socket, "create_connection",
+                                   side_effect=OSError("no route")):
+                addon._probe_metadata_reachable()
+            with mock.patch.object(addon.socket, "getaddrinfo",
+                                   side_effect=OSError("no dns")):
+                addon._forbidden_resolved("example.com")
+            _failing_hook(flow)
+            addon._audit("allow", stage="connect", host="example.com", central=False)
+
+        raw = self.audit_path.read_text(encoding="utf-8")
+        lines = raw.splitlines()
+        # Non-empty check prevents vacuous pass if egress is left at CRITICAL.
+        self.assertTrue(lines)
+        rows = [json.loads(line) for line in lines]
+        for row in rows:
+            self.assertIsInstance(row, dict)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any(
+            row.get("decision") == "deny"
+            and row.get("stage") == "http"
+            and row.get("host") == "boom.example"
+            and "addon error, fail-closed" in row.get("reason", "")
+            for row in rows
+        ))
+        self.assertTrue(any(
+            row.get("decision") == "allow"
+            and row.get("host") == "example.com"
+            for row in rows
+        ))
+        for text in ("cloud sanity check", "relay-guard resolve check skipped",
+                     "hook failed"):
+            self.assertNotIn(text, raw)
+
+    def test_audit_records_propagate_to_root(self):
+        self.assertTrue(addon.audit_logger.propagate)
+        self.assertEqual(addon.audit_logger.level, logging.NOTSET)
+        with self.assertLogs(logging.getLogger(), level=logging.INFO) as captured:
+            addon._audit("allow", stage="connect", host="prop.example", central=False)
+        self.assertEqual(len(captured.records), 1)
+        self.assertEqual(captured.records[0].name, "egress.audit")
+        row = json.loads(captured.records[0].getMessage())
+        self.assertEqual(row["decision"], "allow")
+        self.assertEqual(row["host"], "prop.example")
 
 
 class LoudAuditFileTests(unittest.TestCase):
@@ -473,7 +570,7 @@ class LoudAuditFileTests(unittest.TestCase):
     def _emit_into_a_full_disk(self) -> str:
         self.handler.stream.close()
         self.handler.stream = self._FullDisk()
-        record = logging.LogRecord("egress", logging.INFO, __file__, 1,
+        record = logging.LogRecord("egress.audit", logging.INFO, __file__, 1,
                                    '{"decision": "deny"}', None, None)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), \

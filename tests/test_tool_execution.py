@@ -1832,6 +1832,56 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
                          [("timeout", "no complete reply from mcp-github within 0.5s")])
 
+    def test_a_drop_after_the_call_is_read_is_one_row_saying_it_may_have_run(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def serve():
+            conn, _ = listener.accept()
+            with conn, contextlib.suppress(OSError):
+                conn.settimeout(6)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += conn.recv(65536)
+                head, _, body = data.partition(b"\r\n\r\n")
+                length = int(re.search(rb"(?i)\r\ncontent-length: *(\d+)", head).group(1))
+                while len(body) < length:
+                    body += conn.recv(65536)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        result = self._through_real_post(listener.getsockname()[1])
+        self.assertTrue(result["isError"])
+        self.assertIn("may have run", self.text(result))
+        self.assertEqual(len(self.rows), 1)
+        self.assertEqual(self.rows[0]["status"], "transport-error")
+        self.assertIn("may have run", self.rows[0]["reason"])
+        self.assertNotIn("unreachable", self.rows[0]["reason"])
+
+    def test_a_broken_log_during_a_call_writes_a_gateway_failed_row(self):
+        # Task 523: an OSError raised by `_capped_log`'s print inside `_dial`'s body
+        # must escape `_dial` raw so `_run` records "gateway failed handling the reply",
+        # not a dial failure.
+        class BrokenStdout:
+            def write(self, _text):
+                raise OSError("broken stdout")
+
+            def flush(self):
+                pass
+
+        event = b'data: {"jsonrpc":"2.0","id":1,"method":"roots/list"}\n\n'
+        reply = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                 b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(event), event))
+        with contextlib.redirect_stdout(BrokenStdout()):
+            result = self._through_loopback(reply)
+        self.assertTrue(result["isError"])
+        self.assertIn("gateway failed while handling it", self.text(result))
+        self.assertEqual(len(self.rows), 1)
+        self.assertEqual(self.rows[0]["status"], "transport-error")
+        self.assertIn("gateway failed handling the reply (OSError: broken stdout)",
+                      self.rows[0]["reason"])
+
     def _with_answer(self, answer, name, args=None):
         self.answer = answer
         return self.execute.call(name, args or {}, "172.30.0.5")

@@ -170,27 +170,30 @@ REPLY_MAX = int(os.environ.get("GATEWAY_REPLY_MAX", str(16 << 20)))
 
 
 class DiscoveryError(Exception):
-    """A server could not be enumerated, with a reason fit to print.
+    """A server could not be enumerated or a call could not complete, with a reason fit
+    to print.
 
-    Carried rather than raised through: one unreachable server must not stop the
-    others being reported, and "unreachable" is itself a finding an operator wants to
+    Carried rather than raised through in discovery: one failing server must not stop
+    the others being reported, and the failure is itself a finding an operator wants to
     see next to the rest.
 
-    ``kind`` exists for the OUTCOME audit and for nothing else. Every caller here does
-    the same thing with this exception — report it and move on — so it does not need
-    subclasses; what the record needs is one fact the message cannot be trusted to
-    carry. A timeout once connected and a refused connection are both "no answer", but
-    only the first may have LANDED upstream, and for an approved write that is the
-    difference between "it did not happen" and "it might have". A dial that ran out of
-    time before its socket connected sent nothing, so it is the refused kind
-    (``Deadline.never_sent``), not a timeout. The third kind, ``too-large``, is
-    a reply refused for size (``_Reply``): the server answered, and the call most
-    likely ran. Reading any of that back out of the message text would be the same
-    prose-parsing the audit columns exist to avoid.
+    ``kind`` exists for the OUTCOME audit and for nothing else. It separates
+    ``timeout`` (no answer in time once connected), ``too-large`` (reply past
+    ``REPLY_MAX``, ``_Reply``: the server answered and the call most likely ran), and
+    ``transport-error`` (everything else: pre-dial refusals, refused connects, lost
+    connections after the connect, HTTP errors, and unparseable or non-HTTP replies).
+    Within ``transport-error``, the message carries which side of the connect the
+    failure fell on: ``unreachable`` and ``nothing was sent`` before it (``_placed``,
+    ``_body``, ``auth_header``, ``Deadline.never_sent``, an unregistered connect
+    failure), and ``may have run`` after it (a connection lost once registered, or a
+    reply that is not HTTP — ``_dial``). Reading that split from the reason rather than
+    a status of its own keeps the status vocabulary unchanged: ``transport-error``
+    already holds post-send failures like an HTTP 5xx, and nothing in the gateway or
+    control plane parses the reason.
 
     ``status`` is the HTTP status a server refused the request with, and None for every
-    other failure, for the same reason: ``sessions`` tells a 400 (a session is needed)
-    and a 404 (the session expired) from the rest by it, never by the text."""
+    other failure: ``sessions`` tells a 400 (a session is needed) and a 404 (the
+    session expired) from the rest by it, never by the text."""
 
     def __init__(self, message: str, kind: str = "transport-error",
                  status: int | None = None):
@@ -592,13 +595,15 @@ class _Overrun(Exception):
 
 class _Watch:
     """One dial's place under the watchdog: its deadline, its socket once connected,
-    and whether the watchdog shut that socket down."""
+    whether the watchdog shut that socket down, and any read failure ``_Reply``
+    saw."""
 
     def __init__(self, deadline: Deadline):
         self.deadline = deadline
         self.sock: socket.socket | None = None
         self.registered = False
         self.fired = False
+        self.read_error: BaseException | None = None
 
     def check(self) -> None:
         """Raise ``_Overrun`` if the watchdog has fired: whatever a read returned
@@ -703,8 +708,9 @@ class _BoundedHandler(urllib.request.HTTPHandler):
 
 class _Reply:
     """A server's response as ``_dial`` yields it: every byte of the body read through
-    it is counted against ``REPLY_MAX``, and a read the watchdog cut short is the
-    overrun."""
+    it is counted against ``REPLY_MAX``, a read the watchdog cut short is the
+    overrun, and each read failure is noted on its watch so ``_dial`` can tell it apart
+    from an error the caller's own body raised."""
 
     def __init__(self, response, server: str, watch: _Watch):
         self._response = response
@@ -725,8 +731,16 @@ class _Reply:
             raise self._over()
         return data
 
+    def _read_with(self, reader):
+        try:
+            data = reader()
+        except (OSError, http.client.HTTPException) as exc:
+            self._watch_of.read_error = exc
+            raise
+        return self._took(data)
+
     def read1(self, size: int = -1) -> bytes:
-        return self._took(self._response.read1(size))
+        return self._read_with(lambda: self._response.read1(size))
 
     def read(self) -> bytes:
         """The rest of the body, whole. A Content-Length past the cap is refused before
@@ -736,9 +750,11 @@ class _Reply:
         length = getattr(self._response, "length", None)
         if length is not None and length > REPLY_MAX - self._count:
             raise self._over()
-        data = self._took(self._response.read(REPLY_MAX + 1 - self._count))
+        data = self._read_with(lambda: self._response.read(REPLY_MAX + 1 - self._count))
         if length is not None and len(data) < length:
-            raise http.client.IncompleteRead(data, length - len(data))
+            exc = http.client.IncompleteRead(data, length - len(data))
+            self._watch_of.read_error = exc
+            raise exc
         return data
 
 
@@ -937,9 +953,12 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
 def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
           deadline: Deadline):
     """``data`` POSTed to ``target``, an address, port and path ``_exchange`` checked,
-    through ``_OPENER``, the response yielded open as a ``_Reply``, and every way that
-    can fail, its reading included, turned into a ``DiscoveryError``. ``_exchange``'s
-    alone, for its request and the answers it sends.
+    through ``_OPENER``, the response yielded open as a ``_Reply``, and every failure
+    of the dial, its reading through ``_Reply`` included, turned into a
+    ``DiscoveryError``. ``_exchange``'s alone, for its request and the answers it sends.
+
+    A failure the caller's own ``with``-body raises (other than a deadline overrun or
+    ``_Reply``'s reads) passes through as it is rather than becoming a dial failure.
 
     Bound by ``deadline`` from the connect until this function exits, below
     http.client: the connect waits only what remains, and the watchdog shuts the
@@ -955,49 +974,82 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
     request = urllib.request.Request(f"http://{host}:{port}{path}", data=data,
                                      headers=headers)
     watch = request.watch = _Watch(deadline)
+    body_error: Exception | None = None
     try:
         try:
-            # The timeout here is replaced at the connect by what then remains.
-            with _OPENER.open(request, timeout=deadline.budget) as response:
-                yield _Reply(response, server, watch)
-        except Exception as exc:
-            # THE DEADLINE FIRST. Once the watchdog has shut the socket down, any
-            # failure is that cut, never what the server sent; a socket timeout only
-            # beat the watchdog to it. Which side of the connect it fell on is read off
-            # the watch, not off how urllib spelled it: urllib wraps a send after the
-            # connect in URLError just as it wraps the connect. Connected (the watchdog
-            # fires only on a connected socket), the request may be out, so it is
-            # `timeout`: an approved write may have landed. Not connected, nothing was
-            # written.
-            if isinstance(exc, _Overrun) or watch.fired or _timed_out(exc):
+            try:
+                # The timeout here is replaced at the connect by what then remains.
+                with _OPENER.open(request, timeout=deadline.budget) as response:
+                    try:
+                        yield _Reply(response, server, watch)
+                    except Exception as exc:
+                        body_error = exc
+                        raise
+            except Exception as exc:
+                # THE DEADLINE FIRST. Once the watchdog has shut the socket down, any
+                # failure is that cut, never what the server sent; a socket timeout only
+                # beat the watchdog to it. Which side of the connect it fell on is read off
+                # the watch, not off how urllib spelled it: urllib wraps a send after the
+                # connect in URLError just as it wraps the connect. Connected (the watchdog
+                # fires only on a connected socket), the request may be out, so it is
+                # `timeout`: an approved write may have landed. Not connected, nothing was
+                # written.
+                if isinstance(exc, _Overrun) or watch.fired or _timed_out(exc):
+                    if watch.registered:
+                        raise deadline.overrun(server) from exc
+                    raise deadline.never_sent(server) from exc
+                raise
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            # A failure thrown into the yield that `_Reply`'s own reads did not raise
+            # is the caller's (e.g. a broken stdout in `_capped_log`), not the dial's.
+            if exc is body_error and exc is not watch.read_error:
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                # The reason phrase and the Location are the SERVER'S text, and this
+                # message is printed to the log an operator reads: repr, so a CR or an
+                # escape sequence cannot forge a line there, and capped and last, so a
+                # long one cannot push the explanation out of the 200 characters
+                # inventory keeps. The reason phrase is capped AFTER repr (latin-1
+                # decodes non-printable bytes to 4-char escapes) at 60 characters so
+                # `sessions.request`'s "{first}; then {exc}" still keeps the head of
+                # its second failure within those 200 characters. Closed at once so a
+                # refused request frees its socket immediately.
+                try:
+                    code, reason = exc.code, exc.reason
+                    location = (exc.headers.get("Location")
+                                if 300 <= code < 400 else None)
+                finally:
+                    exc.close()
+                if 300 <= code < 400:
+                    where = (f"to {location[:120]!r}" if location is not None
+                             else "with no Location")
+                    raise DiscoveryError(
+                        f"HTTP {code} from {server}, a redirect, not followed: its "
+                        f"credential goes only to the address it was dialled on; it "
+                        f"pointed {where}", status=code) from exc
+                raise DiscoveryError(f"HTTP {code} from {server} — {reason!r:.60}",
+                                     status=code) from exc
+            if isinstance(exc, (urllib.error.URLError, OSError)):
+                # Never a timeout: every one is classified above. Split on
+                # `watch.registered`, not on urllib's spelling: a reset during the send
+                # arrives in URLError just like a refused connect, and
+                # `RemoteDisconnected` (an OSError too) arrives after the request went
+                # out. Before the connect nothing was sent; after it the call may have
+                # run, with the fact first so server/socket text cannot push it past
+                # `outcomes.FIELD_MAX` or `_FAILURE_SHOWN`.
                 if watch.registered:
-                    raise deadline.overrun(server) from exc
-                raise deadline.never_sent(server) from exc
-            raise
-    except urllib.error.HTTPError as exc:
-        # The reason phrase and the Location are the SERVER'S text, and this message is
-        # printed to the log an operator reads: repr, so a CR or an escape sequence
-        # cannot forge a line there, and the Location capped and last, so a long one
-        # cannot push the explanation out of the 200 characters inventory keeps.
-        if 300 <= exc.code < 400:
-            location = exc.headers.get("Location")
-            where = (f"to {location[:120]!r}" if location is not None
-                     else "with no Location")
+                    raise DiscoveryError(
+                        f"the connection to {server} was lost after it was made, so "
+                        f"the request may have run: {exc}") from exc
+                raise DiscoveryError(f"unreachable: {exc}") from exc
+            # `BadStatusLine`, `LineTooLong`, `IncompleteRead` — all occur after the
+            # send (the one pre-connect `HTTPException`, `InvalidURL`, cannot occur on
+            # a URL `check_endpoint` and `_placed` built), so the request was sent and
+            # may have run; `RemoteDisconnected` is an `OSError` too and is handled
+            # above. The server's text is last and capped.
             raise DiscoveryError(
-                f"HTTP {exc.code} from {server}, a redirect, not followed: its "
-                f"credential goes only to the address it was dialled on; it pointed "
-                f"{where}", status=exc.code) from exc
-        raise DiscoveryError(f"HTTP {exc.code} from {server} — {exc.reason!r}",
-                             status=exc.code) from exc
-    except (urllib.error.URLError, OSError) as exc:
-        # Never a timeout: every one is classified above.
-        raise DiscoveryError(f"unreachable: {exc}") from exc
-    except http.client.HTTPException as exc:
-        # A reply that is not HTTP (`BadStatusLine` and kin), which is not an OSError,
-        # so it escaped `post` and ended the whole enumeration tick, every other
-        # server's included. AFTER the OSError clause, so `RemoteDisconnected`, which
-        # is both, still reads as unreachable.
-        raise DiscoveryError(f"not an HTTP reply from {server}: {exc!r}") from exc
+                f"not an HTTP reply from {server}; the request was sent and may have "
+                f"run: {exc!r:.120}") from exc
     finally:
         _unwatch(watch)
 

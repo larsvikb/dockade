@@ -104,8 +104,9 @@ CONTENT_RECORD_MAX = int(os.environ.get("GATEWAY_CONTENT_RECORD_MAX", str(256 <<
 #:                    recorded "did the HTTP call work" would have logged it as success.
 #:   rpc-error        a well-formed reply carrying a JSON-RPC `error` object: the
 #:                    request was rejected, as opposed to the tool having run and failed
-#:   transport-error  no MCP answer at all — refused, HTTP error, unparseable — or
-#:                    one the gateway could not pass on
+#:   transport-error  no MCP answer at all — refused, never sent, lost after the
+#:                    connect (whose reason says the call may have run), HTTP error,
+#:                    unparseable — or one the gateway could not pass on
 #:   too-large        the server sent, or announced, more than GATEWAY_REPLY_MAX bytes
 #:                    on the reply, and the gateway stopped reading. The request was
 #:                    sent and most likely ran; nothing of the reply reached the agent.

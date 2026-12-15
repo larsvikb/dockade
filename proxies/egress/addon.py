@@ -194,6 +194,15 @@ ALLOWED_CONNECT_PORTS = _ports("EGRESS_CONNECT_PORTS", "443")  # HTTPS tunnels
 ALLOWED_HTTP_PORTS = _ports("EGRESS_HTTP_PORTS", "80")         # plain HTTP
 
 logger = logging.getLogger("egress")
+# Dedicated child logger that holds the rotating audit file handler and that only
+# ``_audit`` writes to: ``audit.jsonl`` must hold JSON lines alone, while log text
+# stays on ``logger`` so it reaches stdout only. Unlike ``tool-gateway.audit``
+# (``tool-gateway/outcomes.py``), this stays a child of ``egress`` with
+# ``propagate`` left True and no level of its own: propagating carries each audit
+# record to stdout through mitmproxy's root handler (which ``_setup_audit_file``
+# and ``_LoudFileHandler.handleError`` rely on), and inheriting its effective level
+# from ``egress`` lets tests silence both together.
+audit_logger = logging.getLogger("egress.audit")
 
 # ── Forbidden destinations (control plane / control networks) ─────────────────
 # This proxy is the ONE component attached to BOTH sandbox-net and a control
@@ -599,9 +608,10 @@ class _LoudFileHandler(logging.handlers.RotatingFileHandler):
     volume would stop that silently. The tool gateway's ``outcomes._LoudFileHandler``
     is the same need; this image is separate, so it is a copy rather than a share.
 
-    ``print``, not the logger: this logger is the one that just failed, and an ERROR
-    record at startup is fatal under mitmdump's errorcheck. The record itself still
-    reaches stdout after this line, through the root logger mitmproxy prints."""
+    ``print``, not a logger: ``audit_logger`` is the logger whose handler just failed,
+    and an ERROR record at startup is fatal under mitmdump's errorcheck. The record
+    itself still reaches stdout after this line, through the root logger mitmproxy
+    prints."""
 
     def handleError(self, record: logging.LogRecord) -> None:
         exc = sys.exc_info()[1]
@@ -613,7 +623,9 @@ class _LoudFileHandler(logging.handlers.RotatingFileHandler):
 def _setup_audit_file() -> None:
     """Attach the durable local audit sink, which the control plane ingests. Stdout
     (``docker compose logs egress-proxy``) carries every line too, but only this file
-    carries the locally-made decisions into the central record.
+    carries the locally-made decisions into the central record. Attached to
+    ``audit_logger`` alone so the file holds only ``_audit``'s JSON lines, and log
+    text goes to stdout alone.
 
     Not fatal when it cannot be opened, unlike the gateway's: a proxy that will not
     start cuts the lifeline too, and stdout still carries every line. The warning says
@@ -626,7 +638,7 @@ def _setup_audit_file() -> None:
         handler = _LoudFileHandler(
             AUDIT_PATH, maxBytes=AUDIT_MAX_BYTES, backupCount=AUDIT_BACKUPS)
         handler.setFormatter(logging.Formatter("%(message)s"))
-        logger.addHandler(handler)
+        audit_logger.addHandler(handler)
     except OSError as e:
         logger.warning("audit file unavailable (%s); logging to stdout only — the "
                        "decisions this proxy makes itself will not reach the "
@@ -719,10 +731,10 @@ async def _authorize(host: str, *, stage: str, client: str | None = None,
 
 
 def _audit(decision: str, **fields) -> None:
-    """Local audit stream (stdout + the file at AUDIT_PATH). The control plane holds
-    the authoritative central record; this mirrors it for live `logs` viewing and is
-    the sole record of the locally-made decisions (and of everything, while the
-    control plane is unreachable).
+    """Local audit stream (stdout via propagation + the file at AUDIT_PATH). The
+    control plane holds the authoritative central record; this mirrors it for live
+    `logs` viewing and is the sole record of the locally-made decisions (and of
+    everything, while the control plane is unreachable).
 
     Every DECISION line carries ``central`` — see the module docstring. It is the
     control plane's ingest filter, so a decision line without it is invisible to the
@@ -732,8 +744,8 @@ def _audit(decision: str, **fields) -> None:
     Field names on decision lines mirror the /authorize payload (stage/host/port/
     proto/client/method/url/reason) so the ingest is a straight column mapping with
     no per-decision translation; extra fields are for the local stream only."""
-    logger.info(json.dumps({"ts": round(time.time(), 3),
-                            "decision": decision, **fields}))
+    audit_logger.info(json.dumps({"ts": round(time.time(), 3),
+                                  "decision": decision, **fields}))
 
 
 # ── Cloud sanity check (this project targets dev machines; cloud is defense-in-depth) ──

@@ -437,10 +437,13 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
             deadline=discovery.Deadline(CALL_TIMEOUT))
         result, status = parse_call(response)
     except discovery.DiscoveryError as exc:
-        # No usable reply FROM the server (unreached, an answer that is not an MCP
-        # reply, timed out, or too large), told apart from a failure reported BY it.
-        # `exc.kind` carries what the record needs: a `timeout` or `too-large` call may
-        # have landed upstream, where a refused connection cannot have.
+        # No usable reply FROM the server (unreached, lost after the connect, HTTP
+        # error, an answer that is not an MCP reply, timed out, or too large), told
+        # apart from a failure reported BY it. `exc.kind` carries whether it was
+        # `timeout`, `too-large` or `transport-error`; a `timeout` or `too-large` call
+        # may have landed upstream, and a `transport-error` after the connect may have
+        # landed too, with its reason saying so, whereas a refused connection cannot
+        # have.
         return recorded(
             text_result(f"could not call {tool} on {server}: {exc}", is_error=True),
             exc.kind, str(exc))

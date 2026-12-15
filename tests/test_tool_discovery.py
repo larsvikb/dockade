@@ -22,6 +22,7 @@ import io
 import json
 import re
 import socket
+import struct
 import sys
 import threading
 import time
@@ -505,14 +506,17 @@ class RedirectTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_address[1]
 
-    def _post_to(self, port):
+    def _post_error(self, port):
         discovery = load_discovery({"GATEWAY_MCP_NET": "127.0.0.0/8"})
         discovery.read_secret = lambda server: "the-token"
         entry = {**ENTRY, "endpoint": {"port": port, "path": "/mcp"}}
         with mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")), \
                 self.assertRaises(discovery.DiscoveryError) as caught:
             discovery.post(entry, {"id": 1})
-        return str(caught.exception)
+        return caught.exception
+
+    def _post_to(self, port):
+        return str(self._post_error(port))
 
     def _answering(self, code, headers=(), reason=None):
         class Answer(http.server.BaseHTTPRequestHandler):
@@ -585,7 +589,94 @@ class RedirectTests(unittest.TestCase):
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
-        self.assertIn("not an HTTP reply", self._post_to(listener.getsockname()[1]))
+        self.assertEqual(
+            self._post_to(listener.getsockname()[1]),
+            "not an HTTP reply from mcp-github; the request was sent and may have run: "
+            "BadStatusLine('garbage\\r\\n')")
+
+    def test_a_long_non_http_status_line_is_reported_capped_and_last(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def serve():
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b"a" * 500 + b"\r\n\r\n")
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        message = self._post_to(listener.getsockname()[1])
+        self.assertTrue(message.startswith(
+            "not an HTTP reply from mcp-github; the request was sent and may have run: "
+        ), message)
+        self.assertLess(message.index("may have run"), message.index("aaaa"))
+        self.assertNotIn("a" * 120, message)
+
+    def test_an_http_error_closes_its_response_before_raising(self):
+        # A 4xx, 5xx, and refused redirect must close the HTTPError immediately so the
+        # refused socket does not wait for garbage collection.
+        for label, code, headers in (
+                ("4xx", 400, ()),
+                ("5xx", 500, ()),
+                ("redirect", 302, [("Location", "http://127.0.0.1:9/elsewhere")])):
+            with self.subTest(case=label):
+                port = self._answering(code, headers)
+                error = self._post_error(port)
+                self.assertEqual(error.status, code)
+                self.assertIsInstance(error.__cause__, urllib.error.HTTPError)
+                self.assertTrue(error.__cause__.closed)
+
+    def test_a_long_reason_phrase_is_capped_after_repr_so_a_session_failure_survives(self):
+        # Non-printable latin-1 bytes expand 4x under repr; capping after repr at 60
+        # keeps `; then ` and the head of the second failure within the 200 characters
+        # control-plane/inventory.py keeps.
+        for label, reason, overflow in (
+                ("printable", "x" * 4096, "x" * 60),
+                ("escape-heavy", "\x80" * 4096, "\\x80" * 15)):
+            with self.subTest(reason=label):
+                calls = []
+
+                class Answer(http.server.BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                        calls.append(1)
+                        if len(calls) == 1:
+                            self.send_response(400, reason)
+                        else:
+                            self.send_response(500, "Internal Server Error")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+
+                    def log_message(self, *_args):
+                        pass
+
+                port = self._listen(Answer)
+                discovery = load_discovery({"GATEWAY_MCP_NET": "127.0.0.0/8"})
+                discovery.read_secret = lambda server: "the-token"
+                entry = {**ENTRY, "endpoint": {"port": port, "path": "/mcp"}}
+                with mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")):
+                    result = discovery.reconcile(entry)
+                status = result["status"]
+                self.assertIn("; then initialize failed: HTTP 500 from mcp-github",
+                              status[:200])
+                self.assertNotIn(overflow, status)
+
+
+def _closed_loopback_port(test: unittest.TestCase) -> int:
+    """An unused loopback port, skipping when the host accepts closed-port connects."""
+    with socket.create_server(("127.0.0.1", 0)) as probe:
+        port = probe.getsockname()[1]
+    # Not every stack refuses it: under WSL2's mirrored networking the connect succeeds
+    # and the request is then reset (NOTES.md), so a refused connect cannot be produced.
+    with socket.socket() as raw:
+        raw.settimeout(2)
+        if raw.connect_ex(("127.0.0.1", port)) == 0:
+            test.skipTest("this machine accepts a connection to a closed loopback port "
+                          "(WSL2 mirrored networking, see NOTES.md), so a refused "
+                          "connection cannot be produced here")
+    return port
 
 
 class _Upstream:
@@ -901,6 +992,8 @@ class ServerRequestTests(unittest.TestCase):
         handler.event({"jsonrpc": "2.0", "id": message["id"], "result": _result("done")})
 
     def test_a_refused_answer_is_logged_and_the_call_still_returns(self):
+        _closed_loopback_port(self)
+
         def on_call(handler, message, upstream):
             # The port closes once the call is in, so the answer's connect is refused.
             upstream.server.shutdown()
@@ -942,14 +1035,44 @@ class ServerRequestTests(unittest.TestCase):
                                  "within 3s; nothing was sent"])
 
     def test_why_an_answer_failed_is_logged_capped(self):
-        # The reason phrase is the server's, of any length, once per request it sends.
-        upstream = _Upstream(self, self._ping_then_result, answer_status=500,
-                             answer_reason="x" * 20000)
+        # A redirect's Location is server text and runs the message past _FAILURE_SHOWN.
+        location = "http://127.0.0.1:9/" + "x" * 500
+        upstream = _Upstream(self, self._ping_then_result, answer_status=302,
+                             answer_headers=[("Location", location)])
         response, lines = self.post(upstream)
         self.assertEqual(response["result"], _result("done"))
         [line] = lines
-        self.assertEqual(line, self.UNDELIVERED + ("HTTP 500 from mcp-github — '"
-                                                    + "x" * 200)[:200])
+        expected = (
+            "HTTP 302 from mcp-github, a redirect, not followed: its credential goes "
+            "only to the address it was dialled on; it pointed to "
+            f"{location[:120]!r}")[:self.discovery._FAILURE_SHOWN]
+        self.assertEqual(line, self.UNDELIVERED + expected)
+
+    def test_a_broken_log_during_a_call_raises_raw_not_as_a_dial_failure(self):
+        # `_capped_log`'s print to a broken stdout is the caller's failure inside
+        # `_dial`'s `with`-body, not a dial failure, so it must escape as the OSError
+        # it is rather than becoming "unreachable" or "lost after it was made".
+        broken = OSError("broken stdout")
+
+        class BrokenStdout:
+            def write(self, _text):
+                raise broken
+
+            def flush(self):
+                pass
+
+        def on_call(handler, message, upstream):
+            handler.stream()
+            handler.event({"jsonrpc": "2.0", "id": 1, "method": "roots/list"})
+            handler.event({"jsonrpc": "2.0", "id": message["id"], "result": _result("done")})
+
+        upstream = _Upstream(self, on_call)
+        entry = {**ENTRY, "endpoint": {"port": upstream.port, "path": "/mcp"}}
+        with contextlib.redirect_stdout(BrokenStdout()), \
+                self.assertRaises(OSError) as caught:
+            self.discovery.post(entry, self.call, self.discovery.Deadline(10))
+        self.assertIs(caught.exception, broken)
+        self.assertNotIsInstance(caught.exception, self.discovery.DiscoveryError)
 
     def test_each_request_gets_an_id_of_its_own_whatever_the_caller_sent(self):
         dialled = []
@@ -1000,6 +1123,7 @@ class ServerRequestTests(unittest.TestCase):
         self.assertEqual(lines, [])
 
     def test_refusals_and_undelivered_answers_share_one_cap(self):
+        _closed_loopback_port(self)
         # Each request here costs two lines, its refusal and its failed answer: two
         # counters would print twice the cap.
         cap = self.discovery._REFUSALS_LOGGED
@@ -1191,9 +1315,111 @@ class ReplyCapTests(_LoopbackCase):
         head = _head("application/json", "Content-Length: 500")
         error, _took = self.refused(self.answering(head, _json_of(100)))
         self.assertEqual(error.kind, "transport-error")
+        self.assertEqual(
+            str(error),
+            "not an HTTP reply from mcp-github; the request was sent and may have run: "
+            "IncompleteRead(100 bytes read, 400 more expected)")
+
+
+class DialConnectionLossTests(_LoopbackCase):
+    """Whether a socket failure in ``_dial`` happened before or after the connect, and
+    keeping caller-body failures separate from ``_Reply``'s own read errors."""
+
+    def _listen_once(self, handle):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def serve():
+            conn, _ = listener.accept()
+            with contextlib.suppress(OSError):
+                handle(conn)
+            with contextlib.suppress(OSError):
+                conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        return listener.getsockname()[1]
+
+    @staticmethod
+    def _linger_reset(conn: socket.socket) -> None:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        conn.close()
+
+    def test_a_refused_connect_stays_unreachable(self):
+        port = _closed_loopback_port(self)
+        error, _took = self.refused(port)
+        self.assertEqual(error.kind, "transport-error")
+        self.assertTrue(str(error).startswith("unreachable: "), str(error))
+        self.assertNotIn("may have run", str(error))
+
+    def test_a_reset_during_the_send_is_lost_after_connect(self):
+        def handle(conn):
+            conn.recv(1024)
+            self._linger_reset(conn)
+
+        port = self._listen_once(handle)
+        with self.assertRaises(self.discovery.DiscoveryError) as caught:
+            self.discovery.post(
+                self.entry(port),
+                {"method": "tools/call", "params": {"pad": "x" * (8 << 20)}})
+        error = caught.exception
+        self.assertEqual(error.kind, "transport-error")
         self.assertTrue(str(error).startswith(
-            "not an HTTP reply from mcp-github: IncompleteRead(100 bytes read, 400 "
-            "more expected)"), str(error))
+            "the connection to mcp-github was lost after it was made, so the request "
+            "may have run: "), str(error))
+        self.assertNotIn("unreachable", str(error))
+        self.assertIsInstance(error.__cause__, urllib.error.URLError)
+
+    def test_a_close_after_the_request_is_read_is_lost_after_connect(self):
+        def handle(conn):
+            _read_request(conn)
+            conn.close()
+
+        error, _took = self.refused(self._listen_once(handle))
+        self.assertEqual(error.kind, "transport-error")
+        self.assertTrue(str(error).startswith(
+            "the connection to mcp-github was lost after it was made, so the request "
+            "may have run: "), str(error))
+        self.assertNotIn("unreachable", str(error))
+        self.assertIsInstance(error.__cause__, http.client.RemoteDisconnected)
+
+    def test_a_reset_mid_body_is_lost_after_connect(self):
+        # Covers both `_Reply.read` (plain JSON) and `_Reply.read1` (SSE) so an error
+        # noted on the watch still becomes a dial DiscoveryError rather than escaping.
+        cases = (
+            ("json read", _head("application/json", "Content-Length: 1000")
+             + b'{"jsonrpc":'),
+            ("sse read1", _head("text/event-stream") + b": ping\n\n"),
+        )
+        for label, partial in cases:
+            with self.subTest(reply=label):
+                def handle(conn, partial=partial):
+                    _read_request(conn)
+                    conn.sendall(partial)
+                    self._linger_reset(conn)
+
+                error, _took = self.refused(self._listen_once(handle))
+                self.assertEqual(error.kind, "transport-error")
+                self.assertTrue(str(error).startswith(
+                    "the connection to mcp-github was lost after it was made, so the "
+                    "request may have run: "), str(error))
+                self.assertNotIn("unreachable", str(error))
+                self.assertIsInstance(error.__cause__, ConnectionResetError)
+
+    def test_an_http_exception_from_the_callers_body_raises_raw(self):
+        err = http.client.HTTPException("caller body")
+
+        def handle(conn):
+            _read_request(conn)
+            conn.sendall(_head("application/json", "Content-Length: 2") + b"{}")
+
+        port = self._listen_once(handle)
+        with mock.patch.object(self.discovery, "read_reply", side_effect=err), \
+                self.assertRaises(http.client.HTTPException) as caught:
+            self.post(port)
+        self.assertIs(caught.exception, err)
+        self.assertNotIsInstance(caught.exception, self.discovery.DiscoveryError)
 
 
 class DeadlineTests(_LoopbackCase):

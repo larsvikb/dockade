@@ -981,9 +981,13 @@ Measured 2026-09-24.
 
 So on this host "nothing listens there" cannot produce a refused connection, and
 anything that treats a refusal as proof nothing was delivered sees a reset instead.
-The gateway's `_ask_control` reads that as "maybe delivered" (`Unanswered`), which is
-the safe reading of what it observed. The one test that needs a real refusal,
-`test_a_refused_connection_is_not_delivered`, checks for this first and skips.
+The gateway's `_ask_control` reads that as "maybe delivered" (`Unanswered`), and
+`_dial` reads the accept-then-reset as "may have run", which is the safe reading of
+what each observed. The tests that need a real refusal —
+`test_a_refused_connection_is_not_delivered`,
+`test_a_refused_connect_stays_unreachable`,
+`test_a_refused_answer_is_logged_and_the_call_still_returns`, and
+`test_refusals_and_undelivered_answers_share_one_cap` — check for this first and skip.
 Traffic between the containers crosses Docker bridge networks rather than the
 distro's loopback, so this concerns tests and tools run on the host distro.
 

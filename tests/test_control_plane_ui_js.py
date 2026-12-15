@@ -125,11 +125,14 @@ def _named_imports(js: str) -> dict[str, set[str]]:
     return out
 
 
+_IMPORT_RE = re.compile(r'import \{.*?\}\s*from\s+"[^"]+";', re.S)
+
+
 def _code(js: str) -> str:
     """`js` with its comments and import statements gone — what a reference in it is."""
     code = re.sub(r"^\s*//.*$", "", js, flags=re.M)
     code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
-    return re.sub(r'import \{.*?\}\s*from\s+"[^"]+";', "", code, flags=re.S)
+    return _IMPORT_RE.sub("", code)
 
 
 #: Every way a page can have the browser parse a string as markup: the element
@@ -145,17 +148,22 @@ _REGEX_AFTER = frozenset("(,=:[!&|?{};+-*%<>~^")
 
 
 def _skip_string(js: str, i: int) -> int:
+    start = i
     quote = js[i]
     i += 1
-    while js[i] != quote:
+    while i < len(js) and js[i] != quote:
         i += 2 if js[i] == "\\" else 1
+    if i >= len(js):
+        raise AssertionError(
+            f"unclosed string literal at {start}: the JS scan lost its place")
     return i + 1
 
 
 def _skip_regex(js: str, i: int) -> int:
+    start = i
     i += 1
     in_class = False
-    while in_class or js[i] != "/":
+    while i < len(js) and (in_class or js[i] != "/"):
         if js[i] == "\\":
             i += 1
         elif js[i] == "[":
@@ -163,59 +171,88 @@ def _skip_regex(js: str, i: int) -> int:
         elif js[i] == "]":
             in_class = False
         elif js[i] == "\n":
-            raise AssertionError(f"a regex literal at {i} runs off its line: the "
-                                 f"template scan lost its place")
+            raise AssertionError(
+                f"a regex literal at {i} runs off its line: the JS scan lost its place")
         i += 1
+    if i >= len(js):
+        raise AssertionError(
+            f"unclosed regex literal at {start}: the JS scan lost its place")
     return i + 1
 
 
-def _scan_code(js: str, i: int, out: list[tuple[str, str]], nested: bool) -> int:
+def _scan_code(js: str, i: int, out: list[tuple[str, str]], nested: bool,
+               code: list[str] | None = None) -> int:
     depth, last = 0, ""
     while i < len(js):
         c = js[i]
         if js.startswith("//", i):
             end = js.find("\n", i)
             i = len(js) if end < 0 else end
+            if code is not None:
+                code.append(" ")
             continue
         if js.startswith("/*", i):
-            i = js.index("*/", i) + 2
+            end = js.find("*/", i + 2)
+            if end < 0:
+                raise AssertionError(
+                    f"unclosed block comment at {i}: the JS scan lost its place")
+            i = end + 2
+            if code is not None:
+                code.append(" ")
             continue
         if c in "\"'":
             i, last = _skip_string(js, i), c
+            if code is not None:
+                code.append(" ")
             continue
         if c == "/" and (last == "" or last in _REGEX_AFTER):
             i, last = _skip_regex(js, i), "/"
+            if code is not None:
+                code.append(" ")
             continue
         if c == "`":
             tag = re.search(r"[\w$.]*$", js[:i]).group(0)
-            i, last = _scan_template(js, i + 1, out, tag), "`"
+            if code is not None:
+                code.append(" ")
+            i, last = _scan_template(js, i + 1, out, tag, code), "`"
+            if code is not None:
+                code.append(" ")
             continue
         if c == "{":
             depth += 1
         elif c == "}":
             if nested and depth == 0:
+                if code is not None:
+                    code.append(" ")
                 return i + 1
             depth -= 1
+        if code is not None:
+            code.append(c)
         if not c.isspace():
             last = c
         i += 1
     if nested or depth:
-        raise AssertionError("unbalanced braces: the template scan lost its place")
+        raise AssertionError("unbalanced braces: the JS scan lost its place")
     return i
 
 
-def _scan_template(js: str, i: int, out: list[tuple[str, str]], tag: str) -> int:
+def _scan_template(js: str, i: int, out: list[tuple[str, str]], tag: str,
+                   code: list[str] | None = None) -> int:
+    start = i - 1
     text = []
-    while js[i] != "`":
+    while i < len(js) and js[i] != "`":
         if js[i] == "\\":
             text.append(js[i:i + 2])
             i += 2
         elif js.startswith("${", i):
-            i = _scan_code(js, i + 2, out, True)
+            i = _scan_code(js, i + 2, out, True, code)
             text.append("${}")
         else:
             text.append(js[i])
             i += 1
+    if i >= len(js):
+        raise AssertionError(
+            f"unclosed template literal at {start}: the JS scan lost its place")
     out.append((tag, "".join(text)))
     return i + 1
 
@@ -224,10 +261,21 @@ def _templates(js: str) -> list[tuple[str, str]]:
     """Each template literal in `js`, nested ones too, as the name it is tagged with
     ("" for none) and its literal text, each `${…}` reduced to `${}`. Strings, comments
     and regex literals are stepped over, a regex told from a division by the character
-    before it; a scan that loses its place fails rather than reads the wrong text."""
+    before it; an unclosed construct or a regex running off its line fails, though a
+    division misread as a regex can swallow up to the next `/` on its line."""
     out: list[tuple[str, str]] = []
     _scan_code(js, 0, out, False)
     return out
+
+
+def _code_outside_literals(js: str) -> str:
+    """`js` with its imports, comments, and literal contents gone (quoted strings,
+    regexes, and template-literal text reduced to spaces; `${…}` substitutions kept
+    as code)."""
+    out: list[tuple[str, str]] = []
+    code: list[str] = []
+    _scan_code(_IMPORT_RE.sub("", js), 0, out, False, code)
+    return "".join(code)
 
 # `make test` runs discovery with `-t tests`, so sibling modules import by bare name;
 # this keeps the file runnable on its own too. Imported for the CSP and `_directives`:
@@ -6148,6 +6196,90 @@ class MarkupTemplateSourceTests(unittest.TestCase):
                 self.assertTrue(_MARKUP_SINKS.search(use))
 
 
+class CodeOutsideLiteralsTests(unittest.TestCase):
+    """`_code_outside_literals`, which `PageChecks`' cross-module name check uses so
+    string, regex, and template text literals do not count as uses while `${…}` code
+    still does."""
+
+    def test_keeps_code_and_substitutions_while_blanking_literals_comments_and_imports(
+        self,
+    ):
+        js = (
+            'import { importedOnly } from "./other.js";\n'
+            "// lineCommentOnly\n"
+            "const a = plainCode(); // trailingCommentOnly\n"
+            "/* blockCommentOnly */\n"
+            'const b = "inDouble";\n'
+            "const c = 'it\\'s inSingle';\n"
+            "const d = /inRegex/g;\n"
+            "const e = `inTemplate ${inSubst()} and "
+            "${flag ? `nested ${inNestedSubst()}` : 'x'}`;\n"
+            'const f = "/*"; const keptAfterStringComment = x/*c*/y;\n'
+            "/* laterBlock */\n"
+            "const g = `${left}${right}`;\n"
+            "const h = tag`${taggedSubst()}`;\n"
+        )
+        view = _code_outside_literals(js)
+        for kept in ("plainCode", "inSubst", "inNestedSubst",
+                     "keptAfterStringComment", "x", "y", "left", "right",
+                     "tag", "taggedSubst"):
+            with self.subTest(kept=kept):
+                self.assertRegex(view, rf"\b{kept}\b")
+        for dropped in ("importedOnly", "lineCommentOnly", "trailingCommentOnly",
+                        "blockCommentOnly", "inDouble", "inSingle", "inRegex",
+                        "inTemplate", "laterBlock"):
+            with self.subTest(dropped=dropped):
+                self.assertNotRegex(view, rf"\b{dropped}\b")
+
+    def test_scan_failures_name_the_scan(self):
+        cases = (
+            ("unclosed double quote", 'const s = "open'),
+            ("unclosed single quote", "const s = 'open"),
+            ("trailing backslash in string", 'const s = "open\\'),
+            ("unclosed template", "const t = `open"),
+            ("trailing backslash in template", "const t = `open\\"),
+            ("unclosed nested template", "const t = `${`open"),
+            ("unclosed block comment", "/* open"),
+            ("slash-star-slash block comment", "/*/"),
+            ("regex runs off line", "const r = /open\n/;"),
+            ("unclosed regex at EOF", "const r = /open"),
+            ("trailing backslash in regex", "const r = /open\\"),
+            ("unclosed brace", "function f() {"),
+            ("extra brace", "function f() {}}"),
+        )
+        for label, js in cases:
+            for fn in (_code_outside_literals, _templates):
+                with self.subTest(case=label, scanner=fn.__name__), \
+                     self.assertRaisesRegex(AssertionError, "the JS scan lost its place"):
+                    fn(js)
+
+    def test_cross_module_check_catches_code_and_template_uses_and_ignores_strings(
+        self,
+    ):
+        def run_with_plant(extra: str) -> None:
+            class _Planted(ApprovalPageTests):
+                def texts(self):
+                    real = super().texts()
+                    return {**real, "audit.js": real["audit.js"] + extra}
+
+            _Planted(
+                "test_a_name_used_across_modules_is_imported_and_exported"
+            ).test_a_name_used_across_modules_is_imported_and_exported()
+
+        for kind, plant in (
+            ("plain code", "\nfunction _planted() { return connectStream(); }\n"),
+            ("template substitution", "\nconst _planted = `${x}${connectStream()}`;\n"),
+        ):
+            with self.subTest(kind=kind), self.assertRaisesRegex(
+                AssertionError,
+                r"(?s)connectStream.*audit\.js uses these from stream\.js "
+                r"without importing them",
+            ):
+                run_with_plant(plant)
+
+        run_with_plant('\nconst _planted = "connectStream";\n')
+
+
 class CallSiteSourceTests(unittest.TestCase):
     """Two call sites whose argument or order the unit probes cannot see: the sweep's in
     app.js and the dismiss handler's in saturation.js."""
@@ -6486,7 +6618,7 @@ class PageChecks:
         exports = {name: _exports(js) for name, js in texts.items()}
         for user, js in texts.items():
             imports = _named_imports(js)
-            code = _code(js)
+            code = _code_outside_literals(js)
             for module, names in imports.items():
                 self.assertEqual(
                     names - exports[module], set(),

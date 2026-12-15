@@ -1587,7 +1587,9 @@ check-boundary: up ## Stand the infra up and assert containment from inside a th
 	# does: its boot writes the config volume every running Claude sandbox shares
 	# (it reinstalls settings.json and the user CLAUDE.md from its own image, and
 	# merges the operator's settings.json and appends their CLAUDE.md when
-	# ~/.config/dockade/claude holds them),
+	# ~/.config/dockade/claude holds them; when ~/.config/dockade/claude/Dockerfile
+	# exists it also builds and checks that overlay image instead, and may ask
+	# on a changed context or require SANDBOX_OVERLAY_ALLOW off a terminal),
 	# and its image need not match a running session's (a newer build, or a JDK
 	# variant left unrebuilt), and a running session, or one started after, reads
 	# those writes. That boot touches running sessions as launching one more session

@@ -45,11 +45,13 @@ after a ``docker`` call, would show as a failure rather than as a launch.
 """
 from __future__ import annotations
 
+import io
 import os
 import re
 import shutil
 import socket
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -190,10 +192,11 @@ class EnsureNetworkTests(unittest.TestCase):
 # other: a container's address on it (from STUB_IP_<name>, `-` mapped to `_`; unset
 # means not on it), its health, and the network's Internal flag. A `ps` filtered to
 # mcp-net answers STUB_PS_MCP, the containers on it as `name net,net` lines, or fails
-# when STUB_PS_FAIL is set. Everything else (`image inspect`, any other `ps`, `run`)
-# succeeds silently, which is what a whole launch needs; `run` also writes its argv one
-# per line to STUB_RUN_ARGV when that is set. Logs like _DOCKER_STUB, and not `set -u`
-# for its reason.
+# when STUB_PS_FAIL is set. Overlay calls (`image inspect`, `build`, `create`, `cp`,
+# `rm`, `tag`, `rmi`) answer from STUB_BASE_ID / STUB_OVERLAY_* / STUB_BIN_TAR when
+# set. Everything else (`run`) succeeds silently, which is what a whole launch needs;
+# `run` also writes its argv one per line to STUB_RUN_ARGV when that is set. Logs like
+# _DOCKER_STUB, and not `set -u` for its reason.
 _EGRESS_STUB = r"""#!/bin/bash
 printf '%s\n' "$*" >> "$STUB_LOG"
 if [ "$1 $2" = "network inspect" ]; then
@@ -205,6 +208,56 @@ if [ "$1 $2" = "network inspect" ]; then
         fi
     done
     printf '[]\n'
+    exit 0
+fi
+if [ "$1 $2" = "image inspect" ]; then
+    fmt=""
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "-f" ] || [ "$prev" = "--format" ]; then
+            fmt="$arg"
+            break
+        fi
+        prev="$arg"
+    done
+    case "$fmt" in
+        *dockade.overlay.context*)
+            [ -n "$STUB_OVERLAY_CONTEXT" ] || exit 1
+            printf '%s\0%s\0%s\0%s\0\n' "$STUB_OVERLAY_CONTEXT" "$STUB_OVERLAY_BASE" "$STUB_OVERLAY_GUARD" "$STUB_OVERLAY_MANIFEST"
+            exit 0
+            ;;
+        *RootFS*Layers*)
+            ref="${*: -1}"
+            printf '%s\n["sha256:l1"]\n["/usr/local/bin/entrypoint.sh"]\n""\nnull\n"PATH=/usr/local/bin"\n' "$ref"
+            exit 0
+            ;;
+        "{{.Id}}")
+            printf '%s\n' "${STUB_BASE_ID:-sha256:base}"
+            exit 0
+            ;;
+    esac
+    exit 0
+fi
+if [ "$1" = "build" ]; then
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "--iidfile" ]; then
+            printf '%s\n' "${STUB_BUILT_ID:-sha256:built}" > "$arg"
+            break
+        fi
+        prev="$arg"
+    done
+    if [ "${*: -1}" = "-" ]; then
+        cat >/dev/null
+    fi
+    exit 0
+fi
+if [ "$1" = "create" ]; then
+    printf 'cid-%s\n' "${2:-img}"
+    exit 0
+fi
+if [ "$1" = "cp" ]; then
+    [ -z "$STUB_BIN_TAR" ] || cat "$STUB_BIN_TAR"
     exit 0
 fi
 if [ "$1" = "inspect" ]; then
@@ -579,8 +632,32 @@ class LauncherDualHomedTests(unittest.TestCase):
                 self.assertIsNotNone(argv, "the launcher never reached docker run")
 
 
+def _minimal_bin_tar() -> bytes:
+    """A minimal /usr/local/bin tar archive for _EGRESS_STUB's ``docker cp``."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        d = tarfile.TarInfo("bin")
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o755
+        d.uid = 0
+        d.gid = 0
+        tf.addfile(d)
+        for name in ("entrypoint.sh", "init-firewall.sh", "boundary-check.sh", "tier-setup.sh"):
+            data = b"#!/bin/bash\nexit 0\n"
+            f = tarfile.TarInfo(f"bin/{name}")
+            f.size = len(data)
+            f.mode = 0o755
+            f.uid = 0
+            f.gid = 0
+            tf.addfile(f, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
             env_over: dict[str, str] | None = None,
+            config_files: dict[str, str] | None = None,
+            extra_args: tuple[str, ...] = (),
+            bin_tar: bytes | None = None,
             ) -> tuple[subprocess.CompletedProcess, list[str] | None]:
     """Run ``launcher`` with every ``docker`` call answered by _EGRESS_STUB on
     ``sandbox-net``: the run, and ``docker run``'s argv, or None if it never got there."""
@@ -605,11 +682,26 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
             STUB_NET="sandbox-net",
             STUB_NET_INTERNAL="true" if internal else "false",
         )
+        if config_files is not None:
+            cfg = root / "config"
+            cfg.mkdir()
+            for rel, content in config_files.items():
+                p = cfg / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            env["DOCKADE_CONFIG_HOME"] = str(cfg)
+        if bin_tar is not None:
+            tar_file = root / "bin.tar"
+            tar_file.write_bytes(bin_tar)
+            env["STUB_BIN_TAR"] = str(tar_file)
         env.update({f"STUB_IP_{name.replace('-', '_')}": ip for name, ip in ips.items()})
         env.update(env_over or {})
+        args = [_BASH, str(ROOT / launcher)]
+        if "--build-only" not in extra_args:
+            args.append(str(root / "ws"))
+        args.extend(extra_args)
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
-            [_BASH, str(ROOT / launcher), str(root / "ws")],
-            capture_output=True, text=True, env=env, timeout=60)
+            args, capture_output=True, text=True, env=env, timeout=60)
         argv = argv_file.read_text().splitlines() if argv_file.exists() else None
         return proc, argv
 
@@ -734,6 +826,83 @@ class AntigravityLauncherTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("is internal but no egress proxy is running", proc.stderr)
         self.assertIsNone(argv)
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class LauncherOverlayTests(unittest.TestCase):
+    """End-to-end launcher wiring for the operator image overlay across all tiers."""
+
+    TIERS: ClassVar[tuple[tuple[str, str, str, bool], ...]] = (
+        ("run-claude-sandbox.sh", "claude", "claude-sandbox", True),
+        ("run-opencode-sandbox.sh", "opencode", "opencode-sandbox", False),
+        ("run-antigravity-sandbox.sh", "agy", "antigravity-sandbox", True),
+    )
+    STACK: ClassVar[dict[str, str]] = {
+        "egress-proxy": _PROXY, "tool-gateway": _GATEWAY, "llm": "172.30.0.10",
+    }
+
+    def test_each_launcher_runs_base_without_dockerfile(self):
+        for launcher, _, base_tag, has_image_line in self.TIERS:
+            with self.subTest(launcher=launcher):
+                proc, argv = _launch(launcher, ips=self.STACK, internal=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIsNotNone(argv)
+                self.assertEqual(argv[-1], base_tag)
+                self.assertNotIn("Custom:", proc.stdout)
+                if has_image_line:
+                    self.assertIn(f"Image:     {base_tag}", proc.stdout.splitlines())
+
+    def test_each_launcher_runs_operator_image_with_tier_dockerfile(self):
+        tar_bytes = _minimal_bin_tar()
+        df_text = "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nRUN true\n"
+        for launcher, tier, base_tag, has_image_line in self.TIERS:
+            with self.subTest(launcher=launcher):
+                files = {f"{tier}/Dockerfile": df_text}
+                # First run off-terminal refuses and prints the snapshot hash.
+                refused, argv = _launch(launcher, ips=self.STACK, internal=True,
+                                        config_files=files, bin_tar=tar_bytes)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIsNone(argv)
+                m = re.search(r"SANDBOX_OVERLAY_ALLOW=([0-9a-f]{64})", refused.stderr)
+                self.assertIsNotNone(m, refused.stderr)
+                snap_hash = m.group(1)
+
+                # Built with matching SANDBOX_OVERLAY_ALLOW.
+                built, argv = _launch(launcher, ips=self.STACK, internal=True,
+                                      config_files=files, bin_tar=tar_bytes,
+                                      env_over={"SANDBOX_OVERLAY_ALLOW": snap_hash})
+                self.assertEqual(built.returncode, 0, built.stderr)
+                self.assertIsNotNone(argv)
+                self.assertEqual(argv[-1], f"{base_tag}-operator")
+                self.assertIn(f"-> {base_tag}-operator (built)", built.stdout)
+                if has_image_line:
+                    self.assertIn(f"Image:     {base_tag}-operator", built.stdout.splitlines())
+
+                # Reused when existing overlay labels match.
+                reused, argv = _launch(launcher, ips=self.STACK, internal=True,
+                                       config_files=files,
+                                       env_over={
+                                           "STUB_OVERLAY_CONTEXT": snap_hash,
+                                           "STUB_OVERLAY_BASE": "sha256:base",
+                                           "STUB_OVERLAY_GUARD": "1",
+                                       })
+                self.assertEqual(reused.returncode, 0, reused.stderr)
+                self.assertIsNotNone(argv)
+                self.assertEqual(argv[-1], f"{base_tag}-operator")
+                self.assertIn(f"-> {base_tag}-operator (reused)", reused.stdout)
+                if has_image_line:
+                    self.assertIn(f"Image:     {base_tag}-operator", reused.stdout.splitlines())
+
+    def test_build_only_with_tier_dockerfile_ignores_overlay_and_asks_nothing(self):
+        for launcher, tier, base_tag, _ in self.TIERS:
+            with self.subTest(launcher=launcher):
+                proc, argv = _launch(
+                    launcher, ips=self.STACK, internal=True,
+                    config_files={f"{tier}/Dockerfile": "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n"},
+                    extra_args=("--build-only",))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIsNone(argv)
+                self.assertIn(f"Built {base_tag}; not launching (--build-only).", proc.stdout)
 
 
 _GUARD_HARNESS = ('set -euo pipefail; source "$1"; sc_guard_workspace "$2"; '

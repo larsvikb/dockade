@@ -14,13 +14,16 @@
 #   SANDBOX_REFS adds read-only ones at /refs/<name> (sandbox-lib.sh, sc_refs),
 #   and ~/.config/dockade/opencode/AGENTS.md and opencode.json, each when it
 #   exists, one at /operator/<name>, appended to the baked AGENTS.md and merged
-#   over the baked opencode.json at boot (sc_operator_config).
+#   over the baked opencode.json at boot (sc_operator_config); and
+#   ~/.config/dockade/opencode/Dockerfile, when it exists, built FROM ${BASE_IMAGE}
+#   on top of the tier image as <base>-operator, gated on context changes and checked
+#   by the post-build guard (sc_operator_image_prepare, sc_operator_image).
 #
 # That makes this the strongest available test of the containment boundary: run
 # boundary-check.sh inside it and everything should fail except the inference
 # service. See opencode-sandbox/DESIGN.md "Verified empirically, not asserted".
 #
-# --build-only builds the image and exits WITHOUT launching; implies a rebuild.
+# --build-only builds the image and exits WITHOUT launching (no operator overlay); implies a rebuild.
 # --no-cache forces a from-scratch build; implies a rebuild.
 
 set -euo pipefail
@@ -79,10 +82,12 @@ WORKSPACE="$SC_WORKSPACE"
 sc_workspace_mount "$WORKSPACE"
 sc_refs
 sc_operator_config opencode "$WORKSPACE" AGENTS.md opencode.json
+sc_operator_image_prepare opencode "$WORKSPACE" "$IMAGE_NAME" AGENTS.md opencode.json
 
 if [[ "$REBUILD" == "true" ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     sc_build_image "$IMAGE_NAME" "$IMAGE_DIR" "$CACHE_FLAG"
 fi
+sc_operator_image "$REBUILD" "$CACHE_FLAG"
 
 # No standalone fallback for this tier. A non-internal bridge would hand a
 # no-egress agent the egress its whole design forbids, so refuse instead.
@@ -186,4 +191,4 @@ docker run -it --rm \
     -e "LLM_PORT=$LLM_PORT" \
     ${SC_GIT_ID_ARGS[@]+"${SC_GIT_ID_ARGS[@]}"} \
     \
-    "$IMAGE_NAME"
+    "$SC_RUN_IMAGE"

@@ -262,12 +262,12 @@ class RunFlagCheckerTests(unittest.TestCase):
 
     def test_an_entrypoint_after_the_image_does_not_count(self):
         # The container's command, as in test_a_flag_after_the_image_does_not_count.
-        image = '    "$IMAGE_NAME" '
+        image = '    "$SC_RUN_IMAGE" '
         moved = _mutant(image, f"{image}--entrypoint /bin/bash ")
         self.assertEqual(launcher_problems(moved), [])
 
     def test_a_second_docker_run_is_held_to_the_same_flags(self):
-        text = _CLAUDE + '\ndocker run --rm --cap-drop=ALL \\\n    "$IMAGE_NAME" true\n'
+        text = _CLAUDE + '\ndocker run --rm --cap-drop=ALL \\\n    "$SC_RUN_IMAGE" true\n'
         problems = launcher_problems(text)
         self.assertNotIn("docker run #1", " ".join(problems))
         self.assertIn("docker run #2: no --pids-limit", problems)
@@ -275,7 +275,7 @@ class RunFlagCheckerTests(unittest.TestCase):
 
     def test_a_flag_after_the_image_does_not_count(self):
         # Docker hands it to the container's command, on the same line or a later one.
-        image, rest = '    "$IMAGE_NAME" ', "${RUN_CMD_ARGS"
+        image, rest = '    "$SC_RUN_IMAGE" ', "${RUN_CMD_ARGS"
         for flag, problem in (("--cap-drop=ALL", "no --cap-drop=ALL"),
                               ("--pids-limit=512", "no --pids-limit")):
             moved = _mutant(f"    {flag} \\\n", "")

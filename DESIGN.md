@@ -614,8 +614,33 @@ alternative it replaces is editing the repo, which ships the change to everyone.
     (`sandbox-common/operator-instructions.sh`). **Append only**: the baked text is
     the container's capability facts, and overriding them can only make the agent
     wrong about the container.
-  - **image tooling**: the operator's own layer built from the tier's image, registry
-    task 427.
+  - **image tooling**: `~/.config/dockade/<tier>/Dockerfile`, starting
+    `FROM ${BASE_IMAGE}`, built by the launcher as `<base_tag>-operator`
+    (`sc_operator_image_prepare` and `sc_operator_image` in `sandbox-lib.sh`) with
+    that tier folder as the build context (leaving out the tier's instructions and
+    settings files, which keep their own boot-time route). Works with `SANDBOX_JDK`
+    and `SANDBOX_IMAGE` (one overlay tag per base tag). The build runs as root on
+    the host's network while runtime egress stays unchanged through the governed
+    proxy. After building untagged, `sc_overlay_guard` (`sandbox-lib.sh`) catches
+    operator mistakes — not an adversary — by comparing `RootFS.Layers`,
+    `Config.Entrypoint`, `Config.User`, `Config.Healthcheck`, `/usr/local/bin` and
+    its four boundary scripts, and `Config.Env` entries read by those scripts or
+    bash at startup against the base image, refusing any difference and leaving the
+    image untagged. Because a sibling sandbox in the open cases below can write a
+    tier file linked into its workspace and a Dockerfile runs as root on the host's
+    network rather than inside a governed sandbox, `sc_overlay_gate` manifests and
+    hashes the build context (excluding the Dockerfile's name and the tier's
+    instructions and settings files). When the hash differs from the tagged
+    overlay's `dockade.overlay.context` label (or none is tagged), it copies a
+    host temp snapshot, prints the snapshot hash, the escaped Dockerfile text, and
+    only the names of other changed paths (not their contents — the operator reads
+    those paths on the host before answering), and asks `[y/N]` on a terminal, or
+    refuses off one unless `SANDBOX_OVERLAY_ALLOW` equals that hash. An unchanged
+    context rebuilds unasked when the base image, guard version, `--rebuild`, or
+    `--no-cache` requires it (`sc_overlay_snapshot`), refusing if the snapshot hash
+    changed (including on a lossy `drvfs` `TMPDIR` where copied modes or links
+    differ from the source). `--build-only` ignores the overlay so `make
+    verify-build` and `make rebuild` build only the default images.
   - **user settings**: `settings.json`, or `opencode.json` for opencode, merged at
     each boot over the tier's baked settings (`sandbox-common/operator-settings.sh`,
     with each tier's rules in its `tier-setup.sh`). Objects merge key by key and
@@ -633,7 +658,11 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   non-root user, the mounts, and egress policy, which has its own surface in the
   control plane. The operator is trusted; the point is that a *mistake* in local
   config cannot switch containment off, because the boundary is capability, not
-  configuration.
+  configuration. For an operator image layer, `sc_overlay_guard` enforces this on
+  the built image (`RootFS.Layers`, `Config.Entrypoint`, `Config.User`,
+  `Config.Healthcheck`, `/usr/local/bin` and its four boundary scripts, and
+  boundary/startup `ENV`s); `PATH`, `LD_*`, the CLI wrapper, `/usr/local/lib/dockade`,
+  baked settings and instructions, `CMD`, and setuid bits are outside its check.
 - **Not duplicated**: skills and agents already reach a session from the host
   through plugin marketplaces, and a user's own MCP servers run as compose projects
   of their own (see "A server outside the catalogue is a compose project of its
@@ -653,8 +682,17 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   a tier file linked into its workspace. Read-only is asserted twice, as for
   `/refs`. The sandbox user reads the file at boot, never root, and `/operator` is
   nowhere any tier's CLI looks on its own, so each file takes effect once, from the
-  appended or merged copy.
-- **Shown at launch**: the banner's `Custom:` line names each active customization,
+  appended or merged copy. For the image layer, the tier folder itself is the
+  build context (`sc_operator_image_prepare`, excluding the tier's instructions and
+  settings files), so `COPY` bakes any other files there into the image rather than
+  bind-mounting them; both the folder and `Dockerfile` get the same read-only,
+  workspace, and credential-path refusals regardless of `ALLOW_UNSAFE_WORKSPACE`,
+  and credential material anywhere in the folder is refused before any `docker`
+  call or gate. The same sibling cases apply to the folder, which is why
+  `sc_overlay_gate` gates a changed build context before the build runs.
+- **Shown at launch**: the banner's `Custom:` line names each active customization
+  (including `<dir>/Dockerfile -> <tag> (built)` or `(reused)` when an overlay
+  image is active, while `Image:` on Claude and agy names `<base_tag>-operator`),
   and a launch with none prints what it did before, so a session that behaves
   differently from stock is explainable from its launch output. It says what was
   mounted, not what took effect: an image older than the append (built only when
@@ -685,8 +723,9 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   write-capable credentials never live in the sandbox (`AGENTS.md`).
 - **Readable by the agent, and paid for in context.** Instructions exist to be read,
   and the settings are a file in the sandbox too, so nothing secret belongs in
-  either; and on opencode's 24k window every line of an `AGENTS.md` comes out of
-  what the session has left.
+  either (nor in the overlay build context, `ENV`, or `ARG`, which are readable in
+  the built image and visible in `docker history`); and on opencode's 24k window
+  every line of an `AGENTS.md` comes out of what the session has left.
 
 ### Git identity — from the host at launch, not the tree
 
@@ -2900,7 +2939,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | tier-1 Codex sandbox — `run-codex-sandbox.sh` | planned |
 | — | tier-1 Antigravity sandbox — `run-antigravity-sandbox.sh` | **done** |
 | — | operator customization from `~/.config/dockade/<tier>/` — instructions appended at boot, the banner's `Custom:` line | **done** |
-| — | operator customization — the operator's own image layer | planned |
+| — | operator customization — the operator's own image layer | **done** |
 | — | operator customization — user settings merged over the baked ones | **done** |
 | 0 | egress proxy, compose infra | **done** |
 | 1 | proxy is the sole egress (`sandbox-net` internal) | **done** |

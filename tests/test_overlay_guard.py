@@ -75,30 +75,36 @@ if args[:2] == ["image", "inspect"]:
             i += 1
     if not fmt or not ref:
         fail("bad image inspect args")
-    for required in (
-        ".Id",
-        ".RootFS.Layers",
-        ".Config.Entrypoint",
-        ".Config.User",
-        ".Config.Healthcheck",
-        ".Config.Env",
-    ):
-        if required not in fmt:
-            fail(f"inspect format missing {required}")
+    if ".Id" not in fmt:
+        fail("inspect format missing .Id")
     meta_file = stub_dir / "by_ref" / f"{ref}.json"
     if not meta_file.is_file():
         fail(f"No such image: {ref}")
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    for section, key in (
+        ("RootFS", "Layers"),
+        ("Config", "Entrypoint"),
+        ("Config", "User"),
+        ("Config", "Healthcheck"),
+        ("Config", "Env"),
+    ):
+        dotted = f".{section}.{key}"
+        indexed = f'index .{section} "{key}"'
+        if dotted in fmt:
+            if key not in meta[section]:
+                fail(f'template parsing error: map has no entry for key "{key}"')
+        elif indexed not in fmt:
+            fail(f"inspect format missing {indexed}")
     if meta.get("inspect_fail") and not meta.get("inspect_fail_noisy"):
         fail(f"inspect failed for {ref}")
     out_lines = [
         meta["Id"],
-        json.dumps(meta["RootFS"]["Layers"], separators=(",", ":")),
-        json.dumps(meta["Config"]["Entrypoint"], separators=(",", ":")),
-        json.dumps(meta["Config"]["User"], separators=(",", ":")),
-        json.dumps(meta["Config"]["Healthcheck"], separators=(",", ":")),
+        json.dumps(meta["RootFS"].get("Layers"), separators=(",", ":")),
+        json.dumps(meta["Config"].get("Entrypoint"), separators=(",", ":")),
+        json.dumps(meta["Config"].get("User", ""), separators=(",", ":")),
+        json.dumps(meta["Config"].get("Healthcheck"), separators=(",", ":")),
     ]
-    for entry in meta["Config"]["Env"] or []:
+    for entry in meta["Config"].get("Env") or []:
         out_lines.append(json.dumps(entry, separators=(",", ":")))
     sys.stdout.write("\n".join(out_lines) + "\n")
     if meta.get("inspect_fail_noisy"):
@@ -315,6 +321,8 @@ class OverlayGuardTests(unittest.TestCase):
         dir_kind: str = "dir",
         include_dir: bool = True,
         raw_tar: bytes | None = None,
+        omit_rootfs: tuple[str, ...] = (),
+        omit_config: tuple[str, ...] = (),
         inspect_fail: bool = False,
         inspect_fail_noisy: bool = False,
         create_fail: bool = False,
@@ -343,16 +351,22 @@ class OverlayGuardTests(unittest.TestCase):
         )
         tar_path = self.stub_dir / f"{slot}.tar"
         tar_path.write_bytes(tar_bytes)
+        rootfs = {"Layers": layers}
+        for key in omit_rootfs:
+            rootfs.pop(key, None)
+        config = {
+            "Entrypoint": entrypoint,
+            "User": user,
+            "Healthcheck": healthcheck,
+            "Env": env,
+        }
+        for key in omit_config:
+            config.pop(key, None)
         meta = {
             "slot": slot,
             "Id": image_id,
-            "RootFS": {"Layers": layers},
-            "Config": {
-                "Entrypoint": entrypoint,
-                "User": user,
-                "Healthcheck": healthcheck,
-                "Env": env,
-            },
+            "RootFS": rootfs,
+            "Config": config,
             "tar_path": str(tar_path),
             "inspect_fail": inspect_fail,
             "inspect_fail_noisy": inspect_fail_noisy,
@@ -402,6 +416,34 @@ class OverlayGuardTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.stub_dir / "containers"), [], f"leaked containers: {calls}")
         self.assertEqual(os.listdir(self.tmpdir), [], "leaked temp files in TMPDIR")
         return proc, calls
+
+    def test_omitted_optional_config_keys_are_handled_and_differences_caught(self):
+        base_kw = {"omit_config": ("Healthcheck", "User", "Env"), "user": "", "env": []}
+
+        # Identical derived image omitting the same optional Config keys passes.
+        self._write_pair(base_kw=base_kw, derived_kw=base_kw)
+        proc, _ = self._run_guard()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+
+        # Derived image adding Healthcheck is refused and names Config.Healthcheck.
+        self._write_pair(
+            base_kw=base_kw,
+            derived_kw={**base_kw, "omit_config": ("User", "Env"),
+                        "healthcheck": {"Test": ["CMD", "true"]}},
+        )
+        proc, _ = self._run_guard()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Config.Healthcheck:", proc.stdout)
+
+        # Derived image setting USER sandbox is refused and names Config.User.
+        self._write_pair(
+            base_kw=base_kw,
+            derived_kw={**base_kw, "omit_config": ("Healthcheck", "Env"), "user": "sandbox"},
+        )
+        proc, _ = self._run_guard()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('Config.User: "" vs "sandbox"', proc.stdout)
 
     def test_version_is_a_positive_integer(self):
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)

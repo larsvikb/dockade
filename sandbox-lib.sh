@@ -21,6 +21,8 @@
 
 # Repo root — the build context for sandbox images (see sc_build_image).
 SANDBOX_REPO_ROOT="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=sandbox-common/credential-names.sh
+source "$SANDBOX_REPO_ROOT/sandbox-common/credential-names.sh"
 
 # ---------------------------------------------------------------------------
 # Image build
@@ -187,8 +189,8 @@ _sc_walk_path() {
 
 # dockade's config home holds what every later launch reads from the host: the
 # plugins allowlist and the marketplace checkouts, which load into the agent, each
-# tier's operator files (sc_operator_config), which become its instructions and
-# settings, and the MCP secrets and backups. A workspace that can write any of them
+# tier's operator files (sc_operator_config, sc_operator_image_prepare), which become
+# its instructions, settings and overlay image, and the MCP secrets and backups. A workspace that can write any of them
 # is a channel out of its own session — even when they do not exist yet, because a
 # workspace of ~/.config can create dockade/plugins on a fresh host. So each of those paths is
 # walked rather than resolved: the home, its five fixed entries, every tier's
@@ -287,10 +289,11 @@ sc_guard_workspace() {
     # workspace of ~/.config, which holds it a level down, passes this guard silently:
     # the override is the operator saying they know what the directory holds.
     # (sc_workspace_mount then refuses that one by its folder name, `.config`.) The
-    # exceptions are the read-only mounts from it, which do not yield to it: when the
-    # marketplaces directory or a tier's operator file exists, sc_marketplaces and
-    # sc_operator_config still refuse a workspace that holds it or a link or directory
-    # on the way to it (a dotfiles-managed ~/.config/dockade), through
+    # exceptions are the read-only mounts and overlay contexts from it, which do not
+    # yield to it: when the marketplaces directory or a tier's operator file or
+    # overlay Dockerfile exists, sc_marketplaces, sc_operator_config and
+    # sc_operator_image_prepare still refuse a workspace that holds it or a link or
+    # directory on the way to it (a dotfiles-managed ~/.config/dockade), through
     # _sc_ro_workspace_reason.
     _sc_warn_credentials "$real_workspace" "workspace" "RW"
     # dockade's own state, when dockade is the workspace. A control-plane backup is
@@ -397,8 +400,8 @@ sc_tier_config_dir() {
 # Read-only mount guard  ->  echoes why <canonical_dir> must not be mounted
 # ---------------------------------------------------------------------------
 # Echoes nothing when the path may be mounted. Shared by every read-only host
-# mount (sc_marketplaces, sc_refs, sc_operator_config), so they cannot drift apart
-# on what they refuse.
+# mount and operator overlay context (sc_marketplaces, sc_refs, sc_operator_config,
+# sc_operator_image_prepare), so they cannot drift apart on what they refuse.
 #
 # Read-only keeps the agent from WRITING what it reads; it does nothing about
 # what it can read. So the same over-broad paths sc_guard_workspace refuses are
@@ -471,10 +474,11 @@ _sc_ro_mount_reason() {
 }
 
 # _sc_ro_workspace_reason <canonical_path> <path_as_given> <canonical_workspace>
-# Echoes why a read-only mount of <path> would still be writable through the
-# workspace, which is mounted read-write, or nothing. Shared by the mounts that
-# come from the config home (sc_marketplaces, sc_operator_config), which, unlike
-# the workspace guard, do not yield to ALLOW_UNSAFE_WORKSPACE.
+# Echoes why a read-only mount or overlay context at <path> would still be writable
+# through the workspace, which is mounted read-write, or nothing. Shared by the
+# mounts and overlay contexts that come from the config home (sc_marketplaces,
+# sc_operator_config, sc_operator_image_prepare), which, unlike the workspace guard,
+# do not yield to ALLOW_UNSAFE_WORKSPACE.
 # <canonical_path> is, lies inside or holds the workspace; or a link on the way
 # that the workspace holds can be replaced with a real directory or file, and a
 # directory that a `..` leaves again with a link, either of which a later launch
@@ -707,24 +711,46 @@ sc_refs() {
 # allowlist. A link, a dotfiles one say, is followed physically and its target is
 # what is mounted. Absent, nothing is mounted and nothing is said. Present but
 # unusable is fatal, as an explicit SANDBOX_MARKETPLACES_DIR is: the operator put it
-# there on purpose, and a launch without it would look like one with it. Refused:
-# anything but a regular file, a dangling link included; what every read-only mount
-# refuses (_sc_ro_mount_reason); a file the workspace can write, or reach on the
-# way to (_sc_ro_workspace_reason), whatever ALLOW_UNSAFE_WORKSPACE says; a path
-# holding ':', which docker -v splits on; and credential material, as for a ref.
+# Refused: anything but a regular file, a dangling link included; what every
+# read-only mount refuses (_sc_ro_mount_reason); a file the workspace can write, or
+# reach on the way to (_sc_ro_workspace_reason), whatever ALLOW_UNSAFE_WORKSPACE
+# says; a path holding ':', which docker -v splits on; and credential material, as
+# for a ref (_sc_operator_path_reason shares the non-':' checks with
+# sc_operator_image_prepare).
 #
 # SC_OPERATOR_DIR is the folder, resolved physically, or empty when there is none:
-# for a later reader that builds from it rather than mounting it. Never mounted.
+# for a later reader that builds from it rather than mounting it (as
+# sc_operator_image_prepare does via sc_tier_config_dir). Never mounted.
 #
 # SC_CUSTOM_DESC is the launch banner's "Custom:" line, one entry per active
 # customization, empty when there is none so the banner prints what it did before.
 # Started here, so this runs before anything that adds to it with _sc_custom_add.
+_sc_operator_path_reason() {
+    local real="$1" path="$2" workspace="$3" reason sensitive
+    reason="$(_sc_ro_mount_reason "$real")"
+    if [[ -n "$reason" ]]; then
+        echo "$real: $reason"
+        return 0
+    fi
+    reason="$(_sc_ro_workspace_reason "$real" "$path" "$workspace")"
+    if [[ -n "$reason" ]]; then
+        echo "$real: $reason"
+        return 0
+    fi
+    for sensitive in "${_SC_CREDENTIAL_PATHS[@]}"; do
+        if [[ "$real" == */"$sensitive" || "$real" == */"$sensitive"/* ]]; then
+            echo "$real is credential material ('$sensitive')."
+            return 0
+        fi
+    done
+}
+
 # shellcheck disable=SC2034  # the globals are consumed by the sourcing launcher
 sc_operator_config() {
     local tier="${1:?sc_operator_config needs a tier}"
     local workspace="${2:?sc_operator_config needs the canonical workspace}"
     shift 2
-    local dir name path real reason sensitive
+    local dir name path real reason
     SC_OPERATOR_DIR=""
     SC_OPERATOR_ARGS=()
     SC_CUSTOM_DESC=""
@@ -748,21 +774,15 @@ sc_operator_config() {
         [[ -e "$path" ]] || _sc_deny_operator "it is a link to nothing."
         [[ -f "$path" ]] || _sc_deny_operator "it is not a regular file."
         real="$(_sc_walk_path "$path" | sed -n 's/^end //p')"
-        reason="$(_sc_ro_mount_reason "$real")"
-        [[ -n "$reason" ]] || reason="$(_sc_ro_workspace_reason "$real" "$path" "$workspace")"
-        [[ -z "$reason" ]] || _sc_deny_operator "$real: $reason"
+        reason="$(_sc_operator_path_reason "$real" "$path" "$workspace")"
+        [[ -z "$reason" ]] || _sc_deny_operator "$reason"
         [[ "$real" != *:* ]] || _sc_deny_operator "$real contains ':', which docker -v cannot mount."
-        for sensitive in "${_SC_CREDENTIAL_PATHS[@]}"; do
-            if [[ "$real" == */"$sensitive" || "$real" == */"$sensitive"/* ]]; then
-                _sc_deny_operator "$real is credential material ('$sensitive')."
-            fi
-        done
         SC_OPERATOR_ARGS+=(-v "$real":/operator/"$name":ro)
         _sc_custom_add "$real -> /operator/$name:ro"
     done
 }
 
-# _sc_custom_add <entry>: one more line for the banner's "Custom:" (sc_operator_config).
+# _sc_custom_add <entry>: one more line for the banner's "Custom:" (sc_operator_config, sc_operator_image).
 _sc_custom_add() {
     if [[ -z "${SC_CUSTOM_DESC:-}" ]]; then
         SC_CUSTOM_DESC="$1"
@@ -806,7 +826,7 @@ _sc_custom_add() {
 #
 # Raise SC_OVERLAY_GUARD_VERSION with any change to what is compared or how;
 # the overlay build records it so a changed guard rebuilds stale overlays.
-# shellcheck disable=SC2034  # consumed by the overlay launcher (task 427)
+# shellcheck disable=SC2034  # consumed by sc_operator_image
 SC_OVERLAY_GUARD_VERSION=1
 
 _sc_overlay_cleanup() {
@@ -921,13 +941,16 @@ sc_overlay_guard() (
 
     # 1. Inspect both images once: id, layers, Entrypoint, User, Healthcheck,
     #    and Env one JSON-encoded entry per line (keeps embedded newlines on one line).
+    #    Use `index` rather than dotted field access because `docker image inspect`
+    #    runs Go templates with `missingkey=error` on JSON maps where optional OCI
+    #    keys (such as `Healthcheck` when none is set) are omitted.
     local fmt
     fmt='{{.Id}}
-{{json .RootFS.Layers}}
-{{json .Config.Entrypoint}}
-{{json .Config.User}}
-{{json .Config.Healthcheck}}
-{{range .Config.Env}}{{json .}}
+{{json (index .RootFS "Layers")}}
+{{json (index .Config "Entrypoint")}}
+{{with (index .Config "User")}}{{json .}}{{else}}""{{end}}
+{{json (index .Config "Healthcheck")}}
+{{range (index .Config "Env")}}{{json .}}
 {{end}}'
 
     local base_inspect derived_inspect
@@ -1202,10 +1225,10 @@ sc_overlay_guard() (
 # instructions or settings file, an overlay Dockerfile and its build context run as
 # root in `docker build` on the host's network at that tier's next launch.
 #
-# Called by task 427's prepare step (must be called in the caller's main shell,
-# not inside a subshell: both functions return via globals and save/restore traps
-# with `trap -p`, which inside a bash subshell still prints the parent's EXIT trap
-# and would re-arm it there):
+# Called by sc_operator_image_prepare and sc_operator_image (must be called in the
+# caller's main shell, not inside a subshell: both functions return via globals and
+# save/restore traps with `trap -p`, which inside a bash subshell still prints the
+# parent's EXIT trap and would re-arm it there):
 # - sc_overlay_gate <dir> <dockerfile> <recorded_hash> <recorded_manifest> [left_out...]
 #   Manifests the build context (excluding top-level left-out names and the
 #   Dockerfile's own name) and the Dockerfile through its links. Equal to
@@ -1217,6 +1240,8 @@ sc_overlay_guard() (
 #   Unasked snapshot for rebuilding an already-allowed context; refuses and
 #   removes the snapshot unless its hash equals <recorded_hash>.
 _SC_OVERLAY_OWNED_SNAP=""
+_SC_OVERLAY_TMP_BUILD=""
+_SC_OVERLAY_STAGE_TAG=""
 _SC_OVERLAY_TRAPS_ARMED=false
 _SC_SAVED_TRAP_EXIT=""
 _SC_SAVED_TRAP_INT=""
@@ -1231,6 +1256,17 @@ _sc_overlay_cleanup_snap() {
         chmod -R u+rwX -- "$_SC_OVERLAY_OWNED_SNAP" 2>/dev/null || true
         rm -rf -- "$_SC_OVERLAY_OWNED_SNAP" 2>/dev/null || true
         _SC_OVERLAY_OWNED_SNAP=""
+    fi
+}
+
+_sc_overlay_cleanup_build() {
+    if [[ -n "${_SC_OVERLAY_STAGE_TAG:-}" ]]; then
+        docker rmi "$_SC_OVERLAY_STAGE_TAG" >/dev/null 2>&1 || true
+        _SC_OVERLAY_STAGE_TAG=""
+    fi
+    if [[ -n "${_SC_OVERLAY_TMP_BUILD:-}" ]]; then
+        rm -rf -- "$_SC_OVERLAY_TMP_BUILD" 2>/dev/null || true
+        _SC_OVERLAY_TMP_BUILD=""
     fi
 }
 
@@ -1269,6 +1305,7 @@ _sc_overlay_hand_off() {
 _sc_overlay_on_exit() {
     local rc=$?
     _sc_overlay_cleanup_snap
+    _sc_overlay_cleanup_build
     _sc_overlay_disarm_traps
     if [[ -n "${_SC_SAVED_TRAP_EXIT:-}" ]]; then
         local cmd
@@ -1281,6 +1318,7 @@ _sc_overlay_on_exit() {
 _sc_overlay_on_signal() {
     local sig="$1" num="$2" var line cmd=""
     _sc_overlay_cleanup_snap
+    _sc_overlay_cleanup_build
     _sc_overlay_disarm_traps
     var="_SC_SAVED_TRAP_$sig"
     line="${!var-}"
@@ -1750,6 +1788,362 @@ sc_overlay_snapshot() {
     SC_OVERLAY_SNAPSHOT="$snap"
     SC_OVERLAY_HASH="$snap_hash"
     SC_OVERLAY_MANIFEST="$snap_manifest"
+}
+
+# ---------------------------------------------------------------------------
+# Operator image layer  ->  sets SC_RUN_IMAGE, appends to SC_CUSTOM_DESC
+# ---------------------------------------------------------------------------
+# When ~/.config/dockade/<tier>/Dockerfile exists, each launch builds (or reuses)
+# a per-base-tag overlay image `<base_tag>-operator` on top of the tier image.
+# Split into two steps so placement refusals, credential warnings, and the
+# changed-context prompt (sc_overlay_gate) run BEFORE any base image build:
+#   - sc_operator_image_prepare <tier> <canonical_workspace> <base_tag> [left_out...]
+#   - sc_operator_image <rebuild> [--no-cache]
+_SC_OVERLAY_ACTIVE=false
+_SC_OVERLAY_DIR=""
+_SC_OVERLAY_DOCKERFILE=""
+_SC_OVERLAY_BASE_TAG=""
+_SC_OVERLAY_TAG=""
+_SC_OVERLAY_LEFT_OUT=()
+_SC_OVERLAY_REC_HASH=""
+_SC_OVERLAY_REC_BASE=""
+_SC_OVERLAY_REC_GUARD=""
+_SC_OVERLAY_REC_MANIFEST=""
+
+# _sc_overlay_dockerfile_vars <dockerfile>
+# Emits "<start_lineno>\t<name>" for every ENV and ARG variable in <dockerfile>,
+# joining "\" line continuations, skipping "#" comments, matching ENV/ARG in any
+# case, and handling both k=v (single or multi-pair) and legacy k v ENV forms as
+# well as multi-name ARG.
+_sc_overlay_dockerfile_vars() {
+    LC_ALL=C awk '
+    function emit_tokens(rest, lineno, is_arg,    i, n, c, q, tok, eq, first, key) {
+        n = length(rest)
+        i = 1
+        first = 1
+        while (i <= n) {
+            while (i <= n && substr(rest, i, 1) ~ /[ \t]/) i++
+            if (i > n) break
+            tok = ""
+            q = ""
+            while (i <= n) {
+                c = substr(rest, i, 1)
+                if (q == "") {
+                    if (c ~ /[ \t]/) break
+                    if (c == "\"" || c == "\047") {
+                        q = c
+                        i++
+                        continue
+                    }
+                    if (c == "\\" && i < n) {
+                        i++
+                        tok = tok substr(rest, i, 1)
+                        i++
+                        continue
+                    }
+                    tok = tok c
+                } else if (q == "\"") {
+                    if (c == "\\") {
+                        if (i < n) {
+                            i++
+                            tok = tok substr(rest, i, 1)
+                            i++
+                            continue
+                        }
+                    } else if (c == "\"") {
+                        q = ""
+                        i++
+                        continue
+                    }
+                    tok = tok c
+                } else {
+                    if (c == "\047") {
+                        q = ""
+                        i++
+                        continue
+                    }
+                    tok = tok c
+                }
+                i++
+            }
+            if (tok == "") continue
+            eq = index(tok, "=")
+            if (is_arg) {
+                key = (eq > 0) ? substr(tok, 1, eq - 1) : tok
+                if (key != "") printf "%d\t%s\n", lineno, key
+            } else {
+                if (first && eq == 0) {
+                    printf "%d\t%s\n", lineno, tok
+                    return
+                }
+                if (eq > 0) {
+                    key = substr(tok, 1, eq - 1)
+                    if (key != "") printf "%d\t%s\n", lineno, key
+                }
+            }
+            first = 0
+        }
+    }
+    function process_stmt(s, lineno,    kw, rest) {
+        sub(/^[ \t]+/, "", s)
+        if (s == "") return
+        if (match(s, /^[A-Za-z]+([ \t]+|$)/)) {
+            kw = toupper(substr(s, 1, RLENGTH))
+            sub(/[ \t]+$/, "", kw)
+            rest = substr(s, RLENGTH + 1)
+            if (kw == "ENV") emit_tokens(rest, lineno, 0)
+            else if (kw == "ARG") emit_tokens(rest, lineno, 1)
+        }
+    }
+    {
+        sub(/\r$/, "")
+        trimmed = $0
+        sub(/^[ \t]+/, "", trimmed)
+        if (!cont) {
+            if (trimmed == "" || substr(trimmed, 1, 1) == "#") next
+            start = NR
+            stmt = $0
+        } else {
+            if (trimmed == "" || substr(trimmed, 1, 1) == "#") next
+            stmt = stmt " " trimmed
+        }
+        if (stmt ~ /\\[ \t]*$/) {
+            sub(/\\[ \t]*$/, "", stmt)
+            cont = 1
+            next
+        }
+        cont = 0
+        process_stmt(stmt, start)
+    }
+    END {
+        if (cont) process_stmt(stmt, start)
+    }' "$1"
+}
+
+_sc_overlay_warn_credentials() {
+    local df="$1" lineno vname
+    while IFS=$'\t' read -r lineno vname; do
+        [[ -n "$vname" ]] || continue
+        if credential_shaped_name "$vname"; then
+            echo "WARNING: $df:$lineno sets $vname, a name that looks like a credential. Anything in the image is readable in the sandbox (and visible in image history), and a write-capable credential must never be in the sandbox." >&2
+        fi
+    done < <(_sc_overlay_dockerfile_vars "$df")
+}
+
+_sc_dockerfile_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//\$/\\\$}"
+    printf '%s' "$s"
+}
+
+# shellcheck disable=SC2034  # globals consumed by sc_operator_image and the launcher
+sc_operator_image_prepare() {
+    local tier="${1:?sc_operator_image_prepare needs a tier}"
+    local workspace="${2:?sc_operator_image_prepare needs the canonical workspace}"
+    local base_tag="${3:?sc_operator_image_prepare needs a base tag}"
+    shift 3
+    local -a left_out=("$@")
+
+    _sc_overlay_cleanup_snap
+    _sc_overlay_cleanup_build
+    _sc_overlay_disarm_traps
+
+    SC_RUN_IMAGE="$base_tag"
+    SC_OVERLAY_SNAPSHOT=""
+    SC_OVERLAY_HASH=""
+    SC_OVERLAY_MANIFEST=""
+    _SC_OVERLAY_ACTIVE=false
+    _SC_OVERLAY_DIR=""
+    _SC_OVERLAY_DOCKERFILE=""
+    _SC_OVERLAY_BASE_TAG="$base_tag"
+    _SC_OVERLAY_TAG="${base_tag}-operator"
+    _SC_OVERLAY_LEFT_OUT=()
+    _SC_OVERLAY_REC_HASH=""
+    _SC_OVERLAY_REC_BASE=""
+    _SC_OVERLAY_REC_GUARD=""
+    _SC_OVERLAY_REC_MANIFEST=""
+
+    local dir dockerfile
+    dir="$(sc_tier_config_dir "$tier")" || exit 1
+    [[ "$dir" == /* ]] || dir="$PWD/$dir"
+    dockerfile="$dir/Dockerfile"
+
+    [[ -e "$dockerfile" || -L "$dockerfile" ]] || return 0
+
+    _sc_deny_overlay_prep() {
+        echo "REFUSING operator image overlay: $1" >&2
+        echo "  $2" >&2
+        echo "  Keep Dockerfile and its build context in $dir outside every workspace," >&2
+        echo "  and remove any credential material or the overlay Dockerfile to launch without it." >&2
+        exit 1
+    }
+
+    [[ -e "$dockerfile" ]] || _sc_deny_overlay_prep "$dockerfile" "it is a link to nothing."
+    [[ -f "$dockerfile" ]] || _sc_deny_overlay_prep "$dockerfile" "it is not a regular file."
+    [[ -r "$dockerfile" ]] || _sc_deny_overlay_prep "$dockerfile" "it is not readable."
+
+    local dir_real df_real reason
+    dir_real="$(CDPATH='' cd -P "$dir" && pwd -P)"
+    reason="$(_sc_operator_path_reason "$dir_real" "$dir" "$workspace")"
+    [[ -z "$reason" ]] || _sc_deny_overlay_prep "$dir" "$reason"
+
+    df_real="$(_sc_walk_path "$dockerfile" | sed -n 's/^end //p')"
+    reason="$(_sc_operator_path_reason "$df_real" "$dockerfile" "$workspace")"
+    [[ -z "$reason" ]] || _sc_deny_overlay_prep "$dockerfile" "$reason"
+
+    local dir_prefix="$dir_real" rel sensitive find_rc=99
+    [[ "$dir_prefix" != "/" ]] || dir_prefix=""
+    _sc_overlay_build_prune_args "$dir_prefix" ${left_out[@]+"${left_out[@]}"}
+    while IFS= read -r -d '' rel; do
+        if [[ "$rel" == __SC_FIND_RC__$'\t'* ]]; then
+            find_rc="${rel#__SC_FIND_RC__$'\t'}"
+            continue
+        fi
+        for sensitive in "${_SC_CREDENTIAL_PATHS[@]}"; do
+            if [[ "$rel" == "$sensitive" || "$rel" == */"$sensitive" \
+               || "$rel" == "$sensitive"/* || "$rel" == */"$sensitive"/* ]]; then
+                _sc_deny_overlay_prep "$dir_real/$rel" "$dir_real/$rel is credential material ('$sensitive')."
+            fi
+        done
+    done < <(
+        rc=0
+        LC_ALL=C find -H "$dir_real" -mindepth 1 ${_SC_PRUNE_ARGS[@]+"${_SC_PRUNE_ARGS[@]}"} -printf '%P\0' 2>/dev/null || rc=$?
+        printf '__SC_FIND_RC__\t%d\0' "$rc"
+    )
+    if [[ "$find_rc" != "0" ]]; then
+        _sc_deny_overlay_prep "$dir_real" "failed to scan build context (find exited $find_rc)."
+    fi
+
+    _sc_overlay_warn_credentials "$dockerfile"
+
+    local inspect_tmp=""
+    if ! inspect_tmp="$(mktemp "${TMPDIR:-/tmp}/dockade-overlay-inspect.XXXXXX" 2>/dev/null)"; then
+        echo "ERROR: could not create temporary file for image label inspection." >&2
+        exit 1
+    fi
+    if docker image inspect -f '{{with (index .Config "Labels")}}{{index . "dockade.overlay.context"}}{{"\x00"}}{{index . "dockade.overlay.base"}}{{"\x00"}}{{index . "dockade.overlay.guard"}}{{"\x00"}}{{index . "dockade.overlay.manifest"}}{{"\x00"}}{{end}}' "$_SC_OVERLAY_TAG" >"$inspect_tmp" 2>/dev/null; then
+        {
+            IFS= read -r -d '' _SC_OVERLAY_REC_HASH || true
+            IFS= read -r -d '' _SC_OVERLAY_REC_BASE || true
+            IFS= read -r -d '' _SC_OVERLAY_REC_GUARD || true
+            IFS= read -r -d '' _SC_OVERLAY_REC_MANIFEST || true
+        } <"$inspect_tmp"
+    fi
+    rm -f -- "$inspect_tmp"
+    [[ "$_SC_OVERLAY_REC_HASH" == "<no value>" ]] && _SC_OVERLAY_REC_HASH=""
+    [[ "$_SC_OVERLAY_REC_BASE" == "<no value>" ]] && _SC_OVERLAY_REC_BASE=""
+    [[ "$_SC_OVERLAY_REC_GUARD" == "<no value>" ]] && _SC_OVERLAY_REC_GUARD=""
+    [[ "$_SC_OVERLAY_REC_MANIFEST" == "<no value>" ]] && _SC_OVERLAY_REC_MANIFEST=""
+    if [[ "$_SC_OVERLAY_REC_MANIFEST" == base64:* ]]; then
+        _SC_OVERLAY_REC_MANIFEST="$(printf '%s' "${_SC_OVERLAY_REC_MANIFEST#base64:}" | base64 -d 2>/dev/null || true)"
+    fi
+
+    sc_overlay_gate "$dir" "$dockerfile" "$_SC_OVERLAY_REC_HASH" "$_SC_OVERLAY_REC_MANIFEST" \
+        ${left_out[@]+"${left_out[@]}"}
+    if [[ -n "${SC_OVERLAY_SNAPSHOT:-}" ]]; then
+        _SC_OVERLAY_OWNED_SNAP="$SC_OVERLAY_SNAPSHOT"
+        _sc_overlay_arm_traps
+    fi
+
+    _SC_OVERLAY_ACTIVE=true
+    _SC_OVERLAY_DIR="$dir"
+    _SC_OVERLAY_DOCKERFILE="$dockerfile"
+    _SC_OVERLAY_LEFT_OUT=(${left_out[@]+"${left_out[@]}"})
+}
+
+# shellcheck disable=SC2034  # SC_RUN_IMAGE is consumed by the sourcing launcher
+sc_operator_image() {
+    local rebuild="${1:-false}" no_cache="${2:-}"
+    [[ "${_SC_OVERLAY_ACTIVE:-false}" == "true" ]] || return 0
+
+    local base_id=""
+    if ! base_id="$(docker image inspect -f '{{.Id}}' "$_SC_OVERLAY_BASE_TAG")" || [[ -z "$base_id" ]]; then
+        echo "ERROR: could not inspect base image '$_SC_OVERLAY_BASE_TAG'." >&2
+        exit 1
+    fi
+
+    if [[ -z "${SC_OVERLAY_SNAPSHOT:-}" ]] \
+        && [[ "$_SC_OVERLAY_REC_BASE" == "$base_id" ]] \
+        && [[ "$_SC_OVERLAY_REC_GUARD" == "$SC_OVERLAY_GUARD_VERSION" ]] \
+        && [[ "$rebuild" != "true" ]] \
+        && [[ "$no_cache" != "--no-cache" ]]; then
+        SC_RUN_IMAGE="$_SC_OVERLAY_TAG"
+        _sc_custom_add "$_SC_OVERLAY_DOCKERFILE -> $_SC_OVERLAY_TAG (reused)"
+        return 0
+    fi
+
+    if [[ -z "${SC_OVERLAY_SNAPSHOT:-}" ]]; then
+        sc_overlay_snapshot "$_SC_OVERLAY_DIR" "$_SC_OVERLAY_DOCKERFILE" "$_SC_OVERLAY_REC_HASH" \
+            ${_SC_OVERLAY_LEFT_OUT[@]+"${_SC_OVERLAY_LEFT_OUT[@]}"}
+        _SC_OVERLAY_OWNED_SNAP="$SC_OVERLAY_SNAPSHOT"
+        _sc_overlay_arm_traps
+    fi
+
+    local tmp_build="" iidfile="" built_id=""
+    if ! tmp_build="$(mktemp -d "${TMPDIR:-/tmp}/dockade-overlay-build.XXXXXX")"; then
+        echo "ERROR: could not create temporary directory for overlay build." >&2
+        exit 1
+    fi
+    _SC_OVERLAY_TMP_BUILD="$tmp_build"
+    iidfile="$tmp_build/iid"
+
+    local -a build_args=(--iidfile "$iidfile")
+    [[ "$no_cache" == "--no-cache" ]] && build_args+=(--no-cache)
+    build_args+=(--build-arg "BASE_IMAGE=$_SC_OVERLAY_BASE_TAG")
+    build_args+=(-f "$SC_OVERLAY_SNAPSHOT/Dockerfile" "$SC_OVERLAY_SNAPSHOT")
+
+    echo "Building overlay $_SC_OVERLAY_TAG (from $_SC_OVERLAY_BASE_TAG)..."
+    docker build "${build_args[@]}"
+    built_id="$(tr -d '[:space:]' < "$iidfile")"
+    if [[ -z "$built_id" ]]; then
+        echo "ERROR: docker build did not write an image id to '$iidfile'." >&2
+        exit 1
+    fi
+
+    # Snapshot is no longer needed once the build has finished.
+    _sc_overlay_cleanup_snap
+    SC_OVERLAY_SNAPSHOT=""
+
+    local guard_out="" guard_rc=0
+    guard_out="$(sc_overlay_guard "$_SC_OVERLAY_BASE_TAG" "$built_id")" || guard_rc=$?
+    if (( guard_rc == 1 )); then
+        echo "REFUSING overlay image '$_SC_OVERLAY_TAG': boundary differences from '$_SC_OVERLAY_BASE_TAG':" >&2
+        printf '%s\n' "$guard_out" | sed 's/^/  /' >&2
+        echo "  Fix $_SC_OVERLAY_DOCKERFILE or remove it to launch without the overlay." >&2
+        exit 1
+    elif (( guard_rc != 0 )); then
+        echo "REFUSING overlay image '$_SC_OVERLAY_TAG': could not compare against '$_SC_OVERLAY_BASE_TAG' (guard exited $guard_rc)." >&2
+        [[ -z "$guard_out" ]] || printf '%s\n' "$guard_out" | sed 's/^/  /' >&2
+        exit 1
+    fi
+
+    # Dockerfile LABEL cannot hold literal 0x0a newlines (the parser splits
+    # instructions on newlines and strips \<newline>), so encode the manifest
+    # in base64 and pipe the Dockerfile on stdin to avoid argv-length caps.
+    # Tag through a local staging tag so BuildKit resolves the local image
+    # without hitting a registry, and never tag $_SC_OVERLAY_TAG until the
+    # guard has passed.
+    local stage_tag="dockade-overlay-staging-$$" manifest_b64=""
+    _SC_OVERLAY_STAGE_TAG="$stage_tag"
+    manifest_b64="$(printf '%s' "$SC_OVERLAY_MANIFEST" | base64 | tr -d '\n')"
+    docker tag "$built_id" "$stage_tag"
+    docker build -t "$_SC_OVERLAY_TAG" - <<EOF
+FROM $stage_tag
+LABEL dockade.overlay.base="$(_sc_dockerfile_escape "$base_id")" \
+      dockade.overlay.guard="$(_sc_dockerfile_escape "$SC_OVERLAY_GUARD_VERSION")" \
+      dockade.overlay.context="$(_sc_dockerfile_escape "$SC_OVERLAY_HASH")" \
+      dockade.overlay.manifest="base64:$manifest_b64"
+EOF
+    docker rmi "$stage_tag" >/dev/null 2>&1 || true
+    _SC_OVERLAY_STAGE_TAG=""
+    rm -rf -- "$tmp_build"
+    _SC_OVERLAY_TMP_BUILD=""
+    _sc_overlay_disarm_traps
+
+    SC_RUN_IMAGE="$_SC_OVERLAY_TAG"
+    _sc_custom_add "$_SC_OVERLAY_DOCKERFILE -> $_SC_OVERLAY_TAG (built)"
 }
 
 # ---------------------------------------------------------------------------

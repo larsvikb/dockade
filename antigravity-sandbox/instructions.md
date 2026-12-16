@@ -19,6 +19,7 @@ here. It is written down so you spend no turns discovering it.
 {{include cloud-tier/egress}}
 {{include cloud-tier/held-calls}}
 {{include cloud-tier/task-registry}}
+{{include cloud-tier/mcp-gaps}}
 {{include cloud-tier/no-push}}
 {{include cloud-tier/no-gh}}
 {{include cloud-tier/no-docker}}

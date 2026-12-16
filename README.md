@@ -164,8 +164,8 @@ the measured throughput behind those decisions.
   share them. A folder name that starts with `-` or `.`, or holds anything but
   ASCII letters, digits, `.`, `_` and `-`, is refused; rename or clone it.
 - **Mounts your plugin marketplaces** at `/marketplaces` (**read-only**) when
-  `~/.config/dockade/marketplaces` exists, and registers every one of them at
-  boot — see *Plugins and marketplaces* below.
+  `~/.config/dockade/marketplaces` exists, and registers them at boot — see
+  *Plugins and marketplaces* below.
 - **Mounts reference material** at `/refs/<name>` (**read-only**, every tier)
   for each directory in `SANDBOX_REFS` — see *Reference material* below.
 - **Adds your own instructions** from `~/.config/dockade/claude/CLAUDE.md`,
@@ -467,8 +467,11 @@ reads, unless `ALLOW_UNSAFE_WORKSPACE=1`.
 Updating a marketplace is a `git pull` on the host.
 
 Registration is **re-derived on every boot** from what is mounted, so deleting a
-checkout removes it with no stale state. Enabling is separate — a marketplace
-only makes plugins *installable* — and must be declared host-side too. Both are
+checkout removes it with no stale state. Each `plugin@marketplace` id names the
+marketplace by its manifest's `name`, which can differ from the checkout directory's
+name (the sandbox's note lists both); a checkout directory outside ASCII letters,
+digits, `.`, `_` and `-` is skipped with a warning. Enabling is separate — a
+marketplace only makes plugins *installable* — and must be declared host-side too. Both are
 **this sandbox's own**: they go into a file in the container rather than the
 config volume its siblings share, so two sandboxes launched with different
 marketplaces each load their own. A `/plugin install` inside a session does not

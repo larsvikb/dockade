@@ -125,6 +125,17 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(list(settings["extraKnownMarketplaces"]), ["Good.name_1-2"])
         self.assertEqual(err.count("outside [A-Za-z0-9._-] — skipping"), 6)
 
+    def test_a_directory_outside_the_alphabet_is_skipped_with_a_warning(self):
+        for i, dirname in enumerate(("a b", "a`b", "a\nb", "ü", "x*")):
+            _marketplace(self.mounted / dirname, f"valid{i}")
+        (self.mounted / "not a marketplace").mkdir()
+        _marketplace(self.mounted / "Good.dir_1-2", "good")
+        settings, err = self.render()
+        self.assertEqual(list(settings["extraKnownMarketplaces"]), ["good"])
+        self.assertEqual(err.count("directory name is outside [A-Za-z0-9._-] — skipping"), 5)
+        self.assertNotIn("not a marketplace", err)
+        self.assertNotIn("names itself", err)
+
     def test_a_duplicate_name_warns_and_the_last_wins(self):
         _marketplace(self.mounted / "a", "same")
         _marketplace(self.mounted / "b", "same")
@@ -162,36 +173,83 @@ class RenderTests(unittest.TestCase):
                 self.assertEqual(err, "")
 
     def test_the_render_passes_the_shape_root_checks(self):
-        _marketplace(self.mounted / "m", "mkt")
-        proc = _bash(_function("render_launch_settings")
-                     + _shape() + 'jq -e "$LAUNCH_SHAPE" <<<"$(render_launch_settings "$1")"',
-                     str(self.mounted), env={"SANDBOX_PLUGINS": "hello@mkt x@elsewhere"})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for layout in ("several", "single"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                mounted = Path(tmp) / "marketplaces"
+                mounted.mkdir()
+                if layout == "several":
+                    _marketplace(mounted / "m", "mkt")
+                    plugins = "hello@mkt x@elsewhere"
+                else:
+                    _marketplace(mounted, "mkt")
+                    plugins = "hello@mkt"
+                proc = _bash(
+                    _function("render_launch_settings") + _shape()
+                    + 'jq -e --arg root "$1" "$LAUNCH_SHAPE" <<<"$(render_launch_settings "$1")"',
+                    str(mounted), env={"SANDBOX_PLUGINS": plugins})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 @unittest.skipUnless(_TOOLS or _STRICT, "bash or jq is not installed")
 class ShapeTests(unittest.TestCase):
     """``LAUNCH_SHAPE``, root's check on what the sandbox user rendered."""
 
-    def accepts(self, doc: str) -> bool:
-        proc = _bash(_shape() + 'jq -e "$LAUNCH_SHAPE" >/dev/null 2>&1 <<<"$1"', doc)
+    def accepts(self, doc: str, root: str | None = None) -> bool:
+        if root is None:
+            root = _assignment(TIER_SETUP, "MARKETPLACES_ROOT")
+        proc = _bash(
+            _shape() + 'jq -e --arg root "$2" "$LAUNCH_SHAPE" >/dev/null 2>&1 <<<"$1"',
+            doc, root)
         return proc.returncode == 0
 
     def test_the_two_keys_pass(self):
+        root = _assignment(TIER_SETUP, "MARKETPLACES_ROOT")
         self.assertTrue(self.accepts(json.dumps({
-            "extraKnownMarketplaces": {"m": {"source": {}}},
+            "extraKnownMarketplaces": {"m": {"source": {"source": "directory", "path": f"{root}/dir"}}},
+            "enabledPlugins": {"p@m": True}})))
+        self.assertTrue(self.accepts(json.dumps({
+            "extraKnownMarketplaces": {"m": {"source": {"source": "directory", "path": root}}},
             "enabledPlugins": {"p@m": True}})))
         self.assertTrue(self.accepts('{"enabledPlugins":{"p@m":true}}'))
+        self.assertTrue(self.accepts(
+            '{"extraKnownMarketplaces":{"m":{"source":{"path":"/other/root/dir"}}}}',
+            root="/other/root"))
+        self.assertTrue(self.accepts(
+            '{"extraKnownMarketplaces":{"m":{"source":{"path":"/other/root"}}}}',
+            root="/other/root"))
+        self.assertFalse(self.accepts(
+            json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/dir"}}}}),
+            root="/other/root"))
 
     def test_anything_else_fails(self):
+        root = _assignment(TIER_SETUP, "MARKETPLACES_ROOT")
+        valid_path = {"source": {"path": f"{root}/m"}}
         for doc in ("{}", "[]", "not json", '"x"',
                     '{"enabledPlugins":{}}',
                     '{"enabledPlugins":{"p@m":false}}',
                     '{"enabledPlugins":{"p@m":true},"hooks":{"x":true}}',
-                    '{"extraKnownMarketplaces":{"a b":{}}}',
+                    json.dumps({"extraKnownMarketplaces": {"": valid_path}}),
+                    json.dumps({"extraKnownMarketplaces": {"a b": valid_path}}),
                     '{"extraKnownMarketplaces":[]}',
                     '{"enabledPlugins":[true]}',
-                    '{"extraKnownMarketplaces":{"abc\\n":{}}}'):
+                    json.dumps({"extraKnownMarketplaces": {"abc\n": valid_path}}),
+                    '{"extraKnownMarketplaces":{"m":{}}}',
+                    '{"extraKnownMarketplaces":{"m":"x"}}',
+                    '{"extraKnownMarketplaces":{"m":{"source":"x"}}}',
+                    '{"extraKnownMarketplaces":{"m":{"source":{}}}}',
+                    '{"extraKnownMarketplaces":{"m":{"source":{"path":null}}}}',
+                    '{"extraKnownMarketplaces":{"m":{"source":{"path":123}}}}',
+                    '{"extraKnownMarketplaces":{"m":{"source":{"path":"/other/m"}}}}',
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}X"}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}Xy"}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/"}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/a/b"}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/."}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/.."}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/a b"}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/a`b"}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/ü"}}}}),
+                    json.dumps({"extraKnownMarketplaces": {"m": {"source": {"path": f"{root}/abc\n"}}}})):
             with self.subTest(doc=doc):
                 self.assertFalse(self.accepts(doc))
 
@@ -205,15 +263,23 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
 
-    def test_it_names_exactly_the_registered_marketplaces(self):
-        doc = {"extraKnownMarketplaces": {"beta": {}, "alpha": {}},
-               "enabledPlugins": {"p@gamma": True}}
-        first = self.note(json.dumps(doc)).splitlines()[0]
-        names = re.findall(r"`([^`]+)`", first.split(":", 1)[1])
-        self.assertEqual(sorted(names), sorted(doc["extraKnownMarketplaces"]))
+    def test_it_pairs_each_registered_marketplace_with_its_mounted_path(self):
+        # Keys out of sorted order catch an implementation that zips keys[] with .[].
+        several = {"extraKnownMarketplaces": {"beta": {"source": {"path": "/marketplaces/dir-b"}},
+                                              "alpha": {"source": {"path": "/marketplaces/dir-a"}}},
+                   "enabledPlugins": {"p@gamma": True}}
+        self.assertEqual(
+            self.note(json.dumps(several)).splitlines()[0],
+            "- **Plugin marketplaces are mounted read-only**: "
+            "`beta` (`/marketplaces/dir-b`), `alpha` (`/marketplaces/dir-a`).")
+        single = {"extraKnownMarketplaces": {"solo": {"source": {"path": "/marketplaces"}}}}
+        self.assertEqual(
+            self.note(json.dumps(single)).splitlines()[0],
+            "- **Plugin marketplaces are mounted read-only**: `solo` (`/marketplaces`).")
 
     def test_it_states_what_no_longer_turns_a_plugin_off(self):
-        for doc in ('{"extraKnownMarketplaces":{"m":{}}}', '{"enabledPlugins":{"p@m":true}}'):
+        for doc in ('{"extraKnownMarketplaces":{"m":{"source":{"path":"/marketplaces/m"}}}}',
+                    '{"enabledPlugins":{"p@m":true}}'):
             with self.subTest(doc=doc):
                 note = " ".join(self.note(doc).split())
                 self.assertIn("`/plugin disable` of a host-enabled plugin", note)
@@ -292,6 +358,7 @@ class RootInstallTests(unittest.TestCase):
             (bin_dir / name).write_text(body)
             (bin_dir / name).chmod(0o755)
         self.path = f"{bin_dir}:{os.environ['PATH']}"
+        self.root = _assignment(TIER_SETUP, "MARKETPLACES_ROOT")
         root_phase = TIER_SETUP.split(REEXEC, 1)[0]
         start = root_phase.index("    LAUNCH_SETTINGS=/etc/claude-code/")
         end = root_phase.index("    # Root is done.")
@@ -301,7 +368,8 @@ class RootInstallTests(unittest.TestCase):
 
     def run_block(self, render: str = "{}", fail: bool = False):
         script = (_function("refs_note") + _shape() + _function("launch_note")
-                  + _function("jdk_note") + 'USERNAME=sandbox\n' + self.block)
+                  + _function("jdk_note")
+                  + f'USERNAME=sandbox\nMARKETPLACES_ROOT="{self.root}"\n' + self.block)
         proc = _bash(script, env={"PATH": self.path, "STUB_RENDER": render,
                                   "STUB_FAIL": "1" if fail else ""})
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -328,11 +396,17 @@ class RootInstallTests(unittest.TestCase):
         self.assertFalse(self.installed.exists())
 
     def test_a_malformed_render_warns_and_boots_without_plugins(self):
-        for render in ("not json", '{"hooks":{}}', '{"extraKnownMarketplaces":{"a`b":{}}}',
+        valid_path = {"source": {"path": f"{self.root}/m"}}
+        for render in ("not json", '{"hooks":{}}',
+                       json.dumps({"extraKnownMarketplaces": {"a`b": valid_path}}),
                        # jq -e alone judges only the last document of a stream.
                        '{"hooks":{"x":1}} {"enabledPlugins":{"p@m":true}}',
                        # Oniguruma's $ also matches before a trailing newline.
-                       '{"extraKnownMarketplaces":{"abc\\n":{}}}'):
+                       json.dumps({"extraKnownMarketplaces": {"abc\n": valid_path}}),
+                       '{"extraKnownMarketplaces":{"mkt":{}}}',
+                       '{"extraKnownMarketplaces":{"mkt":{"source":{"path":"/other/m"}}}}',
+                       json.dumps({"extraKnownMarketplaces": {"mkt": {"source": {"path": f"{self.root}/.."}}}}),
+                       json.dumps({"extraKnownMarketplaces": {"mkt": {"source": {"path": f"{self.root}/a/b"}}}})):
             with self.subTest(render=render):
                 err = self.run_block(render)
                 self.assertIn("malformed — launching without plugins", err)
@@ -340,14 +414,18 @@ class RootInstallTests(unittest.TestCase):
                 self.assertFalse(self.note.exists())
 
     def test_a_render_is_installed_and_noted(self):
-        render = '{"extraKnownMarketplaces":{"mkt":{}},"enabledPlugins":{"p@mkt":true}}'
+        render = json.dumps({
+            "extraKnownMarketplaces": {"mkt": {"source": {"source": "directory", "path": f"{self.root}/mkt-checkout"}}},
+            "enabledPlugins": {"p@mkt": True},
+        })
         self.assertEqual(self.run_block(render), "")
         self.assertEqual(json.loads(self.installed.read_text()), json.loads(render))
-        self.assertIn("mounted read-only at `/marketplaces`**: `mkt`.", self.note.read_text())
+        self.assertIn(f"mounted read-only**: `mkt` (`{self.root}/mkt-checkout`).",
+                      self.note.read_text())
 
     def test_the_refs_and_the_plugins_share_the_one_note(self):
         (self.refs / "docs").mkdir()
-        self.run_block('{"extraKnownMarketplaces":{"mkt":{}}}')
+        self.run_block(json.dumps({"extraKnownMarketplaces": {"mkt": {"source": {"path": f"{self.root}/m"}}}}))
         note = self.note.read_text()
         self.assertIn("Reference material is mounted read-only", note)
         self.assertIn("Plugin marketplaces are mounted read-only", note)
@@ -358,7 +436,7 @@ class RootInstallTests(unittest.TestCase):
     def test_a_jdk_image_adds_its_bullet_after_the_refs_and_the_plugins(self):
         (self.refs / "docs").mkdir()
         (self.etc / "jdk-version").write_text("javac 21.0.8\n")
-        self.run_block('{"extraKnownMarketplaces":{"mkt":{}}}')
+        self.run_block(json.dumps({"extraKnownMarketplaces": {"mkt": {"source": {"path": f"{self.root}/m"}}}}))
         note = self.note.read_text()
         self.assertLess(note.index("Reference material"), note.index("Plugin marketplaces"))
         self.assertLess(note.index("Plugin marketplaces"), note.index("A JDK"))
@@ -371,10 +449,30 @@ class RootInstallTests(unittest.TestCase):
 
     def test_without_a_version_file_the_note_is_as_before(self):
         (self.refs / "docs").mkdir()
-        self.run_block('{"extraKnownMarketplaces":{"mkt":{}}}')
+        self.run_block(json.dumps({"extraKnownMarketplaces": {"mkt": {"source": {"path": f"{self.root}/m"}}}}))
         with_plugins = self.note.read_text()
         self.assertNotIn("JDK", with_plugins)
         self.assertTrue(with_plugins.rstrip().endswith("these plugins load in that session."))
+
+
+class MarketplacesRootTests(unittest.TestCase):
+    """``MARKETPLACES_ROOT`` wires the mount in ``sandbox-lib.sh`` to the render and root shape."""
+
+    def test_the_root_constant_is_top_level_and_matches_the_mount(self):
+        pre_root = TIER_SETUP.split('if [ "$(id -u)" -eq 0 ]; then', 1)[0]
+        match = re.search(r'^MARKETPLACES_ROOT="?([^"\n]+)"?$', pre_root, re.MULTILINE)
+        self.assertIsNotNone(match, "MARKETPLACES_ROOT must be unindented above the root phase")
+        root = match.group(1)
+
+        lib = (ROOT / "sandbox-lib.sh").read_text()
+        mount = re.search(r'SC_MARKETPLACE_ARGS=\(-v "\$real":([^:\s]+):ro\)', lib)
+        self.assertIsNotNone(mount, "sc_marketplaces mount not found in sandbox-lib.sh")
+        self.assertEqual(root, mount.group(1))
+
+        root_phase = TIER_SETUP.split(REEXEC, 1)[0]
+        self.assertIn('--arg root "$MARKETPLACES_ROOT"', root_phase)
+        user_phase = TIER_SETUP.split(REEXEC, 1)[1]
+        self.assertIn('render_launch_settings "$MARKETPLACES_ROOT"', user_phase)
 
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")

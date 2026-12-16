@@ -64,16 +64,32 @@ jdk_note() {
 JDK_NOTE
 }
 
+# The container path sc_marketplaces in sandbox-lib.sh mounts the host's
+# marketplaces directory at. Kept in one place so the render walk and the root
+# shape check below cannot drift.
+MARKETPLACES_ROOT=/marketplaces
+
 # What launch settings rendered by the sandbox user may hold before root installs
 # them: the two keys and nothing else, each a non-empty object, every plugin set
-# to true, and marketplace names in the alphabet the render allows, since they
-# become managed-note text below. \A and \z, because jq's $ also matches before a
-# trailing newline.
+# to true, and marketplace names and source.path values within the alphabet and
+# mounted root the render allows, since both become managed-note text below and a
+# sibling session can name the host checkout. Requires `--arg root "$MARKETPLACES_ROOT"`.
+# \A and \z, because jq's $ also matches before a trailing newline.
+# shellcheck disable=SC2016  # $root is a jq --arg variable, not bash expansion
 LAUNCH_SHAPE='type == "object"
     and length > 0
     and (keys - ["extraKnownMarketplaces", "enabledPlugins"] | length == 0)
     and all(.[]; type == "object" and length > 0)
     and ((.extraKnownMarketplaces // {}) | keys | all(test("\\A[A-Za-z0-9._-]+\\z")))
+    and ((.extraKnownMarketplaces // {}) | all(.[];
+        type == "object"
+        and (.source | type == "object")
+        and (.source.path | type == "string" and (
+            . == $root
+            or (startswith($root + "/") and (
+                .[($root | length) + 1:] | (. != "." and . != ".." and test("\\A[A-Za-z0-9._-]+\\z"))
+            ))
+        ))))
     and ((.enabledPlugins // {}) | all(.[]; . == true))'
 
 # The note for launch settings <json> that passed LAUNCH_SHAPE, as one instruction
@@ -81,12 +97,12 @@ LAUNCH_SHAPE='type == "object"
 # cannot describe a marketplace they do not register.
 # shellcheck disable=SC2016  # the backticks are markdown, not command substitution
 launch_note() {
-    local names=() plugins list
-    mapfile -t names < <(jq -r '.extraKnownMarketplaces // {} | keys[]' <<<"$1")
+    local entries=() plugins list
+    mapfile -t entries < <(jq -r '.extraKnownMarketplaces // {} | to_entries[] | "`\(.key)` (`\(.value.source.path)`)"' <<<"$1")
     plugins="$(jq '.enabledPlugins // {} | length' <<<"$1")"
-    if (( ${#names[@]} > 0 )); then
-        list="$(printf '`%s`, ' "${names[@]}")"
-        printf -- '- **Plugin marketplaces are mounted read-only at `/marketplaces`**: %s.\n' "${list%, }"
+    if (( ${#entries[@]} > 0 )); then
+        list="$(printf '%s, ' "${entries[@]}")"
+        printf -- '- **Plugin marketplaces are mounted read-only**: %s.\n' "${list%, }"
         cat <<'MARKETPLACE_NOTE'
   They are the human's host-side checkouts, so you cannot edit them, and
   updating them is their step rather than yours.
@@ -196,7 +212,8 @@ EOF
         echo "WARNING: rendering the plugin settings failed — launching without plugins." >&2
         launch='{}'
     elif [[ "$launch" != "{}" ]] \
-            && ! jq -se "length == 1 and (.[0] | $LAUNCH_SHAPE)" >/dev/null 2>&1 <<<"$launch"; then
+            && ! jq -se --arg root "$MARKETPLACES_ROOT" \
+                "length == 1 and (.[0] | $LAUNCH_SHAPE)" >/dev/null 2>&1 <<<"$launch"; then
         echo "WARNING: the rendered plugin settings are malformed — launching without plugins." >&2
         launch='{}'
     fi
@@ -260,7 +277,7 @@ fi
 # nothing else (LAUNCH_SHAPE), and comes only from what is mounted and
 # allowlisted. See DESIGN.md.
 render_launch_settings() {
-    local mk_json='{}' en_json='{}' mk_dirs=() d name id plugin market manifest
+    local mk_json='{}' en_json='{}' mk_dirs=() d base name id plugin market manifest
     if [[ -d "$1" ]]; then
         # Two layouts, because both are things a human plausibly does: the mounted
         # directory IS one marketplace (its own checkout), or it CONTAINS several.
@@ -268,7 +285,17 @@ render_launch_settings() {
             mk_dirs=("$1")
         else
             for d in "$1"/*; do
-                [[ -f "$d/.claude-plugin/marketplace.json" ]] && mk_dirs+=("$d")
+                [[ -f "$d/.claude-plugin/marketplace.json" ]] || continue
+                base="${d##*/}"
+                # The directory name becomes a settings source.path and managed-note
+                # text, and a sibling whose workspace holds the checkout can name it.
+                # Checked before reading its manifest so one odd checkout costs only
+                # itself rather than failing LAUNCH_SHAPE for the whole launch.
+                if [[ ! "$base" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                    echo "WARNING: $d directory name is outside [A-Za-z0-9._-] — skipping." >&2
+                    continue
+                fi
+                mk_dirs+=("$d")
             done
         fi
     fi
@@ -358,7 +385,7 @@ plugin_advisory() {
 }
 
 if [[ "${1:-}" == "--render-launch-settings" ]]; then
-    render_launch_settings /marketplaces
+    render_launch_settings "$MARKETPLACES_ROOT"
     exit 0
 fi
 

@@ -443,7 +443,7 @@ run git in. Closing that channel would take capability, not review.
 ### Plugin marketplaces — host-curated, read-only, re-derived each boot
 
 `~/.config/dockade/marketplaces` is auto-mounted at `/marketplaces` **read-only**
-when it exists, and every marketplace in it is registered at boot in the
+when it exists, and its valid marketplaces are registered at boot in the
 container's own `/etc/claude-code/launch-settings.json`, which the wrapper hands to
 every `claude` call as `--settings` (`sc_marketplaces` in `sandbox-lib.sh`;
 `claude-sandbox/tier-setup.sh`; `claude-sandbox/claude-wrapper.sh`).
@@ -492,14 +492,17 @@ Five decisions worth keeping:
   allowlist. A caller's own `--settings` replaces the file outright, since Claude
   Code keeps only the last one given; the wrapper says so in one stderr line
   instead of merging the two. The marketplace note moves with the file into the one
-  managed `CLAUDE.md`, derived from the file's own keys, so it cannot describe
-  plugins the file does not enable.
+  managed `CLAUDE.md`, derived from the file's own keys and each marketplace's
+  `source.path`, so each entry carries its mounted path and the note cannot
+  describe plugins the file does not enable.
 - **Rendered by the user, installed by root.** Root opens no marketplace file:
   `:ro` here does not stop a sibling in one of the open cases above from writing
-  the checkout. The sandbox user renders the JSON; root checks its shape (two keys,
-  marketplace names in `[A-Za-z0-9._-]`, since they become managed-note text) and
-  installs it root-owned. A render that fails costs the launch its plugins, never
-  its boot.
+  the checkout. The sandbox user renders the JSON (skipping a checkout whose
+  manifest or directory name falls outside `[A-Za-z0-9._-]`); root checks its
+  shape (two keys, marketplace names in `[A-Za-z0-9._-]`, and each `source.path`
+  equal to `/marketplaces` or one `[A-Za-z0-9._-]+` segment under it other than
+  `.` or `..`, since both become managed-note text) and installs it root-owned.
+  A render that fails costs the launch its plugins, never its boot.
 - **Generated, not `claude plugin marketplace add`.** The CLI's only effect is
   writing the same two settings keys, and none of the scopes it writes is
   per-container: user scope is the shared volume, project scope the workspace.

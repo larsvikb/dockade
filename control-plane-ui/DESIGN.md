@@ -177,6 +177,11 @@ arguments, labelled as the server's reply, set as text and escaped first where a
 character could reorder it, as the arguments are (`buildHeldResult` in
 `control-plane-ui/app.js`, `payloadHazards` with `result`). In a result a line break
 and a tab are layout and are left as they are; every other control is still a hazard.
+When the view is JSON (an object or array up to `RESULT_DEPTH_MAX`, `resultLayout` in
+`control-plane-ui/payload.js`), it is indented as the arguments are, whitespace only,
+and a cut one up to where it stops, with a `raw` toggle beside `escaped` and hazards
+still measured on the view as sent: as on a danger arguments card, the unescaped text
+is one untick away, and only the unindented form costs a second click.
 It adds information, not trust: a subject line is written by whoever sent the mail.
 
 **A pin is shown stricter than a payload.** The same rule applies — the stored form,

@@ -337,7 +337,8 @@ const owner = {
                "requestsLabel", "cardSubject", "pendingAnnouncement",
                "approvalNotices", "shouldNotify", "notifyButton"],
   "payload.js": ["payloadDisclosure", "payloadTokens", "indentPayload",
-                 "payloadHazards", "renderPayload", "resultDisclosure"],
+                 "resultLayout", "payloadHazards", "renderPayload",
+                 "resultDisclosure"],
   "provenance.js": ["shortActor"],
   "time.js": ["fmtTime", "fmtStamp", "fmtInstant", "durationWords"],
 };
@@ -762,6 +763,78 @@ console.log(JSON.stringify({
     tokens_unterminated: m.payloadTokens('{"a":"b\\'),
     // A literal mark in a string would read as a break; the quiet tier names it.
     breaks_forged_mark: m.payloadHazards('{"b":"x↵"}'),
+    result_layout: {
+      depth_max: m.RESULT_DEPTH_MAX,
+      compact: m.resultLayout('{"a":1,"b":[2,true,false,null]}'),
+      spaced: m.resultLayout(' { "a" : 1 , "b" : [ 2 , "x y" ] } '),
+      pretty: m.resultLayout('{\n  "a": 1,\n  "b": [\n    2\n  ]\n}'),
+      array: m.resultLayout('[{"a":1},"x"]'),
+      surrounding_ws: m.resultLayout('  \n\t {"a":1} \r\n '),
+      crlf: m.resultLayout('{\r\n  "a": 1,\r\n  "b": 2\r\n}'),
+      whole_with_cut: m.resultLayout('{"a":1}', true),
+      cut_mid_string: [m.resultLayout('{"a":"hel', true), m.resultLayout('{"a":"hel', false)],
+      cut_mid_escape: [m.resultLayout('{"a":"b\\', true), m.resultLayout('{"a":"b\\', false)],
+      cut_mid_u_escape: [
+        m.resultLayout('{ "a" : "b\\u20', true),
+        m.resultLayout('{ "a" : "b\\u20', false),
+      ],
+      cut_after_colon: [m.resultLayout('{"a": ', true), m.resultLayout('{"a": ', false)],
+      cut_after_comma: [m.resultLayout('{"a":1, ', true), m.resultLayout('{"a":1, ', false)],
+      cut_mid_number: [
+        m.resultLayout('{"a":-1.', true),
+        m.resultLayout('{"a":-1.', false),
+        m.resultLayout('{"a":1e+', true),
+        m.resultLayout('{"a":12', true),
+      ],
+      cut_mid_literal: [
+        m.resultLayout('{"a":tru', true),
+        m.resultLayout('{"a":tru', false),
+        m.resultLayout('{"a":fa', true),
+        m.resultLayout('{"a":nul', true),
+      ],
+      empty: m.resultLayout("", true),
+      blank: m.resultLayout("   \n\t ", true),
+      scalar_string: m.resultLayout('"hello"', true),
+      scalar_string_nl: m.resultLayout('"a\\nb"', true),
+      scalar_number: m.resultLayout("123", true),
+      scalar_bool: m.resultLayout("true", true),
+      scalar_null: m.resultLayout("null", true),
+      lone_cr_between: m.resultLayout('{\r"a":1}', true),
+      lone_cr_trailing: m.resultLayout('{"a":1}\r', true),
+      raw_lf_in_string: m.resultLayout('{"a":"x\ny"}', true),
+      raw_tab_in_string: m.resultLayout('{"a":"x\ty"}', true),
+      at_depth_max: m.resultLayout(
+        "[".repeat(m.RESULT_DEPTH_MAX) + "]".repeat(m.RESULT_DEPTH_MAX)),
+      past_depth_max: m.resultLayout(
+        "[".repeat(m.RESULT_DEPTH_MAX + 1) + "]".repeat(m.RESULT_DEPTH_MAX + 1), true),
+      at_depth_max_obj: m.resultLayout(
+        '{"a":'.repeat(m.RESULT_DEPTH_MAX - 1) + "{}"
+        + "}".repeat(m.RESULT_DEPTH_MAX - 1)),
+      past_depth_max_obj: m.resultLayout(
+        '{"a":'.repeat(m.RESULT_DEPTH_MAX) + "{}" + "}".repeat(m.RESULT_DEPTH_MAX),
+        true),
+      plain_text: m.resultLayout("From: acme\nSubject: hi", true),
+      resource_header: m.resultLayout("[resource https://example.com]\n{}", true),
+      placeholder: m.resultLayout("[a image block]", true),
+      two_blocks: m.resultLayout('{"a":1}\n{"b":2}', true),
+      trailing_comma: m.resultLayout('{"a":1,}', true),
+      bad_escape: m.resultLayout('{"a":"\\x"}', true),
+      lit_space: m.resultLayout('{ "s" : "a b" }'),
+      lit_quote: m.resultLayout('{ "s" : "say \\" hi" }'),
+      lit_escapes: m.resultLayout('{ "s" : "x\\ty\\u00e9" }'),
+      lit_big_keys: m.resultLayout('{ "b" : 1 , "2" : 12345678901234567891 }'),
+      indented_lit_space: m.indentPayload(
+        m.resultLayout('{ "s" : "a b" }').stripped, { breaks: true }),
+      indented_lit_quote: m.indentPayload(
+        m.resultLayout('{ "s" : "say \\" hi" }').stripped, { breaks: true }),
+      indented_lit_escapes: m.indentPayload(
+        m.resultLayout('{ "s" : "x\\ty\\u00e9" }').stripped, { breaks: true }),
+      indented_lit_big_keys: m.indentPayload(
+        m.resultLayout('{ "b" : 1 , "2" : 12345678901234567891 }').stripped,
+        { breaks: true }),
+      indented_cut_u_escape: m.indentPayload(
+        m.resultLayout('{ "a" : "b\\u20', true).stripped, { breaks: true }),
+    },
     short: m.payloadDisclosure('{"a":1}'),
     long: m.payloadDisclosure("x".repeat(5000)),
     missing: m.payloadDisclosure(undefined),
@@ -7044,6 +7117,10 @@ console.log(JSON.stringify({
   disclosure_missing: p.resultDisclosure(null),
   hazards_bidi: p.payloadHazards("Subject: safe\u202eevil", { result: true }),
   hazards_prose: p.payloadHazards("Subject: caf\u00e9", { result: true }),
+  hazards_json_danger: p.payloadHazards('{"subject":"safe\u202eevil"}',
+                                        { result: true, json: true }),
+  hazards_json_note: p.payloadHazards('{"msg":"caf\u00e9"}',
+                                      { result: true, json: true }),
   hazards_args: p.payloadHazards("caf\u00e9"),
   hazards_lines: p.payloadHazards("From: acme\nSubject:\tcaf\u00e9\r", { result: true }),
   hazards_plain_lines: p.payloadHazards("From: acme\nSubject: widgets", { result: true }),
@@ -7123,6 +7200,16 @@ class RunFirstUiTests(unittest.TestCase):
         self.assertEqual(self.probe["hazards_args"]["note"],
                          "1 non-ASCII character in the arguments (é x1) — nothing is "
                          "hidden; tick to see them escaped.")
+        # With `json` alongside `result`, the tails name both checkboxes explicitly.
+        self.assertEqual(
+            self.probe["hazards_json_danger"]["note"],
+            "1 invisible or direction-changing character in the result (\\u202e x1) — "
+            "what you read may not be what the agent receives. Shown escaped; untick "
+            "escaped to see the characters, tick raw to see it unindented.")
+        self.assertEqual(
+            self.probe["hazards_json_note"]["note"],
+            "1 non-ASCII character in the result (é x1) — nothing is hidden; tick "
+            "escaped to see them escaped.")
 
     def test_a_line_break_or_a_tab_in_the_result_is_layout_not_a_hazard(self):
         self.assertEqual(self.probe["hazards_plain_lines"],
@@ -7637,15 +7724,24 @@ class PayloadHazardTests(unittest.TestCase):
         src = APP_JS.read_text()
         self.assertRegex(src, r'const danger = hazards\.level === "danger"')
         self.assertRegex(src, r"renderPayload\(pre, danger \? escaped : raw\)")
-        self.assertRegex(src, r"box\.checked = danger")
-        self.assertRegex(src, r"show\(box\.checked\)")
+        self.assertRegex(src, r"box\.checked = checked")
+        self.assertRegex(src, r"onChange\(box\.checked\)")
+        self.assertRegex(src, r'check\("escaped", danger, show\)')
         self.assertRegex(src, r"on => renderPayload\(pre, on \? escaped : raw\)")
         self.assertRegex(src, r"details\.open = true;")
         self.assertRegex(src, r'if \(hazards\.level !== "none"\)')
-        # A held result the same way, as text rather than coloured JSON pieces.
+        # A held result: plain text when not JSON, indented via renderPayload with
+        # escaped first at danger when JSON.
+        self.assertRegex(src, r"resultLayout\(view, Boolean\(result\.cut\)\)")
+        self.assertRegex(
+            src, r"payloadHazards\(view, \{ result: true, json: Boolean\(layout\) \}\)")
         self.assertRegex(src, r"pre\.textContent = on \? hazards\.escaped : view")
         self.assertRegex(src, r'show\(hazards\.level === "danger"\);')
-        self.assertRegex(src, r"payloadHazards\(view, \{ result: true \}\)")
+        self.assertRegex(src, r'let escapedOn = hazards\.level === "danger";')
+        self.assertRegex(
+            src, r"if \(rawOn\) pre\.textContent = escapedOn \? hazards\.escaped : view;")
+        self.assertRegex(
+            src, r"else renderPayload\(pre, escapedOn \? escapedIndented : indented\);")
 
 
 def _unindent(text: str) -> str:
@@ -7807,6 +7903,89 @@ class PayloadIndentTests(unittest.TestCase):
         forged = self.probe["tool"]["breaks_forged_mark"]
         self.assertEqual(forged["level"], "note")
         self.assertIn("↵ x1", forged["note"])
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping control-plane-ui unit tests")
+class ResultLayoutTests(unittest.TestCase):
+    """Held JSON results: grammar, cut-prefix leniency, depth cap, and literal strip."""
+
+    probe: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = _probe()
+
+    def test_whole_json_objects_and_arrays_are_classified_and_stripped(self):
+        rl = self.probe["tool"]["result_layout"]
+        self.assertEqual(rl["compact"],
+                         {"kind": "whole", "stripped": '{"a":1,"b":[2,true,false,null]}'})
+        self.assertEqual(rl["spaced"],
+                         {"kind": "whole", "stripped": '{"a":1,"b":[2,"x y"]}'})
+        self.assertEqual(rl["pretty"],
+                         {"kind": "whole", "stripped": '{"a":1,"b":[2]}'})
+        self.assertEqual(rl["array"],
+                         {"kind": "whole", "stripped": '[{"a":1},"x"]'})
+        self.assertEqual(rl["surrounding_ws"],
+                         {"kind": "whole", "stripped": '{"a":1}'})
+        self.assertEqual(rl["crlf"],
+                         {"kind": "whole", "stripped": '{"a":1,"b":2}'})
+        self.assertEqual(rl["whole_with_cut"],
+                         {"kind": "whole", "stripped": '{"a":1}'})
+
+    def test_valid_json_prefixes_are_cut_only_when_cut_is_true(self):
+        rl = self.probe["tool"]["result_layout"]
+        for name, expected in (
+            ("cut_mid_string", '{"a":"hel'),
+            ("cut_mid_escape", '{"a":"b\\'),
+            ("cut_mid_u_escape", '{"a":"b\\u20'),
+            ("cut_after_colon", '{"a":'),
+            ("cut_after_comma", '{"a":1,'),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(rl[name][0], {"kind": "cut", "stripped": expected})
+                self.assertIsNone(rl[name][1])
+        self.assertEqual(rl["cut_mid_number"][0], {"kind": "cut", "stripped": '{"a":-1.'})
+        self.assertIsNone(rl["cut_mid_number"][1])
+        self.assertEqual(rl["cut_mid_number"][2], {"kind": "cut", "stripped": '{"a":1e+'})
+        self.assertEqual(rl["cut_mid_number"][3], {"kind": "cut", "stripped": '{"a":12'})
+        self.assertEqual(rl["cut_mid_literal"][0], {"kind": "cut", "stripped": '{"a":tru'})
+        self.assertIsNone(rl["cut_mid_literal"][1])
+        self.assertEqual(rl["cut_mid_literal"][2], {"kind": "cut", "stripped": '{"a":fa'})
+        self.assertEqual(rl["cut_mid_literal"][3], {"kind": "cut", "stripped": '{"a":nul'})
+
+    def test_non_json_controls_scalars_and_too_deep_results_are_refused(self):
+        rl = self.probe["tool"]["result_layout"]
+        self.assertEqual(rl["depth_max"], 32)
+        self.assertEqual(rl["at_depth_max"]["kind"], "whole")
+        self.assertEqual(rl["at_depth_max_obj"]["kind"], "whole")
+        for name in (
+            "empty", "blank", "scalar_string", "scalar_string_nl", "scalar_number",
+            "scalar_bool", "scalar_null", "lone_cr_between", "lone_cr_trailing",
+            "raw_lf_in_string", "raw_tab_in_string", "past_depth_max",
+            "past_depth_max_obj", "plain_text",
+            "resource_header", "placeholder", "two_blocks", "trailing_comma",
+            "bad_escape",
+        ):
+            with self.subTest(case=name):
+                self.assertIsNone(rl[name])
+
+    def test_stripped_keeps_literals_verbatim_and_unindents_to_itself(self):
+        rl = self.probe["tool"]["result_layout"]
+        cases = (
+            ("lit_space", "indented_lit_space", '{"s":"a b"}'),
+            ("lit_quote", "indented_lit_quote", '{"s":"say \\" hi"}'),
+            ("lit_escapes", "indented_lit_escapes", '{"s":"x\\ty\\u00e9"}'),
+            ("lit_big_keys", "indented_lit_big_keys",
+             '{"b":1,"2":12345678901234567891}'),
+        )
+        for key, ind_key, expected in cases:
+            with self.subTest(case=key):
+                self.assertEqual(rl[key], {"kind": "whole", "stripped": expected})
+                self.assertEqual(_unindent(rl[ind_key]), expected)
+        self.assertEqual(rl["cut_mid_u_escape"][0],
+                         {"kind": "cut", "stripped": '{"a":"b\\u20'})
+        self.assertEqual(_unindent(rl["indented_cut_u_escape"]), '{"a":"b\\u20')
 
 
 @unittest.skipIf(not _NODE and not _STRICT,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /* The agent-authored payload on a tool card, from the JSON text the gateway sent to
- * what the operator reads: the summary line, the indented and coloured pieces, and the
+ * what the operator reads: the summary line, the indented and coloured pieces, the
+ * layout check for held JSON results (`resultLayout`, `RESULT_DEPTH_MAX`), and the
  * invisible-character check that decides whether the escaped form is shown first. The
  * same check words the result a call run before its card returned (`resultDisclosure`).
  *
@@ -105,6 +106,232 @@ function pushString(text, start, depth, breaks, push) {
   }
   if (end < text.length) push(kind, '"');
   return end;
+}
+
+// Maximum container nesting depth `resultLayout` indents. Each line indents by 2 *
+// depth spaces (so worst-case length is lines * depth, roughly 4096 * depth); deeper
+// results stay raw so a deeply nested payload cannot blow up the card's DOM.
+export const RESULT_DEPTH_MAX = 32;
+
+// One pass over a held result's view (`_view` in tool-gateway/execute.py) without
+// JSON.parse/stringify: returns `{ kind: "whole" | "cut", stripped }` or null.
+//
+// `whole` is a complete RFC 8259 object or array, `cut` a valid prefix of one when
+// `cut` is true (keeping an incomplete tail verbatim, neither dropped nor completed).
+// `stripped` drops valid whitespace (` `, `\t`, `\n`, `\r\n`) outside strings so our
+// own indenting does not double up with the server's spacing.
+//
+// Bare scalars (e.g. a top-level string) are refused: indenting one adds nothing but
+// `↵` breaks, so a top-level string is shown as sent. Also null for an empty/blank
+// view, a lone `\r` outside strings (a hazard that stripping would hide), raw
+// U+0000..U+001F inside strings, trailing non-whitespace (e.g. a second JSON block),
+// or nesting deeper than RESULT_DEPTH_MAX.
+export function resultLayout(view, cut = false) {
+  const text = typeof view === "string" ? view : "";
+  const n = text.length;
+  let i = 0;
+  const out = [];
+
+  const skipWs = () => {
+    while (i < n) {
+      const ch = text[i];
+      if (ch === " " || ch === "\t" || ch === "\n") {
+        i++;
+      } else if (ch === "\r") {
+        if (text[i + 1] !== "\n") return false;
+        i += 2;
+      } else {
+        break;
+      }
+    }
+    return true;
+  };
+
+  const readString = () => {
+    const start = i;
+    i++;
+    while (i < n) {
+      const ch = text[i];
+      if (ch === '"') {
+        i++;
+        out.push(text.slice(start, i));
+        return "ok";
+      }
+      if (ch === "\\") {
+        i++;
+        if (i >= n) {
+          out.push(text.slice(start, n));
+          return "cut";
+        }
+        const esc = text[i];
+        if ('"\\/bfnrt'.includes(esc)) {
+          i++;
+          continue;
+        }
+        if (esc === "u") {
+          for (let k = 1; k <= 4; k++) {
+            if (i + k >= n) {
+              out.push(text.slice(start, n));
+              return "cut";
+            }
+            if (!/^[0-9a-fA-F]$/.test(text[i + k])) return "bad";
+          }
+          i += 5;
+          continue;
+        }
+        return "bad";
+      }
+      if (ch.charCodeAt(0) <= 0x1F) return "bad";
+      i++;
+    }
+    out.push(text.slice(start, n));
+    return "cut";
+  };
+
+  const readNumber = () => {
+    const start = i;
+    if (text[i] === "-") {
+      i++;
+      if (i >= n) {
+        out.push(text.slice(start, n));
+        return "cut";
+      }
+    }
+    if (text[i] === "0") {
+      i++;
+    } else if (text[i] >= "1" && text[i] <= "9") {
+      i++;
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    } else {
+      return "bad";
+    }
+    if (i < n && text[i] === ".") {
+      i++;
+      if (i >= n) {
+        out.push(text.slice(start, n));
+        return "cut";
+      }
+      if (text[i] < "0" || text[i] > "9") return "bad";
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    }
+    if (i < n && (text[i] === "e" || text[i] === "E")) {
+      i++;
+      if (i >= n) {
+        out.push(text.slice(start, n));
+        return "cut";
+      }
+      if (text[i] === "+" || text[i] === "-") {
+        i++;
+        if (i >= n) {
+          out.push(text.slice(start, n));
+          return "cut";
+        }
+      }
+      if (text[i] < "0" || text[i] > "9") return "bad";
+      while (i < n && text[i] >= "0" && text[i] <= "9") i++;
+    }
+    out.push(text.slice(start, i));
+    return "ok";
+  };
+
+  const readLiteral = (lit) => {
+    const start = i;
+    let k = 0;
+    while (k < lit.length && i < n) {
+      if (text[i] !== lit[k]) return "bad";
+      i++;
+      k++;
+    }
+    out.push(text.slice(start, i));
+    return k < lit.length ? "cut" : "ok";
+  };
+
+  const readValue = (depth) => {
+    if (!skipWs()) return "bad";
+    if (i >= n) return "cut";
+    const ch = text[i];
+    if (ch === "{") return readObject(depth + 1);
+    if (ch === "[") return readArray(depth + 1);
+    if (ch === '"') return readString();
+    if (ch === "-" || (ch >= "0" && ch <= "9")) return readNumber();
+    if (ch === "t") return readLiteral("true");
+    if (ch === "f") return readLiteral("false");
+    if (ch === "n") return readLiteral("null");
+    return "bad";
+  };
+
+  const readObject = (depth) => {
+    if (depth > RESULT_DEPTH_MAX) return "bad";
+    out.push("{");
+    i++;
+    if (!skipWs()) return "bad";
+    if (i >= n) return "cut";
+    if (text[i] === "}") {
+      out.push("}");
+      i++;
+      return "ok";
+    }
+    while (true) {
+      if (text[i] !== '"') return "bad";
+      const keyRes = readString();
+      if (keyRes !== "ok") return keyRes;
+      if (!skipWs()) return "bad";
+      if (i >= n) return "cut";
+      if (text[i] !== ":") return "bad";
+      out.push(":");
+      i++;
+      const valRes = readValue(depth);
+      if (valRes !== "ok") return valRes;
+      if (!skipWs()) return "bad";
+      if (i >= n) return "cut";
+      if (text[i] === "}") {
+        out.push("}");
+        i++;
+        return "ok";
+      }
+      if (text[i] !== ",") return "bad";
+      out.push(",");
+      i++;
+      if (!skipWs()) return "bad";
+      if (i >= n) return "cut";
+    }
+  };
+
+  const readArray = (depth) => {
+    if (depth > RESULT_DEPTH_MAX) return "bad";
+    out.push("[");
+    i++;
+    if (!skipWs()) return "bad";
+    if (i >= n) return "cut";
+    if (text[i] === "]") {
+      out.push("]");
+      i++;
+      return "ok";
+    }
+    while (true) {
+      const valRes = readValue(depth);
+      if (valRes !== "ok") return valRes;
+      if (!skipWs()) return "bad";
+      if (i >= n) return "cut";
+      if (text[i] === "]") {
+        out.push("]");
+        i++;
+        return "ok";
+      }
+      if (text[i] !== ",") return "bad";
+      out.push(",");
+      i++;
+    }
+  };
+
+  if (!skipWs() || i >= n) return null;
+  const first = text[i];
+  if (first !== "{" && first !== "[") return null;
+  const res = first === "{" ? readObject(1) : readArray(1);
+  if (res === "bad") return null;
+  if (res === "cut") return cut ? { kind: "cut", stripped: out.join("") } : null;
+  if (!skipWs() || i < n) return null;
+  return { kind: "whole", stripped: out.join("") };
 }
 
 export function indentPayload(argsJson, options) {
@@ -223,10 +450,12 @@ function hazardTally(text) {
 // misrepresent is what the agent receives, not what runs. A line break (LF, or CRLF as
 // mail writes one) and a tab are layout there, as in any reply a server writes, so they
 // are neither counted nor escaped: a multi-line mail body is not an alarm. Every other
-// control still is, a lone CR included. The arguments are canonical JSON, which has no
-// raw layout, so there every one of them is still counted and escaped.
+// control still is, a lone CR included. With `json` alongside `result`, the card shows
+// two checkboxes (`escaped` and `raw`), so the note's tails name each box explicitly.
+// The arguments are canonical JSON, which has no raw layout, so there every one of
+// them is still counted and escaped.
 const LAYOUT_RE = /(\r\n|\n|\t)/;
-export function payloadHazards(argsJson, { result = false } = {}) {
+export function payloadHazards(argsJson, { result = false, json = false } = {}) {
   const text = typeof argsJson === "string" ? argsJson : "";
   const checked = result ? text.split(LAYOUT_RE).filter((_, i) => i % 2 === 0).join("")
                          : text;
@@ -242,10 +471,16 @@ export function payloadHazards(argsJson, { result = false } = {}) {
     + `in the ${result ? "result" : "arguments"} (${hazardTally(checked).join(", ")})`;
   const misread = result ? "what you read may not be what the agent receives"
                          : "what you read may not be what runs";
+  const dangerTail = result && json
+    ? "Shown escaped; untick escaped to see the characters, tick raw to see it unindented."
+    : "Shown escaped; untick to see the raw text.";
+  const noteTail = result && json
+    ? "nothing is hidden; tick escaped to see them escaped."
+    : "nothing is hidden; tick to see them escaped.";
   const note = level === "danger"
-    ? `${counted} — ${misread}. Shown escaped; untick to see the raw text.`
+    ? `${counted} — ${misread}. ${dangerTail}`
     : level === "note"
-    ? `${counted} — nothing is hidden; tick to see them escaped.`
+    ? `${counted} — ${noteTail}`
     : "";
   const escaped = !nonAscii ? text
     : !result ? escapeNonAscii(text)

@@ -721,7 +721,7 @@ def _view(result: dict) -> tuple[str, bool]:
     ``HELD_VIEW_MAX`` characters; and whether it is PARTIAL — cut, or holding anything
     the view does not show (an image, a binary resource, a key beside ``content``), all
     of which Allow releases too. Plain text, never interpreted: the card sets it as
-    text, and it is a third party's words."""
+    text (indenting JSON only by adding whitespace), and it is a third party's words."""
     parts = []
     unshown = any(key not in _VIEW_SHOWN for key in result)
     for block in result.get("content") or []:

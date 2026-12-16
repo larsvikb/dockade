@@ -29,8 +29,9 @@ import {
   pendingAnnouncement, closeNotice, mountNotify, notifyArrivals,
   primeNotices, syncNotifyButton,
 } from "./holds.js";
+import { escapeNonAscii } from "./escape.js";
 import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload,
-         resultDisclosure }
+         resultDisclosure, resultLayout }
   from "./payload.js";
 import { mountPolicyExport } from "./policy-export.js";
 import { mountSaturation, receiveSaturation, renderSaturation } from "./saturation.js";
@@ -266,32 +267,41 @@ function start() {
     return entry;
   }
 
-  // The note on a payload or a held result that carries characters the eye misses,
-  // and the toggle between its escaped and raw forms: `show(true)` renders the escaped
-  // one. Escaped FIRST when the level is `danger` — see payloadHazards for why not the
-  // reverse.
-  function hazardRow(hazards, show) {
+  // The note and toggles above a payload or a held result: when `hazards` has
+  // something to report, its note and `escaped` box (checked FIRST at `danger` — see
+  // payloadHazards); for a JSON result (`json`), a neutral `.resultbar` row carrying
+  // the layout note and `raw` box beside any hazard note and `escaped` box.
+  function hazardRow(hazards, show, json = null) {
     const danger = hazards.level === "danger";
-    const hazard = document.createElement("div");
-    hazard.className = danger ? "hazard" : "hazard quiet";
-    const note = document.createElement("span");
-    note.textContent = hazards.note;
-    const toggle = document.createElement("label");
-    const box = document.createElement("input");
-    box.type = "checkbox";
-    box.checked = danger;
-    box.addEventListener("change", () => show(box.checked));
-    toggle.append(box, document.createTextNode(" escaped"));
-    hazard.append(note, toggle);
-    return hazard;
+    const row = document.createElement("div");
+    row.className = json ? "resultbar" : (danger ? "hazard" : "hazard quiet");
+    const check = (label, checked, onChange) => {
+      const toggle = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = checked;
+      box.addEventListener("change", () => onChange(box.checked));
+      toggle.append(box, document.createTextNode(` ${label}`));
+      return toggle;
+    };
+    if (hazards.level !== "none") {
+      const note = document.createElement("span");
+      if (json) note.className = danger ? "hazard" : "hazard quiet";
+      note.textContent = hazards.note;
+      row.append(note);
+    }
+    if (json) row.append(json.note);
+    if (hazards.level !== "none") row.append(check("escaped", danger, show));
+    if (json) row.append(check("raw", false, json.onRaw));
+    return row;
   }
 
   // The result of a call run before its card (run then ask), or an empty hidden
   // element on a card whose call did not run first. A third party's text, which may
   // address the operator: set as text and never as markup, escaped first where a
-  // hidden character could reorder it, and labelled as the server's reply. It adds
-  // information, not trust (control-plane-ui/DESIGN.md, "Presenting a payload for
-  // approval").
+  // hidden character could reorder it, indented by whitespace alone when JSON, and
+  // labelled as the server's reply. It adds information, not trust
+  // (control-plane-ui/DESIGN.md, "Presenting a payload for approval").
   function buildHeldResult(result) {
     const box = document.createElement("details");
     box.className = "payload result";
@@ -302,17 +312,43 @@ function start() {
     }
     const view = typeof result.view === "string" ? result.view : "";
     const words = resultDisclosure(result);
-    const hazards = payloadHazards(view, { result: true });
+    const layout = resultLayout(view, Boolean(result.cut));
+    const hazards = payloadHazards(view, { result: true, json: Boolean(layout) });
     const summary = document.createElement("summary");
     summary.textContent = words.summary;
     const note = document.createElement("div");
     note.className = "resultnote";
     note.textContent = words.note;
     const pre = document.createElement("pre");
-    const show = on => { pre.textContent = on ? hazards.escaped : view; };
-    show(hazards.level === "danger");
     box.append(summary, note);
-    if (hazards.level !== "none") box.append(hazardRow(hazards, show));
+    if (!layout) {
+      const show = on => { pre.textContent = on ? hazards.escaped : view; };
+      show(hazards.level === "danger");
+      if (hazards.level !== "none") box.append(hazardRow(hazards, show));
+      box.append(pre);
+      return box;
+    }
+    const indented = payloadTokens(layout.stripped, { breaks: true });
+    const escapedIndented = payloadTokens(escapeNonAscii(layout.stripped));
+    const layoutNote = document.createElement("span");
+    const layoutText = rawOn => layout.kind === "cut"
+      ? (rawOn
+          ? "JSON that stops before its end, shown raw"
+          : "JSON that stops before its end, indented up to where it stops")
+      : (rawOn ? "JSON, shown raw" : "JSON, shown indented");
+    let escapedOn = hazards.level === "danger";
+    let rawOn = false;
+    const render = () => {
+      layoutNote.textContent = layoutText(rawOn);
+      if (rawOn) pre.textContent = escapedOn ? hazards.escaped : view;
+      else renderPayload(pre, escapedOn ? escapedIndented : indented);
+    };
+    render();
+    box.append(hazardRow(
+      hazards,
+      on => { escapedOn = on; render(); },
+      { note: layoutNote, onRaw: on => { rawOn = on; render(); } },
+    ));
     box.append(pre);
     return box;
   }

@@ -469,8 +469,9 @@ Five decisions worth keeping:
   One launch cannot see another's workspace, so the sibling's side is closed by
   every launch's workspace guard instead: it refuses a workspace that is, holds or
   lies inside the config home, or holds a link, directory or missing name on the
-  way to it, its entries, each tier's folder or what is in one
-  (`_sc_config_home_reason`). The marketplaces check is shared with the operator's
+  way to it, its entries, each tier's folder or what is in one, or `mcp-local`'s
+  server folders and the files in them (`_sc_config_home_reason`). The
+  marketplaces check is shared with the operator's
   files (`_sc_ro_workspace_reason`). A sibling can still write
   this launch's marketplaces when they are an explicit `SANDBOX_MARKETPLACES_DIR`
   outside the config home; when its guard is not this one (launched with

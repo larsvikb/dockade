@@ -187,38 +187,59 @@ _sc_walk_path() {
     printf 'end %s\n' "${cur:-/}"
 }
 
+# _sc_dir_entries <dir>
+# Prints the basename of every entry in <dir> (hidden names included, `.` and `..`
+# excluded), NUL-delimited, or nothing when <dir> is not a directory.
+_sc_dir_entries() {
+    local dir="$1" found
+    [[ -d "$dir" ]] || return 0
+    for found in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        if [[ -e "$found" || -L "$found" ]]; then
+            printf '%s\0' "${found##*/}"
+        fi
+    done
+}
+
 # dockade's config home holds what every later launch reads from the host: the
 # plugins allowlist and the marketplace checkouts, which load into the agent, each
 # tier's operator files (sc_operator_config, sc_operator_image_prepare), which become
-# its instructions, settings and overlay image, and the MCP secrets and backups. A workspace that can write any of them
-# is a channel out of its own session — even when they do not exist yet, because a
-# workspace of ~/.config can create dockade/plugins on a fresh host. So each of those paths is
-# walked rather than resolved: the home, its five fixed entries, every tier's
-# folder, a sibling tier's included, and every entry already in one. A tier file
-# that does not exist yet needs a write to its folder, which the folder's walk
-# covers. Every location on the way counts too: a workspace holding
-# ~/.config/dockade -> ~/dotfiles/dockade can replace the link with a real
-# directory, and one holding a directory or missing name that a `..` leaves again
-# can replace it with a link that sends the `..` elsewhere. Prints the reason to
-# refuse, or nothing.
+# its instructions, settings and overlay image, and the MCP secrets and backups —
+# plus mcp-local/, whose compose files no launch reads, because the operator runs
+# them with `docker compose up` on the host (mcp-local.example.yml step 1 tells
+# them no sandbox gets to write the copy they run). A workspace that can write any
+# of them is a channel out of its own session — even when they do not exist yet,
+# because a workspace of ~/.config can create dockade/plugins on a fresh host. So
+# each of those paths is walked rather than resolved: the home, its six fixed
+# entries, every tier's folder, a sibling tier's included, and every entry already
+# in one, plus each server folder in mcp-local and every entry in it. A tier file
+# or new server folder that does not exist yet needs a write to its parent
+# folder, which that folder's walk covers. Every location on the way counts too: a
+# workspace holding ~/.config/dockade -> ~/dotfiles/dockade can replace the link
+# with a real directory, and one holding a directory or missing name that a `..`
+# leaves again can replace it with a link that sends the `..` elsewhere. Prints
+# the reason to refuse, or nothing.
 # Only a location strictly inside the workspace counts: "dir <workspace>" and "dir
 # <ancestor>" do occur, and pass, because the agent cannot swap its own mount point
 # or what holds it. Only "end" is checked for "is" and "holds". A workspace of /
 # never matches "holds"; the root refusal covers it.
 _sc_config_home_reason() {
-    local real="$1" home what entry line kind path tier found
-    local -a entries=("" /plugins /marketplaces /secrets /secrets-store /backups)
+    local real="$1" home what entry line kind path tier server found
+    local -a entries=("" /plugins /marketplaces /secrets /secrets-store /backups /mcp-local)
     home="$(sc_config_home)"
     [[ "$home" == /* ]] || home="$PWD/$home"
-    what="dockade's config home ($home), where later launches read plugins, marketplaces, operator files and secrets"
+    what="dockade's config home ($home), where later launches read plugins, marketplaces, operator files and secrets, and the MCP servers' compose files the operator runs"
     for tier in "${_SC_TIERS[@]}"; do
         entries+=("/$tier")
-        for found in "$home/$tier"/* "$home/$tier"/.[!.]* "$home/$tier"/..?*; do
-            if [[ -e "$found" || -L "$found" ]]; then
-                entries+=("/$tier/${found##*/}")
-            fi
-        done
+        while IFS= read -r -d '' found; do
+            entries+=("/$tier/$found")
+        done < <(_sc_dir_entries "$home/$tier")
     done
+    while IFS= read -r -d '' server; do
+        entries+=("/mcp-local/$server")
+        while IFS= read -r -d '' found; do
+            entries+=("/mcp-local/$server/$found")
+        done < <(_sc_dir_entries "$home/mcp-local/$server")
+    done < <(_sc_dir_entries "$home/mcp-local")
     for entry in "${entries[@]}"; do
         while IFS= read -r line; do
             kind="${line%% *}"

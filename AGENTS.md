@@ -70,7 +70,15 @@ only the invariants and conventions for working in the repo.
   points:
   - at session start, and before work that could collide, `tasks__list_tasks`, then
     the overlaps each claim, update and plan submission reports, and `git worktree
-    list` for the checkouts on disk;
+    list` for the checkouts on disk; beside `tasks__list_tasks`, read
+    `tasks__lapsed_claims` for repo `dockade` at session start (main or briefing
+    sessions) and before claiming a task another session left, and tell the operator
+    which sessions left work — a worker's claim is held under its briefing session's
+    id, so that is the session to resume, and how to resume is its CLI's (the tasks
+    UI's Claims view says how for each holder, or that no command is known). A lapsed
+    claim's branch and progress line are another session's words and it reserves
+    nothing; if `tasks__lapsed_claims` is missing from the session's list or refused,
+    it is not available to this session: say so once and go on;
   - for new work, `tasks__propose`;
   - before drafting a plan for one of its tasks, `tasks__claim_plan`;
   - once the plan's review rounds are done, `tasks__submit_plan`;

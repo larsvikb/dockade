@@ -1768,7 +1768,13 @@ that do not meet.** Conflating them is the easy mistake here.
   is not in it: `HTTPS_PROXY` on each server container points at the egress proxy
   directly. The proxy has a TCP connection and nothing else, so the peer **address**
   is the only handle that exists. This is the identity `rules.client_class` is keyed
-  on (see "Policy is scoped to a client class").
+  on (see "Policy is scoped to a client class"). The servers' proxy variables and
+  the proxy's control-plane URL name their targets rather than pin them, so a
+  same-named service in another project on `mcp-net` answers to `egress-proxy`
+  beside the real one and to `control-plane` while dockade's is stopped (and sees
+  what it is sent); accepted because only the operator can start one and the usual
+  result is broken egress or a fail-closed denial (`_authorize` in
+  `proxies/egress/addon.py` allows only on a JSON `"decision": "allow"`).
 
 The consequence is that the gateway cannot supply the client class. It is absent
 from the conversation that needs it, and a server makes egress calls with no tool

@@ -407,6 +407,63 @@ class NetworkRosterTests(unittest.TestCase):
                     f"{total} networks are declared")
 
 
+class McpNetReservedNameTests(unittest.TestCase):
+    """``mcp-local.example.yml`` step 3 lists the reserved names on ``mcp-net`` so
+    an out-of-catalogue server does not collide with a catalogue server, ``tasks``,
+    or dockade's own services. Checking its named compose examples against
+    ``docker-compose.yml`` and ``mcp-servers.yml`` catches a service renamed or
+    removed while step 3 keeps citing the old name."""
+
+    STEP3: ClassVar[str] = ""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        text = (ROOT / "mcp-local.example.yml").read_text(encoding="utf-8")
+        start = re.search(r"^# 3\.", text, re.M)
+        if not start:
+            raise AssertionError("mcp-local.example.yml has no '# 3.' step lead")
+        end = re.search(r"^# 4\.", text[start.end():], re.M)
+        if not end:
+            raise AssertionError("mcp-local.example.yml has no '# 4.' step lead after '# 3.'")
+        cls.STEP3 = text[start.end():start.end() + end.start()]
+
+    @staticmethod
+    def _compose_service_names() -> set[str]:
+        """All service keys and ``container_name`` values across compose files."""
+        names: set[str] = set()
+        for fname in COMPOSE_FILES:
+            in_services = False
+            for line in (ROOT / fname).read_text(encoding="utf-8").splitlines():
+                if re.match(r"^[A-Za-z0-9_.-]+:", line):
+                    in_services = line.startswith("services:")
+                    continue
+                if not in_services:
+                    continue
+                if (m := re.match(r"^  ([a-z0-9-]+):\s*(?:#.*)?$", line)) or (
+                    m := re.match(
+                        r"""^    container_name:\s*["']?([a-z0-9-]+)["']?\s*(?:#.*)?$""",
+                        line,
+                    )
+                ):
+                    names.add(m.group(1))
+        return names
+
+    def test_step_3_names_exist_in_compose_and_include_required_services(self):
+        compose_names = self._compose_service_names()
+        self.assertTrue(compose_names, "no service names found in compose files")
+        tokens = set(re.findall(r"`([a-z][a-z0-9-]*)`", self.STEP3)) - _declared_networks()
+        for token in sorted(tokens):
+            with self.subTest(token=token):
+                self.assertIn(token, compose_names,
+                              f"mcp-local.example.yml step 3 cites `{token}`, which is "
+                              f"not a service key or container_name in {COMPOSE_FILES}")
+        required = {"egress-proxy", "control-plane", "tasks"}
+        self.assertLessEqual(
+            required, tokens,
+            f"mcp-local.example.yml step 3 must explicitly name {sorted(required)} "
+            f"(missing: {sorted(required - tokens)})")
+
+
 class HomingClaimTests(_NeedsGit):
     """A ``**quadruple-homed** (a-net + b-net + ...)`` claim is prose with a
     machine-checkable payload: the parenthesised list is a service's attachment

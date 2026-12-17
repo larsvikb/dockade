@@ -663,6 +663,23 @@ class OperatorImageTests(unittest.TestCase):
         self.assertEqual(self.docker_calls(), [])
         self.assertEqual(self.helper_calls(), [])
 
+    def test_plugins_and_marketplaces_excluded_from_credential_scan_and_gate(self):
+        self.write_df()
+        (self.folder / "plugins").write_text("a-plugin@mkt\n", encoding="utf-8")
+        (self.folder / "marketplaces" / "mkt" / ".ssh").mkdir(parents=True)
+        (self.folder / "marketplaces" / "mkt" / ".ssh" / "id_ed25519").write_text(
+            "priv\n", encoding="utf-8")
+        proc = self.run_overlay(
+            left_out=("CLAUDE.md", "settings.json", "plugins", "marketplaces"),
+            TEST_GATE_REFUSE="1",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("stubbed gate refusal", proc.stderr)
+        self.assertEqual(self.helper_calls(), [[
+            "GATE", str(self.folder), str(self.folder / "Dockerfile"), "", "",
+            "CLAUDE.md", "settings.json", "plugins", "marketplaces",
+        ]])
+
     def test_colon_in_overlay_path_is_allowed(self):
         odd = self.root / "odd:dir"
         self.write_df(folder=odd / "claude")

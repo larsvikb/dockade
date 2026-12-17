@@ -420,8 +420,8 @@ OPERATOR_SETTINGS_SPEC='{
             ["permissions", "additionalDirectories"]],
   "list_maps": [["hooks"]],
   "dropped": {
-    "enabledPlugins": "~/.config/dockade/plugins on the host",
-    "extraKnownMarketplaces": "~/.config/dockade/marketplaces on the host"
+    "enabledPlugins": "~/.config/dockade/claude/plugins on the host",
+    "extraKnownMarketplaces": "~/.config/dockade/claude/marketplaces on the host"
   }
 }'
 # shellcheck source=sandbox-common/operator-settings.sh

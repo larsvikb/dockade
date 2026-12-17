@@ -102,8 +102,8 @@ class SpecTests(unittest.TestCase):
             "lists": [["permissions", "allow"], ["permissions", "deny"],
                       ["permissions", "ask"], ["permissions", "additionalDirectories"]],
             "list_maps": [["hooks"]],
-            "dropped": {"enabledPlugins": "~/.config/dockade/plugins on the host",
-                        "extraKnownMarketplaces": "~/.config/dockade/marketplaces on the host"}})
+            "dropped": {"enabledPlugins": "~/.config/dockade/claude/plugins on the host",
+                        "extraKnownMarketplaces": "~/.config/dockade/claude/marketplaces on the host"}})
         self.assertEqual(_spec("opencode-sandbox"),
                          {"lists": [], "list_maps": [], "dropped": {}})
         self.assertEqual(_spec("antigravity-sandbox"), {
@@ -193,9 +193,9 @@ class ClaudeMergeTests(_Merge):
         self.assertNotIn("extraKnownMarketplaces", doc)
         self.assertEqual(self.warnings(proc), [
             f"WARNING: {self.src} sets enabledPlugins, which is not merged: use "
-            "~/.config/dockade/plugins on the host.",
+            "~/.config/dockade/claude/plugins on the host.",
             f"WARNING: {self.src} sets extraKnownMarketplaces, which is not merged: use "
-            "~/.config/dockade/marketplaces on the host."])
+            "~/.config/dockade/claude/marketplaces on the host."])
         self.assertIn(f"{_KEYS}model\n", proc.stdout)
 
     def test_a_credential_shaped_env_name_warns_with_its_path_and_still_merges(self):

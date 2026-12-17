@@ -34,7 +34,10 @@ clean stack, and to the refusal, with nothing run, with an offender.
 ``LauncherProxyEnvTests`` runs ``run-claude-sandbox.sh`` through to ``docker run``,
 with every ``docker`` call answered by the stub, to show the function's output
 reaches the container and its Tools line says what Claude's tool surface is.
-``AntigravityLauncherTests`` runs ``run-antigravity-sandbox.sh`` the same way, and
+``ClaudePluginLauncherWiringTests`` runs the launchers with legacy and new
+``~/.config/dockade/claude/{plugins,marketplaces}`` layouts through ``_launch``
+to verify early refusal, ``--build-only`` bypass, ``/marketplaces:ro`` wiring, and
+overlay exclusion. ``AntigravityLauncherTests`` runs ``run-antigravity-sandbox.sh`` the same way, and
 also to the refusals of a tier with no standalone fallback. Two
 other classes run the launchers themselves, but only as far as a refusal:
 ``LauncherCdpathTests``, the workspace guard's, and ``LauncherMountNameTests``,
@@ -603,7 +606,7 @@ class LauncherDualHomedTests(unittest.TestCase):
     def test_each_launcher_refuses_an_offender_before_docker_run(self):
         for path in launchers(ROOT):
             with self.subTest(launcher=path.name):
-                proc, argv = _launch(
+                proc, argv, _ = _launch(
                     path.name, ips={"egress-proxy": _PROXY, "tool-gateway": _GATEWAY,
                                     "llm": "172.30.0.10"},
                     internal=True,
@@ -614,8 +617,8 @@ class LauncherDualHomedTests(unittest.TestCase):
 
     def test_claudes_standalone_launch_refuses_an_offender_too(self):
         # Standalone, no proxy on a plain bridge: the gate is not a governed-mode step.
-        proc, argv = _launch("run-claude-sandbox.sh", ips={}, internal=False,
-                             env_over={"STUB_PS_MCP": "acme-mcp sandbox-net,mcp-net\n"})
+        proc, argv, _ = _launch("run-claude-sandbox.sh", ips={}, internal=False,
+                                env_over={"STUB_PS_MCP": "acme-mcp sandbox-net,mcp-net\n"})
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("\n         acme-mcp (sandbox-net,mcp-net)\n", proc.stderr)
         self.assertIsNone(argv)
@@ -624,7 +627,7 @@ class LauncherDualHomedTests(unittest.TestCase):
         clean = _CLEAN.replace(_NET, "sandbox-net")
         for path in launchers(ROOT):
             with self.subTest(launcher=path.name):
-                proc, argv = _launch(
+                proc, argv, _ = _launch(
                     path.name, ips={"egress-proxy": _PROXY, "tool-gateway": _GATEWAY,
                                     "llm": "172.30.0.10"},
                     internal=True, env_over={"STUB_PS_MCP": clean})
@@ -658,9 +661,9 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
             config_files: dict[str, str] | None = None,
             extra_args: tuple[str, ...] = (),
             bin_tar: bytes | None = None,
-            ) -> tuple[subprocess.CompletedProcess, list[str] | None]:
+            ) -> tuple[subprocess.CompletedProcess, list[str] | None, list[str]]:
     """Run ``launcher`` with every ``docker`` call answered by _EGRESS_STUB on
-    ``sandbox-net``: the run, and ``docker run``'s argv, or None if it never got there."""
+    ``sandbox-net``: the run, ``docker run``'s argv (or None), and stub calls."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         (root / "home").mkdir()
@@ -669,6 +672,8 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
         stub = root / "bin" / "docker"
         stub.write_text(_EGRESS_STUB)
         stub.chmod(0o755)
+        log_file = root / "calls.log"
+        log_file.touch()
         argv_file = root / "run.argv"
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "STUB_",
@@ -677,7 +682,7 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
         env.update(
             PATH=f"{root / 'bin'}{os.pathsep}{env['PATH']}",
             HOME=str(root / "home"),
-            STUB_LOG=str(root / "calls.log"),
+            STUB_LOG=str(log_file),
             STUB_RUN_ARGV=str(argv_file),
             STUB_NET="sandbox-net",
             STUB_NET_INTERNAL="true" if internal else "false",
@@ -687,8 +692,11 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
             cfg.mkdir()
             for rel, content in config_files.items():
                 p = cfg / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content, encoding="utf-8")
+                if rel.endswith("/"):
+                    p.mkdir(parents=True, exist_ok=True)
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
             env["DOCKADE_CONFIG_HOME"] = str(cfg)
         if bin_tar is not None:
             tar_file = root / "bin.tar"
@@ -703,7 +711,8 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
             args, capture_output=True, text=True, env=env, timeout=60)
         argv = argv_file.read_text().splitlines() if argv_file.exists() else None
-        return proc, argv
+        calls = log_file.read_text().splitlines() if log_file.exists() else []
+        return proc, argv, calls
 
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
@@ -722,7 +731,7 @@ class LauncherProxyEnvTests(unittest.TestCase):
 
     def _launch(self, *, ips: dict[str, str], internal: bool) -> tuple[str, list[str]]:
         """Run the launcher to ``docker run``: its stdout, and the run's argv."""
-        proc, argv = _launch("run-claude-sandbox.sh", ips=ips, internal=internal)
+        proc, argv, _ = _launch("run-claude-sandbox.sh", ips=ips, internal=internal)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIsNotNone(argv, "the launcher never reached docker run")
         return proc.stdout, argv
@@ -778,9 +787,9 @@ class AntigravityLauncherTests(unittest.TestCase):
                           "GOOGLE_CLOUD_PROJECT": "p", "SANDBOX_DNS": "192.0.2.53"}
 
     def test_the_proxy_the_gateway_and_the_model_host_reach_docker_run(self):
-        proc, argv = _launch(self.LAUNCHER, ips={"egress-proxy": _PROXY,
-                                                 "tool-gateway": _GATEWAY},
-                             internal=True, env_over=self.HOST_ENV)
+        proc, argv, _ = _launch(self.LAUNCHER, ips={"egress-proxy": _PROXY,
+                                                    "tool-gateway": _GATEWAY},
+                                internal=True, env_over=self.HOST_ENV)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIsNotNone(argv, "the launcher never reached docker run")
         passed = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
@@ -805,7 +814,7 @@ class AntigravityLauncherTests(unittest.TestCase):
                       proc.stdout.splitlines())
 
     def test_with_no_gateway_the_tools_line_claims_nothing_more(self):
-        proc, argv = _launch(self.LAUNCHER, ips={"egress-proxy": _PROXY}, internal=True)
+        proc, argv, _ = _launch(self.LAUNCHER, ips={"egress-proxy": _PROXY}, internal=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIsNotNone(argv)
         self.assertEqual([ln for ln in proc.stdout.splitlines() if ln.startswith("Tools:")],
@@ -816,13 +825,13 @@ class AntigravityLauncherTests(unittest.TestCase):
         # nothing, since the bridge itself is the direct route.
         for ips in ({}, {"egress-proxy": _PROXY}):
             with self.subTest(ips=ips):
-                proc, argv = _launch(self.LAUNCHER, ips=ips, internal=False)
+                proc, argv, _ = _launch(self.LAUNCHER, ips=ips, internal=False)
                 self.assertEqual(proc.returncode, 1)
                 self.assertIn("exists but is NOT internal", proc.stderr)
                 self.assertIsNone(argv)
 
     def test_an_internal_network_with_no_proxy_is_refused_before_docker_run(self):
-        proc, argv = _launch(self.LAUNCHER, ips={"tool-gateway": _GATEWAY}, internal=True)
+        proc, argv, _ = _launch(self.LAUNCHER, ips={"tool-gateway": _GATEWAY}, internal=True)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("is internal but no egress proxy is running", proc.stderr)
         self.assertIsNone(argv)
@@ -844,7 +853,7 @@ class LauncherOverlayTests(unittest.TestCase):
     def test_each_launcher_runs_base_without_dockerfile(self):
         for launcher, _, base_tag, has_image_line in self.TIERS:
             with self.subTest(launcher=launcher):
-                proc, argv = _launch(launcher, ips=self.STACK, internal=True)
+                proc, argv, _ = _launch(launcher, ips=self.STACK, internal=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIsNotNone(argv)
                 self.assertEqual(argv[-1], base_tag)
@@ -859,8 +868,8 @@ class LauncherOverlayTests(unittest.TestCase):
             with self.subTest(launcher=launcher):
                 files = {f"{tier}/Dockerfile": df_text}
                 # First run off-terminal refuses and prints the snapshot hash.
-                refused, argv = _launch(launcher, ips=self.STACK, internal=True,
-                                        config_files=files, bin_tar=tar_bytes)
+                refused, argv, _ = _launch(launcher, ips=self.STACK, internal=True,
+                                           config_files=files, bin_tar=tar_bytes)
                 self.assertEqual(refused.returncode, 1, refused.stderr)
                 self.assertIsNone(argv)
                 m = re.search(r"SANDBOX_OVERLAY_ALLOW=([0-9a-f]{64})", refused.stderr)
@@ -868,9 +877,9 @@ class LauncherOverlayTests(unittest.TestCase):
                 snap_hash = m.group(1)
 
                 # Built with matching SANDBOX_OVERLAY_ALLOW.
-                built, argv = _launch(launcher, ips=self.STACK, internal=True,
-                                      config_files=files, bin_tar=tar_bytes,
-                                      env_over={"SANDBOX_OVERLAY_ALLOW": snap_hash})
+                built, argv, _ = _launch(launcher, ips=self.STACK, internal=True,
+                                         config_files=files, bin_tar=tar_bytes,
+                                         env_over={"SANDBOX_OVERLAY_ALLOW": snap_hash})
                 self.assertEqual(built.returncode, 0, built.stderr)
                 self.assertIsNotNone(argv)
                 self.assertEqual(argv[-1], f"{base_tag}-operator")
@@ -879,13 +888,13 @@ class LauncherOverlayTests(unittest.TestCase):
                     self.assertIn(f"Image:     {base_tag}-operator", built.stdout.splitlines())
 
                 # Reused when existing overlay labels match.
-                reused, argv = _launch(launcher, ips=self.STACK, internal=True,
-                                       config_files=files,
-                                       env_over={
-                                           "STUB_OVERLAY_CONTEXT": snap_hash,
-                                           "STUB_OVERLAY_BASE": "sha256:base",
-                                           "STUB_OVERLAY_GUARD": "1",
-                                       })
+                reused, argv, _ = _launch(launcher, ips=self.STACK, internal=True,
+                                          config_files=files,
+                                          env_over={
+                                              "STUB_OVERLAY_CONTEXT": snap_hash,
+                                              "STUB_OVERLAY_BASE": "sha256:base",
+                                              "STUB_OVERLAY_GUARD": "1",
+                                          })
                 self.assertEqual(reused.returncode, 0, reused.stderr)
                 self.assertIsNotNone(argv)
                 self.assertEqual(argv[-1], f"{base_tag}-operator")
@@ -896,13 +905,127 @@ class LauncherOverlayTests(unittest.TestCase):
     def test_build_only_with_tier_dockerfile_ignores_overlay_and_asks_nothing(self):
         for launcher, tier, base_tag, _ in self.TIERS:
             with self.subTest(launcher=launcher):
-                proc, argv = _launch(
+                proc, argv, _ = _launch(
                     launcher, ips=self.STACK, internal=True,
                     config_files={f"{tier}/Dockerfile": "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n"},
                     extra_args=("--build-only",))
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIsNone(argv)
                 self.assertIn(f"Built {base_tag}; not launching (--build-only).", proc.stdout)
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class ClaudePluginLauncherWiringTests(unittest.TestCase):
+    """End-to-end launcher wiring for Claude's plugins and marketplaces under ``claude/``."""
+
+    STACK = LauncherOverlayTests.STACK
+
+    def test_claude_refuses_old_path_before_docker_and_other_tiers_launch(self):
+        for rel, content in (("plugins", "a@m\n"),
+                             ("marketplaces/m/.claude-plugin/marketplace.json", "{}")):
+            with self.subTest(old=rel):
+                files = {rel: content, "claude/Dockerfile": "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n"}
+                proc, argv, calls = _launch("run-claude-sandbox.sh", ips=self.STACK,
+                                            internal=True, config_files=files)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("REFUSING to launch Claude:", proc.stderr)
+                self.assertIsNone(argv)
+                self.assertEqual(calls, [], "refused launch must not invoke docker")
+
+                for other in ("run-opencode-sandbox.sh", "run-antigravity-sandbox.sh"):
+                    proc_o, argv_o, _ = _launch(other, ips=self.STACK, internal=True,
+                                                config_files={rel: content})
+                    self.assertEqual(proc_o.returncode, 0, proc_o.stderr)
+                    self.assertIsNotNone(argv_o)
+
+    def test_build_only_with_old_path_still_builds(self):
+        files = {
+            "plugins": "a@m\n",
+            "marketplaces/m/.claude-plugin/marketplace.json": "{}",
+        }
+        proc, argv, calls = _launch(
+            "run-claude-sandbox.sh", ips=self.STACK, internal=True,
+            config_files=files, extra_args=("--build-only",))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNone(argv)
+        self.assertTrue(any(c.startswith("build ") for c in calls), calls)
+        self.assertIn("Built claude-sandbox; not launching (--build-only).", proc.stdout)
+
+    def test_claude_mounts_new_marketplaces_and_excludes_plugins_from_operator_mounts(self):
+        files = {
+            "claude/CLAUDE.md": "- Prefer clarity.\n",
+            "claude/plugins": "# comment\na@m, b@m\n",
+            "claude/marketplaces/m/.claude-plugin/marketplace.json": "{}",
+        }
+        proc, argv, _ = _launch("run-claude-sandbox.sh", ips=self.STACK, internal=True,
+                                config_files=files)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNotNone(argv)
+        mounts = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-v"]
+        self.assertTrue(any(m.endswith("/claude/marketplaces:/marketplaces:ro") for m in mounts),
+                        mounts)
+        self.assertTrue(any(m.endswith("/claude/CLAUDE.md:/operator/CLAUDE.md:ro") for m in mounts),
+                        mounts)
+        for forbidden in ("/operator/plugins", "/operator/marketplaces"):
+            self.assertFalse(any(forbidden in m for m in mounts), mounts)
+        envs = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
+        self.assertIn("SANDBOX_PLUGINS=a@m b@m", envs)
+
+    def test_claude_overlay_excludes_plugins_and_marketplaces(self):
+        # End-to-end check that claude/plugins and claude/marketplaces stay out of
+        # both the credential-path scan and the overlay snapshot hash.
+        tar_bytes = _minimal_bin_tar()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "home").mkdir()
+            (root / "ws").mkdir()
+            (root / "bin").mkdir()
+            stub = root / "bin" / "docker"
+            stub.write_text(_EGRESS_STUB)
+            stub.chmod(0o755)
+            cfg = root / "config"
+            claude_dir = cfg / "claude"
+            (claude_dir / "marketplaces" / "m" / ".ssh").mkdir(parents=True)
+            (claude_dir / "marketplaces" / "m" / ".ssh" / "id_ed25519").write_text("priv\n")
+            (claude_dir / "plugins").write_text("a@m\n")
+            (claude_dir / "Dockerfile").write_text("ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nRUN true\n")
+            tar_file = root / "bin.tar"
+            tar_file.write_bytes(tar_bytes)
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "STUB_",
+                                        "SANDBOX_", "SC_", "XDG_", "DOCKADE_"))
+                   and k != "ALLOW_UNSAFE_WORKSPACE"}
+            env.update(
+                PATH=f"{root / 'bin'}{os.pathsep}{env['PATH']}",
+                HOME=str(root / "home"),
+                DOCKADE_CONFIG_HOME=str(cfg),
+                STUB_LOG=str(root / "calls.log"),
+                STUB_RUN_ARGV=str(root / "run.argv"),
+                STUB_NET="sandbox-net",
+                STUB_NET_INTERNAL="true",
+                STUB_BIN_TAR=str(tar_file),
+                STUB_IP_egress_proxy=_PROXY,
+                STUB_IP_tool_gateway=_GATEWAY,
+            )
+            args = [_BASH, str(ROOT / "run-claude-sandbox.sh"), str(root / "ws")]
+            gate = subprocess.run(args, capture_output=True, text=True, env=env, timeout=60)  # noqa: S603
+            self.assertEqual(gate.returncode, 1, gate.stderr)
+            self.assertNotIn("is credential material", gate.stderr)
+            m = re.search(r"SANDBOX_OVERLAY_ALLOW=([0-9a-f]{64})", gate.stderr)
+            self.assertIsNotNone(m, gate.stderr)
+            snap_hash = m.group(1)
+
+            # Mutating plugins and marketplaces keeps the exact same snapshot hash.
+            (claude_dir / "plugins").write_text("b@m\n")
+            (claude_dir / "marketplaces" / "m" / "extra.txt").write_text("changed\n")
+            reused = subprocess.run(  # noqa: S603
+                args, capture_output=True, text=True, timeout=60,
+                env={**env,
+                     "STUB_OVERLAY_CONTEXT": snap_hash,
+                     "STUB_OVERLAY_BASE": "sha256:base",
+                     "STUB_OVERLAY_GUARD": "1"})
+            self.assertEqual(reused.returncode, 0, reused.stderr)
+            self.assertIn("-> claude-sandbox-operator (reused)", reused.stdout)
 
 
 _GUARD_HARNESS = ('set -euo pipefail; source "$1"; sc_guard_workspace "$2"; '
@@ -1055,13 +1178,14 @@ class WorkspaceGuardTests(unittest.TestCase):
                            f"that is {explicit}, part of {self._CONFIG}")
 
     def test_a_directory_inside_the_config_home_is_refused(self):
-        inside = self.home / ".config" / "dockade" / "marketplaces" / "x"
+        home = self.home / ".config" / "dockade"
+        inside = home / "claude" / "marketplaces" / "x"
         inside.mkdir(parents=True)
-        self.assertRefused(self.guard(inside), f"it lies inside {inside.parent.parent}")
+        self.assertRefused(self.guard(inside), f"it lies inside {home}")
 
     def test_a_directory_holding_the_config_home_is_refused_before_it_exists(self):
         # The body's case: on a fresh host, a workspace of ~/.config could create
-        # dockade/plugins and dockade/marketplaces/ for the next launch to load.
+        # dockade/claude/plugins and dockade/claude/marketplaces/ for the next launch to load.
         config = self.home / ".config"
         config.mkdir()
         why = f"{config / 'dockade'} is inside it, and leads to {self._CONFIG}"
@@ -1158,12 +1282,12 @@ class WorkspaceGuardTests(unittest.TestCase):
     def test_the_override_lets_each_config_home_case_through(self):
         cfgs = self.root / "cfgs"
         home = self.home / ".config" / "dockade"
-        (home / "marketplaces" / "x").mkdir(parents=True)
+        (home / "claude" / "marketplaces" / "x").mkdir(parents=True)
         (home / "secrets").mkdir()
         (home / "secrets-store").mkdir()
         dotfiles = cfgs / "dotfiles"
         dotfiles.mkdir(parents=True)
-        for workspace, env in ((home, {}), (home / "marketplaces" / "x", {}),
+        for workspace, env in ((home, {}), (home / "claude" / "marketplaces" / "x", {}),
                                (self.home / ".config", {}),
                                (dotfiles, {"XDG_CONFIG_HOME": str(dotfiles)})):
             with self.subTest(workspace=workspace, env=env):
@@ -1253,7 +1377,8 @@ class WorkspaceGuardTests(unittest.TestCase):
         # name, which a plain * would not list.
         dotfiles = self.root / "cfgs" / "dotfiles"
         dotfiles.mkdir(parents=True)
-        for tier, name in (("claude", "CLAUDE.md"), ("opencode", "AGENTS.md"),
+        for tier, name in (("claude", "CLAUDE.md"), ("claude", "plugins"),
+                           ("claude", "marketplaces"), ("opencode", "AGENTS.md"),
                            ("agy", "AGENTS.md"), ("claude", ".hidden"), ("opencode", "..dots")):
             folder = self.home / ".config" / "dockade" / tier
             folder.mkdir(parents=True, exist_ok=True)
@@ -1261,12 +1386,18 @@ class WorkspaceGuardTests(unittest.TestCase):
             for exists in (False, True):
                 with self.subTest(tier=tier, name=name, exists=exists):
                     if exists:
-                        target.write_text("Mine\n")
+                        if name == "marketplaces":
+                            target.mkdir()
+                        else:
+                            target.write_text("Mine\n")
                     (folder / name).symlink_to(target)
                     self.assertRefused(self.guard(dotfiles),
                                        f"{target} is inside it, and leads to {self._CONFIG}")
                     (folder / name).unlink()
-                    target.unlink(missing_ok=True)
+                    if target.is_dir():
+                        target.rmdir()
+                    else:
+                        target.unlink(missing_ok=True)
         self.assertAllowed(self.guard(dotfiles))
 
     # mcp-local/ holds one folder per external MCP server whose compose file the
@@ -1566,9 +1697,37 @@ class MarketplaceWorkspaceOverlapTests(unittest.TestCase):
         # this rule does not.
         home = self.workspace / "dockade"
         home.symlink_to(self.elsewhere("dockade"))
-        self.elsewhere("dockade", "marketplaces")
+        self.elsewhere("dockade", "claude", "marketplaces")
         proc = self.mount(None, DOCKADE_CONFIG_HOME=str(home))
         self.assert_refused_for_link(proc, home)
+
+    def test_the_default_path_is_under_claude_and_ignores_legacy_path(self):
+        xdg = self.root / "xdg"
+        explicit = self.root / "explicit"
+        legacy = explicit / "marketplaces"
+        legacy.mkdir(parents=True)
+        # Legacy top-level marketplaces is ignored; claude/marketplaces is mounted.
+        proc = self.mount(None, DOCKADE_CONFIG_HOME=str(explicit))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "")
+
+        mkt = explicit / "claude" / "marketplaces"
+        mkt.mkdir(parents=True)
+        proc = self.mount(None, DOCKADE_CONFIG_HOME=str(explicit))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.split(), ["-v", f"{mkt}:/marketplaces:ro"])
+
+        xdg_mkt = xdg / "dockade" / "claude" / "marketplaces"
+        xdg_mkt.mkdir(parents=True)
+        proc = self.mount(None, XDG_CONFIG_HOME=str(xdg))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.split(), ["-v", f"{xdg_mkt}:/marketplaces:ro"])
+
+    def test_a_refusal_names_the_new_default_path(self):
+        cfg = self.root / "cfg"
+        proc = self.mount(self.workspace, DOCKADE_CONFIG_HOME=str(cfg))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(f"default: {cfg / 'claude' / 'marketplaces'}", proc.stderr)
 
     def test_a_dotdot_after_a_link_is_taken_physically(self):
         # lnk/../mk names out/mk; physically it is the link target's parent's mk.
@@ -1638,6 +1797,285 @@ class MarketplaceWorkspaceOverlapTests(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("sc_marketplaces needs the canonical workspace", proc.stderr)
+
+
+_ALLOWLIST_HARNESS = (
+    'set -euo pipefail; source "$1"; sc_plugin_allowlist; '
+    'printf "DESC=%s\\n" "$SC_PLUGINS_DESC"; '
+    '[ ${#SC_PLUGIN_ARGS[@]} -eq 0 ] || printf "ARG=%s\\n" "${SC_PLUGIN_ARGS[@]}"')
+_OLD_PLUGINS_HARNESS = 'set -euo pipefail; source "$1"; sc_refuse_old_claude_plugin_paths'
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class PluginAllowlistTests(unittest.TestCase):
+    """``sc_plugin_allowlist`` reading ``<config_home>/claude/plugins`` with env override."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+
+    def run_allowlist(self, **env_over: str) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME", "SANDBOX_PLUGINS")}
+        env.update(HOME=str(self.home))
+        env.update(env_over)
+        return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [_BASH, "-c", _ALLOWLIST_HARNESS, "sc_plugin_allowlist", str(LIB)],
+            capture_output=True, text=True, env=env, timeout=60)
+
+    def test_reads_claude_plugins_with_comments_and_commas_and_ignores_legacy_file(self):
+        cfg = self.root / "cfg"
+        (cfg / "claude").mkdir(parents=True)
+        # Legacy top-level file is ignored.
+        (cfg / "plugins").write_text("legacy@m\n", encoding="utf-8")
+        proc = self.run_allowlist(DOCKADE_CONFIG_HOME=str(cfg))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "DESC=none\n")
+
+        (cfg / "claude" / "plugins").write_text(
+            "# full-line comment\n"
+            "\n"
+            "a@m1, b@m1 # inline comment\n"
+            "  c@m2\td@m2\n",
+            encoding="utf-8",
+        )
+        proc = self.run_allowlist(DOCKADE_CONFIG_HOME=str(cfg))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout,
+                         "DESC=a@m1 b@m1 c@m2 d@m2\nARG=-e\nARG=SANDBOX_PLUGINS=a@m1 b@m1 c@m2 d@m2\n")
+
+    def test_sandbox_plugins_overrides_file_and_config_home_moves_default(self):
+        xdg = self.root / "xdg"
+        (xdg / "dockade" / "claude").mkdir(parents=True)
+        (xdg / "dockade" / "claude" / "plugins").write_text("from-xdg@m\n", encoding="utf-8")
+        proc = self.run_allowlist(XDG_CONFIG_HOME=str(xdg))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "DESC=from-xdg@m\nARG=-e\nARG=SANDBOX_PLUGINS=from-xdg@m\n")
+
+        proc_over = self.run_allowlist(XDG_CONFIG_HOME=str(xdg), SANDBOX_PLUGINS="env@m, two@m")
+        self.assertEqual(proc_over.returncode, 0, proc_over.stderr)
+        self.assertEqual(proc_over.stdout,
+                         "DESC=env@m two@m\nARG=-e\nARG=SANDBOX_PLUGINS=env@m two@m\n")
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class OldClaudePluginPathsTests(unittest.TestCase):
+    """``sc_refuse_old_claude_plugin_paths`` refusing legacy paths and printing runnable fixes."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+
+    def run_check(self, *, cwd: Path | None = None, **env_over: str) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME",
+                            "SANDBOX_PLUGINS", "SANDBOX_MARKETPLACES_DIR")}
+        env.update(HOME=str(self.home))
+        env.update(env_over)
+        return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [_BASH, "-c", _OLD_PLUGINS_HARNESS, "sc_refuse_old_claude_plugin_paths", str(LIB)],
+            capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
+
+    @staticmethod
+    def extract_commands(stderr: str) -> list[str]:
+        cmds = []
+        for line in stderr.splitlines():
+            if ": mkdir -p " in line:
+                cmds.append("mkdir -p " + line.split(": mkdir -p ", 1)[1])
+        return cmds
+
+    def run_pasted(self, cmd: str, *, cwd: Path | None = None) -> None:
+        proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [_BASH, "-c", cmd], capture_output=True, text=True, cwd=cwd, timeout=60)
+        self.assertEqual(proc.returncode, 0, f"cmd failed: {cmd}\nstderr: {proc.stderr}")
+
+    def test_silent_when_no_old_paths_exist(self):
+        cfg = self.root / "cfg"
+        (cfg / "claude" / "marketplaces").mkdir(parents=True)
+        (cfg / "claude" / "plugins").write_text("a@m\n", encoding="utf-8")
+        proc = self.run_check(DOCKADE_CONFIG_HOME=str(cfg))
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+
+    def test_printed_commands_migrate_file_dir_relative_link_and_dangling_link(self):
+        # Path holding a space, a single quote, and a dollar sign, with no claude/ yet.
+        cfg = self.root / "has space" / "it's" / "cost$1" / "dockade"
+        cfg.mkdir(parents=True)
+        elsewhere = self.root / "dot"
+        elsewhere.mkdir()
+
+        # 1. Old plugins as regular file.
+        (cfg / "plugins").write_text("a@m\n", encoding="utf-8")
+        proc = self.run_check(DOCKADE_CONFIG_HOME=str(cfg))
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, "")
+        cmds = self.extract_commands(proc.stderr)
+        self.assertEqual(len(cmds), 1, proc.stderr)
+        self.assertIn(" && mv ", cmds[0])
+        self.run_pasted(cmds[0])
+        self.assertFalse((cfg / "plugins").exists() or (cfg / "plugins").is_symlink())
+        self.assertEqual((cfg / "claude" / "plugins").read_text(encoding="utf-8"), "a@m\n")
+        self.assertEqual(self.run_check(DOCKADE_CONFIG_HOME=str(cfg)).returncode, 0)
+        allow = subprocess.run(  # noqa: S603
+            [_BASH, "-c", _ALLOWLIST_HARNESS, "sc_plugin_allowlist", str(LIB)],
+            capture_output=True, text=True,
+            env={**os.environ, "HOME": str(self.home), "DOCKADE_CONFIG_HOME": str(cfg)},
+            timeout=60)
+        self.assertEqual(allow.returncode, 0, allow.stderr)
+        self.assertIn("ARG=SANDBOX_PLUGINS=a@m\n", allow.stdout)
+
+        # 2. Old marketplaces as directory.
+        shutil.rmtree(cfg / "claude")
+        mkt = cfg / "marketplaces" / "m1" / ".claude-plugin"
+        mkt.mkdir(parents=True)
+        (mkt / "marketplace.json").write_text('{"name":"m1"}', encoding="utf-8")
+        proc = self.run_check(DOCKADE_CONFIG_HOME=str(cfg))
+        self.assertEqual(proc.returncode, 1)
+        cmds = self.extract_commands(proc.stderr)
+        self.assertEqual(len(cmds), 1, proc.stderr)
+        self.assertIn(" && mv ", cmds[0])
+        self.run_pasted(cmds[0])
+        self.assertFalse((cfg / "marketplaces").exists() or (cfg / "marketplaces").is_symlink())
+        self.assertTrue((cfg / "claude" / "marketplaces" / "m1" / ".claude-plugin"
+                         / "marketplace.json").is_file())
+        self.assertEqual(self.run_check(DOCKADE_CONFIG_HOME=str(cfg)).returncode, 0)
+        ws = self.root / "ws"
+        ws.mkdir(exist_ok=True)
+        mounted = subprocess.run(  # noqa: S603
+            [_BASH, "-c", _MARKETPLACE_HARNESS, "sc_marketplaces", str(LIB), str(ws)],
+            capture_output=True, text=True,
+            env={**os.environ, "HOME": str(self.home), "DOCKADE_CONFIG_HOME": str(cfg)},
+            timeout=60)
+        self.assertEqual(mounted.returncode, 0, mounted.stderr)
+        self.assertEqual(mounted.stdout.splitlines(),
+                         ["-v", f"{cfg / 'claude' / 'marketplaces'}:/marketplaces:ro"])
+
+        # 3. Old plugins as relative symlink (with no claude/ yet).
+        shutil.rmtree(cfg / "claude")
+        real_plugins = elsewhere / "plugins"
+        real_plugins.write_text("rel@m\n", encoding="utf-8")
+        rel_target = Path("..") / ".." / ".." / ".." / "dot" / "plugins"
+        (cfg / "plugins").symlink_to(rel_target)
+        proc = self.run_check(DOCKADE_CONFIG_HOME=str(cfg))
+        self.assertEqual(proc.returncode, 1)
+        cmds = self.extract_commands(proc.stderr)
+        self.assertEqual(len(cmds), 1, proc.stderr)
+        self.assertIn(" && ln -s ", cmds[0])
+        self.assertIn(" && rm ", cmds[0])
+        self.run_pasted(cmds[0])
+        self.assertFalse((cfg / "plugins").is_symlink())
+        self.assertTrue((cfg / "claude" / "plugins").is_symlink())
+        self.assertEqual(os.readlink(cfg / "claude" / "plugins"), f"{cfg}/{rel_target}")
+        self.assertEqual((cfg / "claude" / "plugins").read_text(encoding="utf-8"), "rel@m\n")
+        self.assertEqual(self.run_check(DOCKADE_CONFIG_HOME=str(cfg)).returncode, 0)
+
+        # 4. Old marketplaces as dangling symlink (relative and absolute).
+        for dangling in (Path("..") / "missing-mkt", self.root / "nonexistent-mkt"):
+            with self.subTest(dangling=dangling):
+                shutil.rmtree(cfg / "claude")
+                (cfg / "marketplaces").symlink_to(dangling)
+                proc = self.run_check(DOCKADE_CONFIG_HOME=str(cfg))
+                self.assertEqual(proc.returncode, 1)
+                cmds = self.extract_commands(proc.stderr)
+                self.assertEqual(len(cmds), 1, proc.stderr)
+                self.assertIn(" && ln -s ", cmds[0])
+                self.run_pasted(cmds[0])
+                self.assertFalse((cfg / "marketplaces").is_symlink())
+                self.assertTrue((cfg / "claude" / "marketplaces").is_symlink())
+                expected_target = str(dangling) if dangling.is_absolute() else f"{cfg}/{dangling}"
+                self.assertEqual(os.readlink(cfg / "claude" / "marketplaces"), expected_target)
+                self.assertEqual(self.run_check(DOCKADE_CONFIG_HOME=str(cfg)).returncode, 0)
+
+    def test_relative_link_under_symlinked_xdg_config_is_not_lexically_tidied(self):
+        dotfiles = self.root / "dotfiles"
+        (dotfiles / "config" / "dockade").mkdir(parents=True)
+        (dotfiles / "my-plugins").write_text("dot@mkt\n", encoding="utf-8")
+        (self.home / ".config").symlink_to(dotfiles / "config")
+        old = dotfiles / "config" / "dockade" / "plugins"
+        old.symlink_to(Path("..") / ".." / "my-plugins")
+
+        proc = self.run_check()
+        self.assertEqual(proc.returncode, 1)
+        cmds = self.extract_commands(proc.stderr)
+        self.assertEqual(len(cmds), 1, proc.stderr)
+        self.assertIn(f"{self.home}/.config/dockade/../../my-plugins", cmds[0])
+        self.run_pasted(cmds[0])
+        self.assertEqual(self.run_check().returncode, 0)
+        new_link = self.home / ".config" / "dockade" / "claude" / "plugins"
+        self.assertTrue(new_link.is_symlink())
+        self.assertEqual(new_link.read_text(encoding="utf-8"), "dot@mkt\n")
+
+    def test_both_old_and_new_present_refuses_without_command_including_dangling_new(self):
+        for name in ("plugins", "marketplaces"):
+            for new_dangling in (False, True):
+                with self.subTest(name=name, new_dangling=new_dangling):
+                    cfg = self.root / f"both-{name}-{new_dangling}"
+                    (cfg / "claude").mkdir(parents=True)
+                    old = cfg / name
+                    new = cfg / "claude" / name
+                    if name == "plugins":
+                        old.write_text("old@m\n", encoding="utf-8")
+                    else:
+                        old.mkdir()
+                    if new_dangling:
+                        new.symlink_to(self.root / "does-not-exist")
+                    elif name == "plugins":
+                        new.write_text("new@m\n", encoding="utf-8")
+                    else:
+                        new.mkdir()
+
+                    proc = self.run_check(DOCKADE_CONFIG_HOME=str(cfg))
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn(str(old), proc.stderr)
+                    self.assertIn(str(new), proc.stderr)
+                    self.assertIn(f"only {new} is read", proc.stderr)
+                    self.assertIn("merge", proc.stderr)
+                    self.assertIn("remove", proc.stderr)
+                    self.assertEqual(self.extract_commands(proc.stderr), [], proc.stderr)
+                    self.assertNotIn("mv ", proc.stderr)
+                    self.assertNotIn("ln -s", proc.stderr)
+
+    def test_both_old_paths_give_one_refusal_with_two_lines_and_env_overrides_still_refuse(self):
+        cfg = self.root / "both-old"
+        cfg.mkdir()
+        (cfg / "plugins").write_text("a@m\n", encoding="utf-8")
+        (cfg / "marketplaces").mkdir()
+        other = self.root / "other-mkt"
+        other.mkdir()
+
+        proc = self.run_check(DOCKADE_CONFIG_HOME=str(cfg),
+                              SANDBOX_PLUGINS="x@y",
+                              SANDBOX_MARKETPLACES_DIR=str(other))
+        self.assertEqual(proc.returncode, 1)
+        lines = proc.stderr.splitlines()
+        self.assertEqual(sum(1 for ln in lines if ln.startswith("REFUSING ")), 1, proc.stderr)
+        cmds = self.extract_commands(proc.stderr)
+        self.assertEqual(len(cmds), 2, proc.stderr)
+        for cmd in cmds:
+            self.run_pasted(cmd)
+        self.assertEqual(self.run_check(DOCKADE_CONFIG_HOME=str(cfg)).returncode, 0)
+
+    def test_relative_dockade_config_home_prints_absolute_paths(self):
+        (self.root / "rel" / "dockade").mkdir(parents=True)
+        (self.root / "rel" / "dockade" / "plugins").write_text("rel@m\n", encoding="utf-8")
+        other_cwd = self.root / "other-cwd"
+        other_cwd.mkdir()
+
+        proc = self.run_check(cwd=self.root, DOCKADE_CONFIG_HOME="rel/dockade")
+        self.assertEqual(proc.returncode, 1)
+        expected_old = str(self.root / "rel" / "dockade" / "plugins")
+        self.assertIn(expected_old, proc.stderr)
+        cmds = self.extract_commands(proc.stderr)
+        self.assertEqual(len(cmds), 1, proc.stderr)
+        self.run_pasted(cmds[0], cwd=other_cwd)
+        self.assertEqual(self.run_check(cwd=self.root, DOCKADE_CONFIG_HOME="rel/dockade").returncode,
+                         0)
 
 
 _REFS_HARNESS = ('set -euo pipefail; source "$1"; sc_refs; '

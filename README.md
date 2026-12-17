@@ -164,7 +164,7 @@ the measured throughput behind those decisions.
   share them. A folder name that starts with `-` or `.`, or holds anything but
   ASCII letters, digits, `.`, `_` and `-`, is refused; rename or clone it.
 - **Mounts your plugin marketplaces** at `/marketplaces` (**read-only**) when
-  `~/.config/dockade/marketplaces` exists, and registers them at boot — see
+  `~/.config/dockade/claude/marketplaces` exists, and registers them at boot — see
   *Plugins and marketplaces* below.
 - **Mounts reference material** at `/refs/<name>` (**read-only**, every tier)
   for each directory in `SANDBOX_REFS` — see *Reference material* below.
@@ -315,7 +315,7 @@ refused with a warning and the image's settings are used as they are. The parser
 `jq`, which still takes some inputs JSON forbids, such as `NaN` or a repeated key
 (the last one wins), so check the merged file rather than counting on a refusal.
 Claude's `enabledPlugins` and `extraKnownMarketplaces` are not merged: plugins are set
-by `~/.config/dockade/plugins` and `~/.config/dockade/marketplaces` (see *Plugins and
+by `~/.config/dockade/claude/plugins` and `~/.config/dockade/claude/marketplaces` (see *Plugins and
 marketplaces*).
 
 An `env` entry becomes an environment variable in every session, so a name that looks
@@ -414,7 +414,8 @@ default images. Removing `Dockerfile` switches back to the base image.
 
 - **Build context and network.** The tier folder itself is the build context (so
   you can `COPY` helper files in), except the tier's instructions and settings
-  files (`CLAUDE.md`, `AGENTS.md`, `settings.json`, `opencode.json`), which stay on
+  files (`CLAUDE.md`, `AGENTS.md`, `settings.json`, `opencode.json`), plus Claude's
+  `plugins` and `marketplaces`, which stay on
   their own boot-time routes and cannot be `COPY`'d. Credential directories
   (`.ssh`, `.aws`, etc.) anywhere in the folder are refused, and any `ENV` or `ARG`
   whose name looks like a credential draws a warning on every launch: nothing
@@ -450,9 +451,9 @@ The sandbox has no governed git path, so it cannot clone a marketplace itself.
 Instead **you** clone marketplace repos on the host and the sandbox reads them:
 
 ```bash
-mkdir -p ~/.config/dockade/marketplaces
-git clone https://github.com/some/marketplace ~/.config/dockade/marketplaces/some-marketplace
-printf 'a-plugin@some-marketplace\n' >> ~/.config/dockade/plugins
+mkdir -p ~/.config/dockade/claude/marketplaces
+git clone https://github.com/some/marketplace ~/.config/dockade/claude/marketplaces/some-marketplace
+printf 'a-plugin@some-marketplace\n' >> ~/.config/dockade/claude/plugins
 ./run-claude-sandbox.sh          # mounts and registers them; no flag needed
 ```
 
@@ -493,12 +494,17 @@ is still shared, so:
 
 | Path | Holds |
 |---|---|
-| `~/.config/dockade/marketplaces/` | marketplace checkouts (or one checkout directly) |
-| `~/.config/dockade/plugins` | `plugin@marketplace` ids to enable, one per line, `#` comments ok |
+| `~/.config/dockade/claude/marketplaces/` | marketplace checkouts (or one checkout directly) |
+| `~/.config/dockade/claude/plugins` | `plugin@marketplace` ids to enable, one per line, `#` comments ok |
 | `~/.config/dockade/secrets/` | MCP client credentials (`MCP_SECRETS`, plaintext default) |
 | `~/.config/dockade/secrets-store/` | opt-in age-encrypted MCP credentials (`make secrets-init`, unlocked to `$XDG_RUNTIME_DIR/dockade/secrets`) |
 | `~/.config/dockade/mcp-local/` | a folder per MCP server outside the catalogue, each holding a copy of `mcp-local.example.yml` |
 | `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions*; `settings.json` for claude and agy, `opencode.json` for opencode — see *Your own settings*; `Dockerfile` — see *Your own tools in the image* |
+
+If the legacy `~/.config/dockade/plugins` or `~/.config/dockade/marketplaces` path
+is present, `./run-claude-sandbox.sh` refuses to launch and prints the command
+to move it under `~/.config/dockade/claude/` (or asks you to merge and remove
+the old path if both exist).
 
 Durable per-machine config lives **outside this repo** on purpose: a sandbox
 pointed at dockade as its workspace bind-mounts this tree read-write, so anything

@@ -73,9 +73,9 @@ export DOCKADE_GID
 # Durable per-machine config lives here, OUTSIDE the repo, for the reason above:
 # this tree is bind-mounted read-write into a sandbox, so anything configured
 # from inside it is agent-writable. Holds `secrets/` or `secrets-store/` (MCP
-# credentials), `marketplaces/` (plugin marketplace checkouts, mounted read-only),
-# `plugins` (which plugin@marketplace ids to enable) and a folder per tier (`claude/`,
-# `opencode/`, `agy/`) for the operator's own additions to it.
+# credentials), `mcp-local/` (compose files for servers outside the catalogue),
+# and a folder per tier (`claude/`, `opencode/`, `agy/`) for the operator's own
+# additions to it (`claude/` also holds `marketplaces/` and `plugins`).
 #
 # Spelled here AND in sandbox-lib.sh's sc_config_home, because make cannot source
 # bash and the launchers cannot read a Makefile; `make consistency` asserts the

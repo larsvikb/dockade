@@ -215,6 +215,38 @@ export const RUN_FIRST_HOLD = {
             sha256: "ab".repeat(32) },
 };
 
+// JSON held-result fixtures for approval.test.js: a pretty-printed clean result, a
+// server-spaced danger result with a `\n` escape and trailing LF, a note-level JSON
+// result with an `é`, and a spaced cut JSON result stopping mid-string.
+export const RUN_FIRST_JSON_PRETTY = {
+  ...RUN_FIRST_HOLD, id: "tool-4", server: "mcp-github", tool: "get_me",
+  result: {
+    view: '{\n    "ok": true,\n    "items": [\n        1,\n        2\n    ]\n}',
+    cut: false, bytes: 63, sha256: "cd".repeat(32),
+  },
+};
+export const RUN_FIRST_JSON_DANGER = {
+  ...RUN_FIRST_HOLD, id: "tool-5",
+  result: {
+    view: '{ "subject" : "a\\nb" , "note" : "safe\u202eevil" }\n',
+    cut: false, bytes: 48, sha256: "ef".repeat(32),
+  },
+};
+export const RUN_FIRST_JSON_NOTE = {
+  ...RUN_FIRST_HOLD, id: "tool-6",
+  result: {
+    view: '{"msg":"café"}',
+    cut: false, bytes: 15, sha256: "12".repeat(32),
+  },
+};
+export const RUN_FIRST_JSON_CUT = {
+  ...RUN_FIRST_HOLD, id: "tool-7",
+  result: {
+    view: '{ "ok" : true , "items" : [ { "body" : "line1\\nline2',
+    cut: true, bytes: 8192, sha256: "34".repeat(32),
+  },
+};
+
 // The record view, two pages of it: the first says there is an older one, and the
 // second, asked for with that cursor, says there is not. Only the first carries a
 // fail-closed denial, so paging to the second shows the outage line going away: it

@@ -408,12 +408,152 @@ test("a run-first card shows its held result, labelled and escaped first", TIMEO
   assert.equal(await pre.textContent(), "From: acme\nSubject: safe\\u202eevil");
   await result.locator(".hazard input").uncheck();
   assert.equal(await pre.textContent(), "From: acme\nSubject: safe\u202eevil");
+  // Non-JSON card keeps only the `escaped` box (no `raw` toggle) and sets text.
+  assert.equal(await result.locator('input[type="checkbox"]').count(), 1);
+  assert.equal(await result.locator(".resultbar").count(), 0);
   // Below the arguments, and set as text: no element the server's words could make.
   const order = await card.evaluate(el => [...el.children].map(c => c.className));
   assert.ok(order.indexOf("payload result") === order.indexOf("payload") + 1, order);
   assert.equal(await pre.evaluate(el => el.children.length), 0);
   // A card whose call did not run first has none.
   assert.equal(await tool.locator(".payload.result").isHidden(), true);
+});
+
+test("a pretty-printed JSON result indents by our rules, colours tokens, and toggles raw",
+     TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.RUN_FIRST_JSON_PRETTY]);
+  await helpers.settle();
+  const result = page.locator('#pending .card[data-id="tool-4"] .payload.result');
+  const bar = result.locator(".resultbar");
+  const pre = result.locator("pre");
+  assert.equal(await bar.locator(".hazard").count(), 0);
+  assert.equal(await bar.locator("span").textContent(), "JSON, shown indented");
+  assert.deepEqual(await bar.locator("label").evaluateAll(
+    ls => ls.map(l => l.textContent.trim())), ["raw"]);
+  const indented = '{\n  "ok": true,\n  "items": [1, 2]\n}';
+  assert.equal(await pre.textContent(), indented);
+  assert.deepEqual(await pre.locator("span").evaluateAll(
+    ss => ss.map(s => [s.className, s.textContent])), [
+    ["j-punct", "{"],
+    ["j-key", '"ok"'], ["j-punct", ":"], ["j-value", "true"], ["j-punct", ","],
+    ["j-key", '"items"'], ["j-punct", ":"], ["j-punct", "["],
+    ["j-value", "1"], ["j-punct", ","], ["j-value", "2"], ["j-punct", "]"],
+    ["j-punct", "}"],
+  ]);
+  const rawBox = bar.locator('label', { hasText: "raw" }).locator("input");
+  await rawBox.check();
+  assert.equal(await bar.locator("span").textContent(), "JSON, shown raw");
+  assert.equal(await pre.textContent(), backend.RUN_FIRST_JSON_PRETTY.result.view);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+  await rawBox.uncheck();
+  assert.equal(await pre.textContent(), indented);
+});
+
+test("a server-spaced danger JSON result opens escaped+indented and toggles all four states",
+     TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.RUN_FIRST_JSON_DANGER]);
+  await helpers.settle();
+  const result = page.locator('#pending .card[data-id="tool-5"] .payload.result');
+  const bar = result.locator(".resultbar");
+  const pre = result.locator("pre");
+  assert.equal(await text(bar.locator(".hazard")),
+               "1 invisible or direction-changing character in the result (\\u202e x1) "
+               + "— what you read may not be what the agent receives. Shown escaped; "
+               + "untick escaped to see the characters, tick raw to see it unindented.");
+  const escapedBox = bar.locator("label", { hasText: "escaped" }).locator("input");
+  const rawBox = bar.locator("label", { hasText: "raw" }).locator("input");
+  assert.equal(await escapedBox.isChecked(), true);
+  assert.equal(await rawBox.isChecked(), false);
+
+  const escapedIndented =
+    '{\n  "subject": "a\\nb",\n  "note": "safe\\u202eevil"\n}';
+  const unescapedIndented =
+    '{\n  "subject": "a↵\n    b",\n  "note": "safe\u202eevil"\n}';
+  const escapedRaw =
+    '{ "subject" : "a\\nb" , "note" : "safe\\u202eevil" }\n';
+  const unescapedRaw = backend.RUN_FIRST_JSON_DANGER.result.view;
+
+  assert.equal(await pre.textContent(), escapedIndented);
+  await escapedBox.uncheck();
+  assert.equal(await pre.textContent(), unescapedIndented);
+  await rawBox.check();
+  assert.equal(await pre.textContent(), unescapedRaw);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+  await escapedBox.check();
+  assert.equal(await pre.textContent(), escapedRaw);
+  await rawBox.uncheck();
+  assert.equal(await pre.textContent(), escapedIndented);
+});
+
+test("a note-level JSON result opens indented with escaped unticked", TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.RUN_FIRST_JSON_NOTE]);
+  await helpers.settle();
+  const result = page.locator('#pending .card[data-id="tool-6"] .payload.result');
+  const bar = result.locator(".resultbar");
+  const pre = result.locator("pre");
+  assert.equal(await text(bar.locator(".hazard.quiet")),
+               "1 non-ASCII character in the result (é x1) — nothing is hidden; "
+               + "tick escaped to see them escaped.");
+  const escapedBox = bar.locator("label", { hasText: "escaped" }).locator("input");
+  assert.equal(await escapedBox.isChecked(), false);
+  assert.equal(await pre.textContent(), '{\n  "msg": "café"\n}');
+  await escapedBox.check();
+  assert.equal(await pre.textContent(), '{\n  "msg": "caf\\u00e9"\n}');
+});
+
+test("a cut JSON result indents up to the cut and raw restores the view", TIMEOUT,
+     async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.RUN_FIRST_JSON_CUT]);
+  await helpers.settle();
+  const result = page.locator('#pending .card[data-id="tool-7"] .payload.result');
+  const bar = result.locator(".resultbar");
+  const pre = result.locator("pre");
+  assert.equal(await bar.locator(".hazard").count(), 0);
+  assert.equal(await text(bar.locator("span")),
+               "JSON that stops before its end, indented up to where it stops");
+  assert.equal(await pre.textContent(),
+               '{\n  "ok": true,\n  "items": [\n    {\n      "body": "line1↵\n        line2');
+  await bar.locator("label", { hasText: "raw" }).locator("input").check();
+  assert.equal(await text(bar.locator("span")),
+               "JSON that stops before its end, shown raw");
+  assert.equal(await pre.textContent(), backend.RUN_FIRST_JSON_CUT.result.view);
+});
+
+test("on a 390 px window held JSON result cards fit the window", TIMEOUT, async t => {
+  backend.reset();
+  backend.serveOutcomeWait();
+  const run = await openPage(browser, uiDir, backend, { viewport: PHONE });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  await helpers.push([
+    backend.RUN_FIRST_JSON_PRETTY, backend.RUN_FIRST_JSON_DANGER,
+    backend.RUN_FIRST_JSON_NOTE, backend.RUN_FIRST_JSON_CUT,
+  ]);
+  await helpers.settle();
+  // Assert on `#pending` and every card/descendant inside it: the pre-existing
+  // `#leases-table` below `#pending` is not wrapped in `.tablewrap` and overflows
+  // 390 px on its own.
+  const { client, overflows } = await page.evaluate(() => {
+    const clientWidth = document.documentElement.clientWidth;
+    const issues = [...document.querySelectorAll("#pending, #pending .card, #pending .card *")]
+      .filter(el => {
+        const r = el.getBoundingClientRect();
+        return r.right > clientWidth + 0.5 || el.scrollWidth > el.clientWidth + 1;
+      })
+      .map(el => ({
+        tag: el.tagName, cls: el.className,
+        right: Math.round(el.getBoundingClientRect().right),
+        sw: el.scrollWidth, clw: el.clientWidth,
+      }));
+    return { client: clientWidth, overflows: issues };
+  });
+  assert.deepEqual(overflows, [], `elements overflow ${client} px window`);
 });
 
 test("a run-first deny says its result is discarded", TIMEOUT, async t => {

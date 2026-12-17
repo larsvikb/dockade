@@ -157,9 +157,9 @@ agreement would add friction without protecting anyone. You keep your copyright.
 
 ## AI-assisted contributions
 
-Welcome, and used heavily here — every commit on `main` so far carries a
-`Co-Authored-By` trailer for the model that helped write it. It would be strange for a
-project *about* running coding agents to be squeamish about it.
+Welcome, and used heavily here — by convention, agent-written commits in this repo carry
+a `Co-Authored-By` trailer for the model that helped write them. It would be strange for
+a project *about* running coding agents to be squeamish about it.
 
 Two expectations, neither of them onerous:
 

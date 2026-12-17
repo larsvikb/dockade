@@ -847,8 +847,11 @@ class OperatorImageWiringTests(unittest.TestCase):
     ``SC_RUN_IMAGE`` in ``docker run`` and the ``Image:`` banner."""
 
     PREPARE = re.compile(
-        r'^sc_operator_image_prepare (\S+) "\$WORKSPACE" "\$IMAGE_NAME" (\S+) (\S+)$',
+        r'^sc_operator_image_prepare (\S+) "\$WORKSPACE" "\$IMAGE_NAME" (.+)$',
         re.M)
+    EXTRA_LEFT_OUT: ClassVar[dict[str, tuple[str, ...]]] = {
+        "claude": ("plugins", "marketplaces"),
+    }
 
     def test_each_launcher_prepares_after_build_only_and_builds_after_base(self):
         for path in launchers(ROOT):
@@ -857,7 +860,12 @@ class OperatorImageWiringTests(unittest.TestCase):
                 config_calls = OperatorInstructionsWiringTests.CALL.findall(text)
                 prep_calls = self.PREPARE.findall(text)
                 self.assertEqual(len(config_calls), 1, config_calls)
-                self.assertEqual(prep_calls, config_calls)
+                self.assertEqual(len(prep_calls), 1, prep_calls)
+                tier, instr, settings = config_calls[0]
+                prep_tier, rest = prep_calls[0]
+                self.assertEqual(prep_tier, tier)
+                self.assertEqual(tuple(rest.split()),
+                                 (instr, settings, *self.EXTRA_LEFT_OUT.get(tier, ())))
                 build_only_exit = text.index('echo "Built $IMAGE_NAME; not launching (--build-only)."')
                 prep_pos = self.PREPARE.search(text).start()
                 base_build = text.index('sc_build_image "$IMAGE_NAME" "$IMAGE_DIR"', build_only_exit)

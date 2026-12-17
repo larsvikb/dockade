@@ -384,16 +384,21 @@ embedded credentials — while the exact figure is already local and free.
 ### Durable host config lives outside the repo (`~/.config/dockade`)
 
 Per-machine settings that outlive a launch — MCP client credentials
-(`MCP_SECRETS`, or `~/.config/dockade/secrets-store` when encrypted at rest), the compose files of MCP servers outside the catalogue (`mcp-local/`),
-plugin marketplace checkouts, the enabled-plugin allowlist, and a
-folder per tier for the operator's own additions to it (`claude/`, `opencode/`,
-`agy/`; see "Operator customization") — live under `$XDG_CONFIG_HOME/dockade` (default `~/.config/dockade`), **never in this
+(`MCP_SECRETS`, or `~/.config/dockade/secrets-store` when encrypted at rest), the
+compose files of MCP servers outside the catalogue (`mcp-local/`), and a
+folder per tier (`claude/`, `opencode/`, `agy/`) for the operator's own additions
+to it (see "Operator customization"; `claude/` also holds Claude's plugin
+marketplace checkouts and enabled-plugin allowlist) — live under `$XDG_CONFIG_HOME/dockade` (default `~/.config/dockade`), **never in this
 tree**. The reason is specific to this repo rather than convention: a sandbox
 launched with dockade as its workspace bind-mounts the tree **read-write**, so
 anything configured from inside it is agent-writable. For a credential that is
 obvious; it applies just as much to a knob that decides *which code loads into the
 agent*, which is why the marketplace configuration sits here and not in a repo
 file or a committed `.env`.
+A moved host-config path is refused with its fix, never ignored or read from
+both (`sc_refuse_old_claude_plugin_paths` in `sandbox-lib.sh`, while
+`_sc_config_home_reason` keeps walking the legacy entries so a workspace cannot
+stage content into them).
 
 The rule, in precedence order: **env var > host config file > baked default.**
 Per-launch knobs (`SANDBOX_MEMORY`, `SANDBOX_NAME`, …) stay env vars, because they
@@ -442,7 +447,7 @@ run git in. Closing that channel would take capability, not review.
 
 ### Plugin marketplaces — host-curated, read-only, re-derived each boot
 
-`~/.config/dockade/marketplaces` is auto-mounted at `/marketplaces` **read-only**
+`~/.config/dockade/claude/marketplaces` is auto-mounted at `/marketplaces` **read-only**
 when it exists, and its valid marketplaces are registered at boot in the
 container's own `/etc/claude-code/launch-settings.json`, which the wrapper hands to
 every `claude` call as `--settings` (`sc_marketplaces` in `sandbox-lib.sh`;
@@ -518,7 +523,7 @@ Five decisions worth keeping:
 
 Enabling is a **separate** decision from availability: a registered marketplace
 only makes plugins installable, and a plugin loads only if it is in
-`enabledPlugins`. It has to be declared host-side (`~/.config/dockade/plugins`),
+`enabledPlugins`. It has to be declared host-side (`~/.config/dockade/claude/plugins`),
 because an in-session `/plugin install` writes the shared `settings.json`, which is
 re-materialized every boot, so it does not survive a restart. The list travels as
 an env var rather than a second mount, keeping the sandbox free of host paths it
@@ -605,7 +610,9 @@ of the boundary — provided what is mounted is only files.
 ### Operator customization — `~/.config/dockade/<tier>/`, extending a tier per machine
 
 The operator extends a tier on their own machine from one folder per tier in the
-config home (`claude/`, `opencode/`, `agy/`), each file in that tier CLI's own format
+config home (`claude/`, `opencode/`, `agy/`), holding the tier's instructions,
+settings, and optional overlay `Dockerfile` (plus `plugins` and `marketplaces/`
+under `claude/`)
 (`sc_tier_config_dir` in `sandbox-lib.sh`; `_SC_TIERS` lists the tiers). It is host
 config like the rest of the config home, so it follows "Durable host config lives
 outside the repo": never a file in this tree, which a sandbox can write. The
@@ -621,8 +628,8 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   - **image tooling**: `~/.config/dockade/<tier>/Dockerfile`, starting
     `FROM ${BASE_IMAGE}`, built by the launcher as `<base_tag>-operator`
     (`sc_operator_image_prepare` and `sc_operator_image` in `sandbox-lib.sh`) with
-    that tier folder as the build context (leaving out the tier's instructions and
-    settings files, which keep their own boot-time route). Works with `SANDBOX_JDK`
+    that tier folder as the build context (leaving out the tier's instructions,
+    settings, and Claude's `plugins` and `marketplaces`, which keep their own boot-time routes). Works with `SANDBOX_JDK`
     and `SANDBOX_IMAGE` (one overlay tag per base tag). The build runs as root on
     the host's network while runtime egress stays unchanged through the governed
     proxy. After building untagged, `sc_overlay_guard` (`sandbox-lib.sh`) catches
@@ -634,7 +641,7 @@ alternative it replaces is editing the repo, which ships the change to everyone.
     tier file linked into its workspace and a Dockerfile runs as root on the host's
     network rather than inside a governed sandbox, `sc_overlay_gate` manifests and
     hashes the build context (excluding the Dockerfile's name and the tier's
-    instructions and settings files). When the hash differs from the tagged
+    instructions, settings, and Claude's `plugins` and `marketplaces`). When the hash differs from the tagged
     overlay's `dockade.overlay.context` label (or none is tagged), it copies a
     host temp snapshot, prints the snapshot hash, the escaped Dockerfile text, and
     only the names of other changed paths (not their contents — the operator reads
@@ -687,8 +694,8 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   `/refs`. The sandbox user reads the file at boot, never root, and `/operator` is
   nowhere any tier's CLI looks on its own, so each file takes effect once, from the
   appended or merged copy. For the image layer, the tier folder itself is the
-  build context (`sc_operator_image_prepare`, excluding the tier's instructions and
-  settings files), so `COPY` bakes any other files there into the image rather than
+  build context (`sc_operator_image_prepare`, excluding the tier's instructions,
+  settings, and Claude's `plugins` and `marketplaces`), so `COPY` bakes any other files there into the image rather than
   bind-mounting them; both the folder and `Dockerfile` get the same read-only,
   workspace, and credential-path refusals regardless of `ALLOW_UNSAFE_WORKSPACE`,
   and credential material anywhere in the folder is refused before any `docker`

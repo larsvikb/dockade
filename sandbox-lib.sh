@@ -200,18 +200,20 @@ _sc_dir_entries() {
     done
 }
 
-# dockade's config home holds what every later launch reads from the host: the
-# plugins allowlist and the marketplace checkouts, which load into the agent, each
+# dockade's config home holds what every later launch reads from the host: each
 # tier's operator files (sc_operator_config, sc_operator_image_prepare), which become
-# its instructions, settings and overlay image, and the MCP secrets and backups —
+# its instructions, settings and overlay image, Claude's plugins allowlist and
+# marketplace checkouts inside claude/, and the MCP secrets and backups —
 # plus mcp-local/, whose compose files no launch reads, because the operator runs
 # them with `docker compose up` on the host (mcp-local.example.yml step 1 tells
 # them no sandbox gets to write the copy they run). A workspace that can write any
 # of them is a channel out of its own session — even when they do not exist yet,
-# because a workspace of ~/.config can create dockade/plugins on a fresh host. So
-# each of those paths is walked rather than resolved: the home, its six fixed
-# entries, every tier's folder, a sibling tier's included, and every entry already
-# in one, plus each server folder in mcp-local and every entry in it. A tier file
+# because a workspace of ~/.config can create dockade/claude/plugins on a fresh
+# host. So each of those paths is walked rather than resolved: the home, its fixed
+# entries (keeping legacy /plugins and /marketplaces while Claude's launcher refuses
+# them with a command to move them), every tier's folder, a sibling tier's
+# included, and every entry already in one, plus each server folder in mcp-local
+# and every entry in it. A tier file
 # or new server folder that does not exist yet needs a write to its parent
 # folder, which that folder's walk covers. Every location on the way counts too: a
 # workspace holding ~/.config/dockade -> ~/dotfiles/dockade can replace the link
@@ -227,7 +229,7 @@ _sc_config_home_reason() {
     local -a entries=("" /plugins /marketplaces /secrets /secrets-store /backups /mcp-local)
     home="$(sc_config_home)"
     [[ "$home" == /* ]] || home="$PWD/$home"
-    what="dockade's config home ($home), where later launches read plugins, marketplaces, operator files and secrets, and the MCP servers' compose files the operator runs"
+    what="dockade's config home ($home), where later launches read tier operator files, Claude's plugins and marketplaces, and secrets, and the MCP servers' compose files the operator runs"
     for tier in "${_SC_TIERS[@]}"; do
         entries+=("/$tier")
         while IFS= read -r -d '' found; do
@@ -574,7 +576,7 @@ sc_marketplaces() {
         dir="$SANDBOX_MARKETPLACES_DIR"
         explicit=true
     else
-        dir="$(sc_config_home)/marketplaces"
+        dir="$(sc_tier_config_dir claude)/marketplaces"
     fi
 
     if [[ ! -d "$dir" ]]; then
@@ -598,7 +600,7 @@ sc_marketplaces() {
         echo "REFUSING to mount marketplaces: $real" >&2
         echo "  $reason" >&2
         echo "  Point SANDBOX_MARKETPLACES_DIR at a directory that holds ONLY" >&2
-        echo "  marketplace checkouts (default: $(sc_config_home)/marketplaces)." >&2
+        echo "  marketplace checkouts (default: $(sc_tier_config_dir claude)/marketplaces)." >&2
         exit 1
     fi
 
@@ -2197,7 +2199,7 @@ sc_plugin_allowlist() {
     SC_PLUGINS_DESC="none"
 
     local raw="" file
-    file="$(sc_config_home)/plugins"
+    file="$(sc_tier_config_dir claude)/plugins"
     if [[ -n "${SANDBOX_PLUGINS:-}" ]]; then
         raw="$SANDBOX_PLUGINS"
     elif [[ -f "$file" ]]; then
@@ -2214,6 +2216,61 @@ sc_plugin_allowlist() {
     SC_PLUGIN_ARGS=(-e "SANDBOX_PLUGINS=$list")
     # shellcheck disable=SC2034
     SC_PLUGINS_DESC="$list"
+}
+
+# sc_refuse_old_claude_plugin_paths
+#
+# Plugins and marketplaces moved from the top of dockade's config home into
+# claude/. Silently ignoring the legacy paths would make plugins vanish without a
+# word, and reading both would keep two sources indefinitely. So run-claude-sandbox.sh
+# refuses whenever <config_home>/plugins or <config_home>/marketplaces exists
+# (including as a dangling link), even if SANDBOX_PLUGINS or
+# SANDBOX_MARKETPLACES_DIR is set, and prints the command to fix each one.
+#
+# For a symlink, `mv` would leave a relative target pointing one level shallower
+# than before; instead, re-link with one `readlink` (preserving a dotfiles
+# manager's target chain) and prefix the old directory as written without
+# lexical `..` tidying, because `..` after a linked ~/.config resolves physically
+# from that target rather than lexically. When the new path also exists
+# (dangling links included), print no command — ask the operator to merge and
+# remove the old path.
+sc_refuse_old_claude_plugin_paths() {
+    local home claude_dir name old new target
+    local q_claude_dir q_old q_new q_target
+    local -a lines=()
+
+    home="$(sc_config_home)"
+    [[ "$home" == /* ]] || home="$PWD/$home"
+    [[ "$home" == "/" ]] || home="${home%/}"
+    claude_dir="${home%/}/claude"
+    printf -v q_claude_dir '%q' "$claude_dir"
+
+    for name in plugins marketplaces; do
+        old="${home%/}/$name"
+        new="$claude_dir/$name"
+        [[ -e "$old" || -L "$old" ]] || continue
+
+        if [[ -e "$new" || -L "$new" ]]; then
+            lines+=("  $old and $new both exist — only $new is read; merge them and remove $old.")
+        elif [[ -L "$old" ]]; then
+            target="$(readlink -- "$old")"
+            [[ "$target" == /* ]] || target="${home%/}/$target"
+            printf -v q_target '%q' "$target"
+            printf -v q_old '%q' "$old"
+            printf -v q_new '%q' "$new"
+            lines+=("  $old -> $new: mkdir -p $q_claude_dir && ln -s $q_target $q_new && rm $q_old")
+        else
+            printf -v q_old '%q' "$old"
+            printf -v q_new '%q' "$new"
+            lines+=("  $old -> $new: mkdir -p $q_claude_dir && mv $q_old $q_new")
+        fi
+    done
+
+    ((${#lines[@]} > 0)) || return 0
+
+    echo "REFUSING to launch Claude: plugin configuration moved under $claude_dir." >&2
+    printf '%s\n' "${lines[@]}" >&2
+    exit 1
 }
 
 # ---------------------------------------------------------------------------

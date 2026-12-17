@@ -12,9 +12,9 @@
 # SANDBOX_REFS, a comma-separated list of host directories, mounts each one
 # READ-ONLY at /refs/<name> as reference material (see sandbox-lib.sh, sc_refs).
 #
-# ~/.config/dockade/marketplaces, when it exists, is mounted READ-ONLY at
+# ~/.config/dockade/claude/marketplaces, when it exists, is mounted READ-ONLY at
 # /marketplaces and every marketplace in it is registered at boot;
-# ~/.config/dockade/plugins lists the `plugin@marketplace` ids to enable. Both
+# ~/.config/dockade/claude/plugins lists the `plugin@marketplace` ids to enable. Both
 # are optional and neither needs network. See sandbox-lib.sh (sc_marketplaces,
 # sc_plugin_allowlist) and claude-sandbox/tier-setup.sh.
 #
@@ -125,7 +125,8 @@ WORKSPACE="$SC_WORKSPACE"
 sc_workspace_mount "$WORKSPACE"
 sc_refs
 sc_operator_config claude "$WORKSPACE" CLAUDE.md settings.json
-sc_operator_image_prepare claude "$WORKSPACE" "$IMAGE_NAME" CLAUDE.md settings.json
+sc_refuse_old_claude_plugin_paths
+sc_operator_image_prepare claude "$WORKSPACE" "$IMAGE_NAME" CLAUDE.md settings.json plugins marketplaces
 
 if [[ "$REBUILD" == "true" ]] || ! docker image inspect "$IMAGE_NAME" >/dev/null 2>&1; then
     sc_build_image "$IMAGE_NAME" "$IMAGE_DIR" "$CACHE_FLAG" ${SC_BUILD_ARGS[@]+"${SC_BUILD_ARGS[@]}"}

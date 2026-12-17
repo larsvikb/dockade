@@ -27,9 +27,9 @@ LIB = ROOT / "sandbox-lib.sh"
 _BASH = shutil.which("bash")
 _STRICT = bool(os.environ.get("DOCKADE_REQUIRE_TOOLS"))
 
-# Tier left-out names that task 427 passes to sc_overlay_gate / sc_overlay_snapshot.
+# Tier left-out names that launchers pass to sc_overlay_gate / sc_overlay_snapshot.
 _TIER_LEFT_OUT = {
-    "claude": ("CLAUDE.md", "settings.json"),
+    "claude": ("CLAUDE.md", "settings.json", "plugins", "marketplaces"),
     "opencode": ("AGENTS.md", "opencode.json"),
     "agy": ("AGENTS.md", "settings.json"),
 }

@@ -2146,6 +2146,17 @@ On 2026-12-10 the maintainer ran the host check for #452 on the reference machin
 - *Not separately measured.* Last-logout deletion of `$XDG_RUNTIME_DIR` without a
   reboot was not separately exercised on WSL2.
 
+## `age` in the tier-1 images: the trixie package, probed in the container
+
+On 2026-12-17, in a tier-1 container: trixie ships `age` as binary package
+1.2.1-1+b5 (`age` and `age-keygen`, Installed-Size 6824 KB in trixie's index,
+depending only on libc6). `dpkg-deb -e` on it shows only `control` and `md5sums`, so
+it has no maintainer scripts and apt installs the same binaries an extracted `.deb`
+holds. With that `.deb` extracted onto `PATH`, the strict
+`tests/test_secrets_store.py` run of the host check above passed all 15 tests, and a
+strict `make test` passed with no failure, so 1.2.1 also reads an identity on `-i -`
+while prompting on `/dev/tty`.
+
 ## Local inference and the accelerator survey: in `opencode-sandbox/NOTES.md`
 
 Tier 2 is the only consumer of the local model, so its evidence sits beside it: the

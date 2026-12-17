@@ -2916,6 +2916,45 @@ class SandboxToolchainPinsAgreeTests(unittest.TestCase):
             layers[name] = found[0]
         self.assertEqual(layers["antigravity-sandbox/Dockerfile"], layers[self.CLAUDE])
 
+    def test_tier_1_images_install_age(self):
+        """tests/test_secrets_store.py's RealAgeRoundTripTests fails under
+        DOCKADE_REQUIRE_TOOLS without ``age`` and ``age-keygen``, and both tier-1
+        tiers promise to run this repo's ``make test``. Read from the instructions,
+        so a comment naming age cannot satisfy it, and as an argument equal to
+        ``age``, so ``age-plugin-yubikey`` cannot either."""
+        files = self._dockerfiles()
+        for name in self.TIER_1:
+            with self.subTest(dockerfile=name):
+                self.assertIn("age", _apt_installed_packages(files[name]))
+
+
+class AptInstalledPackagesTests(unittest.TestCase):
+    """``_apt_installed_packages`` reads only an ``apt-get install``'s own package
+    arguments, so a guard on it cannot pass on a word elsewhere in the layer."""
+
+    def test_reads_the_package_arguments_of_each_install(self):
+        text = ("RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install"
+                " -y --no-install-recommends \\\n    curl \\\n    age \\\n"
+                "    && apt-get clean\n"
+                "RUN apt-get install -y jq\n")
+        self.assertEqual(_apt_installed_packages(text), {"curl", "age", "jq"})
+
+    def test_a_word_outside_an_install_is_not_a_package(self):
+        for text in (
+            "# apt-get install age\nRUN apt-get install curl\n",
+            "CMD apt-get install age\n",
+            "RUN apt-get install curl && echo age\n",
+            "RUN apt-get install curl || echo age\n",
+            "RUN apt-get install curl; echo age\n",
+            "RUN apt-get install curl | tee age\n",
+            "RUN apt-get remove age\n",
+            "RUN pipx install age\n",
+            "RUN apt-get install age-plugin-yubikey\n",
+            "RUN echo apt-get\n",
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn("age", _apt_installed_packages(text))
+
 
 def _launcher_image_tags() -> dict[str, tuple[str, str]]:
     """Each sandbox launcher's ``(image_env_var, default_tag)``, derived from its
@@ -3058,6 +3097,22 @@ def _dockerfile_instructions(text: str) -> list[tuple[int, str]]:
     if joined is not None:
         instructions.append((start, joined.strip()))
     return instructions
+
+
+def _apt_installed_packages(text: str) -> set[str]:
+    """Every argument of every ``apt-get install`` in a Dockerfile's ``RUN``
+    instructions that is not an option: each command of the instruction split at
+    ``&&``, ``||``, ``;`` and ``|``, its words split on whitespace."""
+    packages: set[str] = set()
+    for _, instr in _dockerfile_instructions(text):
+        if instr.split(None, 1)[0].upper() != "RUN":
+            continue
+        for command in re.split(r"&&|;|\|", instr):
+            words = command.split()
+            for i in range(len(words) - 1):
+                if words[i] == "apt-get" and words[i + 1] == "install":
+                    packages.update(w for w in words[i + 2:] if not w.startswith("-"))
+    return packages
 
 
 def _copy_sources(text: str, where: str, context: str) -> list[str]:

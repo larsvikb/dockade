@@ -10,7 +10,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Applies to every shell-form RUN.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Baseline Linux + dev stack
+# Baseline Linux + dev stack. age is here for tests/test_secrets_store.py's real age
+# round trip, which fails rather than skips under DOCKADE_REQUIRE_TOOLS without it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl wget ca-certificates gnupg \
     git openssh-client \
@@ -20,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-venv pipx \
     build-essential \
     shellcheck \
+    age \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && update-alternatives --set editor /usr/bin/vim.basic
 

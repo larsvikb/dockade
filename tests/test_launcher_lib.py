@@ -1118,7 +1118,7 @@ class WorkspaceGuardTests(unittest.TestCase):
     def test_an_entry_linked_out_of_the_config_home_is_refused_where_it_lands(self):
         home = self.home / ".config" / "dockade"
         home.mkdir(parents=True)
-        for entry in ("plugins", "marketplaces", "secrets", "secrets-store", "backups"):
+        for entry in ("plugins", "marketplaces", "secrets", "secrets-store", "backups", "mcp-local"):
             with self.subTest(entry=entry):
                 lands = self.root / "cfgs" / f"{entry}-dir"
                 lands.mkdir(parents=True)
@@ -1268,6 +1268,74 @@ class WorkspaceGuardTests(unittest.TestCase):
                     (folder / name).unlink()
                     target.unlink(missing_ok=True)
         self.assertAllowed(self.guard(dotfiles))
+
+    # mcp-local/ holds one folder per external MCP server whose compose file the
+    # operator runs on the host; walking two levels stops a workspace-linked
+    # server folder or compose/env file from letting a sandbox write what the host runs.
+
+    def test_a_workspace_an_mcp_local_server_folder_reaches_through_a_link_is_refused(self):
+        mcp_local = self.home / ".config" / "dockade" / "mcp-local"
+        mcp_local.mkdir(parents=True)
+        dotfiles = self.root / "cfgs" / "dotfiles"
+        server = dotfiles / "widgets"
+        server.mkdir(parents=True)  # empty: depth-2-only cannot see it via inner files
+        (mcp_local / "widgets").symlink_to(server)
+        self.assertRefused(self.guard(dotfiles),
+                           f"{server} is inside it, and leads to {self._CONFIG}")
+        (mcp_local / "widgets").unlink()
+        self.assertAllowed(self.guard(dotfiles))
+
+    def test_a_workspace_holding_a_link_target_in_an_mcp_local_server_is_refused(self):
+        dotfiles = self.root / "cfgs" / "dotfiles"
+        dotfiles.mkdir(parents=True)
+        server = self.home / ".config" / "dockade" / "mcp-local" / "widgets"
+        server.mkdir(parents=True)
+        for name in ("compose.yml", ".env", "..dots"):
+            target = dotfiles / f"widgets-{name}"
+            for exists in (False, True):
+                with self.subTest(name=name, exists=exists):
+                    try:
+                        if exists:
+                            target.write_text("name: dockade-local-widgets\n")
+                        (server / name).symlink_to(target)
+                        self.assertRefused(self.guard(dotfiles),
+                                           f"{target} is inside it, and leads to {self._CONFIG}")
+                    finally:
+                        (server / name).unlink(missing_ok=True)
+                        target.unlink(missing_ok=True)
+        self.assertAllowed(self.guard(dotfiles))
+
+    def test_a_non_directory_entry_in_mcp_local_is_walked_without_descending(self):
+        mcp_local = self.home / ".config" / "dockade" / "mcp-local"
+        mcp_local.mkdir(parents=True)
+        (mcp_local / "README.txt").write_text("note\n")
+        dotfiles = self.root / "cfgs" / "dotfiles"
+        dotfiles.mkdir(parents=True)
+        self.assertAllowed(self.guard(dotfiles))
+        target = dotfiles / "notes.txt"
+        (mcp_local / "notes.txt").symlink_to(target)
+        try:
+            for exists in (False, True):
+                with self.subTest(exists=exists):
+                    try:
+                        if exists:
+                            target.write_text("note\n")
+                        self.assertRefused(self.guard(dotfiles),
+                                           f"{target} is inside it, and leads to {self._CONFIG}")
+                    finally:
+                        target.unlink(missing_ok=True)
+        finally:
+            (mcp_local / "notes.txt").unlink(missing_ok=True)
+        self.assertAllowed(self.guard(dotfiles))
+
+    def test_the_override_lets_a_linked_mcp_local_case_through(self):
+        mcp_local = self.home / ".config" / "dockade" / "mcp-local"
+        (mcp_local / "widgets").mkdir(parents=True)
+        dotfiles = self.root / "cfgs" / "dotfiles"
+        dotfiles.mkdir(parents=True)
+        (mcp_local / "widgets" / "compose.yml").symlink_to(dotfiles / "compose.yml")
+        self.assertRefused(self.guard(dotfiles), self._CONFIG)
+        self.assertAllowed(self.guard(dotfiles, ALLOW_UNSAFE_WORKSPACE="1"))
 
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")

@@ -20,10 +20,19 @@
 # 2. Give each copy a project `name:` of its own (below). Without one, compose names
 #    the project after the file's folder, and a folder named like another project
 #    makes this one that project: `down` there would take this server with it.
-# 3. Name the server something the catalogue does not use (mcp-servers.yml). A
-#    shared name answers on `mcp-net` too. While the catalogue server runs, the
-#    gateway sees two answers and refuses to dial either; while it is stopped, this
-#    one is the only answer, and the gateway sends it that server's credential.
+# 3. Keep both the service key and container_name clear of any name in
+#    `mcp-servers.yml`, any service in `docker-compose.yml` (including
+#    `egress-proxy` and `control-plane`), and `tasks` explicitly (the registry is
+#    often stopped, when the gateway cannot catch a collision). A duplicate answers
+#    to the name on `mcp-net` too. While a registered server (a catalogue server or
+#    `tasks`) runs, the gateway sees two answers and refuses to dial either; while
+#    it is stopped, this one is the only answer, and the gateway sends it that
+#    server's credential. For dockade's own services, the usual result is broken
+#    egress (a duplicate `egress-proxy` that is not an HTTP proxy) or fail-closed
+#    denials (a duplicate `control-plane`, answering while dockade's is stopped),
+#    though a duplicate still sees what it is sent — CONNECT targets and
+#    plain-http requests for `egress-proxy`, or authorize questions for
+#    `control-plane`.
 # 4. Pin an address in the reserved block, 172.28.0.128/25 (mcp-servers.yml's
 #    allocation header), one no other project of yours pins. The egress proxy knows
 #    a caller only by its address, so its audit rows carry this one.

@@ -226,6 +226,16 @@ report.
   trusting it as a neighbour, and it shares the catalogue's egress class. The gateway's
   policy covers the calls that go through the gateway, which this one does not. See "A
   server outside the catalogue is a compose project of its own" in `DESIGN.md`.
+- **A same-named service outside the catalogue answering for one of dockade's.**
+  Only the operator can start another compose project on `mcp-net`, so collisions
+  there are accepted (`mcp-local.example.yml`, step 3). While a registered server (a
+  catalogue server or `tasks`) is stopped, the gateway sends that server's
+  credential to a same-named duplicate because a single answer is not caught; a
+  duplicate `egress-proxy` that is a working proxy with a route out carries servers'
+  egress ungoverned; and a dockade-shaped duplicate `control-plane` answering while
+  dockade's is stopped can answer `allow` (and the proxy marks JSON-object replies
+  central, so the real control plane does not ingest them). See `DESIGN.md`,
+  "Per-server identity has two different answers".
 - **Infra containers reaching the egress proxy.** The tool gateway and
   the llm share sandbox-net with the agent, and the proxy accepts on it. Their
   requests are not the agent's: they fall outside the sandbox pool, so they are

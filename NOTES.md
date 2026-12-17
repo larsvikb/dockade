@@ -46,8 +46,37 @@ echo 'X = 1' > m.py; python3 -c 'import m'                   # caches X = 1
 echo 'X = 2' > m.py; python3 -B -c 'import m; print(m.X)'    # -> 1
 ```
 
-Delete `__pycache__` before the first mutant and run every mutant with `-B`. Seen in a
-review on Python 3.13, where a mutant reported caught in fact survived.
+Seen in a review on Python 3.13, where a mutant reported caught in fact survived.
+
+Neither `-B` nor `PYTHONDONTWRITEBYTECODE=1` reaches an interpreter started with `-I`
+or `-E`: such a child reads the tree's cache and writes one. Measured 2026-12-08 on
+Python 3.13.5, re-seen 2026-12-11 and 2026-12-17. The probe uses `-E`, since `-I` also
+drops the current directory from `sys.path` and the import fails:
+
+```sh
+echo 'X = 1' > m.py; PYTHONDONTWRITEBYTECODE=1 python3 -E -c 'import m'                # writes the cache
+echo 'X = 2' > m.py; PYTHONDONTWRITEBYTECODE=1 python3 -E -c 'import m; print(m.X)'    # -> 1
+```
+
+The suite starts such a child importing a module from the tree:
+`tests/test_control_plane_api.py` imports `control-plane/store.py` in an `-I` child. A
+run under `PYTHONDONTWRITEBYTECODE=1` from a tree with no cache leaves
+`control-plane/__pycache__/store.cpython-313.pyc` behind, so a delete before the first
+mutant leaves every later mutant of that file, and the restored source, open to a stale
+read.
+
+`PYTHONPYCACHEPREFIX` set to a path that does not exist makes every interpreter that
+reads the environment ignore the tree's caches, but an `-I` or `-E` child ignores the
+variable and reads the tree's cache all the same, so it cannot stand in for the delete.
+
+From Claude Code's Bash tool, where the shared `.bashrc`'s `rm -I` alias applies (see
+"An agent CLI's shell tool sees the shared `.bashrc`'s aliases only if its shell reads
+it"), the obvious `rm -r __pycache__` prompts, exits 0 and deletes nothing. Measured
+2026-12-02, 2026-12-08 and 2026-12-17.
+
+So the remedy deletes every `__pycache__` before each mutant and once more after
+restoring the source, with a command no `rm` alias can skip, and runs each mutant with
+`PYTHONDONTWRITEBYTECODE=1`, not `-B`; the commands are in CONTRIBUTING.md, "Tests".
 
 ## Python's `sqlite3` leaves DDL outside its implicit transaction
 

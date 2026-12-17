@@ -9,6 +9,7 @@ per-image fixtures and fails any other subcommand.
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -742,8 +743,15 @@ class OverlayGuardTests(unittest.TestCase):
     def test_signals_during_cp_clean_up_containers_and_tmpdir_without_touching_caller_traps(self):
         for sig, name in ((signal.SIGINT, "INT"), (signal.SIGTERM, "TERM")):
             with self.subTest(signal=name):
-                self._write_pair(derived_kw={"cp_sleep": 15.0})
+                for entry in (self.stub_dir / "containers").iterdir():
+                    entry.unlink()
+                for entry in self.tmpdir.iterdir():
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
                 self.log.write_text("", encoding="utf-8")
+                self._write_pair(derived_kw={"cp_sleep": 15.0})
                 script = (
                     'umask 022; set -euo pipefail; source "$1"; '
                     'trap "echo CALLER_TRAP_EXIT >&2" EXIT; '
@@ -759,19 +767,30 @@ class OverlayGuardTests(unittest.TestCase):
                     text=True,
                     env=self._env(),
                 )
-                deadline = time.monotonic() + 10.0
-                while time.monotonic() < deadline:
-                    if len(os.listdir(self.stub_dir / "containers")) == 2 and any(
-                        "cp " in ln for ln in self.log.read_text(encoding="utf-8").splitlines()
-                    ):
-                        break
-                    time.sleep(0.05)
-                else:
-                    proc.kill()
-                    self.fail("cp did not start in time")
+                try:
+                    deadline = time.monotonic() + 10.0
+                    # A signal sent before the derived stub logs may not reach it, leaving the guard to wait out the sleep.
+                    while time.monotonic() < deadline:
+                        if len(os.listdir(self.stub_dir / "containers")) == 2 and any(
+                            ln.startswith("cp cid-derived-")
+                            for ln in self.log.read_text(encoding="utf-8").splitlines()
+                        ):
+                            break
+                        time.sleep(0.05)
+                    else:
+                        self.fail("cp did not start in time")
 
-                os.killpg(proc.pid, sig)
-                _, err = proc.communicate(timeout=10)
+                    os.killpg(proc.pid, sig)
+                    _, err = proc.communicate(timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                    if proc.stderr is not None:
+                        proc.stderr.close()
                 calls = self.log.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len([c for c in calls if c.startswith("rm -v ")]), 2, calls)
                 self.assertEqual(os.listdir(self.stub_dir / "containers"), [], calls)

@@ -126,9 +126,16 @@ networks:
     name: mcp-net
     driver: bridge
     internal: true
+    # ip_range is the dynamic pool: containers launched without a pin (make
+    # mcp-tools, an extension's probes, an out-of-catalogue copy that forgot
+    # its pin) stay in .4-.7 instead of taking a stopped server's pinned
+    # address. The gateway is pinned below it because, left unset, Docker may
+    # take it from the pool.
     ipam:
       config:
         - subnet: 172.28.0.0/24
+          ip_range: 172.28.0.4/30
+          gateway: 172.28.0.1
   # Host-facing UI path for the control-plane-ui frontend ONLY. A non-internal
   # bridge is REQUIRED here because Docker cannot publish a host port from a
   # container that lives solely on an internal network — the publish is silently

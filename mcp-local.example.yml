@@ -53,8 +53,9 @@
 # `sandbox-net` leg (`sc_refuse_dual_homed`, sandbox-lib.sh), and the gateway checks
 # its name only in step 3's two-answer case. Nothing checks its address or any other
 # network it is given; steps 3 and 4, and keeping `mcp-net` its only network, are
-# yours. tests/test_topology.py holds this example to the shape below, and cannot
-# see your copy.
+# yours. A copy that forgets its pin lands in `mcp-net`'s dynamic pool, not on a
+# stopped server's address, and still shares the `mcp` class. tests/test_topology.py
+# holds this example to the shape below, and cannot see your copy.
 name: dockade-local-widgets
 services:
   local-widgets:

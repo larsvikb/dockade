@@ -667,13 +667,13 @@ def _restart_of(service: str) -> str:
     return restart
 
 
-def _sandbox_pool() -> str:
-    """sandbox-net's dynamic pool: where every launched sandbox, and only a sandbox,
-    gets its address, so the range the agent's class and lifeline are scoped to."""
-    pool = _ipam_of("sandbox-net", "ip_range")
+def _pool_of(network: str) -> str:
+    """A network's dynamic pool (``ip_range``): where unpinned containers launched on
+    that network get their addresses, kept separate from pinned members."""
+    pool = _ipam_of(network, "ip_range")
     if pool is None:
-        raise AssertionError("sandbox-net declares no ip_range, so the agent's class "
-                             "would have to be the whole subnet, infra included")
+        raise AssertionError(f"{network} declares no ip_range, so dynamic containers "
+                             "would draw from the whole subnet, pinned members included")
     return pool
 
 
@@ -836,6 +836,9 @@ RESERVED_BLOCK = ipaddress.ip_network("172.28.0.128/25")
 #: The header's line for it: ``#``, the block as a CIDR, then exactly this label.
 _RESERVED_LINE = re.compile(r"^#\s+(\S+)\s+servers outside the catalogue \(reserved\)$",
                             re.M)
+#: The header's line for mcp-net's dynamic pool: ``#``, the pool CIDR, then this label.
+_MCP_POOL_LINE = re.compile(r"^#\s+(\S+)\s+dynamic pool: containers without a pin$",
+                            re.M)
 
 
 class OutOfCatalogueServerTests(unittest.TestCase):
@@ -976,9 +979,11 @@ class AddressAllocationTests(unittest.TestCase):
     `restart: always` containers back after a host reboot, which is the only time
     the order differs from the one that was tested.
 
-    Scoped to attachments DECLARED IN COMPOSE. The sandboxes are dynamic on
-    sandbox-net by design, and drawn from its pool (``ip_range``), which every pin
-    there sits below: ``test_no_pin_on_the_agent_network_is_in_the_sandbox_pool``."""
+    Scoped to attachments DECLARED IN COMPOSE. The sandboxes on sandbox-net and
+    one-shot containers on mcp-net (``make mcp-tools``, extension probes) are dynamic
+    by design, and each network draws them from its own ``ip_range`` pool clear of
+    every pin: ``test_no_pin_on_the_agent_network_is_in_the_sandbox_pool`` and
+    ``test_no_pin_on_the_mcp_network_is_in_the_pool``."""
 
     @staticmethod
     def _legs() -> dict[str, dict[str, str | None]]:
@@ -1903,31 +1908,63 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
                          "control-net is forbidden to the listener that is required "
                          "to bind it")
 
+    def _assert_pool_inside_subnet(self, network: str) -> None:
+        subnet = ipaddress.ip_network(_subnet_of(network))
+        pool = ipaddress.ip_network(_pool_of(network))
+        self.assertTrue(pool.subnet_of(subnet), f"{pool} is not inside {subnet}")
+        self.assertNotEqual(pool, subnet,
+                            "the pool is the whole subnet, pinned members and all")
+        gateway = _ipam_of(network, "gateway")
+        self.assertIsNotNone(gateway, f"{network} leaves its gateway to Docker")
+        self.assertIn(ipaddress.ip_address(gateway), subnet)
+        self.assertNotIn(ipaddress.ip_address(gateway), pool)
+
+    def _assert_no_pin_in_pool(self, network: str) -> None:
+        pool = ipaddress.ip_network(_pool_of(network))
+        pinned = AddressAllocationTests._legs()[network]
+        self.assertTrue(any(pinned.values()), f"found no pin on {network} to check")
+        for svc, addr in pinned.items():
+            with self.subTest(service=svc):
+                self.assertIsNotNone(addr, f"{svc} floats on {network}")
+                self.assertNotIn(ipaddress.ip_address(addr), pool,
+                                 f"{svc} pins {addr}, inside {network}'s pool {pool}")
+
     def test_the_agent_network_declares_a_sandbox_pool_inside_its_subnet(self):
         # The pool is what makes "a sandbox" a range: Docker draws dynamic addresses
         # from it alone. The gateway is pinned outside it because an unset one may be
         # taken from the pool, putting the host-side bridge in the agent's class.
-        subnet = ipaddress.ip_network(_subnet_of("sandbox-net"))
-        pool = ipaddress.ip_network(_sandbox_pool())
-        self.assertTrue(pool.subnet_of(subnet), f"{pool} is not inside {subnet}")
-        self.assertNotEqual(pool, subnet, "the pool is the whole subnet, infra and all")
-        gateway = _ipam_of("sandbox-net", "gateway")
-        self.assertIsNotNone(gateway, "sandbox-net leaves its gateway to Docker")
-        self.assertIn(ipaddress.ip_address(gateway), subnet)
-        self.assertNotIn(ipaddress.ip_address(gateway), pool)
+        self._assert_pool_inside_subnet("sandbox-net")
 
     def test_no_pin_on_the_agent_network_is_in_the_sandbox_pool(self):
         # The guard the class and the lifeline rest on: a pinned address is infra (the
         # proxy, the tool gateway, the llm), and one pinned into the pool would be
         # decided as the agent and take its lifeline.
-        pool = ipaddress.ip_network(_sandbox_pool())
-        pinned = AddressAllocationTests._legs()["sandbox-net"]
-        self.assertTrue(any(pinned.values()), "found no pin on sandbox-net to check")
-        for svc, addr in pinned.items():
-            with self.subTest(service=svc):
-                self.assertIsNotNone(addr, f"{svc} floats on sandbox-net")
-                self.assertNotIn(ipaddress.ip_address(addr), pool,
-                                 f"{svc} pins {addr}, inside the sandbox pool {pool}")
+        self._assert_no_pin_in_pool("sandbox-net")
+
+    def test_the_mcp_network_declares_a_pool_inside_its_subnet(self):
+        # Dynamic containers on mcp-net (make mcp-tools, extension probes, an
+        # out-of-catalogue copy that forgot its pin) draw from ip_range alone, and
+        # the gateway is pinned outside it so Docker does not take it from the pool.
+        self._assert_pool_inside_subnet("mcp-net")
+
+    def test_no_pin_on_the_mcp_network_is_in_the_pool(self):
+        # Keeps a dynamic container from taking a stopped server's pinned address
+        # (which would audit its egress under that server's IP or block restart).
+        self._assert_no_pin_in_pool("mcp-net")
+
+    def test_the_mcp_pool_is_disjoint_from_the_out_of_catalogue_block(self):
+        # Out-of-catalogue servers pin inside RESERVED_BLOCK, which compose tests
+        # cannot see; keeping the pool disjoint stops dynamic tenants colliding there.
+        pool = ipaddress.ip_network(_pool_of("mcp-net"))
+        self.assertFalse(
+            pool.overlaps(RESERVED_BLOCK),
+            f"mcp-net pool {pool} overlaps RESERVED_BLOCK {RESERVED_BLOCK}")
+
+    def test_the_mcp_pool_is_the_one_the_header_states(self):
+        found = _MCP_POOL_LINE.findall(COMPOSE_TEXTS["mcp-servers.yml"])
+        self.assertEqual(found, [_pool_of("mcp-net")],
+                         "mcp-servers.yml's allocation header states the mcp-net pool "
+                         "once, equal to compose's ip_range")
 
     def test_the_lifeline_range_is_the_sandbox_pool(self):
         # Same two-ends-no-compiler problem as the guard above, opposite sign: this
@@ -1941,7 +1978,7 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
         default = re.search(r'"EGRESS_LIFELINE_CIDRS",\s*\n?\s*"([^"]+)"', ADDON)
         self.assertIsNotNone(default, "could not find the LIFELINE_CIDRS default")
         listed = {c.strip() for c in default.group(1).split(",")}
-        self.assertEqual(listed, {_sandbox_pool()})
+        self.assertEqual(listed, {_pool_of("sandbox-net")})
 
     def test_no_other_network_is_inside_the_lifeline_range(self):
         # The assertion the one above cannot make on its own: equality with
@@ -1968,7 +2005,7 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
         self.assertIsNotNone(default, "could not find the CLIENT_CLASSES default")
         subnets = {_subnet_of(n) for n in ("sandbox-net", "mcp-net", "control-net",
                                            "authorize-net", "tool-authorize-net")}
-        subnets.add(_sandbox_pool())
+        subnets.add(_pool_of("sandbox-net"))
         mapped = {}
         for entry in default.group(1).split(","):
             name, _, cidr = entry.partition("=")
@@ -1981,7 +2018,7 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
         # an unmapped one is the union-of-needs problem returning by omission.
         # The agent's is the pool, not the subnet, so the infra pinned below it is
         # in no class: held, never decided as the agent.
-        self.assertEqual(mapped, {"sandbox": _sandbox_pool(),
+        self.assertEqual(mapped, {"sandbox": _pool_of("sandbox-net"),
                                   "mcp": _subnet_of("mcp-net")})
 
     def test_the_class_ranges_do_not_overlap(self):

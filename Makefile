@@ -1120,7 +1120,7 @@ mcp-tools: ## List one server's tools and read-only hints: make mcp-tools SERVER
 	# boundary-check.sh proves from the other side. It also takes the same route the
 	# gateway will — dialling a sibling by name. The image pull happens before the
 	# network is attached, so `internal:` does not block it, and the container takes a
-	# dynamic address out of the subnet, which is why the real servers pin theirs.
+	# dynamic address out of mcp-net's pool, which is why the real servers pin theirs.
 	#
 	# Three details are measured rather than guessed (NOTES.md): the Authorization
 	# header is mandatory and format-checked, the server is stateless so `tools/list`

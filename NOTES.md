@@ -2110,6 +2110,18 @@ logging relay to `egress-proxy`:
   `make ui-diff UI_DIFF_PAGE=tasks` ran both `main` and the branch with 0 failed
   steps (diverging only on the pre-existing post-reload `@+ms` clock drift in task 332).
 
+**`trustedWorkspaces` order (agy 1.5.31, 2026-12-18).** Measured in the signed-in
+`antigravity-sandbox` container using an isolated temporary `HOME`, `settings.json`
+seeded from `antigravity-sandbox/settings.json` plus `"trustedWorkspaces":
+["/workspace/zz-2", "/workspace/zz-1"]` (two non-existent folders sorting after the
+launch directory), and plain `agy` driven in a PTY inside a scratch git repo
+`<tmpdir>/aa-trust-test`. After stepping through the first-run prompts, accepting
+`"Yes, I trust this folder"`, and quitting cleanly with `/exit`, `agy` had dropped
+`"enableTerminalSandbox"` as before and rewritten `trustedWorkspaces` to
+`["/workspace/zz-2", "/workspace/zz-1", "<tmpdir>/aa-trust-test"]`. It appends a
+newly trusted workspace at the end and keeps existing non-existent entries in their
+original order rather than sorting or pruning them.
+
 ## Encrypted MCP secrets on tmpfs: host check on the reference machine
 
 On 2026-12-10 the maintainer ran the host check for #452 on the reference machine

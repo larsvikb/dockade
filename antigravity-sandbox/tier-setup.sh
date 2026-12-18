@@ -20,8 +20,10 @@ set -euo pipefail
 #     trustedWorkspaces, with the operator's own ~/.config/dockade/agy/settings.json
 #     merged over them when the launcher mounted one. agy writes the workspaces the
 #     operator trusts into that key, and without it asks again on every boot; only
-#     paths under /workspace/ are carried, since every launch mounts its checkout
-#     there. Every other key the old file held is dropped. The image's are:
+#     paths under /workspace/ with no control characters and within Linux path/name
+#     byte limits are carried (bad entries are dropped, not repaired), deduplicated
+#     and capped at the last 1000 entries (since agy appends new trusts at the end).
+#     Every other key the old file held is dropped. The image's are:
 #       enableTerminalSandbox false — agy's own terminal sandbox cannot start under
 #         this container's dropped capabilities and no-new-privileges, and where it
 #         is on, every command fails (NOTES.md). The container is the boundary.
@@ -80,17 +82,24 @@ settings="$CONFIG_DIR/antigravity-cli/settings.json"
 # block jq, and the timeout covers one an agent swaps in after the -f test; a file a
 # sibling's agy is writing may be half-done: either way the boot goes on with the
 # image's settings alone. Each entry kept is a string naming a path under /workspace/
-# in normal form (no empty, "." or ".." segment, so no trailing "/" either), so
-# equal paths are equal strings for the de-duplication.
+# in normal form (no empty, "." or ".." segment, so no trailing "/" either), holding
+# no control characters (U+0000-U+001F, U+007F, U+0080-U+009F) and within Linux byte
+# limits (<= 4095 bytes overall, <= 255 bytes per segment); non-matching entries are
+# dropped rather than repaired, so equal paths stay equal strings for de-duplication.
+# After filtering and de-duplication, at most the last 1000 entries are kept, matching
+# agy's append order (NOTES.md, "trustedWorkspaces order (agy 1.5.31, 2026-12-18)").
 # shellcheck disable=SC2016  # jq's variables, not the shell's
 TRUST_JQ='
 def under_workspace:
-  split("/") | length >= 3 and .[0] == "" and .[1] == "workspace"
-    and all(.[2:][]; . != "" and . != "." and . != "..");
+  (test("[\u0000-\u001f\u007f-\u009f]") | not)
+  and utf8bytelength <= 4095
+  and (split("/") | length >= 3 and .[0] == "" and .[1] == "workspace"
+    and all(.[2:][]; . != "" and . != "." and . != ".." and utf8bytelength <= 255));
 if length == 1 and (.[0] | type) == "object"
    and (.[0].trustedWorkspaces | type) == "array"
-then reduce (.[0].trustedWorkspaces[] | strings | select(under_workspace)) as $p
-       ({a: [], s: {}}; if .s[$p] then . else .a += [$p] | .s[$p] = true end) | .a
+then (reduce (.[0].trustedWorkspaces[] | strings | select(under_workspace)) as $p
+        ({a: [], s: {}}; if .s[$p] then . else .a += [$p] | .s[$p] = true end)
+      | .a[-1000:])
 else [] end'
 trusted='[]'
 if [ -f "$settings" ] && [ ! -L "$settings" ]; then

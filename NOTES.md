@@ -1566,6 +1566,14 @@ process` lines every run, and timings indistinguishable between the two: both la
 in the same band of about 565 to 616 ms, on the same ~50 ms steps.
 `capture_signals` is identical between the two; 0.54.0's changes are HTTP/2-only.
 
+Re-measured on uvicorn **0.58.0** (2026-12-18, the bump from 0.54.0), the same way,
+five runs against five on 0.54.0 on the control plane's three listeners and two runs
+against two on the task registry's two: three and two `Finished server process` lines
+every run with no errors or warnings, and timings in the same band (561 to 604 ms on
+0.58.0 against 563 to 579 ms on 0.54.0 for the control plane; 369 to 376 ms against
+362 to 394 ms for the registry). `capture_signals` is byte-identical between 0.54.0
+and 0.58.0, and the opt-in `timeout_lame_duck` defaults to `0`.
+
 The corollary is the part worth writing down: hand-rolled handlers added "to be
 safe" do nothing here. `loop.add_signal_handler` installs through asyncio's own
 `signal.signal` hook, which `capture_signals` then displaces, so a handler

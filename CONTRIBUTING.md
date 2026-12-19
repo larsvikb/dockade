@@ -21,9 +21,13 @@ Everything else here is mechanics.
 You need **Docker** and **GNU make**. That is enough to run the project.
 
 For the full gate you also want `shellcheck`, `hadolint`, `ruff`, `yamllint`, `node`,
-`git` and `python3`. You do not have to install them: every linter stage **skips** when its
-tool is absent, so a partial toolchain still runs the checks it can. CI installs all
-of them and refuses to skip (see below).
+`git`, `python3`, `jq` and `age` (which provides `age-keygen` too). You do not have to
+install them: every linter stage and test that needs one **skips** when its tool is
+absent, so a partial toolchain still runs the checks it can. CI provides all of them and
+refuses to skip (see below). The gate also assumes `bash` 4 or later and a GNU userland
+(`grep`, `sed`, `awk`, `find`, `tar`, `sha256sum` and the like); parts of it call these
+without a lookup, so a missing or older one can fail the gate even outside strict mode,
+while the tests that look one up skip like the tools above.
 
 ```bash
 make help          # every target, with a one-line description

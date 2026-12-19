@@ -1147,6 +1147,49 @@ That view is the allocator's own record, so it also shows an address held by a s
 endpoint with no live container — the other way this fails after an unclean shutdown,
 cured with `docker network disconnect -f` or by recreating the network.
 
+## A `/30` `ip_range` hands out all four addresses, fails closed on the fifth, and Compose's recreate-on-`up` drops pins
+
+Measured on the reference machine on 2026-12-19 against `mcp-net` (`subnet:
+172.28.0.0/24`, `ip_range: 172.28.0.4/30`, `gateway: 172.28.0.1`):
+
+- **All four `/30` addresses are usable.** After a full teardown and fresh `make up`
+  (`docker network inspect mcp-net` reported `Subnet=172.28.0.0/24 IPRange=172.28.0.4/30
+  Gateway=172.28.0.1`, with `tool-gateway` at `.2` and `egress-proxy` at `.10`), four
+  unpinned throwaway containers on `mcp-net` received `172.28.0.4`, `172.28.0.5`,
+  `172.28.0.6` and `172.28.0.7`. Docker reserves only the `/24` subnet's network
+  (`.0`) and broadcast (`.255`) addresses, not the `/30` sub-range's own ends.
+- **Pool exhaustion fails closed.** Starting a fifth unpinned container while those four
+  held `.4`–`.7` failed with exit `125` (`failed to set up container networking: no
+  available IPv4 addresses on this network's address pools: mcp-net (...)`), without
+  falling back to the rest of the `/24` subnet.
+- **Compose's IPAM-change handling drops pins (measured on `mcp-net`; expected on
+  `sandbox-net` by the same Compose path).** Running `make up` over an existing
+  network whose IPAM differs from the compose file was unsafe in both measured cases
+  on `mcp-net` (`sandbox-net` was not changed or inspected):
+  - *With profiled containers attached (measured on upgrade):* with `mcp-github` (`.11`)
+    and `tasks` (`.3`) running on the pre-pool `mcp-net`, `make up` stopped
+    `tool-gateway` and `egress-proxy` and aborted removing `mcp-net` (exit `2`,
+    `network mcp-net has active endpoints` naming `mcp-github` and `tasks`), leaving
+    `mcp-net` with its old IPAM (`"IPRange":""`) and `egress-proxy` and `tool-gateway`
+    stopped while `mcp-github` and `tasks` stayed attached.
+  - *With no profiled containers attached (measured on rollback):* running `make up` from
+    `main` over the pooled `mcp-net` exited `0`, stopped `egress-proxy` and
+    `tool-gateway`, removed and recreated `mcp-net` (`"IPRange":""`), and reconnected
+    both — **dropping `egress-proxy`'s `.10` pin** and landing it on `172.28.0.3/24`
+    (the task registry's pinned address, which would collide once `tasks` started).
+    `tool-gateway` started before `egress-proxy` and took `.2`, which is equally
+    consistent with dropped-pin lowest-free allocation (above) rather than proving its
+    pin survived.
+
+A full teardown before `make up` is therefore required for both upgrade and rollback
+on `mcp-net`, and by inference for any future IPAM change on `sandbox-net`: take
+extension stacks attached to the network down first, stop any running sandbox
+containers on `sandbox-net`, run `make mcp-down SERVER=<each>` for running catalogue
+servers, `make tasks-down` if the registry is running, stop any active `llm-*` profile
+service (`llm-intel`, `llm-nvidia`, `llm-vulkan`), then run `make down` and `make up`.
+Running that full teardown and `make up` from `main` restored `egress-proxy`
+(`172.28.0.10/24`) and `tool-gateway` (`172.28.0.2/24`) cleanly.
+
 ## Docker's embedded resolver refuses to forward off an internal network — and `dig` exits 0 saying so
 
 Measured inside a governed tier-1 sandbox on `sandbox-net` (`internal: true`), Docker

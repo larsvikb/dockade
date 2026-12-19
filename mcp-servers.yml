@@ -161,10 +161,12 @@ services:
     # that marshals JSON between two HTTP endpoints holds no state and has no
     # workload that grows. Peak is driven by response SIZE — a big file fetch or a
     # large diff — not by concurrency, so the headroom here is for one outlier
-    # response, not for many. Reasoned rather than measured; check with
-    # `docker stats` against real traffic before trusting it, and remember the caps
-    # are sized never to fire (an OOM kill here is a crash loop under
-    # `unless-stopped`, i.e. tools that fail intermittently for no visible reason).
+    # response, not for many. Measured under cgroup v2 well below this cap up to
+    # the gateway's reply limit (NOTES.md, "What mcp-github costs in memory, by
+    # response shape"); oversized diffs above the gateway's cap can still OOM
+    # (accepted per DESIGN.md, "Resource limits — blast radius, not boundary"). An
+    # OOM under `unless-stopped` causes one restart per offending call, and a
+    # crash loop only if retried.
     mem_limit: 256m
     # Swap ceiling == memory ceiling, or the cap is really 2x (see DESIGN.md,
     # "Resource limits"). Every other capped service does the same.

@@ -247,7 +247,7 @@ class HookTests(_Boot):
         # Over the kernel's 128 KiB limit on one argument, which passing the list or
         # the baked settings as a jq argument would hit, failing this boot (or
         # silently dropping the operator's settings merge) on every later boot.
-        trusted = [f"/workspace/acme-{i:05d}" for i in range(6000)]
+        trusted = [f"/workspace/{'a' * 180}-{i:04d}" for i in range(1000)]
         self.assertGreater(len(json.dumps(trusted)), 128 * 1024)
         doc = self.reboot_with({"trustedWorkspaces": trusted})
         self.assertEqual(doc, {"trustedWorkspaces": trusted, **self.template()})
@@ -284,22 +284,60 @@ class HookTests(_Boot):
                          image)
 
     def test_only_normal_paths_under_workspace_are_carried_once_each_in_order(self):
+        # Build a 4095-byte path and a 4096-byte path with every segment <= 255 bytes
+        # and a multi-byte UTF-8 segment so counting characters fails on 4096 bytes.
+        long_prefix = ("/workspace/" + "é" * 127
+                       + "".join("/" + "a" * 200 for _ in range(15))
+                       + "/" + "b" * 255 + "/" + "c" * 255 + "/" + "d" * 200)
+        path_4095 = long_prefix + "/" + "e" * 101
+        path_4096 = long_prefix + "/" + "e" * 102
+        self.assertEqual(len(path_4095.encode("utf-8")), 4095)
+        self.assertEqual(len(path_4096.encode("utf-8")), 4096)
+        self.assertLess(len(path_4096), 4095)
+        seg_255 = "/workspace/" + "x" * 255
+        seg_256 = "/workspace/" + "x" * 256
+        seg_256_utf8 = "/workspace/" + "é" * 128
         dropped = [None, 7, ["/workspace/acme"], {"p": "/workspace/acme"}, "", "/",
                    "/workspace", "/workspace/", "/workspace//", "/workspace/acme/",
                    "/workspace/acme//x", "/workspace/./acme", "/workspace/acme/.",
                    "/workspace/../etc", "/workspace/acme/..", "workspace/acme",
                    "./workspace/acme", "/workspacex/acme", "/etc", "/etc/workspace/acme",
-                   "relative\n/workspace/acme"]
+                   "relative\n/workspace/acme",
+                   "/workspace/acme\n", "/workspace/a\nb", "/workspace/x\x1b[31m",
+                   "/workspace/a\tb", "/workspace/a\x1fb", "/workspace/a\x7fb",
+                   "/workspace/a\x00b", "/workspace/a\x80b", "/workspace/a\x9bb",
+                   "/workspace/a\x9fb", seg_256, seg_256_utf8,
+                   "/workspace/acme/" + "x" * 256 + "/sub", path_4096]
         with self.subTest("only dropped entries"):
             self.assertEqual(self.reboot_with({"trustedWorkspaces": dropped}),
                              self.template())
         # Unsorted, so a de-duplication that sorts fails; a deeper path is kept.
         kept = ["/workspace/widgets", "/workspace/acme", "/workspace/widgets",
-                "/workspace/acme/sub", "/workspace/acme"]
+                "/workspace/acme/sub", "/workspace/acme", "/workspace/café",
+                "/workspace/my app", "/workspace/a~b", "/workspace/a\xa0b",
+                seg_255, path_4095]
         with self.subTest("kept"):
             doc = self.reboot_with({"trustedWorkspaces": dropped[:3] + kept})
             self.assertEqual(doc["trustedWorkspaces"],
-                             ["/workspace/widgets", "/workspace/acme", "/workspace/acme/sub"])
+                             ["/workspace/widgets", "/workspace/acme", "/workspace/acme/sub",
+                              "/workspace/café", "/workspace/my app", "/workspace/a~b",
+                              "/workspace/a\xa0b", seg_255, path_4095])
+
+    def test_at_most_1000_carried_workspaces_are_kept_from_the_end(self):
+        # agy appends new trusts at the end
+        # (NOTES.md, "trustedWorkspaces order (agy 1.5.31, 2026-12-18)"), so the cap
+        # keeps the last 1000 entries after filtering and de-duplication.
+        entries = [f"/workspace/w-{i:04d}" for i in range(1001)]
+        with self.subTest("1001 distinct"):
+            self.assertEqual(
+                self.reboot_with({"trustedWorkspaces": entries})["trustedWorkspaces"],
+                entries[1:])
+        with self.subTest("duplicates and dropped entries"):
+            mixed = [*entries, "/workspace/bad\n", "relative", "/workspace/x\x1b[31m",
+                     "/workspace/" + "a" * 256, None, *entries[950:]]
+            self.assertEqual(
+                self.reboot_with({"trustedWorkspaces": mixed})["trustedWorkspaces"],
+                entries[1:])
 
     def test_anything_but_one_object_with_a_list_carries_nothing(self):
         trusted = ["/workspace/acme"]

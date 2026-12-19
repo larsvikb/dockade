@@ -174,6 +174,17 @@ class ProposeTests(_Store):
                 self.refused(agent.edit_proposal, who, "widgets", task, 1, body="X")
         self.assertEqual([h["author"] for h in op.history(task)["history"]], [ALICE])
 
+    def test_propose_records_deduplicated_blocked_by_in_order(self):
+        first = self.propose("First")
+        second = self.propose("Second")
+        empty = self.propose("Empty")
+        self.assertEqual(op.history(empty)["history"][-1]["detail"]["blocked_by"], [])
+        task = self.propose("Task", blocked_by=[second, first, second])
+        self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"],
+                         [second, first])
+        self.assertEqual({b["id"] for b in reads.get_task(task)["blockers"]},
+                         {first, second})
+
 
 class EditProposalTests(_Store):
     def test_an_edit_names_the_revision_it_read(self):
@@ -210,6 +221,22 @@ class EditProposalTests(_Store):
         got = reads.get_task(task)
         self.assertEqual((got["body"], got["blockers"], got["revision"]),
                          ("What to do.", [], 1))
+
+    def test_edit_proposal_records_deduplicated_blocked_by_and_distinguishes_clear(self):
+        first = self.propose("First")
+        second = self.propose("Second")
+        task = self.propose("Task")
+        rev = agent.edit_proposal(ALICE, "widgets", task, 1,
+                                  blocked_by=[second, first, second])["revision"]
+        self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"],
+                         [second, first])
+        rev = agent.edit_proposal(ALICE, "widgets", task, rev, body="Edited.")["revision"]
+        self.assertIsNone(op.history(task)["history"][-1]["detail"]["blocked_by"])
+        self.assertEqual({b["id"] for b in reads.get_task(task)["blockers"]},
+                         {first, second})
+        agent.edit_proposal(ALICE, "widgets", task, rev, blocked_by=[])
+        self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"], [])
+        self.assertEqual(reads.get_task(task)["blockers"], [])
 
 
 class OperatorMoveTests(_Store):
@@ -257,6 +284,30 @@ class OperatorMoveTests(_Store):
         self.refused(self.open_task, parent=elsewhere)
         self.refused(self.open_task, blocked_by=[elsewhere])
         self.assertEqual(reads.list_tasks("widgets", None), {"tasks": [], "total": 0})
+
+    def test_create_and_edit_record_deduplicated_blocked_by_and_distinguish_clear(self):
+        first = self.open_task("First")
+        second = self.open_task("Second")
+        third = self.open_task("Third")
+        empty = self.open_task("Empty")
+        self.assertEqual(op.history(empty)["history"][-1]["detail"]["blocked_by"], [])
+        task = self.open_task("Task", blocked_by=[second, first, second])
+        self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"],
+                         [second, first])
+        self.assertEqual({b["id"] for b in reads.get_task(task)["blockers"]},
+                         {first, second})
+        rev = op.edit(task, 1, blocked_by=[third, first, third])["revision"]
+        self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"],
+                         [third, first])
+        self.assertEqual({b["id"] for b in reads.get_task(task)["blockers"]},
+                         {first, third})
+        rev = op.edit(task, rev, body="Edited.")["revision"]
+        self.assertIsNone(op.history(task)["history"][-1]["detail"]["blocked_by"])
+        self.assertEqual({b["id"] for b in reads.get_task(task)["blockers"]},
+                         {first, third})
+        op.edit(task, rev, blocked_by=[])
+        self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"], [])
+        self.assertEqual(reads.get_task(task)["blockers"], [])
 
 
 class StructureTests(_Store):
@@ -330,6 +381,17 @@ class StructureTests(_Store):
             reg.tasks.add_blockers(conn, task, [first, second, second])
         self.assertEqual([b["id"] for b in reads.get_task(task)["blockers"]],
                          [first, second])
+
+    def test_set_blockers_replaces_existing_and_returns_deduplicated_order(self):
+        first = self.propose("First")
+        second = self.propose("Second")
+        third = self.propose("Third")
+        task = self.propose("Task", blocked_by=[third])
+        with reg.taskdb.writing() as conn:
+            stored = reg.tasks.set_blockers(conn, task, [second, first, second])
+        self.assertEqual(stored, [second, first])
+        self.assertEqual({b["id"] for b in reads.get_task(task)["blockers"]},
+                         {first, second})
 
     def test_an_id_that_is_not_an_int_is_refused_everywhere(self):
         first, task = self.propose("First"), self.propose("Second")

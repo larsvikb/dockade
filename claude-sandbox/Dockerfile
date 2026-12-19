@@ -62,6 +62,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium-headle
 
 # Node.js — current LTS line (greenfield coding baseline). Even-numbered majors
 # are LTS; bump this to the next even major (24 -> 26 -> ...) to move LTS lines.
+# antigravity-sandbox/Dockerfile and opencode-sandbox/Dockerfile copy the
+# setup_<major>.x major, held equal by tests/test_topology.py's
+# SandboxToolchainPinsAgreeTests.
 RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
@@ -81,12 +84,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 # Pinned version and per-arch sha256; arch-mapped so the same build works on amd64
 # and arm64 hosts. Fetched at BUILD time, where egress is unrestricted (the firewall
 # only arms at container start), which is why the checksum is checked before the
-# binary is installed. CI reads all of these ARGs from here (.github/workflows/
-# check.yml), so a bump is these three lines: the digests are in the release's
-# checksums.sha256. Asset names are lowercase from v2.15 on.
-ARG HADOLINT_VERSION=v2.15.1
-ARG HADOLINT_SHA256_X86_64=c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507
-ARG HADOLINT_SHA256_ARM64=f6198ef8090f404dbb771abfee086eb8c48ac177f30da7fd3510aca35b344b5d
+# binary is installed. CI reads HADOLINT_VERSION and HADOLINT_SHA256_X86_64 from
+# here (.github/workflows/check.yml); antigravity-sandbox/Dockerfile carries copies
+# of all three ARGs, held equal by tests/test_topology.py's
+# SandboxToolchainPinsAgreeTests. A bump updates these three lines and their copies:
+# the digests are in the release's checksums.sha256. Asset names are lowercase from
+# v2.15 on.
+ARG HADOLINT_VERSION=v2.16.1
+ARG HADOLINT_SHA256_X86_64=a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
+ARG HADOLINT_SHA256_ARM64=1456de767eff1cdd566a4a2f73d600f98d9f7af7e010212de98b40a02e02802e
 RUN arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
          amd64) hadolint_arch=x86_64; sha="$HADOLINT_SHA256_X86_64" ;; \
@@ -213,8 +219,8 @@ USER root
 # openjdk's postinst needs /usr/share/man/man1, which the slim image lacks.
 # tier-setup.sh's jdk_note reads the version file.
 ARG JDK=""
-ARG JUNIT_CONSOLE_VERSION=1.14.4
-ARG JUNIT_CONSOLE_SHA256=7c6968cbcaf4301c729f202b23b7d736c5d88be625fc7d27ad5d746146a8bc28
+ARG JUNIT_CONSOLE_VERSION=1.14.5
+ARG JUNIT_CONSOLE_SHA256=beab16fb1a3e7d474e5831a9d6411f31c2e6f58b3b3330e4fd6dd84a296211fb
 RUN if [ -z "$JDK" ]; then exit 0; fi \
     && jar=/opt/junit/junit-platform-console-standalone.jar \
     && mkdir -p /usr/share/man/man1 \

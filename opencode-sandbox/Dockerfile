@@ -50,7 +50,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && update-alternatives --set editor /usr/bin/vim.basic
 
-# Node.js — opencode is distributed as an npm package.
+# Node.js — opencode is distributed as an npm package. The setup_<major>.x
+# major is a copy of claude-sandbox/Dockerfile's, held equal by
+# tests/test_topology.py's SandboxToolchainPinsAgreeTests.
 RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && apt-get clean && rm -rf /var/lib/apt/lists/*

@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import ClassVar
 from unittest import mock
 
+from _loader import load_discovery
 from test_docs import _NeedsGit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -4806,6 +4807,265 @@ esac
         run, calls = self.prune(preflight_status="0", prune_status="1")
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertEqual(len(calls), 2, calls)
+
+
+class McpToolsRecipeTests(_MakeRun):
+    """``mcp-tools`` against a stub ``docker`` answering ``ps`` with ``mcp-acme`` and
+    ``run`` with a canned SSE reply, so the recipe's pipe, ``MCP_RAW`` wiring, and
+    ``-d`` request id are exercised directly. Responses follow
+    ``tool-gateway/discovery.py`` ``_response``'s rule, checked here for agreement."""
+
+    NOTIFICATION = json.dumps(
+        {"jsonrpc": "2.0", "method": "notifications/progress", "params": {}})
+    SECOND_NOTIFICATION = json.dumps(
+        {"jsonrpc": "2.0", "method": "notifications/message", "params": {}})
+    SERVER_REQUEST = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "elicitation/create", "params": {}})
+    RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "result": {
+            "tools": [{"name": "list_widgets",
+                       "annotations": {"readOnlyHint": True, "title": "List widgets"}}]}})
+    OTHER_RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "id": 2, "result": {
+            "tools": [{"name": "wrong_id_tool"}]}})
+    BOOL_ID_RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "id": True, "result": {
+            "tools": [{"name": "bool_id_tool"}]}})
+    TRAILING_RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "result": {
+            "tools": [{"name": "second_id_1_tool"}]}})
+    FLOAT_ID_RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "id": 1.0, "result": {
+            "tools": [{"name": "float_id_tool"}]}})
+    NULL_ID_RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "id": None, "result": {
+            "tools": [{"name": "null_id_tool"}]}})
+    NO_ID_RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "result": {
+            "tools": [{"name": "no_id_tool"}]}})
+    ERROR_RESPONSE = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "boom"}})
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.discovery = load_discovery()
+        makefile = (ROOT / "Makefile").read_text()
+        block = re.search(r"(?ms)^define MCP_TOOLS_PY\n(.*?)^endef$", makefile)
+        if not block:
+            raise AssertionError("define MCP_TOOLS_PY not found in Makefile")
+        id_match = re.search(r"(?m)^REQUEST_ID\s*=\s*(\d+)$", block.group(1))
+        if not id_match:
+            raise AssertionError("REQUEST_ID not found in MCP_TOOLS_PY")
+        cls.request_id = int(id_match.group(1))
+
+    @staticmethod
+    def _sse(*payloads: str) -> str:
+        return "".join(f"data: {p}\n\n" for p in payloads)
+
+    def setUp(self):
+        super().setUp()
+        self.args_file = self.tmp / "docker-run-args"
+        self.fixture_file = self.tmp / "sse-fixture"
+        stub = self.tmp / "bin"
+        stub.mkdir()
+        (stub / "docker").write_text(f"""#!/bin/sh
+case "$1" in
+  ps) printf '%s\\n' mcp-acme;;
+  run)
+    printf '%s\\0' "$@" > "{self.args_file}"
+    cat "$FIXTURE_FILE"
+    ;;
+  *) echo "unexpected docker call: $*" >&2; exit 99;;
+esac
+""")
+        (stub / "docker").chmod(0o755)
+        self.path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+
+    def probe(self, fixture: str, *, raw: bool = False
+              ) -> subprocess.CompletedProcess[str]:
+        self.fixture_file.write_text(fixture)
+        self.args_file.unlink(missing_ok=True)
+        args = ["mcp-tools", "SERVER=acme"]
+        if raw:
+            args.append("RAW=1")
+        result = self.make(*args, path=self.path,
+                           env={"FIXTURE_FILE": str(self.fixture_file)},
+                           unset=("RAW", "MCP_RAW"))
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("command not found", result.stderr)
+        return result
+
+    def _assert_agrees(self, fixture: str, raw_stdout: str) -> None:
+        expected = self.discovery.response_message(fixture.encode(), self.request_id)
+        self.assertEqual(json.loads(raw_stdout), expected)
+
+    def test_recipe_body_carries_define_request_id(self):
+        fixture = self._sse(self.RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        argv = self.args_file.read_bytes().decode().rstrip("\0").split("\0")
+        body = json.loads(argv[argv.index("-d") + 1])
+        self.assertIs(type(body["id"]), int)
+        self.assertEqual(body["id"], self.request_id)
+
+    def test_response_alone_lists_tools_and_count(self):
+        fixture = self._sse(self.RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("RO  list_widgets", run.stdout)
+        self.assertIn("1 tools, 0 not read-only", run.stdout)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.RESPONSE + "\n")
+        self._assert_agrees(fixture, raw.stdout)
+
+    def test_notification_then_response_lists_tools(self):
+        fixture = self._sse(self.NOTIFICATION, self.RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("RO  list_widgets", run.stdout)
+        self.assertIn("1 tools, 0 not read-only", run.stdout)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.RESPONSE + "\n")
+        self._assert_agrees(fixture, raw.stdout)
+
+    def test_non_json_then_response_lists_tools(self):
+        fixture = self._sse("not json yet", self.RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("RO  list_widgets", run.stdout)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.RESPONSE + "\n")
+        self._assert_agrees(fixture, raw.stdout)
+
+    def test_json_non_object_then_response_lists_tools(self):
+        fixture = self._sse("[1]", self.RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("RO  list_widgets", run.stdout)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.RESPONSE + "\n")
+        self._assert_agrees(fixture, raw.stdout)
+
+    def test_skips_server_request_other_id_and_bool_id_and_stops_at_first_match(self):
+        fixture = self._sse(self.SERVER_REQUEST, self.OTHER_RESPONSE,
+                            self.BOOL_ID_RESPONSE, self.RESPONSE,
+                            self.TRAILING_RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("RO  list_widgets", run.stdout)
+        self.assertNotIn("wrong_id_tool", run.stdout)
+        self.assertNotIn("bool_id_tool", run.stdout)
+        self.assertNotIn("second_id_1_tool", run.stdout)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.RESPONSE + "\n")
+        self._assert_agrees(fixture, raw.stdout)
+
+    def test_float_id_matching_request_id_is_taken(self):
+        fixture = self._sse(self.NOTIFICATION, self.FLOAT_ID_RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("float_id_tool", run.stdout)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.FLOAT_ID_RESPONSE + "\n")
+        self._assert_agrees(fixture, raw.stdout)
+
+    def test_null_id_and_absent_id_responses_are_taken(self):
+        for payload, tool in ((self.NULL_ID_RESPONSE, "null_id_tool"),
+                              (self.NO_ID_RESPONSE, "no_id_tool")):
+            with self.subTest(tool=tool):
+                fixture = self._sse(self.NOTIFICATION, payload)
+                run = self.probe(fixture)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(tool, run.stdout)
+                raw = self.probe(fixture, raw=True)
+                self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+                self.assertEqual(raw.stdout, payload + "\n")
+                self._assert_agrees(fixture, raw.stdout)
+
+    def test_notification_then_error_response_reports_error(self):
+        fixture = self._sse(self.NOTIFICATION, self.ERROR_RESPONSE)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("mcp-tools: the server returned an error —", run.stderr)
+        self.assertIn("boom", run.stderr)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.ERROR_RESPONSE + "\n")
+        self._assert_agrees(fixture, raw.stdout)
+
+    def test_no_response_with_notifications_only(self):
+        fixture = self._sse(self.NOTIFICATION, self.SECOND_NOTIFICATION)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.NOTIFICATION + "\n")
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("mcp-tools: not an MCP reply — the server said:", run.stderr)
+        self.assertIn("notifications/progress", run.stderr)
+
+    def test_no_response_with_only_non_json_payloads(self):
+        fixture = self._sse("first prose error", "second prose error")
+        for raw_mode in (False, True):
+            with self.subTest(raw=raw_mode):
+                run = self.probe(fixture, raw=raw_mode)
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                self.assertIn(
+                    "mcp-tools: not an MCP reply — the server said: 'first prose error'",
+                    run.stderr)
+                self.assertEqual(run.stdout, "")
+
+    def test_no_response_prose_then_notification(self):
+        fixture = self._sse("bad token prose", self.NOTIFICATION)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, self.NOTIFICATION + "\n")
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(
+            "mcp-tools: not an MCP reply — the server said: 'bad token prose'",
+            run.stderr)
+
+    def test_no_response_json_non_object_under_raw_is_printed(self):
+        fixture = self._sse("[1]", self.NOTIFICATION)
+        raw = self.probe(fixture, raw=True)
+        self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+        self.assertEqual(raw.stdout, "[1]\n")
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(
+            "mcp-tools: not an MCP reply — the server said: '[1]'",
+            run.stderr)
+
+    def test_no_response_blank_then_prose_skips_blank(self):
+        fixture = self._sse("   ", "  bad token prose  ")
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(
+            "mcp-tools: not an MCP reply — the server said: 'bad token prose'",
+            run.stderr)
+
+    def test_no_response_blank_then_notification_skips_blank(self):
+        fixture = self._sse("   ", self.NOTIFICATION)
+        run = self.probe(fixture)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(
+            "mcp-tools: not an MCP reply — the server said:",
+            run.stderr)
+        self.assertIn("notifications/progress", run.stderr)
+
+    def test_no_data_line_reports_prose(self):
+        run = self.probe("Unauthorized\n")
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn(
+            "mcp-tools: not an MCP reply — the server said: 'Unauthorized'",
+            run.stderr)
 
 
 class UiDiffRecipeTests(_NeedsGit, _MakeRun):

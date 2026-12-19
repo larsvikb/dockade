@@ -2656,7 +2656,10 @@ class TaskWriteSourceTests(unittest.TestCase):
         draw = self._function(self.TASKS, "drawRepos")
         self.assertIn("const kept = followedRepo(chosen, renamed, repos);\n"
                       "  if (kept !== null) tasksRepo.value = kept;\n"
-                      "  else if (chosen) resetList();", draw)
+                      "  else if (chosen) {\n"
+                      "    resetList();\n"
+                      "    refreshTasks();\n"
+                      "  }", draw)
         self.assertIn("renderRepos(repos);", draw)
         self.assertTrue(self._function(self.TASKS, "refreshRepos").rstrip("}\n ")
                         .endswith("return list;"))
@@ -2900,6 +2903,27 @@ class TaskPollingSourceTests(unittest.TestCase):
                       show)
         self.assertIn("if (enteringClaims) refreshClaims();", show)
         self.assertIn("refreshClaims();", self._function(self.TASKS, "probe"))
+
+    def test_an_overtaken_all_tasks_read_is_dropped_before_any_write(self):
+        body = self._function(self.TASKS, "refreshTasks")
+        self.assertIn("const asked = ++tasksAsks;", body)
+        self.assertLess(body.index("const asked = ++tasksAsks;"),
+                        body.index("await fetch("))
+        try_body = body[body.index("  try {"):body.index("  } catch")]
+        catch_body = body[body.index("  } catch"):body.index("  renderTasks(")]
+        for branch, part in (("try", try_body), ("catch", catch_body)):
+            with self.subTest(branch=branch):
+                self.assertIn("if (asked !== tasksAsks) return;", part)
+                drop = part.index("if (asked !== tasksAsks) return;")
+                for name in ("listAsking =", "lastTasks =", "lastTotal =", "listPages =",
+                             "listSeen =", "listFailed =", "listLoaded ="):
+                    if name in part:
+                        self.assertLess(drop, part.index(name), name)
+        reset = self._function(self.TASKS, "resetList")
+        self.assertIn("++tasksAsks;", reset)
+        self.assertIn("listAsking = null;", reset)
+        self.assertIn("tasksOlder.hidden = true;", reset)
+        self.assertIn("tasksNewest.hidden = true;", reset)
 
     def test_no_poll_reads_the_repo_list_while_the_registry_answers(self):
         # Its rows hold what is typed, so nothing redraws them unasked: the poll's

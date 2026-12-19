@@ -2736,6 +2736,13 @@ no default keeps for every reply, and the operator whose servers send large ones
 raises it in `.env`. When it fires during a call, the call may have run and its
 outcome row is lost (registry task 459).
 
+A catalogue MCP server's cap is a second exception: an upstream can serve a response
+larger than the gateway will pass, so a fixed server cap may fire on an oversized
+reply (for `mcp-github`, measured in `NOTES.md`, "What mcp-github costs in memory, by
+response shape"). That OOM is accepted rather than chasing an unbounded upstream
+ceiling: the gateway would refuse the reply anyway, and under `unless-stopped` the
+container restarts once per offending call.
+
 ## Local inference — an ungoverned LLM tool
 
 The inference service (the `llm-*` profiles in `docker-compose.yml`) and tier 2, the

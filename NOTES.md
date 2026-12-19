@@ -790,6 +790,71 @@ brokering a 19.5 MB attachment result (19.5 MB left it, by docker stats' net I/O
 stood at **86.6 MiB** and stayed there: about 2x the result. That was before the 16 MiB
 cap, which now refuses a reply that size.
 
+## What mcp-github costs in memory, by response shape
+
+Measured 2026-12-19 on the reference machine (Linux `6.18.58.1-microsoft-standard-WSL2`
+x86_64, Docker 29.1.3, cgroup v2 `systemd` driver) against
+`ghcr.io/github/github-mcp-server:v1.12.2`
+(`sha256:508a0857ec762b1ab1cece29193345b501fab1dd9d1228a7b617062954cecac6`) with
+`GITHUB_TOOLSETS=context,repos,issues,pull_requests`, `GITHUB_READ_ONLY=1`,
+`GITHUB_LOCKDOWN_MODE=1`, `HostConfig.Memory=268,435,456` B (`256 MiB`), `memory.max`
+equal, and `memory.swap.max=0`.
+
+**Method: kernel `memory.peak` and `memory.events`, not `docker stats`.** `docker stats`
+polls current memory once a second, so a Go binary's brief spike while marshalling a
+large JSON reply can fall between samples and read low. Each probe ran through
+`tool-gateway` from a single container on `sandbox-net` (after a warm-up call) against a
+freshly recreated `mcp-github` container — giving a fresh cgroup without needing root to
+reset `memory.peak` (which is root-owned `0644` on this kernel) — and verified
+`/proc/<pid>/cgroup` against `CgroupDriver`, `StartedAt` unchanged, `oom_kill`, and
+`tool-gateway`'s `RestartCount`.
+
+**Surface.** Gateway `tools/list` exposed nine `mcp-github` tools: `actions_get`,
+`actions_list`, `create_pull_request`, `get_file_contents`, `get_job_logs`,
+`list_commits`, `pull_request_read`, `search_pull_requests`, and `update_pull_request`.
+`get_job_logs` was reachable on the surface and left unprobed (no egress grant for its
+blob-storage host); `list_commits`, `actions_list`, and `actions_get` return minimized
+pages far below the file and diff probes, and tools off the gateway surface (such as
+`get_repository_tree` and `search_repositories`) cannot reach `mcp-github`.
+
+**Idle baseline.** Initial idle `memory.peak` was **8,749,056 B** (`8.34 MiB`;
+`memory.current` **7,766,016 B**, `7.41 MiB`). Across the nine fresh containers started
+before P1–P9, idle `memory.peak` ranged from **7,979,008 B** (`7.61 MiB`) to
+**9,101,312 B** (`8.68 MiB`).
+
+**Probes.** Every probe completed with `StartedAt` unchanged, `oom=0`, `oom_kill=0`,
+`mcp-github` restarts `0`, and `tool-gateway` restart delta `0`:
+
+| Probe | Shape (upstream size) | Outcome | Gateway reply (wire / text) | `memory.peak` |
+| --- | --- | --- | --- | --- |
+| P1 | `get_file_contents`, text file just under 1 MiB (~996 KB) | `ok` | 1,005,381 B / 81 B (inline embedded `resource`; `text=` summed `type: "text"` only) | **20,889,600 B** (19.92 MiB, 7.8%) |
+| P2 | `get_file_contents`, text file just over 1 MiB (~1.05 MB) | `tool_error` (`unsupported content encoding: none`) | 279 B / 191 B | **10,792,960 B** (10.29 MiB, 4.0%) |
+| P3 | `get_file_contents`, absent path on large tree (`matchFiles` recursive tree fallback) | `tool_error` (not found) | 211 B / 122 B | **68,034,560 B** (64.88 MiB, 25.3%) |
+| P4 | `get_file_contents`, directory at 1,000-entry API cap | `ok` | 648,238 B / 614,364 B | **16,588,800 B** (15.82 MiB, 6.2%) |
+| P5 | `search_pull_requests`, bot-authored PRs, `perPage=100` (full bodies) | `ok` | 3,426,007 B / 3,189,040 B | **43,454,464 B** (41.44 MiB, 16.2%) |
+| P6 | `pull_request_read` `get_files`, 12,989-file PR, `perPage=100` | `ok` | 84,165 B / 76,539 B | **11,403,264 B** (10.88 MiB, 4.2%) |
+| P7 | `pull_request_read` `get_diff`, small PR diff (~159 KB) | `ok` | 164,008 B / 159,227 B | **11,296,768 B** (10.77 MiB, 4.2%) |
+| P8 | `pull_request_read` `get_diff`, large PR diff (~14.2 MB, under 16 MiB cap) | `ok` | 15,068,084 B / 14,227,955 B | **122,556,416 B** (116.88 MiB, 45.7%) |
+| P9 | `pull_request_read` `get_diff`, PR diff past 16 MiB cap (~16.4 MB raw, ~17+ MB JSON-escaped on wire; cut at `16,777,216 B`) | `tool_error` (gateway `too-large`) | 248 B / 159 B | **167,677,952 B** (159.91 MiB, 62.5%) |
+
+**Slope and firing ceiling (extrapolated).** Every probe stayed under 75% of the `256m`
+cap (`192 MiB`), so `256m` stays unchanged. Above the ~8–9 MiB idle baseline, diff
+handling adds roughly **8–9.5x** the diff's byte size (`+108.8 MiB` for the `14.2 MB` /
+`13.57 MiB` diff in P8, where JSON escaping grew the wire reply from `14,227,955 B` to
+`15,068,084 B`; `+151.7 MiB` in P9 while streaming a ~`16.4 MB` raw diff whose
+JSON-escaped reply passed `16 MiB` and was cut). Linearly extrapolated, `256m` fires
+around **25–31 MiB** of diff — above the gateway's 16 MiB `GATEWAY_REPLY_MAX` ceiling
+and below GitHub's served limit.
+
+**Reachability and lockdown.** `get_file_contents` cuts off inline content at GitHub's
+1 MiB Contents API threshold rather than falling back to the raw media type (`P2`);
+even a tiny `not found` reply can still spike to ~65 MiB when the `matchFiles` fallback
+parses a large recursive tree (`P3`). For diffs, GitHub refuses a 12,989-file PR with
+HTTP 406, while a 41-file PR has been observed serving a 93.7 MB diff. Under
+`GITHUB_LOCKDOWN_MODE=1`, public-repo PR content passes for trusted bots, authors with
+push access, private repos, and the viewer, and **errors** for third-party authors
+outside those cases (the permission lookup returns 403 before the viewer check).
+
 ## What a sandbox session and a cold build actually cost
 
 Two sets of figures DESIGN.md used to carry inline, where they were both evidence for a

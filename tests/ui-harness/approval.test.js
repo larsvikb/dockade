@@ -360,6 +360,77 @@ test("a tool deny sends deny and says the call will not run", TIMEOUT, async t =
                    ["✕ denied · the call will not run", "cardmsg bad", ["done-deny"]]);
 });
 
+// ── deeply nested tool card arguments ───────────────────────────────────────
+
+test("a tool card nested 33 levels shows args_json as sent, with no breaks or spans",
+     TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.DEEP_HOLD_33]);
+  await helpers.settle();
+  const payload = page.locator('#pending .card[data-id="tool-deep-33"] .payload');
+  assert.equal(await text(payload.locator("summary")),
+               "arguments · 72 bytes · nested past 32 levels, shown as sent");
+  assert.equal(await payload.locator(".hazard").count(), 0);
+  const pre = payload.locator("pre");
+  assert.equal(await pre.textContent(), backend.DEEP_HOLD_33.args_json);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+});
+
+test("a tool card nested exactly 32 levels is still indented and coloured",
+     TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.DEEP_HOLD_32]);
+  await helpers.settle();
+  const payload = page.locator('#pending .card[data-id="tool-deep-32"] .payload');
+  assert.equal(await text(payload.locator("summary")), "arguments · 68 bytes");
+  const expected = [
+    ...Array.from({ length: 31 }, (_, d) => `${"  ".repeat(d)}[`),
+    `${"  ".repeat(31)}["ok"]`,
+    ...Array.from({ length: 31 }, (_, i) => `${"  ".repeat(30 - i)}]`),
+  ].join("\n");
+  const pre = payload.locator("pre");
+  assert.equal(await pre.textContent(), expected);
+  assert.ok(await pre.evaluate(el => el.children.length) > 0);
+});
+
+test("a danger tool card nested 33 levels opens escaped and unticking gives args_json",
+     TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.DEEP_HOLD_33_DANGER]);
+  await helpers.settle();
+  const payload = page.locator('#pending .card[data-id="tool-deep-33-danger"] .payload');
+  assert.equal(await text(payload.locator("summary")),
+               "arguments · 77 bytes · nested past 32 levels, shown as sent");
+  const box = payload.locator(".hazard input");
+  assert.equal(await box.isChecked(), true);
+  const escaped = `${"[".repeat(32)}["safe\\u202eevil"]${"]".repeat(32)}`;
+  const pre = payload.locator("pre");
+  assert.equal(await pre.textContent(), escaped);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+  await box.uncheck();
+  assert.equal(await pre.textContent(), backend.DEEP_HOLD_33_DANGER.args_json);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+});
+
+test("a note-level tool card nested 33 levels opens as args_json and ticking escapes",
+     TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([...backend.HOLDS, backend.DEEP_HOLD_33_NOTE]);
+  await helpers.settle();
+  const payload = page.locator('#pending .card[data-id="tool-deep-33-note"] .payload');
+  assert.equal(await text(payload.locator("summary")),
+               "arguments · 72 bytes · nested past 32 levels, shown as sent");
+  const box = payload.locator(".hazard.quiet input");
+  assert.equal(await box.isChecked(), false);
+  const pre = payload.locator("pre");
+  assert.equal(await pre.textContent(), backend.DEEP_HOLD_33_NOTE.args_json);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+  await box.check();
+  const escaped = `${"[".repeat(32)}["caf\\u00e9"]${"]".repeat(32)}`;
+  assert.equal(await pre.textContent(), escaped);
+  assert.equal(await pre.evaluate(el => el.children.length), 0);
+});
+
 // ── an allowed tool card follows its call ───────────────────────────────────
 
 // What an allowed card shows besides its message: no buttons and no countdown, since

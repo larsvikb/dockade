@@ -185,12 +185,13 @@ function start() {
     // The payload, verbatim, one click away at worst. This is the thing being
     // approved: the tool name says what KIND of act it is and only the arguments say
     // what it does to which repository.
-    // Measured, checked and escaped on the payload as sent, indented only for display:
-    // the newlines indenting adds are control characters to payloadHazards.
+    // Measured, checked and escaped on the payload as sent, and indented only for
+    // display when `disclosure.indented` holds: the newlines indenting adds are
+    // control characters to payloadHazards. Past RESULT_DEPTH_MAX levels no tokens
+    // are built, and the pre gets the text as sent (neither indented nor with `↵`
+    // breaks, and uncoloured).
     const disclosure = payloadDisclosure(a.args_json);
     const hazards = payloadHazards(a.args_json);
-    const raw = payloadTokens(a.args_json, { breaks: true });
-    const escaped = payloadTokens(hazards.escaped);
     const details = document.createElement("details");
     details.className = "payload";
     details.open = true;
@@ -200,11 +201,18 @@ function start() {
     const summary = document.createElement("summary");
     summary.textContent = disclosure.summary;
     const pre = document.createElement("pre");
-    renderPayload(pre, danger ? escaped : raw);
+    let show;
+    if (disclosure.indented) {
+      const raw = payloadTokens(a.args_json, { breaks: true });
+      const escaped = payloadTokens(hazards.escaped);
+      show = on => renderPayload(pre, on ? escaped : raw);
+    } else {
+      show = on => { pre.textContent = on ? hazards.escaped : a.args_json; };
+    }
+    show(danger);
     details.append(summary);
     if (hazards.level !== "none") {
-      details.append(hazardRow(hazards,
-                               on => renderPayload(pre, on ? escaped : raw)));
+      details.append(hazardRow(hazards, show));
     }
     details.append(pre);
 

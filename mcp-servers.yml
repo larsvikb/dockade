@@ -56,11 +56,14 @@
 # policy can ever have. Dynamic addresses make it a useless one: Docker hands out
 # whatever is free in start order, so a restart can move a server and hand its old
 # address to a different one, which would decide the new server's egress under the
-# old server's rules. Pinning removes that race rather than narrowing it. Addresses
-# are allocated here, in the file that adds the server, so it stays one edit.
+# old server's rules. Pinning removes that race rather than narrowing it, because
+# mcp-net's dynamic pool (172.28.0.4/30, in docker-compose.yml) keeps every unpinned
+# container off the pins. Addresses are allocated here, in the file that adds the
+# server, so it stays one edit.
 #
 #     172.28.0.2    tool-gateway's leg   (pinned in docker-compose.yml)
 #     172.28.0.3    the task registry    (pinned in docker-compose.yml)
+#     172.28.0.4/30  dynamic pool: containers without a pin
 #     172.28.0.10   egress-proxy's leg   (pinned in docker-compose.yml)
 #     172.28.0.11 - 172.28.0.127   catalogue servers   (pinned below, one each)
 #     172.28.0.128/25               servers outside the catalogue (reserved)

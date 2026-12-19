@@ -228,8 +228,10 @@ this one).
 start-order race for a single address rather than a style inconsistency, and it stays
 invisible until a host reboot puts the members up in an order `depends_on` has no say
 over (`NOTES.md` has the allocator behaviour and the misleading error). Asserted by
-`AddressAllocationTests` in `tests/test_topology.py`, which is also why the sandboxes
-may stay dynamic: they are launched after the substrate already holds its pins.
+`AddressAllocationTests` in `tests/test_topology.py`, which is also why sandboxes
+on `sandbox-net` and unpinned containers on `mcp-net` may stay dynamic: both networks
+draw dynamic addresses from an `ip_range` pool clear of every pin (and sandboxes are
+launched after the substrate already holds its pins).
 
 **A service on more than one network forwards nothing between them.** A container's
 kernel forwards by default, so a multi-homed service is a router for any neighbour that
@@ -1714,7 +1716,9 @@ refuses it, as `mcp-github` in http mode and the task registry's agent listener 
 gets no egress class of its own and shares `mcp` with the catalogue (the bound under
 "Egress classes stay per-network until a second server exists"). The topology tests
 cannot see it, so the launch gate above is what checks it, at each launch and for a
-`sandbox-net` leg only. Nothing checks its address. Its name is checked only where it
+`sandbox-net` leg only. Nothing checks its address. A copy that forgets its pin lands in
+`mcp-net`'s dynamic pool, not on a stopped server's address, and still shares the
+`mcp` class. Its name is checked only where it
 makes a catalogue server's name answer from two `mcp-net` addresses, which the gateway
 refuses (below, "Per-server identity has two different answers"); while that server is
 stopped the name answers from this one alone, and the example's comments are the only
@@ -1792,7 +1796,9 @@ call in flight at all — at startup, on a token refresh, on a background poll.
 to.** A dynamic address is not an identity: Docker allocates in start order, so a
 restarted server can inherit the address a different server just vacated and have
 its egress decided under that server's rules — an ordinary operational race needing
-no attacker. Pinning removes it rather than narrowing it, and it costs one line in
+no attacker. Pinning removes it rather than narrowing it, because `mcp-net`'s dynamic
+pool (`ip_range` in `docker-compose.yml`) keeps every unpinned container off the pins,
+and it costs one line in
 the file that is being edited anyway. `tests/test_topology.py` holds every server to
 it, since an unpinned server does not fail loudly — it quietly stops being separable.
 A server outside the catalogue pins too, in the block the allocation header reserves

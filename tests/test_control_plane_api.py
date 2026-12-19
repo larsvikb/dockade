@@ -5320,6 +5320,17 @@ class PolicyExportShapeTests(unittest.TestCase):
                 self.assertTrue(out["pins_withheld"])
                 self.assertIsNone(out["pins"])
 
+    def test_deeply_nested_pins_json_is_withheld(self):
+        for raw in ("[" * 200000, b"[" * 200000):
+            with self.subTest(kind=type(raw).__name__):
+                out = cp.api_export._export_pin({
+                    "server": "mcp-github", "tool": "get_me",
+                    "pins_json": raw, "schema_digest": _PIN_DIGEST,
+                    "created_at": 1767225710.0,
+                })
+                self.assertTrue(out["pins_withheld"])
+                self.assertIsNone(out["pins"])
+
 
 class PolicyExportTests(_CPTestCase):
     """``GET /api/policy/export``: the file, byte for byte, from rows written by SQL
@@ -5807,6 +5818,23 @@ class PolicyExportTests(_CPTestCase):
         for bad in ("blob_bad", "blob_empty"):
             self.assertTrue(by_tool[bad]["pins_withheld"])
             self.assertIsNone(by_tool[bad]["pins"])
+
+    def test_a_deeply_nested_pins_json_row_is_withheld_by_export(self):
+        with cp.store._connect() as conn:
+            conn.executemany(
+                "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                [("mcp-github", "deep_text", "[" * 200000,
+                  _PIN_APPROVAL, 1767225723.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
+                 ("mcp-github", "deep_blob", b"[" * 200000,
+                  _PIN_APPROVAL, 1767225724.0, _PIN_GRANTER, None, _PIN_DIGEST, "")])
+            conn.commit()
+        by_tool = {p["tool"]: p for p in json.loads(self._export())["tool_pins"]}
+        for tool in ("deep_text", "deep_blob"):
+            with self.subTest(tool=tool):
+                self.assertTrue(by_tool[tool]["pins_withheld"])
+                self.assertIsNone(by_tool[tool]["pins"])
 
     def test_a_blob_in_a_withheld_field_is_withheld_not_a_failure(self):
         # SQLite keeps a BLOB in a TEXT column as given; the export still succeeds.
@@ -6655,6 +6683,26 @@ class McpPinTests(_CPTestCase):
         self.assertIsNone(served["pins"])
         self.assertFalse(served["decides"])
 
+    def test_a_deeply_nested_row_is_unreadable_in_view_and_revoke(self):
+        for raw in ("[" * 200000, b"[" * 200000):
+            with self.subTest(kind=type(raw).__name__):
+                with cp.store._connect() as conn:
+                    pin_id = conn.execute(
+                        "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                        "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                        "VALUES ('mcp-github', 'create_pull_request', ?, 'deep', 0, "
+                        "'test', NULL, ?, '')",
+                        (raw, _SCHEMA)).lastrowid
+                    conn.commit()
+                [served] = [p for p in cp.api_mcp.api_mcp_pins()
+                            if p["id"] == pin_id]
+                self.assertIsNone(served["pins"])
+                self.assertFalse(served["decides"])
+                resp = cp.api_mcp.revoke_mcp_pin(pin_id, _FakeRequest())
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("an unreadable pin set", self._revoke_reason())
+                self.assertIn(f"pin {pin_id} revoked", self._revoke_reason())
+
     def test_editing_the_rule_keeps_its_pins(self):
         self._edit_rule("deny")
         self._edit_rule("ask")
@@ -7186,6 +7234,21 @@ class SchemaBoundPinFromCardTests(_ToolBridgeTestCase):
         # only a call that missed it on other values has a card, and names none.
         other = self._card(repo="widgets")
         self.assertEqual(self._options(other)["stale"], [])
+
+    def test_a_deeply_nested_pin_row_does_not_break_pending_payload(self):
+        ask = self._card(digest=_SCHEMA)
+        for raw in ("[" * 200000, b"[" * 200000):
+            with self.subTest(kind=type(raw).__name__):
+                with cp.store._connect() as conn:
+                    conn.execute("DELETE FROM tool_pins")
+                    conn.execute(
+                        "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                        "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                        "VALUES ('mcp-github', 'create_pull_request', ?, 'deep', 0, "
+                        "'test', NULL, ?, '')",
+                        (raw, _MOVED))
+                    conn.commit()
+                self.assertEqual(self._options(ask)["stale"], [])
 
     def test_a_rebound_pin_answers_under_the_new_digest_and_asks_under_the_old(self):
         first = self._card()

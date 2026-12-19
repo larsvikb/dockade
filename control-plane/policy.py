@@ -745,7 +745,9 @@ def _parse_pins(pins_json: str) -> dict | None:
     `allow` without its rule saying so."""
     try:
         pins = json.loads(pins_json)
-    except (TypeError, ValueError):
+    # RecursionError is a RuntimeError, not a ValueError, and the depth at which the
+    # parser raises it is the interpreter's.
+    except (TypeError, ValueError, RecursionError):
         return None
     if not isinstance(pins, dict) or not pins:
         return None

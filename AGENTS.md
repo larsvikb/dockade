@@ -80,6 +80,8 @@ only the invariants and conventions for working in the repo.
     nothing; if `tasks__lapsed_claims` is missing from the session's list or refused,
     it is not available to this session: say so once and go on;
   - for new work, `tasks__propose`;
+  - asked whether proposed tasks are still relevant,
+    `.claude/skills/relevance-pass/SKILL.md`, launching `relevance-checker` agents;
   - before drafting a plan for one of its tasks, `tasks__claim_plan`;
   - once the plan's review rounds are done, `tasks__submit_plan`;
   - asked to refine a task, the `planner` agent, which drafts it with a fresh

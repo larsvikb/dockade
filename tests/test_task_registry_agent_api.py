@@ -569,10 +569,13 @@ class InstructionTests(unittest.TestCase):
 
 
 class PlanAgentToolTests(unittest.TestCase):
-    """The plan reviewer's registry tools are the ones that only read, and the planner
-    is denied the moves that are not a planner's but keeps Agent, which it launches its
-    reviewers with. Mistake prevention, not containment (AGENTS.md, "`settings.json` is
-    mistake-prevention"): Bash stays with both."""
+    """Every agent with a ``tools:`` allowlist — ``plan-reviewer`` and
+    ``relevance-checker`` — gets only read-only registry tools and no Edit, Write,
+    NotebookEdit, Agent/Task or Skill (a writing agent uses ``disallowedTools``, as
+    ``planner`` and ``implementer`` do). The planner is denied the moves that are not
+    a planner's but keeps Agent, which it launches its reviewers with. Mistake
+    prevention, not containment (AGENTS.md, "`settings.json` is mistake-prevention"):
+    Bash stays with them."""
 
     AGENTS = ROOT / ".claude" / "agents"
     GATEWAY = "mcp__gateway__"
@@ -581,6 +584,9 @@ class PlanAgentToolTests(unittest.TestCase):
     #: a `(type, …)` suffix, which still names the tool. Open-ended after the bracket,
     #: since splitting on commas cuts a suffix that lists two types.
     AGENT = re.compile(r"(?:Agent|Task)(?:\(.*)?")
+    WRITER = re.compile(r"(?:Edit|Write|NotebookEdit)(?:\(.*)?")
+    SKILL = re.compile(r"Skill(?:\(.*)?")
+    READ_ONLY_AGENTS = ("plan-reviewer", "relevance-checker")
 
     def _frontmatter(self, name: str) -> dict[str, list[str]]:
         """Each frontmatter key's comma-separated values."""
@@ -588,24 +594,38 @@ class PlanAgentToolTests(unittest.TestCase):
         keys = (line.partition(":") for line in head.splitlines()[1:])
         return {k.strip(): [v.strip() for v in value.split(",")] for k, _, value in keys}
 
-    def test_the_plan_reviewers_registry_tools_are_read_only(self):
+    def test_every_allowlisted_agents_tools_are_read_only(self):
         surface = load_surface()
         native = {self.GATEWAY + surface.RESUME_TOOL, self.GATEWAY + surface.WITHDRAW_TOOL}
-        allowed = self._frontmatter("plan-reviewer").get("tools")
-        self.assertIsNotNone(allowed, "plan-reviewer.md has no `tools:` allowlist")
-        for entry in allowed:
-            if not entry.startswith("mcp__") or entry in native:
-                continue
-            with self.subTest(tool=entry):
-                name = entry.removeprefix(self.TASKS)
-                self.assertTrue(entry.startswith(self.TASKS) and name in tools.TOOLS
-                                and tools.TOOLS[name].read_only,
-                                f"{entry} is not a registry tool that only reads")
-        for read in ("get_task", "task_notes"):
-            self.assertIn(self.TASKS + read, allowed)
-        for writer in ("Edit", "Write", "NotebookEdit"):
-            self.assertNotIn(writer, allowed)
-        self.assertEqual([e for e in allowed if self.AGENT.fullmatch(e)], [])
+        allowlisted: dict[str, list[str]] = {}
+        for path in sorted(self.AGENTS.glob("*.md")):
+            front = self._frontmatter(path.stem)
+            if "tools" in front:
+                allowlisted[path.stem] = front["tools"]
+        for required in self.READ_ONLY_AGENTS:
+            with self.subTest(agent=required):
+                self.assertIn(required, allowlisted,
+                              f"{required}.md has no `tools:` allowlist")
+                for read in ("get_task", "task_notes"):
+                    self.assertIn(self.TASKS + read, allowlisted[required])
+        for agent, allowed in allowlisted.items():
+            for entry in allowed:
+                with self.subTest(agent=agent, tool=entry):
+                    self.assertIsNone(self.WRITER.fullmatch(entry),
+                                      f"{agent}.md allowlists {entry}")
+                    self.assertIsNone(self.AGENT.fullmatch(entry),
+                                      f"{agent}.md allowlists {entry}")
+                    self.assertIsNone(self.SKILL.fullmatch(entry),
+                                      f"{agent}.md allowlists {entry}")
+                    if not entry.startswith("mcp__") or entry in native:
+                        continue
+                    name = entry.removeprefix(self.TASKS)
+                    self.assertTrue(entry.startswith(self.TASKS) and name in tools.TOOLS
+                                    and tools.TOOLS[name].read_only,
+                                    f"{agent}.md: {entry} is not a registry tool that only reads")
+
+    def test_the_relevance_checker_runs_in_a_worktree_of_its_own(self):
+        self.assertEqual(self._frontmatter("relevance-checker").get("isolation"), ["worktree"])
 
     def test_the_planner_is_denied_the_moves_that_are_not_its_own(self):
         front = self._frontmatter("planner")

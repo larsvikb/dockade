@@ -249,10 +249,14 @@ def _waits_on(conn: sqlite3.Connection, task: int, target: int) -> bool:
     return False
 
 
-def set_blockers(conn: sqlite3.Connection, task: int, blockers: list[int]) -> None:
+def set_blockers(conn: sqlite3.Connection, task: int,
+                 blockers: list[int] | tuple[int, ...]) -> list[int]:
+    """Replace ``task``'s blockers and return the ids stored, in first-given order."""
+    ids = list(dict.fromkeys(blockers))
     conn.execute("DELETE FROM blockers WHERE task_id = ?", (task,))
     conn.executemany("INSERT INTO blockers(task_id, blocker_id) VALUES (?, ?)",
-                     [(task, b) for b in dict.fromkeys(blockers)])
+                     [(task, b) for b in ids])
+    return ids
 
 
 def add_blockers(conn: sqlite3.Connection, task: int,

@@ -50,10 +50,10 @@ def create(repo: str, title: str, body: str, state: str, severity: str | None = 
         tasks.check_parent(conn, repo_id, parent)
         tasks.check_blockers(conn, repo_id, blocked_by)
         task = tasks.insert(conn, repo_id, title, body, state, severity, kind, parent)
-        tasks.set_blockers(conn, task, list(blocked_by))
+        blockers = tasks.set_blockers(conn, task, blocked_by)
         taskdb.record(conn, OPERATOR, "create", task, actor=actor, title=title, body=body,
                       state=state, severity=severity, kind=kind, parent=parent,
-                      blocked_by=list(blocked_by))
+                      blocked_by=blockers)
     return {"task": task, "revision": 1}
 
 
@@ -70,16 +70,17 @@ def edit(task: int, revision: int, title: str | None = None, body: str | None = 
     with taskdb.writing() as conn:
         row = tasks.task_row(conn, task)
         tasks.check_revision(conn, row, revision)
+        blockers = None
         if blocked_by is not None:
             tasks.check_blockers(conn, row["repo_id"], blocked_by, task)
-            tasks.set_blockers(conn, task, blocked_by)
+            blockers = tasks.set_blockers(conn, task, blocked_by)
         changes = (tasks.given(title=title, body=body, severity=severity, kind=kind)
                    | dict.fromkeys(cleared))
         if not changes and blocked_by is None:
             raise Refused(f"nothing to change on task {task}")
         new_revision = tasks.update(conn, task, changes)
         taskdb.record(conn, OPERATOR, "edit", task, actor=actor, revision=new_revision,
-                      blocked_by=blocked_by, **changes)
+                      blocked_by=blockers, **changes)
     return {"task": task, "revision": new_revision}
 
 

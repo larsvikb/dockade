@@ -3888,7 +3888,8 @@ class SaturationTests(_CPTestCase):
     def test_the_payload_carries_the_holds_and_the_pressure_together(self):
         _hold("a.example", "held-1")
         payload = cp.api_approvals.approvals()
-        self.assertEqual(set(payload), {"holds", "saturation", "withdrawn", "granted"})
+        self.assertEqual(set(payload),
+                         {"holds", "saturation", "withdrawn", "granted", "granted_cut"})
         self.assertEqual([h["id"] for h in payload["holds"]], ["held-1"])
         self.assertEqual(payload["saturation"]["in_flight"], 1)
         # Both global caps travel, because either can be the one about to fire and the
@@ -8398,6 +8399,17 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
     def _granted():
         return cp.holds._pending_payload()["granted"]
 
+    def _base(self, ask, *, ran_first=False, pinned=False):
+        return {
+            "id": ask,
+            "pinned": pinned,
+            "tool": "create_pull_request",
+            "server": "mcp-github",
+            "client": CLASS_IP,
+            "resolved_at": self._column(ask, "resolved_at"),
+            "ran_first": ran_first,
+        }
+
     def _entry(self, approval_id):
         [entry] = [e for e in self._granted() if e["id"] == approval_id]
         return entry
@@ -8411,14 +8423,14 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
     def test_waiting_until_the_grant_lapses(self):
         ask = self._allowed()
         self.assertEqual(self._entry(ask), {
-            "id": ask, "pinned": False, "state": "waiting",
+            **self._base(ask), "state": "waiting",
             "ends_at": self._column(ask, "resolved_at") + cp.holds.TOOL_GRANT_TIMEOUT})
 
     def test_running_once_claimed(self):
         ask = self._allowed()
         self.assertTrue(_claim(ask).body["ok"])
         self.assertEqual(self._entry(ask), {
-            "id": ask, "pinned": False, "state": "running",
+            **self._base(ask), "state": "running",
             "claimed_at": self._column(ask, "claimed_at")})
 
     def test_ended_with_the_rows_store_fields(self):
@@ -8427,14 +8439,13 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
         _outcome(ask, status="tool-error", reason="<b>x</b>", result_bytes=12,
                  duration=0.5)
         self.assertEqual(self._entry(ask), {
-            "id": ask, "pinned": False, "state": "ended", "status": "tool-error",
+            **self._base(ask), "state": "ended", "status": "tool-error",
             "reason": "<b>x</b>", "result_bytes": 12, "duration": 0.5})
 
     def test_withdrawn_after_the_allow(self):
         ask = self._allowed()
         self.assertEqual(_withdraw(ask).status_code, 200)
-        self.assertEqual(self._entry(ask),
-                         {"id": ask, "pinned": False, "state": "withdrawn"})
+        self.assertEqual(self._entry(ask), {**self._base(ask), "state": "withdrawn"})
 
     def test_lapsed_with_no_earlier_expiry_pass(self):
         # Nothing reads the ask between the lapse and the payload, so only the queue's
@@ -8442,15 +8453,15 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
         ask = self._allowed()
         with mock.patch.object(cp.holds, "TOOL_GRANT_TIMEOUT", 10.0):
             self._set(ask, resolved_at=time.time() - 11)
-            self.assertEqual(self._entry(ask),
-                             {"id": ask, "pinned": False, "state": "lapsed"})
+            self.assertEqual(self._entry(ask), {**self._base(ask), "state": "lapsed"})
 
     def test_refused_once_a_claim_is_refused_by_policy_then_running_once_one_lands(self):
         ask = self._allowed()
         self._deny_by_policy()
         self.assertIs(_claim(ask).body["by_policy"], True)
-        self.assertEqual(self._entry(ask),
-                         {"id": ask, "pinned": False, "state": "refused"})
+        self.assertEqual(self._entry(ask), {
+            **self._base(ask), "state": "refused",
+            "ends_at": self._column(ask, "resolved_at") + cp.holds.TOOL_GRANT_TIMEOUT})
         # The first refusal's time is the one kept.
         first = self._column(ask, "refused_at")
         with mock.patch.object(cp.holds.time, "time", return_value=first + 5):
@@ -8534,26 +8545,143 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
         self.assertEqual(self._granted(), [])
 
     def test_listed_within_twice_the_wait(self):
-        ask = self._allowed()
         wait = cp.holds.TOOL_OUTCOME_WAIT
-        # Inside: past one wait, so a page that saw the allow late still finds it.
-        self._set(ask, resolved_at=time.time() - 1.5 * wait)
-        with mock.patch.object(cp.holds, "TOOL_GRANT_TIMEOUT", 3 * wait):
-            self.assertEqual([e["id"] for e in self._granted()], [ask])
-            self._set(ask, resolved_at=time.time() - 2.5 * wait)
+        now = time.time()
+        ended = self._allowed()
+        _claim(ended)
+        _outcome(ended)
+        withdrawn = self._allowed()
+        _withdraw(withdrawn)
+        lapsed = self._allowed()
+        self._set(lapsed, status="expired")
+        for ask in (ended, withdrawn, lapsed):
+            # Inside: past one wait, so a page that saw the allow late still finds it.
+            self._set(ask, resolved_at=now - 1.5 * wait)
+        self.assertEqual({e["id"] for e in self._granted()}, {ended, withdrawn, lapsed})
+        for ask in (ended, withdrawn, lapsed):
+            self._set(ask, resolved_at=now - 2.5 * wait)
+        self.assertEqual(self._granted(), [])
+
+    def test_waiting_and_refused_stay_past_twice_the_wait_until_the_grant_lapses(self):
+        wait = cp.holds.TOOL_OUTCOME_WAIT
+        grant_window = cp.holds.TOOL_GRANT_TIMEOUT
+        now = time.time()
+        waiting = self._allowed()
+        waiting_rf = self._allowed()
+        self._set(waiting_rf, result_sha256="a" * 64)
+        refused = self._allowed()
+        refused_rf = self._allowed()
+        self._set(refused_rf, result_sha256="b" * 64)
+        self._deny_by_policy()
+        self.assertIs(_claim(refused).body["by_policy"], True)
+        self.assertIs(_claim(refused_rf).body["by_policy"], True)
+        past_card = now - 2.5 * wait
+        self.assertGreater(past_card, now - grant_window)
+        for ask in (waiting, waiting_rf, refused, refused_rf):
+            self._set(ask, resolved_at=past_card)
+        entries = {e["id"]: e for e in self._granted()}
+        self.assertEqual(set(entries), {waiting, waiting_rf, refused, refused_rf})
+        self.assertEqual(entries[waiting]["state"], "waiting")
+        self.assertIs(entries[waiting]["ran_first"], False)
+        self.assertEqual(entries[waiting_rf]["state"], "waiting")
+        self.assertIs(entries[waiting_rf]["ran_first"], True)
+        self.assertEqual(entries[refused]["state"], "refused")
+        self.assertIs(entries[refused]["ran_first"], False)
+        self.assertEqual(entries[refused]["ends_at"], past_card + grant_window)
+        self.assertEqual(entries[refused_rf]["state"], "refused")
+        self.assertIs(entries[refused_rf]["ran_first"], True)
+        self.assertEqual(entries[refused_rf]["ends_at"], past_card + grant_window)
+        # Gone once lapsed without waiting for _expire_tool_asks (exact boundary).
+        with mock.patch.object(cp.holds.time, "time", return_value=now):
+            self._set(waiting, resolved_at=now - grant_window)
+            self._set(refused, resolved_at=now - grant_window)
+            self.assertEqual({e["id"] for e in cp.holds._list_granted()},
+                             {waiting_rf, refused_rf})
+        # And gone after _pending_payload runs _expire_tool_asks.
+        for ask in (waiting_rf, refused_rf):
+            self._set(ask, resolved_at=now - grant_window - 1)
+        self.assertEqual(self._granted(), [])
+
+    def test_card_window_exceeding_grant_plus_stall_still_lists_finished_entries(self):
+        # Pins the max(2 * TOOL_OUTCOME_WAIT, ...) arm of live_cutoff when the outcome
+        # wait is configured longer than half of (TOOL_GRANT_TIMEOUT + TOOL_STALL_GRACE).
+        grant_window = cp.holds.TOOL_GRANT_TIMEOUT
+        grace = cp.ingest.TOOL_STALL_GRACE
+        long_wait = (grant_window + grace) / 2 + 60
+        now = time.time()
+        ended = self._allowed()
+        _claim(ended)
+        _outcome(ended)
+        self._set(ended, resolved_at=now - (grant_window + grace) - 10)
+        with mock.patch.object(cp.holds, "TOOL_OUTCOME_WAIT", long_wait), \
+                mock.patch.object(cp.holds.time, "time", return_value=now):
+            self.assertEqual([e["id"] for e in self._granted()], [ended])
+
+    def test_running_is_bounded_by_stall_grace_past_twice_the_wait(self):
+        wait = cp.holds.TOOL_OUTCOME_WAIT
+        grant_window = cp.holds.TOOL_GRANT_TIMEOUT
+        grace = cp.ingest.TOOL_STALL_GRACE
+        now = time.time()
+        plain = self._allowed()
+        unsettled = self._allowed()
+        _claim(plain)
+        _claim(unsettled)
+        _outcome(unsettled, status="transport-error", server=cp.holds.UNSETTLED_SERVER)
+        # Inside 2 * wait: still listed even past claimed_at + TOOL_STALL_GRACE.
+        for ask in (plain, unsettled):
+            self._set(ask, resolved_at=now - wait, claimed_at=now - grace - 5)
+        self.assertEqual({e["state"] for e in self._granted()}, {"running"})
+        self.assertEqual({e["id"] for e in self._granted()}, {plain, unsettled})
+        # Past 2 * wait, inside claimed_at + TOOL_STALL_GRACE: still listed, including
+        # a grant claimed just before it lapsed so resolved_at is past TOOL_GRANT_TIMEOUT.
+        with mock.patch.object(cp.holds.time, "time", return_value=now):
+            self._set(plain, resolved_at=now - grant_window - 5,
+                      claimed_at=now - grace + 5)
+            self._set(unsettled, resolved_at=now - 2.5 * wait,
+                      claimed_at=now - grace + 5)
+            self.assertEqual({e["id"] for e in self._granted()}, {plain, unsettled})
+            # Past 2 * wait, at exact claimed_at + TOOL_STALL_GRACE: gone.
+            for ask in (plain, unsettled):
+                self._set(ask, claimed_at=now - grace)
             self.assertEqual(self._granted(), [])
 
-    def test_newest_first_and_capped_at_the_tool_card_cap(self):
-        asks = [self._allowed() for _ in range(3)]
+    def test_live_precede_finished_under_the_cap_and_granted_cut_counts_live_only(self):
         now = time.time()
-        for age, ask in zip((30, 20, 10), asks):
-            self._set(ask, resolved_at=now - age)
-        self.assertEqual([e["id"] for e in self._granted()], asks[::-1])
+        old_live = self._allowed()
+        mid_live = self._allowed()
+        new_live = self._allowed()
+        newest_ended = self._allowed()
+        _claim(newest_ended)
+        _outcome(newest_ended)
+        old_ended = self._allowed()
+        _claim(old_ended)
+        _outcome(old_ended)
+        self._set(old_live, resolved_at=now - 300)
+        self._set(mid_live, resolved_at=now - 200)
+        self._set(new_live, resolved_at=now - 100)
+        self._set(newest_ended, resolved_at=now - 10)
+        self._set(old_ended, resolved_at=now - 50)
+        # Uncapped: all live newest-first, then all finished newest-first.
+        payload = cp.holds._pending_payload()
+        self.assertEqual([e["id"] for e in payload["granted"]],
+                         [new_live, mid_live, old_live, newest_ended, old_ended])
+        self.assertEqual(payload["granted_cut"], 0)
+        # Cap cuts one live entry and both finished entries; cut counts only the live one.
         with mock.patch.object(cp.holds, "MAX_TOOL_PENDING", 2):
-            self.assertEqual([e["id"] for e in self._granted()], [asks[2], asks[1]])
-        # A negative SQLite LIMIT means no limit.
+            payload = cp.holds._pending_payload()
+            self.assertEqual([e["id"] for e in payload["granted"]], [new_live, mid_live])
+            self.assertEqual(payload["granted_cut"], 1)
+        # Cap keeps all live entries and cuts one finished entry: granted_cut stays 0.
+        with mock.patch.object(cp.holds, "MAX_TOOL_PENDING", 4):
+            payload = cp.holds._pending_payload()
+            self.assertEqual([e["id"] for e in payload["granted"]],
+                             [new_live, mid_live, old_live, newest_ended])
+            self.assertEqual(payload["granted_cut"], 0)
+        # A negative cap lists nothing and counts every live entry as cut.
         with mock.patch.object(cp.holds, "MAX_TOOL_PENDING", -1):
-            self.assertEqual(self._granted(), [])
+            payload = cp.holds._pending_payload()
+            self.assertEqual(payload["granted"], [])
+            self.assertEqual(payload["granted_cut"], 3)
 
     def test_pinned_while_a_live_pin_from_the_card_stands(self):
         # Pinned on `n`, which differs per ask, so neither pin answers the next ask.
@@ -8572,24 +8700,30 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
     def test_idle_entries_are_unchanged_as_the_clock_moves(self):
         # The stream emits on serialized change, so an entry that moved on its own
         # would make every idle page a 1 Hz emitter.
-        self._allowed()
+        waiting_old = self._allowed()
+        self._set(waiting_old, resolved_at=time.time() - 2.5 * cp.holds.TOOL_OUTCOME_WAIT)
         running, ended = self._allowed(), self._allowed()
         _claim(running)
         _claim(ended)
         _outcome(ended)
-        first = json.dumps(self._granted(), sort_keys=True)
+        p1 = cp.holds._pending_payload()
+        first = json.dumps({"granted": p1["granted"], "granted_cut": p1["granted_cut"]},
+                           sort_keys=True)
         later = time.time() + 30
         with mock.patch.object(cp.holds.time, "time", return_value=later):
-            self.assertEqual(json.dumps(self._granted(), sort_keys=True), first)
-        self.assertEqual({e["state"] for e in json.loads(first)},
+            p2 = cp.holds._pending_payload()
+            self.assertEqual(
+                json.dumps({"granted": p2["granted"], "granted_cut": p2["granted_cut"]},
+                           sort_keys=True), first)
+        self.assertEqual({e["state"] for e in p1["granted"]},
                          {"waiting", "running", "ended"})
 
     def test_the_granted_list_is_read_after_the_queue(self):
         calls = []
         with mock.patch.object(cp.holds, "_list_tool_asks",
                                lambda: calls.append("queue") or []), \
-                mock.patch.object(cp.holds, "_list_granted",
-                                  lambda: calls.append("granted") or []):
+                mock.patch.object(cp.holds, "_list_granted_with_cut",
+                                  lambda: calls.append("granted") or ([], 0)):
             cp.holds._pending_payload()
         self.assertEqual(calls, ["queue", "granted"])
 

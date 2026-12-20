@@ -615,6 +615,8 @@ dockade/
     egress-rules.js         #   what creating, editing or revoking a standing rule is about
                             #   to do, said before the click — and the Policy view itself,
                             #   which start() mounts
+    grants.js               #   live tool grants as shown: claimable grants and running calls
+                            #   from every push — and the strip itself, which start() mounts
     holds.js                #   the pending queue's decisions: what a push changes, when a
                             #   card may go, how a countdown reads, how an arrival is announced
                             #   — and the desktop notifications, which start() mounts

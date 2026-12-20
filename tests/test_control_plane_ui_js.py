@@ -57,6 +57,7 @@ APP_JS = UI_DIR / "app.js"
 MCP_JS = UI_DIR / "mcp.js"
 AUDIT_JS = UI_DIR / "audit.js"
 LEASES_JS = UI_DIR / "leases.js"
+GRANTS_JS = UI_DIR / "grants.js"
 EGRESS_RULES_JS = UI_DIR / "egress-rules.js"
 HOLDS_JS = UI_DIR / "holds.js"
 SATURATION_JS = UI_DIR / "saturation.js"
@@ -326,6 +327,7 @@ const owner = {
   "policy-export.js": ["exportFileName"],
   "leases.js": ["leaseLabel", "leaseRemaining", "leaseCountdown", "leaseDomain",
                 "groupLeases"],
+  "grants.js": ["liveGrants", "grantStateText", "grantsNote"],
   "status.js": ["auditStatus", "rulesStatus", "toolRulesStatus", "toolPinsStatus",
                 "leasesStatus"],
   "list-status.js": ["pollStatus", "renderListStatus"],
@@ -5086,7 +5088,8 @@ class NotificationWiringSourceTests(unittest.TestCase):
         self.src = APP_JS.read_text()
         self.holds = HOLDS_JS.read_text()
         self.render = re.search(
-            r"\n  function renderPending\(list, withdrawn, grants\) \{[\s\S]*?\n  \}\n",
+            r"\n  function renderPending\(list, withdrawn, grants, grantedCut\) "
+            r"\{[\s\S]*?\n  \}\n",
             self.src)
         self.assertIsNotNone(self.render, "renderPending is gone — renamed?")
 
@@ -5886,7 +5889,7 @@ class DuplicateBadgeSourceTests(unittest.TestCase):
 
     def test_the_count_is_refreshed_on_surviving_cards_not_only_new_ones(self):
         body = re.search(
-            r"function renderPending\(list, withdrawn, grants\)\s*\{(.*?)\n  \}",
+            r"function renderPending\(list, withdrawn, grants, grantedCut\)\s*\{(.*?)\n  \}",
             self.src, re.S)
         self.assertIsNotNone(body, "renderPending not found — did it get renamed?")
         # Iterating the incoming list (not just `add`) is the whole point: `add` holds
@@ -6278,7 +6281,7 @@ class MarkupTemplateSourceTests(unittest.TestCase):
     `html` keep every markup-looking literal tagged."""
 
     def test_every_template_with_markup_in_the_table_modules_is_tagged(self):
-        for path in (AUDIT_JS, EGRESS_RULES_JS, LEASES_JS):
+        for path in (AUDIT_JS, EGRESS_RULES_JS, LEASES_JS, GRANTS_JS):
             with self.subTest(module=path.name):
                 found = _templates(path.read_text())
                 self.assertTrue(any(tag == "html" for tag, _ in found),
@@ -8337,6 +8340,104 @@ class GrantedStepTests(unittest.TestCase):
         self.assertEqual(self.probe["pin_carried"]["text"],
                          "✓ allowed · pinned · see the MCP tab · no result on this card · "
                          "see the record under tool-1 · its pin may answer other calls")
+
+
+_GRANTS_STRIP_PROBE = r"""
+import { pathToFileURL } from "node:url";
+const g = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/grants.js`).href);
+const T = Date.UTC(2026, 0, 2, 0, 15, 5) / 1000;
+const CLAIMED = Date.UTC(2026, 0, 2, 0, 15, 12) / 1000;
+const base = { id: "tool-1", pinned: false, tool: "create_pull_request",
+               server: "mcp-github", client: "172.30.0.10", resolved_at: T - 900 };
+const entries = [
+  { ...base, id: "w", state: "waiting", ends_at: T, ran_first: false },
+  { ...base, id: "wr", state: "waiting", ends_at: T, ran_first: true },
+  { ...base, id: "r", state: "refused", ends_at: T, ran_first: false },
+  { ...base, id: "rr", state: "refused", ends_at: T, ran_first: true },
+  { ...base, id: "run", state: "running", claimed_at: CLAIMED, ran_first: false },
+  { ...base, id: "runr", state: "running", claimed_at: CLAIMED, ran_first: true },
+  { ...base, id: "e", state: "ended", status: "ok", ran_first: false },
+  { ...base, id: "wd", state: "withdrawn", ran_first: false },
+  { ...base, id: "l", state: "lapsed", ran_first: false },
+];
+console.log(JSON.stringify({
+  live_ids: g.liveGrants(entries).map(e => e.id),
+  live_bad: [g.liveGrants(null), g.liveGrants([null, { state: "unknown" }])],
+  text: Object.fromEntries(entries.map(e => [e.id, g.grantStateText(e)])),
+  text_null: g.grantStateText(null),
+  notes: {
+    quiet_live: g.grantsNote(0, true),
+    quiet_down: g.grantsNote(0, false),
+    one_live: g.grantsNote(1, true),
+    many_live: g.grantsNote(3, true),
+    many_down: g.grantsNote(3, false),
+    bad_cut: g.grantsNote("x", true),
+    inf_cut: g.grantsNote(Infinity, true),
+    neg_cut: g.grantsNote(-2, true),
+    frac_cut: g.grantsNote(2.9, true),
+  },
+}));
+"""
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping the live tool grants strip tests")
+class GrantsStripTests(unittest.TestCase):
+    """``grants.js``: live-only filtering, wording per state (including ``ran_first``),
+    and the heading note for cut live grants and a silent stream."""
+
+    probe: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not _NODE:
+            raise AssertionError("node is not installed and DOCKADE_REQUIRE_TOOLS is set")
+        proc = subprocess.run(  # noqa: S603 (absolute path, fixed args)
+            [_NODE, "--input-type=module", "-e", _GRANTS_STRIP_PROBE],
+            env={**os.environ, "DOCKADE_UI_DIR": str(_served_dir()),
+                 "TZ": "Europe/Stockholm"},
+            capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"node could not run the grants probe:\n{proc.stderr}")
+        cls.probe = json.loads(proc.stdout)
+
+    def test_only_live_entries_are_listed(self):
+        self.assertEqual(self.probe["live_ids"],
+                         ["w", "wr", "r", "rr", "run", "runr"])
+        self.assertEqual(self.probe["live_bad"], [[], []])
+
+    def test_each_state_and_ran_first_wording(self):
+        t = self.probe["text"]
+        self.assertEqual(t["w"], "claimable until 01:15:05")
+        self.assertEqual(t["wr"],
+                         "claimable until 01:15:05 · result held by the gateway when "
+                         "the call ran; a gateway restart loses it")
+        self.assertEqual(t["r"],
+                         "claim refused by policy; the agent was told it is final · "
+                         "the grant stands until 01:15:05")
+        self.assertEqual(t["rr"],
+                         "claim refused by policy; the agent was told it is final · "
+                         "the grant stands until 01:15:05 · its held result was "
+                         "discarded")
+        self.assertNotIn("result held", t["rr"])
+        self.assertNotIn("gateway restart loses it", t["rr"])
+        self.assertEqual(t["run"], "claimed 01:15:12 · call running")
+        self.assertEqual(t["runr"], "claimed 01:15:12 · releasing its result")
+        for non_live in ("e", "wd", "l"):
+            self.assertEqual(t[non_live], "")
+        self.assertEqual(self.probe["text_null"], "")
+
+    def test_heading_note_reports_cut_and_stream_down(self):
+        n = self.probe["notes"]
+        self.assertEqual(n["quiet_live"], "")
+        self.assertEqual(n["quiet_down"], "· as of the last push")
+        self.assertEqual(n["one_live"], "· 1 live grant not shown")
+        self.assertEqual(n["many_live"], "· 3 live grants not shown")
+        self.assertEqual(n["many_down"], "· 3 live grants not shown · as of the last push")
+        self.assertEqual(n["bad_cut"], "")
+        self.assertEqual(n["inf_cut"], "")
+        self.assertEqual(n["neg_cut"], "")
+        self.assertEqual(n["frac_cut"], "· 2 live grants not shown")
 
 
 if __name__ == "__main__":

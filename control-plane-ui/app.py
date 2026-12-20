@@ -88,9 +88,9 @@ UI_INDEX = os.environ.get("CONTROL_UI_INDEX", "/opt/control-plane-ui/index.html"
 # directory and ui-common/, and to what the modules import from each other.
 UI_DIR = os.environ.get("CONTROL_UI_DIR", "/opt/control-plane-ui")
 UI_MODULES = frozenset({"app.js", "audit.js", "dom.js", "egress-rules.js", "escape.js",
-                        "holds.js", "leases.js", "list-status.js", "mcp.js", "payload.js",
-                        "policy-export.js", "provenance.js", "saturation.js", "status.js",
-                        "stream.js", "time.js"})
+                        "grants.js", "holds.js", "leases.js", "list-status.js",
+                        "mcp.js", "payload.js", "policy-export.js", "provenance.js",
+                        "saturation.js", "status.js", "stream.js", "time.js"})
 # The path behind each name, built here from the list and never from a request: the
 # name off the URL only picks an entry, so no string a caller sent reaches the
 # filesystem — which is also what lets a scanner see it, rather than having to trust

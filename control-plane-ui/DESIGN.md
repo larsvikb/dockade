@@ -147,7 +147,11 @@ cross-cutting points are kept here.
   does; with none by the deadline it points at the record under the card's id, and
   goes after a resolve's dwell. Only a live stream's entry may name when the grant
   lapses. Fails soft as the countdown does: with no wait known, an allow reads and
-  goes as it did.
+  goes as it did. Independently of any card, the "Live tool grants" strip below Live
+  leases (`grants.js`) lists every live `granted` entry (`waiting`, `refused`,
+  `running`) on the Approvals view of every browser tab until the grant lapses or its
+  call ends, along with any `granted_cut` count and an "as of the last push" note while
+  the stream is down.
 
 **Presenting a payload for approval.** A schema-driven view gets most of the way —
 the tool's JSON Schema gives a field tree with each field's description beside it —

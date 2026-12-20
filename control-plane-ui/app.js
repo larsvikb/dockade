@@ -15,6 +15,7 @@
 import { mountAudit, refreshAudit } from "./audit.js";
 import { markRulesSeen, mountRules, receiveClientClasses, refreshRules }
   from "./egress-rules.js";
+import { mountGrants, renderGrants, updateGrantCountdowns } from "./grants.js";
 import { leaseLabel, mountLeases, refreshLeases, updateLeaseCountdowns } from "./leases.js";
 import {
   pinText,
@@ -939,8 +940,10 @@ function start() {
 
   // `withdrawn`: ids of tool asks the agent withdrew while pending, from the same push.
   // `grants`: the push's `granted`, how the tool asks allowed lately stand.
-  function renderPending(list, withdrawn, grants) {
+  // `grantedCut`: how many live grants the cap left out.
+  function renderPending(list, withdrawn, grants, grantedCut) {
     granted = new Map(grants.map(g => [g.id, g]));
+    renderGrants(grants, grantedCut, streamUp);
     setPendingCount(list.length);
     const { add, gone } = diffPending([...cards.keys()], list);
     // Before the DOM work, so the announcement reflects what is arriving rather than
@@ -1058,7 +1061,7 @@ function start() {
   // push a redraw at the moment one is needed.
   setInterval(() => {
     updateCountdowns(); updateGranted(); sweep(); renderSaturation();
-    updateLeaseCountdowns(); updatePinCountdowns();
+    updateLeaseCountdowns(); updateGrantCountdowns(streamUp); updatePinCountdowns();
   }, 1000);
 
   // ── config (the hold window behind the countdown) ─────────────────────────
@@ -1099,6 +1102,9 @@ function start() {
   // ── the live leases: leases.js ────────────────────────────────────────────
   mountLeases();
 
+  // ── the live tool grants: grants.js ───────────────────────────────────────
+  mountGrants();
+
   // ── the approvals feed, reconnect, watchdog and lamp: stream.js ───────────
   mountStream({
     onOpen: () => {
@@ -1113,7 +1119,8 @@ function start() {
       // same for `granted`, whose cards then read "waiting for its result" and point
       // at the record at their deadline.
       renderPending(renderableHolds(d.holds), new Set(d.withdrawn || []),
-                    Array.isArray(d.granted) ? d.granted : []);
+                    Array.isArray(d.granted) ? d.granted : [],
+                    Number(d.granted_cut) || 0);
     },
   });
 

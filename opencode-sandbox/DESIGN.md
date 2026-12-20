@@ -209,15 +209,27 @@ capability-less security context.
 
 **Runtime deps are baked at build time**, since the firewall only arms at container
 *start* — so the image installs opencode and the `@ai-sdk/openai-compatible`
-provider SDK while egress still exists. Confirmed by running a full agentic turn in
-a live sandbox — model round-trip, write tool, bash tool, nothing reachable but the
-`llm` service. Worth stating what that test is *for*, because a weaker one looked
+provider SDK while egress still exists (though opencode bundles that SDK in
+`BUNDLED_PROVIDERS`, so the global install stays only until proven unneeded; the
+dated check and versions are in `opencode-sandbox/NOTES.md`). Confirmed by running a
+full agentic turn in a live sandbox — model round-trip, write tool, bash tool, nothing
+reachable but the `llm` service. Worth stating what that test is *for*, because a weaker one looked
 sufficient: `opencode --version` passing proves only that the bin shim resolves, and
 anything fetched lazily fails at first **tool use**, not at startup. A no-egress tier
 has to be verified by doing work in it.
 `NPM_CONFIG_PREFIX` points at the user's `~/.local` so `-g` installs work
 as the non-root user, which also means the agent can npm-install at runtime without
 ever holding root.
+
+**Tier 2 pins opencode rather than floating.** Root `DESIGN.md` → "The tooling floats
+on purpose" lets tooling float and pins per component where drift would surprise or
+change behaviour unreviewed. Tier 2 meets that reason: it depends on `opencode.json`'s
+`tools` and `permission` keys, which are mid-migration upstream (a moved key goes
+inert rather than failing; this tier sets no `prompt`), and on comparing prompt-token
+measurements across builds. So `opencode-sandbox/Dockerfile` pins `OPENCODE_VERSION`
+and derives `AI_SDK_OPENAI_COMPAT_VERSION` from that release's
+`packages/opencode/package.json`, with the bump procedure beside the `ARG`s and
+enforced by `tests/test_opencode_pin.py`.
 
 The provider config (`opencode.json`, `baseURL: http://llm:8080/v1`) is **not** a
 containment control and is documented as such in-place: the agent can rewrite it,

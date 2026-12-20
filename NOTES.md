@@ -1764,7 +1764,8 @@ agent's own shell tool:
   in a shell built from its shell snapshot, which carries the aliases.
 - **opencode (tier 2): not seen.** Measured 2026-11-20 with `opencode-linux-x64@1.19.6`,
   npm `latest` that day, which is what the image's `OPENCODE_VERSION=latest`
-  installs. It ran in a scratch dir, with the XDG dirs under `/tmp` and `~/.bashrc`
+  then installed (the image now pins `OPENCODE_VERSION`). It ran in a scratch dir,
+  with the XDG dirs under `/tmp` and `~/.bashrc`
   the shared one, and no model is needed:
 
       opencode debug agent build --pure --tool bash --params '{"command":"type rm; echo $-; shopt expand_aliases","description":"probe"}'
@@ -1802,7 +1803,8 @@ So the instructions' `rm` bullet holds for Claude's tier and is false for tier 2
 where a bulk `rm` deletes, and for agy's tier, so neither includes it. The bullet is the
 `sandbox-common/instructions/bashrc-shell/rm.md` fragment, and the rule for which
 tiers include it is in `sandbox-common/instructions/render.py`'s docstring. The
-image installs opencode `latest`: a re-run on a later release that prints "aliased"
+image now pins `OPENCODE_VERSION` (`opencode-sandbox/Dockerfile`), whose bump procedure
+re-runs this probe: a run on a later release that prints "aliased"
 means tier 2 needs the include again.
 
 ## agy behind dockade's proxy, measured before its tier

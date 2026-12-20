@@ -89,15 +89,34 @@ ENV LANG=C.UTF-8
 ENV EDITOR=vim \
     VISUAL=vim
 
-# opencode, installed as the non-root user at BUILD time. Pin with
-# OPENCODE_VERSION for a reproducible image; `latest` tracks upstream.
+# opencode, installed as the non-root user at BUILD time. Both versions are
+# pinned here, with AI_SDK_OPENAI_COMPAT_VERSION derived from opencode's
+# packages/opencode/package.json rather than npm's `latest` (see
+# opencode-sandbox/NOTES.md for the version majors that diverged).
 #
-# Then WARM THE PROVIDER SDK. opencode resolves providers via npm at runtime
-# ("npm": "@ai-sdk/openai-compatible" in the config below). At runtime this tier
-# has no egress, so an unwarmed fetch would fail on first use — install it here,
-# where the network is available. Verified empirically that a warmed opencode
-# completes a request with no egress; see opencode-sandbox/DESIGN.md "Runtime deps
-# are baked at build time".
+# To bump OPENCODE_VERSION:
+#   1. Move OPENCODE_VERSION to the target exact X.Y.Z release.
+#   2. Set AI_SDK_OPENAI_COMPAT_VERSION to the exact X.Y.Z version that
+#      release's packages/opencode/package.json names.
+#   3. Keep tests/test_opencode_pin.py passing.
+#   4. Rebuild on the host and run the checks that catch a config key gone inert:
+#      - read a file under /refs and confirm it asks nothing
+#        (the allow rule in opencode.json; opencode-sandbox/NOTES.md);
+#      - measure the first-turn prompt tokens on the outgoing and incoming pin
+#        back to back, same config and task, record both per version in
+#        opencode-sandbox/NOTES.md, and count only their difference (never an
+#        older reading such as the post-prune 7,138): check a rise for a
+#        disabled tool returning, a fall for the global AGENTS.md tier-setup.sh
+#        installs no longer loading;
+#      - run the no-egress agentic turn (opencode-sandbox/DESIGN.md, "Runtime
+#        deps are baked at build time");
+#      - run root NOTES.md's model-free alias probe, recorded per version.
+#
+# The global @ai-sdk/openai-compatible install below stays for now, though
+# opencode lists it in BUNDLED_PROVIDERS and loads it from its own bundle
+# (opencode-sandbox/NOTES.md, dated bundling check). It remains until registry
+# task 573 proves it unneeded with a host-verified no-egress turn.
+#
 # npm's default global prefix is root-owned (/usr/lib/node_modules), so a `-g`
 # install as the non-root user fails with EACCES. Point the prefix at the user's
 # ~/.local instead — already on PATH above, and the same place tier 1 puts Claude
@@ -106,19 +125,21 @@ ENV EDITOR=vim \
 ENV NPM_CONFIG_PREFIX="/home/$USERNAME/.local"
 
 USER $USERNAME
-ARG OPENCODE_VERSION=latest
-ARG AI_SDK_OPENAI_COMPAT_VERSION=latest
+ARG OPENCODE_VERSION=1.19.6
+ARG AI_SDK_OPENAI_COMPAT_VERSION=2.0.41
 RUN npm install -g "opencode-ai@${OPENCODE_VERSION}" \
     && npm install -g "@ai-sdk/openai-compatible@${AI_SDK_OPENAI_COMPAT_VERSION}" \
     && opencode --version
 
 # The two installs above are SUFFICIENT — verified by running a full agentic turn
 # in a live tier-2 sandbox (model round-trip + write tool + bash tool, all with no
-# egress). So opencode reads the provider SDK from node_modules rather than
-# populating a cache of its own on first use, and nothing it needs is fetched
-# lazily at runtime. An earlier NOTE here proposed a build-time warm (invoke
-# opencode once during the build and tolerate the connection failure) as a
-# contingency; that contingency is not needed and is not implemented.
+# egress; commit 06416f5). Assuming that 2026-08-05 install (no version recorded)
+# was 1.17.0 or later, that verifying turn ran on an opencode that bundled
+# @ai-sdk/openai-compatible (opencode-sandbox/NOTES.md, dated bundling check), so
+# nothing proved the global SDK install was loaded from node_modules. An earlier
+# NOTE here proposed a build-time warm (invoke opencode once during the build and
+# tolerate the connection failure) as a contingency; that contingency is not
+# needed and is not implemented.
 #
 # Note what `opencode --version` alone would NOT have proven: only that the bin
 # shim resolves. Lazy runtime fetching fails at first TOOL USE, not at startup,

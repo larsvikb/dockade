@@ -296,6 +296,11 @@ class ListingTests(unittest.TestCase):
         self.assertEqual(plan_schema["properties"]["blocked_by"]["type"], "array")
         self.assertEqual(plan_schema["properties"]["blocked_by"]["items"],
                          {"type": "integer"})
+        edit_proposal = next(t for t in tools.listing() if t["name"] == "edit_proposal")
+        edit_schema = edit_proposal["inputSchema"]
+        self.assertNotIn("parent", edit_schema["required"])
+        self.assertEqual(edit_schema["properties"]["parent"]["type"],
+                         ["integer", "null"])
 
 
 class DescriptionTests(unittest.TestCase):
@@ -418,6 +423,14 @@ class DescriptionTests(unittest.TestCase):
                      "small changes outrank tidiness"):
             with self.subTest(span=span):
                 self.assertIn(span, rule)
+        mechanics = said[said.index("The body says what and why"):]
+        self.assertIn("`edit_proposal`'s `parent`", mechanics)
+        [propose_parent] = [p for p in tools.TOOLS["propose"].params if p.name == "parent"]
+        self.assertIn("`proposed`", propose_parent.description)
+        edit_said = " ".join(self.described("edit_proposal").split())
+        for phrase in ("`parent`", "`proposed`", "unclaimed"):
+            with self.subTest(edit_proposal=phrase):
+                self.assertIn(phrase, edit_said)
 
     def test_search_tasks_says_how_many_matching_notes_a_hit_carries(self):
         self.assertIn(f"up to {reg.notes.IN_READ} matching notes",
@@ -721,6 +734,21 @@ class CallTests(_Store):
                 body="Every 30 days.", severity=None)
         self.assertEqual(self.ok("get_task", task=task)["body"], "Every 30 days.")
         self.assertEqual(self.ok("repos")[0]["name"], "gadgets")
+
+    def test_edit_proposal_sets_and_leaves_parent_through_the_wire(self):
+        objective = self.ok("propose", agent=ALICE, repo="widgets", title="Objective",
+                            body="Parent.")["task"]
+        task = self.ok("propose", agent=ALICE, repo="widgets", title="Child",
+                       body="Child.")["task"]
+        self.ok("edit_proposal", agent=ALICE, repo="widgets", task=task, revision=1,
+                parent=objective)
+        self.assertEqual(self.ok("get_task", task=task)["parent"]["id"], objective)
+        # Explicit null leaves even an open parent untouched.
+        op.move(objective, 1, "open")
+        self.ok("edit_proposal", agent=ALICE, repo="widgets", task=task, revision=2,
+                body="Edited.", parent=None)
+        got = self.ok("get_task", task=task)
+        self.assertEqual((got["body"], got["parent"]["id"]), ("Edited.", objective))
 
     def test_the_search_tool_finds_every_state_and_takes_none(self):
         closed = op.create("widgets", "Rotate keys", "B", "closed")["task"]

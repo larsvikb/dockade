@@ -98,7 +98,7 @@ another's work. Separation that must hold is a second registry with its own stor
 
 **The spec is settled in `proposed` and frozen at `refined`.** The spec is the body and
 the plan (see "Plans"). Any agent may edit a proposed task's title, body, severity,
-kind and blockers, but only the holder while it is claimed. From `refined` on, only the
+kind, parent and blockers, but only the holder while it is claimed. From `refined` on, only the
 operator may, so what an implementer reads is what the operator approved. The operator
 moves any task to any state, but to `refined` only with a current plan, and to `open`
 never while that plan has a decision unanswered: a trivial proposal can go straight to
@@ -211,7 +211,13 @@ between tasks; a task is blocked until every blocker is `closed`, since `landing
 not landed.
 
 Both stay inside one repo, and neither may loop: a re-parent that would make a task its
-own ancestor is refused, and so is a blocker that already waits on the task. Blockers
+own ancestor is refused, and so is a blocker that already waits on the task. An agent's
+`parent` must be `proposed` in both `propose` and `edit_proposal`, since a task past
+`proposed` may have a plan under review or approved, or is parked or closed; `edit_proposal` also needs both the new
+and any current parent unclaimed, so regrouping does not shift children under a claimed
+objective's refiner (including the editing agent's own claim). `propose` keeps no claim
+check because a refiner splits its claimed task with `propose`. Removing a parent and
+any other regrouping stay the operator's `reparent`. Blockers
 freeze for agents at `refined` with the rest of the spec, since the order is part of the
 plan the operator approves. A planner may add blockers at hand-in (`submit_plan`),
 add-only and in the same write, so the order the operator approves arrives with the

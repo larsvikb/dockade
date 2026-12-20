@@ -20,6 +20,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -543,7 +544,7 @@ class StatusLineTests(unittest.TestCase):
         self.plain = Path(tmp.name) / "widgets"
         self.plain.mkdir()
 
-    def raw(self, payload: dict, launch_id: str | None = None) -> str:
+    def raw(self, payload: object, launch_id: str | None = None) -> str:
         """What the script prints, colours and all."""
         env = {k: v for k, v in os.environ.items() if k != "DOCKADE_SESSION_ID"}
         if launch_id is not None:
@@ -554,7 +555,7 @@ class StatusLineTests(unittest.TestCase):
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         return proc.stdout
 
-    def line(self, payload: dict, launch_id: str | None = None) -> str:
+    def line(self, payload: object, launch_id: str | None = None) -> str:
         """What the script prints, with its own colours taken out."""
         return self._SGR.sub("", self.raw(payload, launch_id))
 
@@ -713,13 +714,69 @@ class StatusLineTests(unittest.TestCase):
     def test_the_directory_is_the_workspaces_then_the_cwds_then_a_placeholder(self):
         other = self.plain.parent / "gadgets"
         other.mkdir()
-        for payload, shown in (
-                ({"workspace": {"current_dir": str(self.plain)}, "cwd": str(other)},
+        for name, payload, shown in (
+                ("current_dir",
+                 {"workspace": {"current_dir": str(self.plain)}, "cwd": str(other)},
                  "widgets"),
-                ({"cwd": str(other)}, "gadgets"),
-                ({}, "workspace")):
-            with self.subTest(shown=shown):
+                ("cwd only", {"cwd": str(other)}, "gadgets"),
+                ("empty", {}, "workspace"),
+                ("non-object workspace", {"workspace": "x", "cwd": str(other)},
+                 "gadgets"),
+                ("non-string current_dir",
+                 {"workspace": {"current_dir": 123}, "cwd": str(other)}, "gadgets"),
+                ("non-string cwd", {"cwd": ["a", "b"]}, "workspace")):
+            with self.subTest(case=name):
                 self.assertEqual(self.line(payload), f"🔒 sandbox · {shown}")
+
+    def test_a_non_object_top_level_payload_shows_the_sandbox_and_placeholder(self):
+        for name, payload in (("array", []), ("string", "hello")):
+            with self.subTest(payload=name):
+                self.assertEqual(self.line(payload), "🔒 sandbox · workspace")
+
+    def test_a_non_object_rate_limit_or_context_drops_only_its_segment(self):
+        base = "🔒 sandbox · widgets · id abcdef01"
+        ctx = " · ctx 142k/1M 14%"
+        limits = " · 5h 30% · 7d 60%"
+        for name, bad in (("string", "x"), ("number", 42), ("array", [1])):
+            with self.subTest(field="rate_limits", value=name):
+                self.assertEqual(self.line(self.claude(rate_limits=bad)), base + ctx)
+            with self.subTest(field="five_hour", value=name):
+                self.assertEqual(
+                    self.line(self.claude(rate_limits={
+                        "five_hour": bad, "seven_day": {"used_percentage": 60}})),
+                    base + ctx + " · 7d 60%")
+            with self.subTest(field="context_window", value=name):
+                self.assertEqual(self.line(self.claude(context_window=bad)),
+                                 base + limits)
+
+    def test_rate_limit_fields_accept_only_bounded_numbers(self):
+        base = "🔒 sandbox · widgets · id abcdef01 · ctx 142k/1M 14%"
+        # Place the reset mid-minute so a second ticking between Python and bash
+        # stays inside 2h1m; without floor(), reset_fmt strips the decimal point.
+        future = int(time.time()) + 7290
+        for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+            for name, value, shown in (
+                    ("tiny float", 1e-7, f" · {label} 0%"),
+                    ("string", "abc", ""),
+                    ("null", None, ""),
+                    ("negative", -1, ""),
+                    ("above cap", 10**6 + 1, "")):
+                with self.subTest(window=key, used_percentage=name):
+                    self.assertEqual(
+                        self.line(self.claude(
+                            rate_limits={key: {"used_percentage": value}})),
+                        base + shown)
+            for name, reset, shown in (
+                    ("float mid-minute", future + 0.5, " ⟳2h1m"),
+                    ("numeric string", str(future), ""),
+                    ("above cap", 10**12, ""),
+                    ("negative future epoch", -future, "")):
+                with self.subTest(window=key, resets_at=name):
+                    self.assertEqual(
+                        self.line(self.claude(
+                            rate_limits={key: {"used_percentage": 30,
+                                               "resets_at": reset}})),
+                        f"{base} · {label} 30%{shown}")
 
     def test_the_branch_shows_inside_a_repo_only(self):
         self.assertEqual(self.line(self.agy()), "🔒 sandbox · widgets")
@@ -737,11 +794,20 @@ class StatusLineTests(unittest.TestCase):
                          ("a zero size", window(context_window_size=0)),
                          ("a string total", window(total_input_tokens="142000")),
                          ("a string size", window(context_window_size="1000000")),
+                         ("a total below 1", window(total_input_tokens=0.5)),
+                         ("a size below 1", window(context_window_size=0.5)),
+                         ("a total above cap", window(total_input_tokens=10**15 + 1)),
+                         ("a size above cap", window(context_window_size=10**15 + 1)),
                          ("no size", {"total_input_tokens": 142000,
                                       "current_usage": {"input_tokens": 1}})):
             with self.subTest(case=name):
                 self.assertEqual(self.line(self.claude(context_window=cw)),
                                  "🔒 sandbox · widgets · id abcdef01 · 5h 30% · 7d 60%")
+        with self.subTest(case="float total and size are floored"):
+            self.assertEqual(
+                self.line(self.claude(context_window=window(
+                    total_input_tokens=142000.5, context_window_size=1000000.9))),
+                "🔒 sandbox · widgets · id abcdef01 · ctx 142k/1M 14% · 5h 30% · 7d 60%")
 
 
 if __name__ == "__main__":

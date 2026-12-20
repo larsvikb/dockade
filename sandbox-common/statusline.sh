@@ -32,7 +32,8 @@
 # from any API call. The sandbox has no direct egress by design (see DESIGN.md),
 # so a network call here would be blocked and would need embedded credentials.
 # The size is read rather than inferred from the model id, which does not carry
-# it: claude-opus-5-5 has a 1M window and no [1m] suffix.
+# it: claude-opus-5-5 has a 1M window and no [1m] suffix. A wrong-typed or
+# out-of-range context field drops only its segment.
 #
 # The 5h/7d rate-limit percentages arrive on stdin too (.rate_limits.*), so they
 # likewise need no network call: Claude Code fills them from its own inference
@@ -42,14 +43,20 @@
 # agy sends no .rate_limits; it sends a .quota object in their place (NOTES.md,
 # "agy 1.5.17's status line, before and after a turn"), from about 2 s after it
 # starts ("agy 1.5.21's quota, from startup"), whose buckets show when .rate_limits
-# is absent or null: `3p 5h`, `3p wk` and `gem wk`.
+# is absent or null: `3p 5h`, `3p wk` and `gem wk`. A wrong-typed or out-of-range
+# rate-limit field drops only its segment (or, for resets_at, only the countdown).
 set -euo pipefail
 
 input="$(cat)"
 
-field() { printf '%s' "$input" | jq -r "$1"; }
+# Run a jq filter under `try ... catch empty` so a wrong-typed object step (or a
+# non-object top-level payload) yields nothing instead of failing the script.
+# Compile errors are not caught by `try`.
+field() { printf '%s' "$input" | jq -r "try ($1) catch empty"; }
 
-cwd="$(field '.workspace.current_dir // .cwd // ""')"
+# Guard each alternative so a non-object .workspace or non-string current_dir
+# falls through to .cwd, and a non-string cwd falls to the placeholder directory.
+cwd="$(field '(.workspace | objects | .current_dir | strings) // (.cwd | strings) // ""')"
 # Only the characters an agent id may hold (taskdb's pattern), so nothing else reaches
 # the terminal.
 session="${DOCKADE_SESSION_ID:-}"
@@ -64,11 +71,15 @@ dir="${dir//[[:cntrl:]]/}"
 
 # Claude's rate-limit windows: percentage of each rolling limit consumed (0-100,
 # may be a float) plus the epoch-seconds instant the window resets. Either may be
-# absent (see header) — // empty yields "" so the segment is simply skipped.
-lim5h="$(field '.rate_limits.five_hour.used_percentage // empty')"
-lim5h_reset="$(field '.rate_limits.five_hour.resets_at // empty')"
-lim7d="$(field '.rate_limits.seven_day.used_percentage // empty')"
-lim7d_reset="$(field '.rate_limits.seven_day.resets_at // empty')"
+# absent (see header) — a missing, non-number, or out-of-range field yields "" so
+# the segment (or, for resets_at, the countdown) is skipped. Each value is floored
+# before bounding so fractions such as 1e-7 or 0.5 become 0 and values stay plain
+# integers rather than exponent form (jq 1.7 prints 1e16 and up in exponent form):
+# used_percentage in [0, 1e6], resets_at in (0, 1e11].
+lim5h="$(field '.rate_limits.five_hour.used_percentage | numbers | floor | select(. >= 0 and . <= 1e6)')"
+lim5h_reset="$(field '.rate_limits.five_hour.resets_at | numbers | floor | select(. > 0 and . <= 1e11)')"
+lim7d="$(field '.rate_limits.seven_day.used_percentage | numbers | floor | select(. >= 0 and . <= 1e6)')"
+lim7d_reset="$(field '.rate_limits.seven_day.resets_at | numbers | floor | select(. > 0 and . <= 1e11)')"
 
 # agy's quota buckets, read only without .rate_limits so a Claude payload renders as
 # it always has. Only the three measured keys, in this order, each under a label of
@@ -103,9 +114,12 @@ fi
 # of 0), so the segment is skipped in both. agy before its first turn sends both
 # figures as 0 and current_usage as null, so it is skipped there too; after one,
 # total_input_tokens is agy's own context figure, the one its used_percentage is
-# taken from. `numbers` keeps anything but a JSON number out of the arithmetic.
-used="$(field '.context_window | select(.current_usage != null) | .total_input_tokens | numbers | select(. > 0)')"
-ctx_limit="$(field '.context_window.context_window_size | numbers | select(. > 0)')"
+# taken from. `numbers` keeps anything but a JSON number out of the arithmetic,
+# `floor` runs before the bound so a fraction like 0.5 becomes 0 and drops the
+# segment rather than reaching bash as a divisor of 0 (and floats never fail
+# `$(( ))`), and the 1e15 cap keeps values in plain-integer form.
+used="$(field '.context_window | select(.current_usage != null) | .total_input_tokens | numbers | floor | select(. > 0 and . <= 1e15)')"
+ctx_limit="$(field '.context_window.context_window_size | numbers | floor | select(. > 0 and . <= 1e15)')"
 
 # ANSI colors — status lines render with color.
 dim=$'\033[2m'; green=$'\033[32m'; yellow=$'\033[33m'; red=$'\033[31m'; cyan=$'\033[36m'; reset=$'\033[0m'

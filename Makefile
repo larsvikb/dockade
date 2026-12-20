@@ -1070,18 +1070,56 @@ CURL_IMAGE ?= curlimages/curl:latest
 # Reads the SSE reply on stdin. Exists mostly to make the failure modes legible: the
 # server answers a bad bearer with a bare line of prose and no JSON at all, which
 # `jq` reports as a parse error rather than as what happened.
+# Takes the response by tool-gateway/discovery.py's rule, not the first payload.
 define MCP_TOOLS_PY
 import json, os, sys
+
+# The JSON-RPC id in the mcp-tools recipe's -d body.
+REQUEST_ID = 1
 
 raw = sys.stdin.read()
 payloads = [line[6:] for line in raw.splitlines() if line.startswith("data: ")]
 if not payloads:
     sys.exit(f"mcp-tools: not an MCP reply — the server said: {raw.strip()[:200]!r}")
-if os.environ.get("MCP_RAW"):
-    print(payloads[0])
-    sys.exit(0)
 
-message = json.loads(payloads[0])
+reply = None
+message = None
+first_json = None
+first_non_json = None
+for payload in payloads:
+    if not payload.strip():
+        continue
+    try:
+        parsed = json.loads(payload)
+    except ValueError:
+        if first_non_json is None:
+            first_non_json = payload
+        continue
+    if first_json is None:
+        first_json = payload
+    if not isinstance(parsed, dict):
+        continue
+    ident = parsed.get("id")
+    if "method" not in parsed and (
+        ident is None or (not isinstance(ident, bool) and ident == REQUEST_ID)
+    ):
+        reply = payload
+        message = parsed
+        break
+
+if os.environ.get("MCP_RAW"):
+    if reply is not None:
+        print(reply)
+        sys.exit(0)
+    if first_json is not None:
+        print(first_json)
+        sys.exit(0)
+if message is None:
+    shown = (
+        first_non_json if first_non_json is not None
+        else (first_json if first_json is not None else payloads[0])
+    )
+    sys.exit(f"mcp-tools: not an MCP reply — the server said: {shown.strip()[:200]!r}")
 if "error" in message:
     sys.exit(f"mcp-tools: the server returned an error — {message['error']}")
 result = message["result"]

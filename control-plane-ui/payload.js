@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /* The agent-authored payload on a tool card, from the JSON text the gateway sent to
- * what the operator reads: the summary line, the indented and coloured pieces, the
- * layout check for held JSON results (`resultLayout`, `RESULT_DEPTH_MAX`), and the
+ * what the operator reads: the summary line, the nesting check shared with held
+ * results (`nestingDepth`, `RESULT_DEPTH_MAX`), the indented and coloured pieces, the
+ * layout check for held JSON results (`resultLayout`), and the
  * invisible-character check that decides whether the escaped form is shown first. The
  * same check words the result a call run before its card returned (`resultDisclosure`).
  *
@@ -11,14 +12,44 @@
  */
 import { escapeNonAscii, isHidden, NON_ASCII_RE } from "./escape.js";
 
-// The summary line above a tool ask's arguments. The payload always starts open: the
-// box's max-height (`.payload pre` in index.html) is what keeps a long one from
-// pushing the rest of the queue off screen, and a fold on top of it cost a click on
-// every review. The byte count says how much there is to scroll through.
+// Deepest `{`/`[` nesting outside string literals, walking as payloadTokens walks:
+// escapes skipped, an unclosed string runs to the end, and a closing bracket never
+// takes the count below zero. It never parses. It counts brackets rather than drawn
+// indent — `{}` and an inline array each count as a level — so callers agree on
+// depth regardless of how a container is drawn.
+export function nestingDepth(text) {
+  const src = typeof text === "string" ? text : "";
+  let depth = 0, max = 0, inString = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+      if (depth > max) max = depth;
+    } else if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    }
+  }
+  return max;
+}
+
+// The summary line above a tool ask's arguments, and whether the card indents them.
+// The payload always starts open: the box's max-height (`.payload pre` in index.html)
+// is what keeps a long one from pushing the rest of the queue off screen, and a fold
+// on top of it cost a click on every review. The byte count says how much there is to
+// scroll through. Past RESULT_DEPTH_MAX levels of nesting the arguments stay as sent,
+// with neither indentation nor `↵` breaks, and the summary says so.
 export function payloadDisclosure(argsJson) {
   const text = typeof argsJson === "string" ? argsJson : "";
   const bytes = text.length;
-  return { bytes, summary: `arguments · ${bytes} bytes` };
+  const indented = nestingDepth(text) <= RESULT_DEPTH_MAX;
+  const summary = `arguments · ${bytes} bytes`
+    + (indented ? "" : ` · nested past ${RESULT_DEPTH_MAX} levels, shown as sent`);
+  return { bytes, indented, summary };
 }
 
 // The payload one line per field, indented by depth. WHITESPACE ONLY, added outside
@@ -108,9 +139,10 @@ function pushString(text, start, depth, breaks, push) {
   return end;
 }
 
-// Maximum container nesting depth `resultLayout` indents. Each line indents by 2 *
-// depth spaces (so worst-case length is lines * depth, roughly 4096 * depth); deeper
-// results stay raw so a deeply nested payload cannot blow up the card's DOM.
+// Maximum container nesting depth `resultLayout` and `payloadDisclosure` indent.
+// Each line indents by 2 * depth spaces (so worst-case length is lines * depth,
+// roughly 4096 * depth); deeper payloads and results stay as sent so deep nesting
+// cannot blow up the card's DOM.
 export const RESULT_DEPTH_MAX = 32;
 
 // One pass over a held result's view (`_view` in tool-gateway/execute.py) without
@@ -125,7 +157,7 @@ export const RESULT_DEPTH_MAX = 32;
 // `↵` breaks, so a top-level string is shown as sent. Also null for an empty/blank
 // view, a lone `\r` outside strings (a hazard that stripping would hide), raw
 // U+0000..U+001F inside strings, trailing non-whitespace (e.g. a second JSON block),
-// or nesting deeper than RESULT_DEPTH_MAX.
+// or nesting deeper than RESULT_DEPTH_MAX (counted by `nestingDepth`).
 export function resultLayout(view, cut = false) {
   const text = typeof view === "string" ? view : "";
   const n = text.length;
@@ -246,12 +278,12 @@ export function resultLayout(view, cut = false) {
     return k < lit.length ? "cut" : "ok";
   };
 
-  const readValue = (depth) => {
+  const readValue = () => {
     if (!skipWs()) return "bad";
     if (i >= n) return "cut";
     const ch = text[i];
-    if (ch === "{") return readObject(depth + 1);
-    if (ch === "[") return readArray(depth + 1);
+    if (ch === "{") return readObject();
+    if (ch === "[") return readArray();
     if (ch === '"') return readString();
     if (ch === "-" || (ch >= "0" && ch <= "9")) return readNumber();
     if (ch === "t") return readLiteral("true");
@@ -260,8 +292,7 @@ export function resultLayout(view, cut = false) {
     return "bad";
   };
 
-  const readObject = (depth) => {
-    if (depth > RESULT_DEPTH_MAX) return "bad";
+  const readObject = () => {
     out.push("{");
     i++;
     if (!skipWs()) return "bad";
@@ -280,7 +311,7 @@ export function resultLayout(view, cut = false) {
       if (text[i] !== ":") return "bad";
       out.push(":");
       i++;
-      const valRes = readValue(depth);
+      const valRes = readValue();
       if (valRes !== "ok") return valRes;
       if (!skipWs()) return "bad";
       if (i >= n) return "cut";
@@ -297,8 +328,7 @@ export function resultLayout(view, cut = false) {
     }
   };
 
-  const readArray = (depth) => {
-    if (depth > RESULT_DEPTH_MAX) return "bad";
+  const readArray = () => {
     out.push("[");
     i++;
     if (!skipWs()) return "bad";
@@ -309,7 +339,7 @@ export function resultLayout(view, cut = false) {
       return "ok";
     }
     while (true) {
-      const valRes = readValue(depth);
+      const valRes = readValue();
       if (valRes !== "ok") return valRes;
       if (!skipWs()) return "bad";
       if (i >= n) return "cut";
@@ -327,7 +357,8 @@ export function resultLayout(view, cut = false) {
   if (!skipWs() || i >= n) return null;
   const first = text[i];
   if (first !== "{" && first !== "[") return null;
-  const res = first === "{" ? readObject(1) : readArray(1);
+  if (nestingDepth(text) > RESULT_DEPTH_MAX) return null;
+  const res = first === "{" ? readObject() : readArray();
   if (res === "bad") return null;
   if (res === "cut") return cut ? { kind: "cut", stripped: out.join("") } : null;
   if (!skipWs() || i < n) return null;

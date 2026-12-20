@@ -336,9 +336,9 @@ const owner = {
                "conflictDeparture", "persistPreview",
                "requestsLabel", "cardSubject", "pendingAnnouncement",
                "approvalNotices", "shouldNotify", "notifyButton"],
-  "payload.js": ["payloadDisclosure", "payloadTokens", "indentPayload",
-                 "resultLayout", "payloadHazards", "renderPayload",
-                 "resultDisclosure"],
+  "payload.js": ["nestingDepth", "payloadDisclosure", "payloadTokens",
+                 "indentPayload", "resultLayout", "payloadHazards",
+                 "renderPayload", "resultDisclosure"],
   "provenance.js": ["shortActor"],
   "time.js": ["fmtTime", "fmtStamp", "fmtInstant", "durationWords"],
 };
@@ -838,6 +838,41 @@ console.log(JSON.stringify({
     short: m.payloadDisclosure('{"a":1}'),
     long: m.payloadDisclosure("x".repeat(5000)),
     missing: m.payloadDisclosure(undefined),
+    nesting: {
+      scalar: m.nestingDepth("null"),
+      number: m.nestingDepth("123"),
+      bare_string: m.nestingDepth('"hello"'),
+      missing: m.nestingDepth(undefined),
+      empty: m.nestingDepth(""),
+      empty_obj: m.nestingDepth("{}"),
+      inline_array: m.nestingDepth("[1,2]"),
+      flat_obj: m.nestingDepth('{"a":1}'),
+      nested_3: m.nestingDepth('{"a":[{"b":1}]}'),
+      brackets_in_string: m.nestingDepth('{"a":"[[[{"}'),
+      escaped_quote: m.nestingDepth('{"a":"\\"[[["}'),
+      escaped_backslash: m.nestingDepth('{"a":"\\\\","b":[[1]]}'),
+      unclosed_string: m.nestingDepth('{"a":"[[['),
+      trailing_backslash: m.nestingDepth('{"a":"\\'),
+      floor_at_zero: m.nestingDepth("]][[["),
+      sibling_objs: m.nestingDepth('{"a":{},"b":{}}'),
+      sibling_arrays: m.nestingDepth("[[],[]]"),
+      deeper_then_shallower: m.nestingDepth("[[[]]][[]]"),
+    },
+    disclosure_at_max: m.payloadDisclosure(
+      "[".repeat(m.RESULT_DEPTH_MAX) + "]".repeat(m.RESULT_DEPTH_MAX)),
+    disclosure_past_max: m.payloadDisclosure(
+      "[".repeat(m.RESULT_DEPTH_MAX + 1) + "]".repeat(m.RESULT_DEPTH_MAX + 1)),
+    disclosure_4096: m.payloadDisclosure("[".repeat(4096) + "]".repeat(4096)),
+    agree_at_max: (() => {
+      const s = "[".repeat(m.RESULT_DEPTH_MAX - 1) + '["[["]'
+        + "]".repeat(m.RESULT_DEPTH_MAX - 1);
+      return { layout: m.resultLayout(s), disclosure: m.payloadDisclosure(s) };
+    })(),
+    agree_past_max: (() => {
+      const s = "[".repeat(m.RESULT_DEPTH_MAX) + '["[["]'
+        + "]".repeat(m.RESULT_DEPTH_MAX);
+      return { layout: m.resultLayout(s), disclosure: m.payloadDisclosure(s) };
+    })(),
     // Read off the card's own absolute deadline, so it works before /api/config has
     // answered and needs no knowledge of the backend's tool window.
     remaining_mid: m.toolRemaining(1000, 400 * 1000),
@@ -2342,13 +2377,16 @@ class PageScriptTests(unittest.TestCase):
         # PayloadHazardTests); the count is what says how much there is to scroll.
         tool = self.probe["tool"]
         self.assertEqual(tool["short"]["bytes"], 7)
+        self.assertIs(tool["short"]["indented"], True)
         self.assertEqual(tool["long"]["bytes"], 5000)
+        self.assertIs(tool["long"]["indented"], True)
         self.assertIn("5000 bytes", tool["long"]["summary"])
 
     def test_a_missing_payload_is_zero_bytes_rather_than_a_crash(self):
         # A card that threw while building would take the whole queue's render with
         # it, which is a governance outage caused by one malformed row.
         self.assertEqual(self.probe["tool"]["missing"]["bytes"], 0)
+        self.assertIs(self.probe["tool"]["missing"]["indented"], True)
 
     def test_a_tool_countdown_reads_its_own_deadline(self):
         # Absolute and per-card, so it counts down before /api/config has answered and
@@ -7719,15 +7757,25 @@ class PayloadHazardTests(unittest.TestCase):
 
     def test_only_the_danger_tier_rewrites_the_card(self):
         # Source-level, like the other DOM assertions in this file: escaped-first is
-        # keyed on `danger`, the note appears for either tier, and every card starts
-        # open, dangerous or not.
+        # keyed on `danger`, the note appears for either tier, every card starts
+        # open, dangerous or not, and both payloadTokens calls sit behind `indented`.
         src = APP_JS.read_text()
         self.assertRegex(src, r'const danger = hazards\.level === "danger"')
-        self.assertRegex(src, r"renderPayload\(pre, danger \? escaped : raw\)")
+        self.assertRegex(
+            src,
+            r"if \(disclosure\.indented\) \{\s*"
+            r"const raw = payloadTokens\(a\.args_json, \{ breaks: true \}\);\s*"
+            r"const escaped = payloadTokens\(hazards\.escaped\);\s*"
+            r"show = on => renderPayload\(pre, on \? escaped : raw\);\s*"
+            r"\} else \{\s*"
+            r"show = on => \{ pre\.textContent = on \? hazards\.escaped "
+            r": a\.args_json; \};\s*\}",
+        )
+        self.assertRegex(src, r"show\(danger\);")
         self.assertRegex(src, r"box\.checked = checked")
         self.assertRegex(src, r"onChange\(box\.checked\)")
         self.assertRegex(src, r'check\("escaped", danger, show\)')
-        self.assertRegex(src, r"on => renderPayload\(pre, on \? escaped : raw\)")
+        self.assertRegex(src, r"hazardRow\(hazards, show\)")
         self.assertRegex(src, r"details\.open = true;")
         self.assertRegex(src, r'if \(hazards\.level !== "none"\)')
         # A held result: plain text when not JSON, indented via renderPayload with
@@ -7870,11 +7918,86 @@ class PayloadIndentTests(unittest.TestCase):
         src = APP_JS.read_text()
         self.assertRegex(src, r"payloadHazards\(a\.args_json\)")
         self.assertRegex(src, r"payloadDisclosure\(a\.args_json\)")
-        # Breaks in the raw view only: the escaped view is the exact bytes, and the
-        # danger tier's default.
+        # Both payloadTokens calls sit behind `disclosure.indented`; breaks in the raw
+        # view only, because the escaped view is the exact bytes and the danger tier's
+        # default.
+        card = re.search(r"function buildToolCard\(a\) \{(.*?)\n  \}", src, re.S)
+        self.assertIsNotNone(card, "buildToolCard not found")
+        body = card.group(1)
+        self.assertEqual(len(re.findall(r"\bpayloadTokens\(", body)), 2)
         self.assertRegex(
-            src, r"const raw = payloadTokens\(a\.args_json, \{ breaks: true \}\)")
-        self.assertRegex(src, r"const escaped = payloadTokens\(hazards\.escaped\);")
+            body,
+            r"if \(disclosure\.indented\) \{\s*"
+            r"const raw = payloadTokens\(a\.args_json, \{ breaks: true \}\);\s*"
+            r"const escaped = payloadTokens\(hazards\.escaped\);",
+        )
+
+    def test_nesting_depth_counts_open_brackets_outside_strings(self):
+        n = self.probe["tool"]["nesting"]
+        for name, expected in (
+            ("scalar", 0),
+            ("number", 0),
+            ("bare_string", 0),
+            ("missing", 0),
+            ("empty", 0),
+            ("empty_obj", 1),
+            ("inline_array", 1),
+            ("flat_obj", 1),
+            ("nested_3", 3),
+            ("brackets_in_string", 1),
+            ("escaped_quote", 1),
+            ("escaped_backslash", 3),
+            ("unclosed_string", 1),
+            ("trailing_backslash", 1),
+            ("floor_at_zero", 3),
+            ("sibling_objs", 2),
+            ("sibling_arrays", 2),
+            ("deeper_then_shallower", 3),
+        ):
+            with self.subTest(name):
+                self.assertEqual(n[name], expected)
+
+    def test_payload_disclosure_bounds_indent_at_result_depth_max(self):
+        tool = self.probe["tool"]
+        self.assertEqual(tool["disclosure_at_max"], {
+            "bytes": 64,
+            "indented": True,
+            "summary": "arguments · 64 bytes",
+        })
+        self.assertEqual(tool["disclosure_past_max"], {
+            "bytes": 66,
+            "indented": False,
+            "summary": "arguments · 66 bytes · nested past 32 levels, shown as sent",
+        })
+        self.assertEqual(tool["disclosure_4096"], {
+            "bytes": 8192,
+            "indented": False,
+            "summary": "arguments · 8192 bytes · nested past 32 levels, shown as sent",
+        })
+
+    def test_result_layout_and_payload_disclosure_agree_with_string_brackets(self):
+        tool = self.probe["tool"]
+        self.assertEqual(tool["agree_at_max"]["layout"]["kind"], "whole")
+        self.assertIs(tool["agree_at_max"]["disclosure"]["indented"], True)
+        self.assertIsNone(tool["agree_past_max"]["layout"])
+        self.assertIs(tool["agree_past_max"]["disclosure"]["indented"], False)
+
+    def test_disclosure_uses_result_depth_max_and_layout_calls_nesting_depth(self):
+        src = PAYLOAD_JS.read_text()
+        disc = re.search(
+            r"export function payloadDisclosure\(argsJson\) \{(.*?)\n\}", src, re.S)
+        self.assertIsNotNone(disc, "payloadDisclosure not found")
+        self.assertIn("nestingDepth(text) <= RESULT_DEPTH_MAX", disc.group(1))
+        self.assertIn("nested past ${RESULT_DEPTH_MAX} levels, shown as sent",
+                      disc.group(1))
+        self.assertNotIn("32", disc.group(1))
+        layout = re.search(
+            r"export function resultLayout\(view, cut = false\) \{(.*?)\n\}",
+            src, re.S)
+        self.assertIsNotNone(layout, "resultLayout not found")
+        self.assertIn("if (nestingDepth(text) > RESULT_DEPTH_MAX) return null;",
+                      layout.group(1))
+        self.assertNotIn("depth > RESULT_DEPTH_MAX", layout.group(1))
 
     def test_a_newline_in_a_string_is_a_marked_break_one_level_in(self):
         self.assertEqual(self.probe["tool"]["breaks_body"],

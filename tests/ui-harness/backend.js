@@ -247,6 +247,27 @@ export const RUN_FIRST_JSON_CUT = {
   },
 };
 
+// Deeply nested tool-card argument fixtures for approval.test.js: 32 levels
+// (indented), and 33 levels (shown as sent) with a `\n` escape, a U+202E override
+// (danger), and an `é` (note).
+const nest = (depth, inner) => "[".repeat(depth) + inner + "]".repeat(depth);
+export const DEEP_HOLD_32 = {
+  id: "tool-deep-32", kind: "tool", server: "mcp-github", tool: "deep_call",
+  ts: NOW + 40, deadline: NOW + 160, client: "172.28.0.5", sandbox_prefix: SANDBOX,
+  args_json: nest(31, '["ok"]'),
+  pin_options: { fields: [], unpinnable: [], refused: "nothing to pin",
+                 stale: [], timed_refused: null },
+};
+export const DEEP_HOLD_33 = {
+  ...DEEP_HOLD_32, id: "tool-deep-33", args_json: nest(32, '["a\\nb"]'),
+};
+export const DEEP_HOLD_33_DANGER = {
+  ...DEEP_HOLD_32, id: "tool-deep-33-danger", args_json: nest(32, '["safe\u202eevil"]'),
+};
+export const DEEP_HOLD_33_NOTE = {
+  ...DEEP_HOLD_32, id: "tool-deep-33-note", args_json: nest(32, '["café"]'),
+};
+
 // The record view, two pages of it: the first says there is an older one, and the
 // second, asked for with that cursor, says there is not. Only the first carries a
 // fail-closed denial, so paging to the second shows the outage line going away: it

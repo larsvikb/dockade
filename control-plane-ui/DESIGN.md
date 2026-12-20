@@ -161,7 +161,9 @@ of escapes is the text most worth reading and the hardest to read. The mark is w
 keeps a break inside a string from passing for one between fields, so a payload
 carrying its own `↵` is named in the note, and shows it in the string's colour rather
 than the mark's. Nothing else is unescaped, and the escaped
-view shows `\n` as written. The other change to content runs the opposite way: a
+view shows `\n` as written. Past `RESULT_DEPTH_MAX` levels (`nestingDepth` in
+`control-plane-ui/payload.js`), the arguments, like a result, are shown as sent,
+without the indentation or the `↵` breaks. The other change to content runs the opposite way: a
 payload carrying a hidden character (`isHidden` in `ui-common/escape.js`, bar a
 U+FE0F directly after a pictographic emoji) is shown *escaped* by default, `\u202e` spelled out where it
 sits, with the raw text one click away — because a bidi override lets the browser

@@ -70,6 +70,13 @@ class _Store(unittest.TestCase):
     def open_task(self, title="A task", repo="widgets", **kw):
         return op.create(repo, title, "What to do.", "open", **kw)["task"]
 
+    def refine(self, task, repo="widgets", who=ALICE):
+        token = agent.claim_plan(who, repo, task, ["."])["token"]
+        return agent.submit_plan(
+            who, repo, task, token, approach="A.", footprint=["src"], tests="T.",
+            out_of_scope="None.", risks="R.", review_rounds=1,
+            review_verdict="Passes.")["revision"]
+
     def revision(self, task):
         return reads.get_task(task)["revision"]
 
@@ -185,6 +192,27 @@ class ProposeTests(_Store):
         self.assertEqual({b["id"] for b in reads.get_task(task)["blockers"]},
                          {first, second})
 
+    def test_propose_parent_must_be_proposed_and_may_be_claimed(self):
+        for state in ("refined", "open", "deferred", "closed"):
+            with self.subTest(state=state):
+                parent = self.propose(f"Parent {state}")
+                if state == "refined":
+                    self.refine(parent)
+                else:
+                    op.move(parent, 1, state)
+                refusal = self.refused(self.propose, f"Child {state}", parent=parent)
+                self.assertIn(str(parent), refusal.reason)
+                self.assertIn(state, refusal.reason)
+                self.assertIn("reparent", refusal.reason)
+                self.assertEqual(reads.get_task(parent)["children"], [])
+        self.assertEqual(reads.list_tasks("widgets", None)["total"], 4)
+        for holder in (BOB, ALICE):
+            with self.subTest(holder=holder):
+                parent = self.propose(f"Claimed {holder}")
+                agent.claim_plan(holder, "widgets", parent, ["."])
+                child = self.propose(f"Split {holder}", parent=parent)
+                self.assertEqual(reads.get_task(child)["parent"]["id"], parent)
+
 
 class EditProposalTests(_Store):
     def test_an_edit_names_the_revision_it_read(self):
@@ -237,6 +265,163 @@ class EditProposalTests(_Store):
         agent.edit_proposal(ALICE, "widgets", task, rev, blocked_by=[])
         self.assertEqual(op.history(task)["history"][-1]["detail"]["blocked_by"], [])
         self.assertEqual(reads.get_task(task)["blockers"], [])
+
+    def test_edit_proposal_sets_and_changes_parent_and_records_history(self):
+        first = self.propose("First objective")
+        second = self.propose("Second objective")
+        task = self.propose("Child")
+        # Setting where none was, parent-only (passes "nothing to change").
+        rev = agent.edit_proposal(ALICE, "widgets", task, 1, parent=first)["revision"]
+        self.assertEqual(rev, 2)
+        self.assertEqual(reads.get_task(task)["parent"]["id"], first)
+        detail = op.history(task)["history"][-1]["detail"]
+        self.assertEqual((detail["parent"], detail["parent_before"]), (first, None))
+        self.assertNotIn("parent_id", detail)
+        # Omitting parent records neither key and keeps the parent.
+        rev = agent.edit_proposal(ALICE, "widgets", task, rev, body="Edited.")["revision"]
+        detail = op.history(task)["history"][-1]["detail"]
+        self.assertNotIn("parent", detail)
+        self.assertNotIn("parent_before", detail)
+        self.assertEqual(reads.get_task(task)["parent"]["id"], first)
+        # Changing from one proposed, unclaimed parent to another, parent-only.
+        rev = agent.edit_proposal(ALICE, "widgets", task, rev, parent=second)["revision"]
+        self.assertEqual(rev, 4)
+        self.assertEqual(reads.get_task(task)["parent"]["id"], second)
+        detail = op.history(task)["history"][-1]["detail"]
+        self.assertEqual((detail["parent"], detail["parent_before"]), (second, first))
+        self.assertNotIn("parent_id", detail)
+
+    def test_edit_proposal_without_parent_leaves_open_or_claimed_parent(self):
+        open_parent = self.open_task("Open objective")
+        under_open = self.propose("Under open")
+        op.reparent(under_open, 1, open_parent)
+        rev = agent.edit_proposal(ALICE, "widgets", under_open, 2,
+                                  body="Refined wording.")["revision"]
+        self.assertEqual((reads.get_task(under_open)["parent"]["id"], rev),
+                         (open_parent, 3))
+        detail = op.history(under_open)["history"][-1]["detail"]
+        self.assertNotIn("parent", detail)
+        self.assertNotIn("parent_before", detail)
+
+        claimed_parent = self.propose("Claimed objective")
+        agent.claim_plan(BOB, "widgets", claimed_parent, ["."])
+        under_claimed = self.propose("Under claimed", parent=claimed_parent)
+        rev = agent.edit_proposal(ALICE, "widgets", under_claimed, 1,
+                                  body="Refined wording.")["revision"]
+        self.assertEqual((reads.get_task(under_claimed)["parent"]["id"], rev),
+                         (claimed_parent, 2))
+        detail = op.history(under_claimed)["history"][-1]["detail"]
+        self.assertNotIn("parent", detail)
+        self.assertNotIn("parent_before", detail)
+
+    def test_edit_proposal_refuses_bad_parents_from_check_parent(self):
+        elsewhere = self.propose("Elsewhere", repo="gadgets")
+        task = self.propose("Task")
+        child = self.propose("Child", parent=task)
+        grandchild = self.propose("Grandchild", parent=child)
+        # All targets are proposed and unclaimed so only check_parent can refuse them.
+        for label, bad_parent in (("other repo", elsewhere), ("self", task),
+                                  ("child", child), ("grandchild", grandchild)):
+            with self.subTest(case=label):
+                self.refused(agent.edit_proposal, ALICE, "widgets", task, 1,
+                             parent=bad_parent)
+                got = reads.get_task(task)
+                self.assertEqual((got["parent"], got["revision"]), (None, 1))
+
+    def test_edit_proposal_parent_obeys_claim_state_and_revision_guards(self):
+        parent = self.propose("Objective")
+        claimed = self.propose("Claimed")
+        token = agent.claim_plan(ALICE, "widgets", claimed, ["."])["token"]
+        self.refused(agent.edit_proposal, BOB, "widgets", claimed, 2, parent=parent,
+                     token=token)
+        self.refused(agent.edit_proposal, ALICE, "widgets", claimed, 2, parent=parent)
+        got = reads.get_task(claimed)
+        self.assertEqual((got["parent"], got["revision"]), (None, 2))
+        # The holder with its token can set an unclaimed proposed parent.
+        agent.edit_proposal(ALICE, "widgets", claimed, 2, parent=parent, token=token)
+        self.assertEqual(reads.get_task(claimed)["parent"]["id"], parent)
+
+        refined = self.propose("Refined")
+        rev = self.refine(refined)
+        self.refused(agent.edit_proposal, ALICE, "widgets", refined, rev, parent=parent)
+        got = reads.get_task(refined)
+        self.assertEqual((got["parent"], got["revision"]), (None, rev))
+
+        stale = self.propose("Stale")
+        agent.edit_proposal(ALICE, "widgets", stale, 1, body="Moved on.")
+        self.refused(agent.edit_proposal, ALICE, "widgets", stale, 1, parent=parent)
+        got = reads.get_task(stale)
+        self.assertEqual((got["parent"], got["revision"]), (None, 2))
+
+    def test_edit_proposal_refuses_new_or_current_parent_past_proposed_or_claimed(self):
+        good = self.propose("Good objective")
+        task = self.propose("Task")
+        for state in ("refined", "open", "deferred", "closed"):
+            with self.subTest(new_parent_state=state):
+                target = self.propose(f"New {state}")
+                if state == "refined":
+                    self.refine(target)
+                else:
+                    op.move(target, 1, state)
+                refusal = self.refused(agent.edit_proposal, ALICE, "widgets", task, 1,
+                                       parent=target)
+                self.assertIn(str(target), refusal.reason)
+                self.assertIn(state, refusal.reason)
+                self.assertIn("reparent", refusal.reason)
+                got = reads.get_task(task)
+                self.assertEqual((got["parent"], got["revision"]), (None, 1))
+        # Claimed new parent, including the editing agent's own claim.
+        for holder in (BOB, ALICE):
+            with self.subTest(new_parent_holder=holder):
+                target = self.propose(f"New claimed by {holder}")
+                agent.claim_plan(holder, "widgets", target, ["."])
+                refusal = self.refused(agent.edit_proposal, ALICE, "widgets", task, 1,
+                                       parent=target)
+                self.assertIn(str(target), refusal.reason)
+                self.assertIn(holder, refusal.reason)
+                self.assertIn("reparent", refusal.reason)
+                got = reads.get_task(task)
+                self.assertEqual((got["parent"], got["revision"]), (None, 1))
+
+        # Moving away from a current parent past proposed.
+        for state in ("refined", "open", "deferred", "closed"):
+            with self.subTest(current_parent_state=state):
+                current = self.propose(f"Current {state}")
+                child = self.propose(f"Child of {state}", parent=current)
+                if state == "refined":
+                    self.refine(current)
+                else:
+                    op.move(current, 1, state)
+                refusal = self.refused(agent.edit_proposal, ALICE, "widgets", child, 1,
+                                       parent=good)
+                self.assertIn(str(current), refusal.reason)
+                self.assertIn(state, refusal.reason)
+                self.assertIn("reparent", refusal.reason)
+                got = reads.get_task(child)
+                self.assertEqual((got["parent"]["id"], got["revision"]), (current, 1))
+        # Moving away from a claimed current parent, including the editing agent's own.
+        for holder in (BOB, ALICE):
+            with self.subTest(current_parent_holder=holder):
+                current = self.propose(f"Current claimed by {holder}")
+                child = self.propose(f"Child of claimed {holder}", parent=current)
+                agent.claim_plan(holder, "widgets", current, ["."])
+                refusal = self.refused(agent.edit_proposal, ALICE, "widgets", child, 1,
+                                       parent=good)
+                self.assertIn(str(current), refusal.reason)
+                self.assertIn(holder, refusal.reason)
+                self.assertIn("reparent", refusal.reason)
+                got = reads.get_task(child)
+                self.assertEqual((got["parent"]["id"], got["revision"]), (current, 1))
+
+    def test_a_bad_parent_with_body_and_blocked_by_rolls_back(self):
+        """Guards that a refusal after ``set_blockers`` rolls back inside the
+        transaction, complementing ``test_a_refused_edit_writes_nothing``."""
+        first, task = self.propose("First"), self.propose("Second")
+        self.refused(agent.edit_proposal, ALICE, "widgets", task, 1, body="New",
+                     blocked_by=[first], parent=task)
+        got = reads.get_task(task)
+        self.assertEqual((got["body"], got["blockers"], got["parent"], got["revision"]),
+                         ("What to do.", [], None, 1))
 
 
 class OperatorMoveTests(_Store):

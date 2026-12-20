@@ -250,23 +250,29 @@ TOOLS: dict[str, Tool] = {
         "The body says what and why. A proposal is cheap: before the operator sees it, "
         "an agent claims it with `claim_plan` and hands in a plan with `submit_plan`. "
         "While it is proposed and unclaimed any agent in the repo may edit it with "
-        "`edit_proposal`; once it is refined, only the operator changes it."), (
+        "`edit_proposal`; once it is refined, only the operator changes it. Proposals "
+        "already filed are grouped under an objective with `edit_proposal`'s `parent`."), (
         AGENT, REPO, _required(TITLE), _required(BODY), SEVERITY, KIND,
         Param("parent", "integer", "The objective this task is part of, in the same "
-              "repo.", nullable=True),
+              "repo; it must be `proposed`.", nullable=True),
         BLOCKED_BY)),
 
     "edit_proposal": Tool(agent_moves.edit_proposal, (
-        "Change a proposed task's title, body, severity, kind or blockers, as of the "
-        "revision you read; a stale revision is refused with the task as it is now, so "
-        "read it again and redo the edit. While the task is claimed only its holder "
-        "edits it, with the claim's token. Refused once it is refined: rework goes "
-        "through `claim_plan`. From open on only the operator changes the spec, and an "
-        "agent that finds it unclear sends it back."), (
+        "Change a proposed task's title, body, severity, kind, parent or blockers, as "
+        "of the revision you read; a stale revision is refused with the task as it is "
+        "now, so read it again and redo the edit. A `parent` is set or changed only "
+        "when both the new and any current parent are `proposed` and unclaimed; "
+        "removing a parent stays the operator's. While the task is claimed only its "
+        "holder edits it, with the claim's token. Refused once it is refined: rework "
+        "goes through `claim_plan`. From open on only the operator changes the spec, "
+        "and an agent that finds it unclear sends it back."), (
         AGENT, REPO, TASK,
         Param("revision", "integer", "The revision you read, from `get_task`.",
               required=True),
         _unchanged(TITLE), _unchanged(BODY), _unchanged(SEVERITY), _unchanged(KIND),
+        _unchanged(Param("parent", "integer",
+                         "The objective this task is part of, in the same repo, set or "
+                         "changed and never removed here.")),
         _unchanged(dataclasses.replace(BLOCKED_BY,
                                        description="The whole new list of blockers.")),
         Param("token", "string", "Your claim's token, if you hold the task.",

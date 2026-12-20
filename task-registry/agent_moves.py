@@ -31,6 +31,10 @@ def propose(agent: str, repo: str, title: str, body: str, severity: str | None =
     with taskdb.writing() as conn:
         repo_id = tasks.repo_id(conn, repo, for_new_task=True)
         tasks.check_parent(conn, repo_id, parent)
+        if parent is not None:
+            _check_parent_state(conn, parent, "parent",
+                                "name it in the body instead, or ask the operator to "
+                                "reparent")
         tasks.check_blockers(conn, repo_id, blocked_by)
         task = tasks.insert(conn, repo_id, title, body, "proposed", severity, kind, parent)
         blockers = tasks.set_blockers(conn, task, blocked_by)
@@ -40,13 +44,38 @@ def propose(agent: str, repo: str, title: str, body: str, severity: str | None =
     return {"task": task, "revision": 1}
 
 
+def _check_parent_state(conn: sqlite3.Connection, parent: int, role: str,
+                        hint: str) -> None:
+    """Refuse a parent past ``proposed``. Called after ``tasks.check_parent`` (or for
+    an existing ``parent_id``), so ``parent`` exists in the repo."""
+    state = conn.execute("SELECT state FROM tasks WHERE id = ?", (parent,)).fetchone()[0]
+    if state != "proposed":
+        raise Refused(f"{role} task {parent} is {state}; an agent sets or changes a "
+                      f"parent only while it is proposed ({hint})",
+                      {"parent": parent, "state": state})
+
+
+def _check_parent_unclaimed(conn: sqlite3.Connection, parent: int, role: str) -> None:
+    """Refuse a parent under any live claim, including the editing agent's own."""
+    held = claims.live(conn, parent)
+    if held is not None:
+        raise Refused(f"{role} task {parent} is held by {held['holder']}; an agent "
+                      f"regroups a proposal only while the parent is unclaimed "
+                      f"(ask the operator to reparent)",
+                      {"parent": parent, "holder": held["holder"],
+                       "expires_at": held["expires_at"]})
+
+
 def edit_proposal(agent: str, repo: str, task: int, revision: int,
                   title: str | None = None, body: str | None = None,
                   severity: str | None = None, kind: str | None = None,
+                  parent: int | None = None,
                   blocked_by: list[int] | None = None, token: str | None = None) -> dict:
     """Change a ``proposed`` task's spec, as of the revision the agent read. While the
     task is claimed, only its holder may, with the claim's token: an agent id is
-    self-declared, so the id alone would let any session overwrite the refiner."""
+    self-declared, so the id alone would let any session overwrite the refiner. A
+    ``parent`` is set or changed only while both the new and any current parent are
+    ``proposed`` and unclaimed; removing a parent stays the operator's ``reparent``."""
     taskdb.check_agent(agent)
     tasks.check_fields(title, body, severity, kind)
     with taskdb.writing() as conn:
@@ -62,12 +91,26 @@ def edit_proposal(agent: str, repo: str, task: int, revision: int,
         if blocked_by is not None:
             tasks.check_blockers(conn, row["repo_id"], blocked_by, task)
             blockers = tasks.set_blockers(conn, task, blocked_by)
-        changes = tasks.given(title=title, body=body, severity=severity, kind=kind)
-        if not changes and blocked_by is None:
+        if parent is not None:
+            tasks.check_parent(conn, row["repo_id"], parent, task)
+            _check_parent_state(conn, parent, "parent", "ask the operator to reparent")
+            _check_parent_unclaimed(conn, parent, "parent")
+            if row["parent_id"] is not None:
+                _check_parent_state(conn, row["parent_id"], "current parent",
+                                    "ask the operator to reparent")
+                _check_parent_unclaimed(conn, row["parent_id"], "current parent")
+        fields = tasks.given(title=title, body=body, severity=severity, kind=kind)
+        if not fields and blocked_by is None and parent is None:
             raise Refused(f"nothing to change on task {task}")
-        new_revision = tasks.update(conn, task, changes)
+        updates = dict(fields)
+        detail = dict(fields)
+        if parent is not None:
+            updates["parent_id"] = parent
+            detail["parent"] = parent
+            detail["parent_before"] = row["parent_id"]
+        new_revision = tasks.update(conn, task, updates)
         taskdb.record(conn, agent, "edit_proposal", task, revision=new_revision,
-                      blocked_by=blockers, **changes)
+                      blocked_by=blockers, **detail)
     return {"task": task, "revision": new_revision}
 
 

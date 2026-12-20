@@ -196,7 +196,8 @@ the prose about it.
 
 ### What opencode's 8.6k base prompt is made of, and which parts are configurable
 
-Read from opencode's source at the version the image installs. Sizes below are
+Read from opencode's source on 2026-09-13 (commit b35ad48), when the image installed
+`opencode-ai@latest`. Sizes below are
 **characters** of the prompt text on disk — `chars/4` is the rough bridge to tokens, and
 the measured result is at the end of this section.
 
@@ -246,9 +247,27 @@ session/title request was unchanged at 553.
 Two things that reading does *not* establish. The two changes were made in one step, so
 the tool saving and the AGENTS.md cost are not separated — the prediction was ~1.85k out
 and ~420 back in, which brackets the observed −1,497 but does not confirm either term.
-And the image installs `opencode-ai@latest`, so the two readings are not guaranteed to be
-the same opencode version; the base prompt can move upstream between them without
-anything failing. A pinned version is what would make this a controlled comparison.
+And at the time of those measurements, the image installed `opencode-ai@latest`, so the
+two readings are not guaranteed to be the same opencode version; the base prompt could
+move upstream between them without anything failing. The image now pins
+`OPENCODE_VERSION` (`opencode-sandbox/Dockerfile`), with the back-to-back comparison
+procedure beside the `ARG`.
+
+### `@ai-sdk/openai-compatible` is bundled in opencode
+
+Checked 2026-12-16 across opencode releases 1.17.0 to 1.19.6:
+`src/provider/provider.ts` lists `@ai-sdk/openai-compatible` in `BUNDLED_PROVIDERS`
+and loads it from opencode's own bundle, using the npm fallback only for unbundled
+providers. The global install in `opencode-sandbox/Dockerfile` is therefore very
+likely unused; assuming the 2026-08-05 install (commit `06416f5`, which recorded no
+opencode version) was 1.17.0 or later, that verifying turn ran on an opencode that
+bundled it.
+
+Also checked 2026-12-16: opencode 1.19.6's `packages/opencode/package.json` names
+`@ai-sdk/openai-compatible` `2.0.41` on `ai` 6, whereas npm's `latest` that day was
+`3.0.107`, which targets `@ai-sdk/provider` 4 — a major opencode does not use. So
+`AI_SDK_OPENAI_COMPAT_VERSION` derives from opencode's `packages/opencode/package.json`,
+not npm's `latest`.
 
 ### It is reliable on presence and fabricates absence
 

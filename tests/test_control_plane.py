@@ -500,6 +500,45 @@ class PinnedAllowDecisionTests(unittest.TestCase):
                 _set_pins([("mcp-github", "create_pull_request", raw)])
                 self.assertEqual(self._decide({**_PR, "repo": "dockade"})[0], "ask")
 
+    def test_parse_pins_returns_none_on_recursion_error(self):
+        # The depth at which json.loads raises is the interpreter's, so prove the
+        # catch with a stand-in as well as real deep TEXT and BLOB values.
+        with mock.patch.object(
+            cp.policy.json, "loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            self.assertIsNone(cp.policy._parse_pins('{"repo":"dockade"}'))
+        for deep in ("[" * 200000, b"[" * 200000):
+            with self.subTest(kind=type(deep).__name__):
+                self.assertIsNone(cp.policy._parse_pins(deep))
+
+    def test_a_deeply_nested_pin_row_grants_nothing_and_does_not_fail_decision(self):
+        valid = ("mcp-github", "create_pull_request", {"owner": "acme", "repo": "dockade"})
+        missed_call = {**_PR, "repo": "widgets"}
+        ask_with_valid = self._decide(missed_call)
+        _set_pins([])
+        ask_alone = self._decide(_PR)
+        for deep in ("[" * 200000, b"[" * 200000):
+            with self.subTest(kind=type(deep).__name__):
+                _set_pins([valid])
+                with cp.store._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                        "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                        "VALUES ('mcp-github', 'create_pull_request', ?, 'deep', 0, "
+                        "'test', NULL, ?, '')",
+                        (deep, _SCHEMA))
+                    conn.commit()
+                decision, reason = self._decide(_PR)
+                self.assertEqual(decision, "allow")
+                self.assertIn("by pin", reason)
+                self.assertIn("pinned: owner, repo", reason)
+                self.assertEqual(self._decide(missed_call), ask_with_valid)
+                with cp.store._connect() as conn:
+                    conn.execute("DELETE FROM tool_pins WHERE approval_id != 'deep'")
+                    conn.commit()
+                self.assertEqual(self._decide(_PR), ask_alone)
+
     def test_equal_pin_sets_are_one_stored_string(self):
         # What makes UNIQUE(server, tool, pins_json, sandbox) mean what it says.
         self.assertEqual(cp.policy._canonical_pins({"repo": "dockade", "owner": "l"}),

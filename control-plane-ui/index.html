@@ -308,6 +308,11 @@
      mistaken for four unrelated grants that happen to sort together. */
   tr.lease-group > td:first-child { display: flex; align-items: center; gap: 6px; }
   tr.lease-member > td:first-child { padding-left: 26px; }
+  /* The live tool grants strip sits below Live leases; keep a gap above its heading
+     and a readable floor on the state column so narrow windows scroll sideways inside
+     `.table-scroll` instead of wrapping the wording one word per line. */
+  #grants-heading { margin-top: 18px; }
+  #grants-table td:last-child { min-width: 220px; }
   /* Quiet, like button.revoke: this one reveals rows and decides nothing, so it must
      not compete with the button beside it that ends a grant. */
   button.group-toggle { background: transparent; color: var(--dim);
@@ -468,6 +473,22 @@
       <tbody id="leases"></tbody>
     </table>
     <div class="empty" id="leases-empty" hidden></div>
+
+    <!-- The live tool grants: allowed asks whose grant is still claimable or whose
+         call is still running, from every push's `granted` (holds._list_granted_with_cut).
+         Beside Live leases because it answers the same question for tool calls — what
+         is open right now — in every browser tab's Approvals view and past the allowing
+         tab card's wait. No live
+         region either, for the same reason: countdowns rewrite once a second. -->
+    <h2 id="grants-heading">Live tool grants <span class="note" id="grants-note"></span></h2>
+    <div class="table-scroll">
+      <table id="grants-table" hidden>
+        <thead><tr><th>tool</th><th>client</th><th>allowed</th><th>left</th>
+          <th>state</th></tr></thead>
+        <tbody id="grants"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="grants-empty" hidden>none</div>
   </section>
 
   <section id="view-audit" role="tabpanel" aria-labelledby="tab-audit" hidden>

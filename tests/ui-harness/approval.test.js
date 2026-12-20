@@ -668,9 +668,13 @@ test("a pin reports the fields the backend pinned, not the boxes ticked", TIMEOU
   assert.deepEqual(await settled(tool), [false, false]);
 });
 
-// The stream's entry for the fixture's tool ask in each state (holds._list_granted).
+// The stream's entry for the fixture's tool ask in each state (holds._list_granted_with_cut).
 // Its grant lapses at NOW + 900 s: 15:45:00 in the context's Asia/Kolkata.
-const entry = (state, extra = {}) => ({ id: "tool-1", pinned: false, state, ...extra });
+const entry = (state, extra = {}) => ({
+  id: "tool-1", pinned: false, tool: "create_pull_request", server: "mcp-github",
+  client: "172.30.0.10", resolved_at: backend.NOW_MS / 1000, ran_first: false,
+  state, ...extra,
+});
 const WAITING = entry("waiting", { ends_at: backend.NOW_MS / 1000 + 900 });
 
 test("the stream's word for an allowed card is what it says", TIMEOUT, async t => {
@@ -1138,6 +1142,53 @@ test("an ask rule offers run first, confirms it with its effects, and sends the 
                                     expected_server: "mcp-github",
                                     expected_tool: "create_pull_request",
                                     expected_action: "ask" } }]);
+});
+
+test("live tool grants strip shows waiting entries without a card, ticks, notes "
+     + "silence, escapes agent text, and clears when gone", TIMEOUT, async t => {
+  const { page, helpers } = await approvals(t);
+  const now = backend.NOW_MS / 1000;
+  const xss = "<img src=x onerror=alert(1)>";
+  await page.evaluate(p => window.__harnessPush(p), {
+    holds: [],
+    granted: [
+      entry("waiting", { id: "g-1", tool: xss, server: "mcp-github",
+                         client: "172.30.0.99", resolved_at: now - 300,
+                         ends_at: now + 900, ran_first: true }),
+      entry("ended", { id: "g-2", status: "ok" }),
+    ],
+    granted_cut: 2,
+  });
+  await helpers.settle();
+  const rows = page.locator("#grants tr");
+  assert.equal(await rows.count(), 1);
+  assert.equal(await page.locator("#grants-empty").isVisible(), false);
+  assert.equal(await page.locator("#grants img").count(), 0);
+  const cells = await rows.first().locator("td").allTextContents();
+  assert.equal(cells[0].trim(), `${xss} on mcp-github`);
+  assert.equal(cells[1].trim(), "172.30.0.99");
+  assert.equal(cells[2].trim(), "15:25:00");
+  assert.equal(cells[3].trim(), "15m 00s");
+  assert.equal(cells[4].trim(),
+                   "claimable until 15:45:00 · result held by the gateway when the "
+                   + "call ran; a gateway restart loses it");
+  assert.equal(await text(page.locator("#grants-note")), "· 2 live grants not shown");
+  // Countdown ticks on the one-second interval.
+  await helpers.clock(1000);
+  assert.equal(await text(rows.first().locator("td.lease-left")), "14m 59s");
+  // With no push, the watchdog retires the stream and the note says so.
+  await helpers.clock(15000);
+  assert.equal(await text(page.locator("#grants-note")),
+                   "· 2 live grants not shown · as of the last push");
+  // A later push with no live entries hides the table and shows the empty state.
+  await page.evaluate(() => window.__harnessPush({ holds: [], granted: [],
+                                                   granted_cut: 0 }));
+  await helpers.settle();
+  assert.equal(await rows.count(), 0);
+  assert.equal(await page.locator("#grants-table").isVisible(), false);
+  assert.equal(await page.locator("#grants-empty").isVisible(), true);
+  assert.equal(await text(page.locator("#grants-empty")), "none");
+  assert.equal(await text(page.locator("#grants-note")), "");
 });
 
 test("a rule set to run first says so, and inert where the server gives no hint",

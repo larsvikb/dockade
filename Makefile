@@ -221,6 +221,7 @@ REFFILES := $(SCRIPTS) \
             control-plane-ui/audit.js \
             control-plane-ui/dom.js \
             control-plane-ui/egress-rules.js \
+            control-plane-ui/grants.js \
             control-plane-ui/holds.js \
             control-plane-ui/leases.js \
             control-plane-ui/mcp.js \

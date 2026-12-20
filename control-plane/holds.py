@@ -31,6 +31,7 @@ import time
 import uuid
 from typing import Literal, NamedTuple
 
+import ingest
 import policy
 import store
 
@@ -1388,25 +1389,43 @@ def _list_withdrawn() -> list[str]:
 UNSETTLED_SERVER = "(unknown)"
 
 
-def _list_granted() -> list[dict]:
-    """How each tool ask a human ALLOWED lately stands, for its card on the page: the
-    card waits ``TOOL_OUTCOME_WAIT`` for its call's outcome (control-plane-ui/holds.js,
-    ``grantedStep``).
+def _list_granted_with_cut() -> tuple[list[dict], int]:
+    """How each tool ask a human ALLOWED lately stands, and how many LIVE entries the
+    cap left out: for the allowing card (control-plane-ui/holds.js, ``grantedStep``)
+    and for the live tool grants strip on every browser tab's Approvals view
+    (control-plane-ui/grants.js).
 
     Allowed by a human is ``resolved_by`` set on a row not denied: still `allowed`,
-    `withdrawn` after the allow, or `expired` once its grant lapsed. Resolved within
-    twice the wait, so an entry outlives the deadline of a page that saw the allow
-    late; newest first, and capped at ``MAX_TOOL_PENDING`` as ``_list_withdrawn`` is.
+    `withdrawn` after the allow, or `expired` once its grant lapsed.
 
-    Each entry is ``id``, ``pinned`` (a live pin was made from the card) and the first
-    state that applies, with its fields:
+    Inside twice ``TOOL_OUTCOME_WAIT``, every such ask is listed as it always was, so
+    an entry outlives the deadline of a page that saw the allow late. Past that window,
+    only LIVE entries stay:
+
+    - ``waiting`` and ``refused`` until the grant lapses (``TOOL_GRANT_TIMEOUT``);
+      ``_expire_tool_asks`` turns them `expired` at that point;
+    - ``running`` until its outcome row lands or ``claimed_at +
+      ingest.TOOL_STALL_GRACE``, whichever is first, so a call cut by a gateway restart
+      leaves the list.
+
+    Ordered live first (``waiting``, ``refused``, ``running``), then finished
+    (``ended``, ``withdrawn``, ``lapsed``), newest ``resolved_at`` first within each,
+    and capped at ``MAX_TOOL_PENDING`` (clamped at 0). A finished card's entry never
+    displaces a claimable grant, and the returned cut counts only LIVE entries left
+    out. The asks query carries no SQL ``LIMIT`` because live-first ordering and the
+    cut depend on each ask's state, which the audit read determines.
+
+    Each entry carries ``id``, ``pinned`` (a live pin was made from the card),
+    ``tool``, ``server``, ``client``, ``resolved_at``, ``ran_first``
+    (``result_sha256`` set: the gateway held a result when the call ran), and the
+    first state that applies, with its fields:
 
     - ``ended``: the latest outcome row ingest named by the card's resume token
       (``store`` ``audit.settled_by``) from a call that was dialled, so not one of
       ``UNSETTLED_SERVER``; ``status``, ``reason``, ``result_bytes``, ``duration``;
     - ``running``: claimed, ``claimed_at``;
     - ``withdrawn``; ``lapsed``, the grant expired unclaimed;
-    - ``refused``: a claim was refused by policy (``_mark_refused``);
+    - ``refused``: a claim was refused by policy (``_mark_refused``); ``ends_at``;
     - ``waiting``: ``ends_at``, when the grant lapses.
 
     Absolute values only, never an age, so the payload is byte-identical between
@@ -1418,15 +1437,21 @@ def _list_granted() -> list[dict]:
     Expiry is NOT applied here: ``_pending_payload`` calls this after
     ``_list_tool_asks``, whose pass has run."""
     now = time.time()
+    card_cutoff = now - 2 * TOOL_OUTCOME_WAIT
+    grant_cutoff = now - TOOL_GRANT_TIMEOUT
+    stall_cutoff = now - ingest.TOOL_STALL_GRACE
+    live_cutoff = now - max(2 * TOOL_OUTCOME_WAIT,
+                            TOOL_GRANT_TIMEOUT + ingest.TOOL_STALL_GRACE)
     with store._connect() as conn:
         asks = conn.execute(
-            "SELECT id, status, resolved_at, claimed_at, refused_at FROM tool_approvals "
+            "SELECT id, server, tool, client, status, resolved_at, claimed_at, "
+            "refused_at, result_sha256 FROM tool_approvals "
             "WHERE status IN ('allowed', 'withdrawn', 'expired') "
             "AND resolved_by IS NOT NULL AND resolved_at > ? "
-            "ORDER BY resolved_at DESC LIMIT ?",
-            (now - 2 * TOOL_OUTCOME_WAIT, max(MAX_TOOL_PENDING, 0))).fetchall()
+            "ORDER BY resolved_at DESC",
+            (live_cutoff,)).fetchall()
         if not asks:
-            return []
+            return [], 0
         ids = [a["id"] for a in asks]
         marks = ", ".join("?" * len(ids))
         # Oldest first, so the latest row for a card is the one left in the dict.
@@ -1437,32 +1462,68 @@ def _list_granted() -> list[dict]:
         pinned = {r["approval_id"] for r in conn.execute(
             f"SELECT approval_id FROM tool_pins WHERE approval_id IN ({marks}) "  # noqa: S608
             f"AND (expires_at IS NULL OR expires_at > ?)", (*ids, now))}
-    entries = []
+    live: list[dict] = []
+    finished: list[dict] = []
     for ask in asks:
-        entry = {"id": ask["id"], "pinned": ask["id"] in pinned}
+        inside_card = ask["resolved_at"] > card_cutoff
+        entry = {
+            "id": ask["id"],
+            "pinned": ask["id"] in pinned,
+            "tool": ask["tool"],
+            "server": ask["server"],
+            "client": ask["client"],
+            "resolved_at": ask["resolved_at"],
+            "ran_first": ask["result_sha256"] is not None,
+        }
         row = ended.get(ask["id"])
         if row is not None:
+            if not inside_card:
+                continue
             entry.update(state="ended", status=row["status"], reason=row["reason"],
                          result_bytes=row["result_bytes"], duration=row["duration"])
+            finished.append(entry)
         elif ask["claimed_at"] is not None:
+            if not inside_card and ask["claimed_at"] <= stall_cutoff:
+                continue
             entry.update(state="running", claimed_at=ask["claimed_at"])
+            live.append(entry)
         elif ask["status"] == "withdrawn":
+            if not inside_card:
+                continue
             entry.update(state="withdrawn")
+            finished.append(entry)
         elif ask["status"] == "expired":
+            if not inside_card:
+                continue
             entry.update(state="lapsed")
+            finished.append(entry)
         elif ask["refused_at"] is not None:
-            entry.update(state="refused")
+            if not inside_card and ask["resolved_at"] <= grant_cutoff:
+                continue
+            entry.update(state="refused",
+                         ends_at=ask["resolved_at"] + TOOL_GRANT_TIMEOUT)
+            live.append(entry)
         else:
+            if not inside_card and ask["resolved_at"] <= grant_cutoff:
+                continue
             entry.update(state="waiting",
                          ends_at=ask["resolved_at"] + TOOL_GRANT_TIMEOUT)
-        entries.append(entry)
-    return entries
+            live.append(entry)
+    cap = max(MAX_TOOL_PENDING, 0)
+    cut = max(len(live) - cap, 0)
+    return (live + finished)[:cap], cut
+
+
+def _list_granted() -> list[dict]:
+    """The entries from ``_list_granted_with_cut``, without the live cut count."""
+    return _list_granted_with_cut()[0]
 
 
 def _pending_payload() -> dict:
     """What the approvals view needs, in one object: the holds, the hold-cap pressure
-    beside them, the tool asks withdrawn from the queue (``_list_withdrawn``), and how
-    the tool asks a human allowed lately stand (``_list_granted``).
+    beside them, the tool asks withdrawn from the queue (``_list_withdrawn``), how
+    the tool asks a human allowed lately stand (``_list_granted_with_cut``), and how
+    many live grants the cap left out.
 
     Not a second endpoint: the SSE stream already re-serializes this each second and
     emits on change, so a rejection reaches the banner within a second through the
@@ -1482,5 +1543,7 @@ def _pending_payload() -> dict:
     # in both lists, which is harmless, rather than in neither, which would leave its
     # card the vaguer wording for good. The grants likewise, and after the queue's
     # expiry pass, so a lapsed grant reads as lapsed rather than as waiting.
+    granted, granted_cut = _list_granted_with_cut()
     return {"holds": holds_and_asks, "saturation": _saturation(),
-            "withdrawn": _list_withdrawn(), "granted": _list_granted()}
+            "withdrawn": _list_withdrawn(), "granted": granted,
+            "granted_cut": granted_cut}

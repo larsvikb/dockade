@@ -14,8 +14,14 @@ import { HOLDS, LOAD, NOW_MS, RULES, SATURATION, STALE_HOLD, abortConfig, answer
 const egressCard = page => page.locator("#pending .card:not(.tool)");
 const toolCard = page => page.locator("#pending .card.tool");
 // A push with no holds that says how the tool asks allowed lately stand.
-const grant = (page, granted) =>
-  page.evaluate(g => window.__harnessPush({ holds: [], granted: g }), granted);
+const grant = (page, granted, granted_cut = 0) =>
+  page.evaluate(([g, c]) => window.__harnessPush({ holds: [], granted: g,
+                                                   granted_cut: c }),
+                [granted.map(e => ({
+                  tool: "create_pull_request", server: "mcp-github",
+                  client: "172.30.0.10", resolved_at: GRANT_AT, ran_first: false,
+                  ...e,
+                })), granted_cut]);
 // The hour the last steps run at: later than anything the steps before them reach.
 const GRANT_AT_MS = NOW_MS + 3600 * 1000;
 const GRANT_AT = GRANT_AT_MS / 1000;

@@ -42,7 +42,7 @@ covers depends on how large their results were. It is not drained, not backed up
 and never printed: `make tool-content SHA=<hash>` reads it, inside this container.
 
 Nothing here decides anything. It is called after the fact, by the one function that
-dials a server, and a failure to record must never turn into a failure to answer the
+runs a tool call, and a failure to record must never turn into a failure to answer the
 agent — see ``record``.
 """
 from __future__ import annotations

@@ -45,6 +45,7 @@ import contextlib
 import functools
 import hashlib
 import heapq
+import hmac
 import http.client
 import io
 import ipaddress
@@ -169,6 +170,18 @@ TIMEOUT = float(os.environ.get("GATEWAY_DISCOVERY_TIMEOUT", "5"))
 REPLY_MAX = int(os.environ.get("GATEWAY_REPLY_MAX", str(16 << 20)))
 
 
+#: Key for the per-process HMAC identifying which auth header opened a session, so
+#: credential rotation is detected without keeping the secret in memory. Never printed,
+#: logged, or persisted.
+_AUTH_TAG_KEY = os.urandom(32)
+
+
+def _auth_tag(headers: dict[str, str]) -> str:
+    """HMAC-SHA256 over the built auth headers (name and value), keyed per process."""
+    canonical = json.dumps(sorted(headers.items()), separators=(",", ":")).encode()
+    return hmac.new(_AUTH_TAG_KEY, canonical, hashlib.sha256).hexdigest()
+
+
 class DiscoveryError(Exception):
     """A server could not be enumerated or a call could not complete, with a reason fit
     to print.
@@ -193,13 +206,16 @@ class DiscoveryError(Exception):
 
     ``status`` is the HTTP status a server refused the request with, and None for every
     other failure: ``sessions`` tells a 400 (a session is needed) and a 404 (the
-    session expired) from the rest by it, never by the text."""
+    session expired) from the rest by it, never by the text, except
+    ``credential_changed``, which marks a dial stopped before sending because the
+    credential built for it did not match the session's."""
 
     def __init__(self, message: str, kind: str = "transport-error",
-                 status: int | None = None):
+                 status: int | None = None, credential_changed: bool = False):
         super().__init__(message)
         self.kind = kind
         self.status = status
+        self.credential_changed = credential_changed
 
 
 #: What the control plane can do wrong on a call this module makes: no answer
@@ -825,18 +841,62 @@ def post(entry: dict, message: dict, deadline: Deadline | None = None) -> dict:
     return _exchange(entry, message, deadline)[0]
 
 
+def _prepare(entry: dict, expected_tag: str | None = None
+             ) -> tuple[str, tuple[str, int, str], dict[str, str], str]:
+    """Check ``entry``'s name, endpoint and placement, then read its secret and build
+    its ``Host`` and auth headers. Returns ``(server, target, headers, auth_tag)``.
+
+    THE ONE PLACE placement is checked and a credential is read before a dial, shared
+    by ``_exchange`` and ``end_session`` so a DELETE makes every check a POST does and
+    reads the secret only after ``_placed`` passes, once per dial. If ``expected_tag``
+    is given and differs from the built auth header's tag, raises
+    ``DiscoveryError(..., credential_changed=True)`` before anything is dialled."""
+    server = entry.get("server")
+    port, path = check_endpoint(entry.get("endpoint"))
+    address = _placed(server, port)
+    auth = auth_header(entry.get("auth") or {}, read_secret(server),
+                       secret_path(server))
+    tag = _auth_tag(auth)
+    if expected_tag is not None and not hmac.compare_digest(tag, expected_tag):
+        raise DiscoveryError(
+            f"the credential for {server} changed since the session was opened; "
+            f"nothing was sent", credential_changed=True)
+    # What urllib would have sent for the name, so the server sees the request it
+    # always saw.
+    headers = {"Host": f"{server}:{port}", **auth}
+    return server, (address, port, path), headers, tag
+
+
+def end_session(entry: dict, headers: dict[str, str],
+                deadline: Deadline | None = None) -> None:
+    """Send an HTTP DELETE to end an upstream MCP session, with every check
+    ``_exchange`` makes (name, endpoint, placement, no proxy, no redirect, derived
+    secret path) and no body. Any 2xx ends it; any refusal or failure raises
+    ``DiscoveryError``."""
+    if deadline is None:
+        deadline = Deadline(TIMEOUT)
+    server, target, auth_headers, _tag = _prepare(entry, None)
+    merged = {**auth_headers, **headers}
+    with _dial(server, target, None, merged, deadline, method="DELETE"):
+        pass
+
+
 def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
               extra: dict[str, str] | None = None,
-              notification: bool = False) -> tuple[dict | None, str | None]:
-    """One MCP message to the server a roster entry names: the JSON-RPC response to it
-    and the reply's ``Mcp-Session-Id``, or None for either.
+              notification: bool = False,
+              expected_tag: str | None = None
+              ) -> tuple[dict | None, str | None, str]:
+    """One MCP message to the server a roster entry names: the JSON-RPC response to it,
+    the reply's ``Mcp-Session-Id`` (or None for either), and the per-process HMAC tag
+    of the auth header built for it.
 
-    THE ONLY PLACE ANYTHING DIALS A SERVER, which is what makes the properties below
-    hold for enumeration, execution and a session's handshake alike rather than for
-    whichever one was written first. ``post`` is this with nothing extra; ``sessions``
-    adds ``extra``, the session's headers, and sends ``notifications/initialized`` as a
-    ``notification``. ``_dial`` is the dial itself, and nothing but this function and
-    the answers it sends uses it.
+    One of the two callers of ``_dial``, beside ``end_session``; ``_prepare`` is the
+    one place placement is checked and the credential is read before either dials, so
+    every property of the address check and secret path holds for enumeration,
+    execution, session handshakes and session DELETEs alike. ``post`` is this with
+    nothing extra; ``sessions`` adds ``extra``, the session's headers, and sends
+    ``notifications/initialized`` as a ``notification``. ``_dial`` is the dial itself,
+    and nothing but this function, the answers it sends, and ``end_session`` uses it.
 
     ``deadline`` as ``post``'s. The reply is read to ``REPLY_MAX`` bytes and no further
     (``_Reply``).
@@ -861,27 +921,20 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
         deadline = Deadline(TIMEOUT)
     request_id = _next_id()
     data = _body(message if notification else {**message, "id": request_id})
-    server = entry.get("server")
-    port, path = check_endpoint(entry.get("endpoint"))
-    address = _placed(server, port)
+    server, target, auth_headers, tag = _prepare(entry, expected_tag)
     headers = {"Content-Type": "application/json",
                "Accept": "application/json, text/event-stream",
-               # What urllib would have sent for the name, so the server sees the
-               # request it always saw.
-               "Host": f"{server}:{port}"}
-    headers.update(auth_header(entry.get("auth") or {}, read_secret(server),
-                               secret_path(server)))
+               **auth_headers}
     headers.update(extra or {})
-    target = (address, port, path)
     log = _capped_log(server)
     with _dial(server, target, data, headers, deadline) as response:
         session = response.headers.get("Mcp-Session-Id")
         if notification:
-            return None, session
+            return None, session, tag
         return read_reply(
             response, response.headers.get("Content-Type"), request_id,
             lambda request: _answer(server, target, headers, request, deadline,
-                                    log)), session
+                                    log)), session, tag
 
 
 def _capped_log(server: str):
@@ -949,13 +1002,22 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
             f"{outcomes.printable(exc)[:_FAILURE_SHOWN]}")
 
 
+def _redact_session(text: str, session_id: str | None) -> str:
+    """Replace ``session_id`` with its short hash before slicing or ``repr`` so
+    neither escaping nor truncation leaves a fragment or escaped copy behind."""
+    if not session_id:
+        return text
+    return text.replace(session_id, sessions._hash(session_id))
+
+
 @contextlib.contextmanager
-def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
-          deadline: Deadline):
-    """``data`` POSTed to ``target``, an address, port and path ``_exchange`` checked,
-    through ``_OPENER``, the response yielded open as a ``_Reply``, and every failure
-    of the dial, its reading through ``_Reply`` included, turned into a
-    ``DiscoveryError``. ``_exchange``'s alone, for its request and the answers it sends.
+def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers: dict,
+          deadline: Deadline, method: str = "POST"):
+    """``method`` (default POST) of ``data`` (or no body when None) to ``target``, an
+    address, port and path ``_prepare`` checked, through ``_OPENER``, the response
+    yielded open as a ``_Reply``, and every failure of the dial, its reading through
+    ``_Reply`` included, turned into a ``DiscoveryError``. ``_exchange``'s, its
+    answers', and ``end_session``'s alone.
 
     A failure the caller's own ``with``-body raises (other than a deadline overrun or
     ``_Reply``'s reads) passes through as it is rather than becoming a dial failure.
@@ -972,7 +1034,7 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
     # path one `check_endpoint` let through.
     host = f"[{address}]" if ":" in address else address
     request = urllib.request.Request(f"http://{host}:{port}{path}", data=data,
-                                     headers=headers)
+                                     headers=headers, method=method)
     watch = request.watch = _Watch(deadline)
     body_error: Exception | None = None
     try:
@@ -1020,13 +1082,15 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes, headers: dict,
                                 if 300 <= code < 400 else None)
                 finally:
                     exc.close()
+                session_id = headers.get("Mcp-Session-Id")
                 if 300 <= code < 400:
-                    where = (f"to {location[:120]!r}" if location is not None
-                             else "with no Location")
+                    where = (f"to {_redact_session(location, session_id)[:120]!r}"
+                             if location is not None else "with no Location")
                     raise DiscoveryError(
                         f"HTTP {code} from {server}, a redirect, not followed: its "
                         f"credential goes only to the address it was dialled on; it "
                         f"pointed {where}", status=code) from exc
+                reason = _redact_session(reason, session_id)
                 raise DiscoveryError(f"HTTP {code} from {server} — {reason!r:.60}",
                                      status=code) from exc
             if isinstance(exc, (urllib.error.URLError, OSError)):
@@ -1119,9 +1183,11 @@ def list_tools(entry: dict) -> tuple[list[dict], dict[str, int]]:
     message = {"jsonrpc": "2.0", "method": "tools/list", "params": {}}
     deadline = Deadline(TIMEOUT)
     response = sessions.request(
-        entry.get("server"), message, lambda: post(entry, message, deadline),
-        lambda sent, headers, notification: _exchange(entry, sent, deadline, headers,
-                                                      notification),
+        entry.get("server"), entry, message, lambda: post(entry, message, deadline),
+        lambda sent, headers, notification, expected_tag=None: _exchange(
+            entry, sent, deadline, headers, notification, expected_tag),
+        lambda remembered, headers, budget=None: end_session(
+            remembered, headers, Deadline(TIMEOUT if budget is None else budget)),
         DiscoveryError)
     # Trimmed HERE, at the point of reading, rather than downstream. A real reply
     # carries inline base64 `icons` as well — measured, see the byte split

@@ -21,6 +21,10 @@ import io
 import ipaddress
 import json
 import re
+import sys
+import threading
+import time
+import types
 import unittest
 from unittest import mock
 
@@ -140,6 +144,9 @@ class ReconcilePacingTests(unittest.TestCase):
 
         class FakeDiscovery:
             entry_fault = staticmethod(load_discovery().entry_fault)
+            sessions = types.SimpleNamespace(
+                retire=staticmethod(lambda _roster: None),
+                end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
             def poll():
@@ -247,6 +254,9 @@ class ReconcileSurvivalTests(unittest.TestCase):
 
         class FakeDiscovery:
             entry_fault = staticmethod(load_discovery().entry_fault)
+            sessions = types.SimpleNamespace(
+                retire=staticmethod(lambda _roster: None),
+                end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
             def poll():
@@ -411,6 +421,9 @@ class ServerTextInTheReportTests(unittest.TestCase):
             roster_digest = staticmethod(real.roster_digest)
             reconcile_all = staticmethod(lambda _roster: results)
             format_report = staticmethod(real.format_report)
+            sessions = types.SimpleNamespace(
+                retire=staticmethod(lambda _roster: None),
+                end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
             def push_inventory(sent):
@@ -449,6 +462,9 @@ class WithheldToolReportTests(unittest.TestCase):
 
         class FakeDiscovery:
             entry_fault = staticmethod(load_discovery().entry_fault)
+            sessions = types.SimpleNamespace(
+                retire=staticmethod(lambda _roster: None),
+                end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
             def poll():
@@ -796,6 +812,157 @@ class DeepBodyTests(unittest.TestCase):
         response = self._post(gateway, body)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.body, gateway.protocol.parse_error())
+
+
+class SessionWiringTests(unittest.TestCase):
+    """``_reconcile_once`` and ``main`` wire ``retire`` and lifespan shutdown."""
+
+    def _seed_session(self, discovery, server, entry, ender):
+        session = discovery.sessions._Session(
+            session_id="sid-1",
+            version="2025-06-18",
+            endpoint=entry["endpoint"],
+            auth=entry.get("auth") or {},
+            auth_tag="tag-1",
+            ender=ender,
+        )
+        with discovery.sessions._LOCK:
+            discovery.sessions._SESSIONS[server] = session
+            discovery.sessions._MARKED.add(server)
+
+    def test_reconcile_once_does_not_wait_on_a_blocked_delete(self):
+        gateway = load_tool_gateway(GOOD)
+        gateway.surface = load_surface()
+        discovery = load_discovery()
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        deleted = []
+
+        def ender(entry, headers, _budget=None):
+            entered.set()
+            release.wait(5)
+            deleted.append((entry["server"], headers["Mcp-Session-Id"]))
+
+        entry = {"server": "mcp-acme", "auth": {},
+                 "endpoint": {"port": 8082, "path": "/mcp"}, "tools": []}
+        self._seed_session(discovery, "mcp-acme", entry, ender)
+        discovery.poll = lambda: ([], "")
+        discovery.push_inventory = lambda _results: ""
+        gateway.discovery = discovery
+
+        started = time.monotonic()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gateway._reconcile_once(None, None, 0.0)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(entered.wait(2.0))
+        self.assertFalse(discovery.sessions.marked("mcp-acme"))
+        release.set()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(discovery.sessions._drain(5.0))
+        self.assertEqual(deleted, [("mcp-acme", "sid-1")])
+
+    def test_a_failed_poll_ends_nothing(self):
+        gateway = load_tool_gateway(GOOD)
+        discovery = load_discovery()
+        deleted = []
+        entry = {"server": "mcp-acme", "auth": {},
+                 "endpoint": {"port": 8082, "path": "/mcp"}, "tools": []}
+        self._seed_session(discovery, "mcp-acme", entry,
+                           lambda *_a: deleted.append(1))
+        discovery.poll = lambda: (None, "down")
+        gateway.discovery = discovery
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gateway._reconcile_once(None, None, 0.0)
+        self.assertTrue(discovery.sessions._drain(5.0))
+        self.assertEqual(deleted, [])
+        self.assertTrue(discovery.sessions.marked("mcp-acme"))
+        self.assertIn("mcp-acme", discovery.sessions._SESSIONS)
+
+    def test_malformed_rules_keep_the_session_and_mark_with_no_delete(self):
+        # Settled option (b): retire gets every entry with a string `server` and
+        # compares only `endpoint` and `auth`, so a rules-only fault ends nothing.
+        gateway = load_tool_gateway(GOOD)
+        gateway.surface = load_surface()
+        discovery = load_discovery()
+        deleted = []
+        entry = {"server": "mcp-acme", "auth": {},
+                 "endpoint": {"port": 8082, "path": "/mcp"},
+                 "tools": [{"tool": "get_issue", "action": "allow"}]}
+        self._seed_session(discovery, "mcp-acme", entry,
+                           lambda *_a: deleted.append(1))
+        discovery.reconcile_all = lambda _roster: [
+            {"server": "mcp-acme", "status": "ok", "rules": 1, "exposed": 1,
+             "tools": [{"name": "get_issue", "description": "",
+                        "inputSchema": {"type": "object"}}],
+             "ruled_but_absent": [], "exposed_but_unruled": []}]
+        discovery.push_inventory = lambda _results: ""
+        gateway.discovery = discovery
+
+        # Well-formed rules change: no DELETE, mark and session kept.
+        rules_changed = {**entry, "tools": [{"tool": "get_issue", "action": "deny"}]}
+        discovery.poll = lambda: ([rules_changed], "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            gateway._reconcile_once(None, None, 0.0)
+        self.assertTrue(discovery.sessions._drain(5.0))
+        self.assertEqual(deleted, [])
+        self.assertTrue(discovery.sessions.marked("mcp-acme"))
+        self.assertIn("mcp-acme", discovery.sessions._SESSIONS)
+
+        # Malformed rules (missing string `action`): no DELETE, mark and session kept.
+        bad_rules = {**entry, "tools": [{"tool": "get_issue"}]}
+        discovery.poll = lambda: ([bad_rules], "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            gateway._reconcile_once(None, None, 0.0)
+        self.assertTrue(discovery.sessions._drain(5.0))
+        self.assertEqual(deleted, [])
+        self.assertTrue(discovery.sessions.marked("mcp-acme"))
+        self.assertIn("mcp-acme", discovery.sessions._SESSIONS)
+
+    def test_main_lifespan_shutdown_ends_sessions_and_sets_reconcile_stop(self):
+        gateway = load_tool_gateway(GOOD)
+        discovery = load_discovery()
+        deleted = []
+        entry = {"server": "mcp-acme", "auth": {},
+                 "endpoint": {"port": 8082, "path": "/mcp"}, "tools": []}
+        self._seed_session(discovery, "mcp-acme", entry,
+                           lambda e, h, _b=None: deleted.append(
+                               (e["server"], h["Mcp-Session-Id"])))
+        discovery.poll = lambda: ([entry], "")
+        discovery.reconcile_all = lambda _roster: []
+        discovery.format_report = lambda _results: []
+        discovery.push_inventory = lambda _results: ""
+        gateway.discovery = discovery
+        gateway.ROSTER_INTERVAL = 0.05
+
+        seen_inside_run = {}
+
+        def fake_run(app, **_kwargs):
+            async def drive():
+                async with app.lifespan(app):
+                    seen_inside_run["during_stop_set"] = gateway._reconcile_stop.is_set()
+                    seen_inside_run["during_deleted"] = list(deleted)
+                seen_inside_run["after_stop_set"] = gateway._reconcile_stop.is_set()
+                seen_inside_run["after_deleted"] = list(deleted)
+            asyncio.run(drive())
+
+        fake_uvicorn = types.SimpleNamespace(run=fake_run)
+        out = io.StringIO()
+        with mock.patch.dict(sys.modules, {"uvicorn": fake_uvicorn}), \
+                mock.patch.object(gateway.outcomes, "setup"), \
+                mock.patch.object(gateway, "_reconcile_forever",
+                                  lambda stop: stop.wait(5)), \
+                contextlib.redirect_stdout(out):
+            gateway.main()
+
+        self.assertFalse(seen_inside_run["during_stop_set"])
+        self.assertEqual(seen_inside_run["during_deleted"], [])
+        self.assertTrue(seen_inside_run["after_stop_set"])
+        self.assertEqual(seen_inside_run["after_deleted"], [("mcp-acme", "sid-1")])
 
 
 if __name__ == "__main__":

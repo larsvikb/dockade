@@ -2023,10 +2023,11 @@ trip. What comes back is operator-facing metadata and **never an input to
 render in the control plane's own UI, and a discovered tool that could write its own
 rule is a server granting itself capability.
 Discovery runs only on *enabled* servers, since disabling means the gateway
-stops dialling — so an operator enables before seeing the tool list, which is safe
-only because the deny default makes an enabled server with no rules able to do
-nothing. The rejected alternative is a subnet sweep. Its fatal form is taking the
-name from the server's own answer, which under name-keyed policy lets a server
+stops dialling (after one DELETE that ends a discovery session it kept, if any)
+— so an operator enables before seeing the tool list, which is safe only because
+the deny default makes an enabled server with no rules able to do nothing. The
+rejected alternative is a subnet sweep. Its fatal form is taking the name from
+the server's own answer, which under name-keyed policy lets a server
 choose its rules; Docker's reverse DNS may well supply an honest name instead, and
 it is still the wrong shape, because no MCP port convention exists (8082 is GitHub's
 image default) so a sweep means probing guessed ports across containers holding

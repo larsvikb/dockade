@@ -115,6 +115,21 @@ def _install_recording_routes(klass) -> None:
             setattr(klass, name, staticmethod(lambda *_a, **_k: (lambda fn: fn)))
 
 
+def _install_lifespan_recorder(klass) -> None:
+    """Record ``lifespan`` passed to ``FastAPI(...)``, forced onto whichever stub
+    loaded first — same reason ``_install_recording_routes`` overwrites."""
+    if getattr(klass.__init__, "_records_lifespan", False):
+        return
+    orig_init = klass.__init__
+
+    def __init__(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self.lifespan = kwargs.get("lifespan")
+
+    __init__._records_lifespan = True
+    klass.__init__ = __init__
+
+
 def _install_fastapi_stub() -> None:
     """Install — or COMPLETE — the shared fastapi/pydantic stubs.
 
@@ -156,6 +171,7 @@ def _install_fastapi_stub() -> None:
         fa.APIRouter = APIRouter
     _install_recording_routes(fa.FastAPI)
     _install_recording_routes(fa.APIRouter)
+    _install_lifespan_recorder(fa.FastAPI)
     fa.FastAPI.exception_handler = _record_exception_handler
 
     responses = sys.modules.get("fastapi.responses")

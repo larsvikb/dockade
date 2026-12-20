@@ -182,8 +182,8 @@ def edit_mcp_server(server: str, req: ServerEditRequest,
     One operation, because it is one configuration: enabled with a descriptor that
     does not resolve, a server fails as though policy refused it, and two calls would
     leave that window open in either order. Disabling is the blunt way back: the
-    gateway stops dialling the server at all, where revoking a tool rule returns one
-    tool to deny."""
+    gateway stops dialling the server, after one DELETE that ends a discovery
+    session it kept, where revoking a tool rule returns one tool to deny."""
     actor = provenance._actor(request)
     server = (server or "").strip().lower()
     enabled = bool(getattr(req, "enabled", False))

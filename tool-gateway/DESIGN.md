@@ -66,9 +66,10 @@ its own capability, which is the same objection that rules out a runtime probe i
 launcher.
 
 **Nothing runs before the control plane has answered, and that is structural rather
-than asserted.** There is exactly one function in the gateway that dials a server, it
-takes no policy argument, and it is reached from exactly three places — an `allow` or a
-`run_first` from `/tool/authorize`, and a successful claim on an ask a human approved.
+than asserted.** There is exactly one function in the gateway that runs a tool call
+against a server, it takes no policy argument, and it is reached from exactly three
+places — an `allow` or a `run_first` from `/tool/authorize`, and a successful claim on
+an ask a human approved.
 A `run_first` call's result is held rather than returned, and the claim that follows
 releases it instead of dialling again. A function that
 both decided and ran would have two reasons to be called and one of them would
@@ -83,6 +84,16 @@ that confirms its own destructive tools by elicitation only for a client declari
 capability skips the confirmation, and one that elicits anyway is refused
 (`discovery._answer_to`). Either way no server's own "are you sure?" reaches a human:
 the rule an operator wrote is what stands between the agent and the tool.
+
+**Upstream discovery sessions are ended off-thread, with expiry as the backstop.**
+When and how a session ends is `sessions.py`'s (its module docstring); what spans the
+files is this. `app.py`'s `_reconcile_once` hands every roster read that arrives to
+`sessions.retire`, never a failed poll, so an outage ends nothing. A DELETE leaves
+through `discovery.end_session`, which shares every POST's placement, redirect and
+proxy checks. At shutdown, `app.py`'s lifespan stops the reconcile loop and then calls
+`sessions.end_all`, under `END_ALL_CAP`; uvicorn runs it only after in-flight requests
+finish, so a request outlasting Docker's stop grace (an agent's resume wait among
+them, task 618) means no DELETE is sent, and the server's expiry ends the session.
 
 **Every decision reaches the agent as a RESULT, not a protocol error**, generalising what
 `DESIGN.md` already required of the pending answer. Only a malformed request — no tool

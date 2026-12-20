@@ -897,8 +897,8 @@ def _decide_tool(server: str, tool: str, args: object = None,
 
     The SERVER's state is part of the decision, not a separate gate the caller
     applies afterwards. A rule on a server nobody registered, or on one an operator
-    switched off, decides nothing here — it denies. The disable switch means "the
-    gateway will no longer dial this server" (``api_mcp.edit_mcp_server``), and a
+    switched off, decides nothing here — it denies. The disable switch means the
+    gateway calls none of this server's tools (``api_mcp.edit_mcp_server``), and a
     gateway that asks anyway must get a refusal from the authority rather than a
     grant it is trusted not to act on. Two lookups rather than one JOIN, because the
     REASONS differ and each names a different operator action: an unregistered server

@@ -1780,3 +1780,290 @@ test("a failed All tasks poll without a selection change keeps the rows under th
   });
   assert.deepEqual(p.errors, []);
 });
+
+// ── overtaken All tasks reads and Older paging ────────────────────────────────
+
+const STALE_TASKS = "Could not refresh — these are the last tasks loaded and may be out of date.";
+
+test("an All tasks answer a later read overtook is neither drawn nor kept", TIMEOUT, async t => {
+  // Armed below: the next list read, for proposed, is answered after the open read
+  // that follows it.
+  let armed = false;
+  const last = (method, path) => {
+    if (!armed || method !== "GET" || path !== "/api/tasks") return false;
+    armed = false;
+    return true;
+  };
+  const p = await tasksPage(t, { last });
+  await p.click("#view-all");
+  armed = true;
+  await p.page.evaluate(() => {
+    const state = document.getElementById("tasks-state");
+    for (const value of ["proposed", "open"]) {
+      state.value = value;
+      state.dispatchEvent(new Event("change"));
+    }
+  });
+  await p.settle();
+  assert.equal(armed, false);
+  assert.deepEqual((await tasksShown(p.page)).rows, ["3", "2", "1"]);
+
+  // A failed poll after it still shows dockade's open rows under the stale line, so
+  // the overtaken answer touched neither lastTasks, lastTotal nor listLoaded.
+  backend.failTasksOf("dockade");
+  await p.poll();
+  assert.deepEqual(await tasksShown(p.page), {
+    rows: ["3", "2", "1"],
+    count: "· 3 in all",
+    emptyHidden: false,
+    emptyText: STALE_TASKS,
+    olderHidden: true,
+    newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});
+
+test("an overtaken failed All tasks read sets neither listFailed nor the stale line",
+     TIMEOUT, async t => {
+  let armed = false;
+  const last = (method, path) => {
+    if (!armed || method !== "GET" || path !== "/api/tasks") return false;
+    armed = false;
+    return true;
+  };
+  const p = await tasksPage(t, { last });
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  backend.failTasksOf("old-repo");
+  armed = true;
+  await p.page.evaluate(() => {
+    const repo = document.getElementById("tasks-repo");
+    for (const value of ["old-repo", "dockade"]) {
+      repo.value = value;
+      repo.dispatchEvent(new Event("change"));
+    }
+  });
+  await p.settle();
+  assert.equal(armed, false);
+  assert.deepEqual(await tasksShown(p.page), {
+    rows: ["3", "2", "1"],
+    count: "· 3 in all",
+    emptyHidden: true,
+    emptyText: "",
+    olderHidden: true,
+    newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});
+
+test("a failed Older read leaves the paging where it was", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  backend.fillOpenOf("old-repo", 150);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "old-repo");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  const page1 = await tasksShown(p.page);
+  assert.equal(page1.rows.length, 50);
+  assert.equal(page1.rows[0], "1050");
+  assert.equal(page1.rows[49], "1001");
+  assert.equal(page1.count, "· 150 in all");
+  assert.equal(page1.olderHidden, false);
+  assert.equal(page1.newestHidden, true);
+  assert.equal(await p.page.locator("#tasks-older").getAttribute("data-before"), "1001");
+
+  // Two failed Older clicks keep page 1, the same cursor and Older visible (unfixed,
+  // Older hides at the second failure).
+  backend.failTasksOf("old-repo");
+  for (let i = 0; i < 2; i++) {
+    await p.click("#tasks-older");
+    const after = await tasksShown(p.page);
+    assert.equal(after.rows.length, 50);
+    assert.equal(after.rows[0], "1050");
+    assert.equal(after.rows[49], "1001");
+    assert.equal(after.emptyHidden, false);
+    assert.equal(after.emptyText, STALE_TASKS);
+    assert.equal(after.olderHidden, false);
+    assert.equal(after.newestHidden, true);
+    assert.equal(await p.page.locator("#tasks-older").getAttribute("data-before"), "1001");
+  }
+
+  // Once reads succeed again, a poll stays on page 1 (the failed Older's paging out
+  // was cleared), then Older reaches page 2 and page 3, hiding only on page 3.
+  backend.failTasksOf(null);
+  await p.poll();
+  const polled = await tasksShown(p.page);
+  assert.equal(polled.rows[0], "1050");
+  assert.equal(polled.rows[49], "1001");
+  assert.equal(polled.emptyHidden, true);
+  assert.equal(polled.olderHidden, false);
+  assert.equal(polled.newestHidden, true);
+
+  await p.click("#tasks-older");
+  const page2 = await tasksShown(p.page);
+  assert.equal(page2.rows.length, 50);
+  assert.equal(page2.rows[0], "1000");
+  assert.equal(page2.rows[49], "951");
+  assert.equal(page2.emptyHidden, true);
+  assert.equal(page2.olderHidden, false);
+  assert.equal(page2.newestHidden, false);
+  assert.equal(await p.page.locator("#tasks-older").getAttribute("data-before"), "951");
+
+  await p.click("#tasks-older");
+  const page3 = await tasksShown(p.page);
+  assert.equal(page3.rows.length, 50);
+  assert.equal(page3.rows[0], "950");
+  assert.equal(page3.rows[49], "901");
+  assert.equal(page3.emptyHidden, true);
+  assert.equal(page3.olderHidden, true);
+  assert.equal(page3.newestHidden, false);
+  assert.deepEqual(p.errors, []);
+});
+
+test("two Older clicks before an answer reach page 2 with Older still shown",
+     TIMEOUT, async t => {
+  let armed = false;
+  const last = (method, path) => {
+    if (!armed || method !== "GET" || path !== "/api/tasks") return false;
+    armed = false;
+    return true;
+  };
+  const p = await tasksPage(t, { last });
+  backend.fillOpenOf("old-repo", 150);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "old-repo");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  armed = true;
+  await p.page.evaluate(() => {
+    const older = document.getElementById("tasks-older");
+    older.click();
+    older.click();
+  });
+  await p.settle();
+  assert.equal(armed, false);
+  const shown = await tasksShown(p.page);
+  assert.equal(shown.rows.length, 50);
+  assert.equal(shown.rows[0], "1000");
+  assert.equal(shown.rows[49], "951");
+  assert.equal(shown.olderHidden, false);
+  assert.equal(shown.newestHidden, false);
+  assert.equal(await p.page.locator("#tasks-older").getAttribute("data-before"), "951");
+  assert.deepEqual(p.errors, []);
+});
+
+test("a repo renamed behind the page re-reads the list", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  backend.fillOpenOf("old-repo", 150);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "old-repo");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  assert.equal((await tasksShown(p.page)).rows[0], "1050");
+
+  backend.renameRepoBehind("old-repo", "widgets");
+  await p.click("#view-repos");
+  await p.click("#view-all");
+  assert.equal(await p.page.inputValue("#tasks-repo"), "dockade");
+  assert.deepEqual(await tasksShown(p.page), {
+    rows: ["3", "2", "1"],
+    count: "· 3 in all",
+    emptyHidden: true,
+    emptyText: "",
+    olderHidden: true,
+    newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});
+
+test("a create's re-read while an Older read is out keeps the click", TIMEOUT, async t => {
+  // Holds only the Older click's GET /api/tasks; readBound's read after it answers first.
+  let armed = false;
+  const last = (method, path) => {
+    if (!armed || method !== "GET" || path !== "/api/tasks") return false;
+    armed = false;
+    return true;
+  };
+  const p = await tasksPage(t, { last });
+  backend.fillOpenOf("old-repo", 150);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "old-repo");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  await p.click("#create-open");
+  await p.page.fill('#create-form [data-create-field="title"]', "Fresh task");
+  await p.page.fill('#create-form [data-create-field="body"]', "Body.");
+
+  armed = true;
+  await p.page.evaluate(() => {
+    document.getElementById("tasks-older").click();
+    document.querySelector('#create-form button[data-write="create"]').click();
+  });
+  await p.settle();
+  assert.equal(armed, false);
+  // The create opened its new task over the list, so read the hidden list's DOM directly.
+  assert.equal((await p.state()).task, true);
+  const drawn = await p.page.evaluate(() => ({
+    rows: [...document.querySelectorAll("#tasks button[data-task]")]
+      .map(b => b.textContent.trim()),
+    count: document.getElementById("taskcount").textContent.trim(),
+    olderHidden: document.getElementById("tasks-older").hidden,
+    olderBefore: document.getElementById("tasks-older").dataset.before,
+    newestHidden: document.getElementById("tasks-newest").hidden,
+  }));
+  assert.equal(drawn.rows.length, 50);
+  assert.equal(drawn.rows[0], "#1000");
+  assert.equal(drawn.rows[49], "#951");
+  assert.equal(drawn.count, "· 150 in all");
+  assert.equal(drawn.olderHidden, false);
+  assert.equal(drawn.olderBefore, "951");
+  assert.equal(drawn.newestHidden, false);
+  assert.deepEqual(p.errors, []);
+});
+
+test("a change while an Older read is out hides Older and Newest at once and draws the "
+     + "new selection's newest page", TIMEOUT, async t => {
+  let armed = false;
+  const last = (method, path) => {
+    if (!armed || method !== "GET" || path !== "/api/tasks") return false;
+    armed = false;
+    return true;
+  };
+  const p = await tasksPage(t, { last });
+  backend.fillOpenOf("old-repo", 150);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "old-repo");
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  // Start on page 2, where Newest is visible, so resetList() not hiding it fails.
+  await p.click("#tasks-older");
+  const page2 = await tasksShown(p.page);
+  assert.equal(page2.rows[0], "1000");
+  assert.equal(page2.olderHidden, false);
+  assert.equal(page2.newestHidden, false);
+
+  armed = true;
+  const atOnce = await p.page.evaluate(() => {
+    document.getElementById("tasks-older").click();
+    const repo = document.getElementById("tasks-repo");
+    repo.value = "dockade";
+    repo.dispatchEvent(new Event("change"));
+    return {
+      olderHidden: document.getElementById("tasks-older").hidden,
+      newestHidden: document.getElementById("tasks-newest").hidden,
+    };
+  });
+  assert.deepEqual(atOnce, { olderHidden: true, newestHidden: true });
+  await p.settle();
+  assert.equal(armed, false);
+  assert.deepEqual(await tasksShown(p.page), {
+    rows: ["3", "2", "1"],
+    count: "· 3 in all",
+    emptyHidden: true,
+    emptyText: "",
+    olderHidden: true,
+    newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});

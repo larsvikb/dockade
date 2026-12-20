@@ -882,16 +882,33 @@ export function failClaimsOf(repo) { failingClaims = repo; }
 let failingTasks = null;
 export function failTasksOf(repo) { failingTasks = repo; }
 
-// A step makes one repo's open list a full page (`PAGE` tasks) with one more behind it,
-// so Older shows.
+// A step makes one repo's open list `count` tasks (by default a full page and one
+// more), ids descending from `1000 + PAGE`, so Older shows.
 let fullOpenRepo = null;
-export function fillOpenOf(repo) { fullOpenRepo = repo; }
-const EXTRA_OPEN = Array.from({ length: PAGE + 1 }, (_, i) => ({
-  id: 1000 + PAGE - i,
-  title: `Open task ${PAGE + 1 - i}`,
-  state: "open",
-  notes_total: 0,
-}));
+let extraOpen = [];
+export function fillOpenOf(repo, count = PAGE + 1) {
+  fullOpenRepo = repo;
+  extraOpen = Array.from({ length: count }, (_, i) => ({
+    id: 1000 + PAGE - i,
+    title: `Open task ${count - i}`,
+    state: "open",
+    notes_total: 0,
+  }));
+}
+
+// A step renames a repo in `REPOS`, its tasks in `WRITTEN` and `READ`, `home` and
+// `fullOpenRepo` behind the page's back, keeping `REPOS` sorted as `reads.repos` does.
+export function renameRepoBehind(name, newName) {
+  const repo = REPOS.find(r => r.name === name);
+  if (!repo) return;
+  repo.name = newName;
+  REPOS.sort((a, b) => (a.name < b.name ? -1 : 1));
+  for (const t of [...Object.values(WRITTEN), ...Object.values(READ)]) {
+    if (t.repo === name) t.repo = newName;
+  }
+  if (home === name) home = newName;
+  if (fullOpenRepo === name) fullOpenRepo = newName;
+}
 
 function tasksFail(params) {
   const repo = params.get("repo");
@@ -957,8 +974,8 @@ export function respond(method, path, body, params) {
     if (state === "all") return { status: 200, json: everyState(repo) };
     if (state === "open" && repo === fullOpenRepo) {
       const before = Number(params.get("before") || Infinity);
-      const older = EXTRA_OPEN.filter(t => t.id < before);
-      return { status: 200, json: { tasks: older.slice(0, PAGE), total: EXTRA_OPEN.length } };
+      const older = extraOpen.filter(t => t.id < before);
+      return { status: 200, json: { tasks: older.slice(0, PAGE), total: extraOpen.length } };
     }
     const rows = repo === home && state === "open" ? TASKS : [];
     return { status: 200, json: { tasks: rows, total: rows.length } };
@@ -986,6 +1003,7 @@ export function reset() {
   failingClaims = null;
   failingTasks = null;
   fullOpenRepo = null;
+  extraOpen = [];
   registryUp = true;
   loseNext = false;
   holdNext = false;

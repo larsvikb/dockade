@@ -950,6 +950,8 @@ let reposDrawn = 0;        // the last of them drawn
 let following = null;      // a rename the page made, while its write's read is out
 let listPages = [];        // the `before` cursor of each page shown, newest first
 let listSeen = 0;          // tasks on the pages before this one
+let tasksAsks = 0;         // reads of the All tasks list asked
+let listAsking = null;     // paging ({ pages, seen }) of the latest read still out
 let listFailed = false;
 let listLoaded = false;
 let searching = "";
@@ -1104,7 +1106,10 @@ function drawRepos(list, renamed) {
   }
   const kept = followedRepo(chosen, renamed, repos);
   if (kept !== null) tasksRepo.value = kept;
-  else if (chosen) resetList();
+  else if (chosen) {
+    resetList();
+    refreshTasks();
+  }
   renderRepos(repos);
   fillClaimsRepos(repos);
   // A repo retired since is offered no more.
@@ -1152,9 +1157,20 @@ function renderTasks(rows, total, state) {
                                state));
 }
 
-export async function refreshTasks() {
+// Read the All tasks list, optionally stepping back to the Older page at `nextBefore`.
+// Each read carries its own paging, so an Older click changes nothing until its answer
+// lands and a failed one leaves the paging as it was. A read with no cursor inherits the
+// latest read still out, so a poll or a write's re-read does not undo a click in flight.
+// Only the latest read asked writes the page, its paging, or the list's flags and buttons;
+// an overtaken answer returns before touching any of them.
+export async function refreshTasks(nextBefore = null) {
   if (!registryIsRunning() || (!tasksRepo.value && !searching)) return;
-  const before = listPages[listPages.length - 1];
+  const asked = ++tasksAsks;
+  const paging = nextBefore !== null
+    ? { pages: [...listPages, nextBefore], seen: listSeen + lastTasks.length }
+    : listAsking ?? { pages: listPages, seen: listSeen };
+  listAsking = paging;
+  const before = paging.pages[paging.pages.length - 1];
   // The state a search is filtered by; null is every state, which `/api/search` takes
   // as no state at all.
   const state = tasksState.value === EVERY_STATE ? null : tasksState.value;
@@ -1170,11 +1186,17 @@ export async function refreshTasks() {
       if (before !== undefined) q.set("before", String(before));
       page = await registryJson(await fetch(`/api/tasks?${q}`));
     }
+    if (asked !== tasksAsks) return;
+    listAsking = null;
     lastTasks = page.tasks;
     lastTotal = page.total;
+    listPages = paging.pages;
+    listSeen = paging.seen;
     listFailed = false;
     listLoaded = true;
   } catch (e) {
+    if (asked !== tasksAsks) return;
+    listAsking = null;
     listFailed = true;
   }
   renderTasks(lastTasks, lastTotal, state);
@@ -1185,13 +1207,19 @@ export async function refreshTasks() {
   tasksNewest.hidden = listPages.length === 0;
 }
 
-// Forget the last page too, so a failed read after a change draws none of its rows.
+// Forget the page, its paging and any read still out, and hide Older and Newest, so a
+// failed read after a change draws none of the last rows, an answer from before is
+// dropped even if nothing reads after it, and the old buttons cannot be clicked meanwhile.
 function resetList() {
+  ++tasksAsks;
+  listAsking = null;
   listPages = [];
   listSeen = 0;
   listLoaded = false;
   lastTasks = [];
   lastTotal = 0;
+  tasksOlder.hidden = true;
+  tasksNewest.hidden = true;
 }
 
 export async function refreshInbox() {
@@ -3338,9 +3366,7 @@ export function mountTasks() {
     refreshTasks();
   });
   tasksOlder.addEventListener("click", () => {
-    listSeen += lastTasks.length;
-    listPages.push(Number(tasksOlder.dataset.before));
-    refreshTasks();
+    refreshTasks(Number(tasksOlder.dataset.before));
   });
   tasksNewest.addEventListener("click", () => { resetList(); refreshTasks(); });
   // A new task, from All tasks: the form opens on a fresh draft, or the one kept.

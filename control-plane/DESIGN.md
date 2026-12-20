@@ -971,17 +971,21 @@ commits to:
   the row's whole `pins` as `null` with `pins_withheld: true` (as an unparseable
   `pins_json` does). `schema_digest` is exported when `inventory._DIGEST_RE` matches
   it, `null` when NULL, and `null` with `schema_digest_withheld: true` otherwise. The
-  export still succeeds, and the flag tells the operator which registration or pin
-  the file cannot recreate. Each shape and why it is that narrow is in the comments on
-  the patterns in `control-plane/api_export.py`. Server and tool names are exported as
-  stored, as every view, audit row and backup already shows them; a tool name is
-  picked from what the server reported. Egress and repo patterns are exported as stored
-  too: the operator forms and repo routes validate them (`policy._rule_error`,
+  export still succeeds, and the flag tells the operator which registration, rule or
+  pin the file cannot recreate. Each shape and why it is that narrow is in the
+  comments on the patterns in `control-plane/api_export.py`. Server and tool names
+  are exported as stored when JSON can carry the value, as every view, audit row and
+  backup already shows them; a tool name is picked from what the server reported.
+  Egress and repo patterns are exported as stored too when JSON can carry the value:
+  the operator forms and repo routes validate them (`policy._rule_error`,
   `policy._normalize_repo_pattern`), a card's persist picks from derived candidates,
   seeds come from the committed allowlist, and the views and audit already show them
-  all. A BLOB in a field the export copies as stored rather than checking by shape
-  (such as a tool rule, egress rule or repo rule pattern) still fails the export with a
-  500.
+  all. A field copied as stored is exported as stored when JSON can carry it (null,
+  string, integer, or finite float); otherwise (a BLOB, undecodable text, or a
+  non-finite float) it is exported as null and named in the row's `fields_withheld`
+  list (dotted for nested fields such as `auth.type`, sorted, always present, and
+  empty on a sound row). `enabled` and `run_first` are exported as policy reads them
+  (`bool(...)` and `== 1`).
 
 ## The store, and the URLs
 

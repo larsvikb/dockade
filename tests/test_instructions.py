@@ -20,7 +20,8 @@ from _loader import ROOT, load_instructions_renderer
 render = load_instructions_renderer()
 
 FRAGMENTS = ROOT / render.FRAGMENTS
-EVERY_TIER, CLOUD_TIER, BASHRC_SHELL = "every-tier", "cloud-tier", "bashrc-shell"
+EVERY_TIER, CLOUD_TIER, BASHRC_SHELL, PIPX_YAMLLINT = (
+    "every-tier", "cloud-tier", "bashrc-shell", "pipx-yamllint")
 #: The mode the firewall and the boundary check key on: a launcher passing it starts a
 #: tier with no egress, no gateway and no registry.
 LOCAL = "SANDBOX_MODE=local"
@@ -117,6 +118,34 @@ class BashrcShellTests(unittest.TestCase):
                          rf"(?m)^alias rm='rm {re.escape(match.group(1))}'$",
                          f"bashrc-shell/rm.md says rm is aliased to {match.group(1)}, "
                          f"and {self.BASHRC.relative_to(ROOT)} no longer says so")
+
+
+class PipxYamllintTests(unittest.TestCase):
+    """The ``pipx-yamllint/`` group describes the PyYAML that a tier's pipx-installed
+    ``yamllint`` carries. A tier includes every fragment in the group if and only if
+    its Dockerfile runs ``pipx install yamllint`` (which may sit mid-line in a ``RUN``
+    continuation, so the match is not anchored at ``RUN``)."""
+
+    INSTALL = re.compile(r"\bpipx install yamllint\b")
+
+    def test_each_tier_includes_the_fragments_iff_its_dockerfile_installs_yamllint(self):
+        sources = render.sources()
+        self.assertTrue(sources)
+        fragments = _fragments(PIPX_YAMLLINT)
+        self.assertTrue(fragments)
+        seen: set[bool] = set()
+        for path in sources:
+            includes = set(render.parse(path).includes)
+            dockerfile = (path.parent / "Dockerfile").read_text()
+            has_yamllint = self.INSTALL.search(dockerfile) is not None
+            seen.add(has_yamllint)
+            with self.subTest(tier=path.parent.name, has_yamllint=has_yamllint):
+                if has_yamllint:
+                    self.assertEqual(fragments - includes, set())
+                else:
+                    self.assertEqual(fragments & includes, set())
+        # Both kinds exist today, so neither branch above is vacuous.
+        self.assertEqual(seen, {True, False})
 
 
 class VocabularyTests(unittest.TestCase):

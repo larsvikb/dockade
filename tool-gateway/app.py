@@ -8,11 +8,10 @@ the control plane. It is to tool capability what the egress proxy is to network
 capability. See DESIGN.md, "MCP gateway".
 
 THIS MODULE IS THE PLACEMENT. It stands the service up on its three legs and
-refuses to start on a configuration that undoes the split, and it owns only the
-shutdown lifespan beside that: the wire is `protocol.py`, what the agent may see is
-`surface.py`, and what the servers said is `discovery.py`. That order is deliberate
-and matches how both
-control-plane bridges landed — the surface is asserted while it is still cheap to
+refuses to start on a configuration that undoes the split; beside that it owns the
+reconcile loop and the shutdown lifespan. The wire is `protocol.py`, what the agent
+may see is `surface.py`, and what the servers said is `discovery.py`. That order is
+deliberate and matches how both control-plane bridges landed — the surface is asserted while it is still cheap to
 change, and the placement is the part that is expensive to retrofit because every
 other component's guard has to agree with it.
 

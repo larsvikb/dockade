@@ -86,19 +86,14 @@ capability skips the confirmation, and one that elicits anyway is refused
 the rule an operator wrote is what stands between the agent and the tool.
 
 **Upstream discovery sessions are ended off-thread, with expiry as the backstop.**
-When a server leaves the roster, when its `endpoint` or `auth` changes, or when a dial
-finds the credential no longer matches the HMAC kept when the session opened,
-`tool-gateway/sessions.py` removes the session from its table and queues a DELETE to
-one daemon ender thread so neither the reconcile loop nor a caller waits on it. A
-rules-only change (including malformed rules `entry_fault` refuses) ends nothing and
-keeps the mark. A DELETE runs through the same placement, redirect and proxy checks as
-every POST (`discovery.end_session`), with no body, to the remembered endpoint and auth
-descriptor over the current secret file. At shutdown, `app.py`'s lifespan stops the
-reconcile loop and calls `end_all` to DELETE every kept and queued session in parallel
-under one deadline (`min(discovery.TIMEOUT, 5 s)`), logging the session id only as a
-short hash. A session refused by the server (4xx) or a server that answered without a
-session is dropped without a DELETE; a failed or timed-out DELETE is logged and left to
-the server to expire.
+When and how a session ends is `sessions.py`'s (its module docstring); what spans the
+files is this. `app.py`'s `_reconcile_once` hands every roster read that arrives to
+`sessions.retire`, never a failed poll, so an outage ends nothing. A DELETE leaves
+through `discovery.end_session`, which shares every POST's placement, redirect and
+proxy checks. At shutdown, `app.py`'s lifespan stops the reconcile loop and then calls
+`sessions.end_all`, under `END_ALL_CAP`; uvicorn runs it only after in-flight requests
+finish, so a request outlasting Docker's stop grace (an agent's resume wait among
+them, task 618) means no DELETE is sent, and the server's expiry ends the session.
 
 **Every decision reaches the agent as a RESULT, not a protocol error**, generalising what
 `DESIGN.md` already required of the pending answer. Only a malformed request — no tool

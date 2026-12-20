@@ -844,6 +844,25 @@ class SessionEndingTests(unittest.TestCase):
         # Next round opens a fresh session.
         self.assertNotIn("mcp-acme", self.discovery.sessions._SESSIONS)
 
+    def test_an_ender_error_naming_the_id_is_logged_with_its_hash_only(self):
+        # `_dial` redacts the id before an error is raised, so this reaches the
+        # backstop in `_run_end` with an ender that does not.
+        sid = "sid-backstop-0123456789"
+
+        def ender(*_a):
+            raise RuntimeError(f"server said: unknown session {sid}")
+
+        session = self.discovery.sessions._Session(
+            session_id=sid, version="2025-06-18", endpoint=self.entry["endpoint"],
+            auth=self.entry["auth"], auth_tag="t", ender=ender)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions._run_end("mcp-acme", session, "removal")
+        printed = out.getvalue()
+        self.assertIn("could not end discovery session", printed)
+        self.assertIn(self._digest(sid), printed)
+        self.assertNotIn(sid, printed)
+
     def test_duplicate_end_session_sends_only_one_delete(self):
         self._open(sid="sid-once")
         session = self.discovery.sessions._SESSIONS["mcp-acme"]
@@ -922,14 +941,6 @@ class SessionEndingTests(unittest.TestCase):
     def test_end_all_returns_at_cap_and_logs_unfinished_hash_only(self):
         release = threading.Event()
         self.addCleanup(release.set)
-
-        def hook(handler, _sid):
-            release.wait(5)
-            handler.send_response(200)
-            handler.send_header("Content-Length", "0")
-            handler.end_headers()
-
-        self.upstream.delete_hook = hook
         self._open(entry=self.entry, sid="sid-hang")
         seen_deadlines = []
         real_end_session = self.discovery.end_session

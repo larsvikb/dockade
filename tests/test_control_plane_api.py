@@ -5332,6 +5332,21 @@ class PolicyExportShapeTests(unittest.TestCase):
                 self.assertTrue(out["pins_withheld"])
                 self.assertIsNone(out["pins"])
 
+    def test_as_stored(self):
+        for value in (None, "", "mcp-github", "café", 0, 2**63 - 1, -(2**63),
+                      1.5, 0.0):
+            with self.subTest(kept=value):
+                self.assertEqual(cp.api_export._as_stored(value), (value, False))
+        for value in (b"bytes", b"", cp.api_export._Undecodable(b"\xff"),
+                      float("inf"), float("-inf")):
+            with self.subTest(withheld=value):
+                self.assertEqual(cp.api_export._as_stored(value), (None, True))
+
+    def test_export_bytes_refuses_non_finite_float(self):
+        for value in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                cp.api_export._export_bytes({"created_at": value})
+
 
 class PolicyExportTests(_CPTestCase):
     """``GET /api/policy/export``: the file, byte for byte, from rows written by SQL
@@ -5409,7 +5424,7 @@ class PolicyExportTests(_CPTestCase):
     EXPECTED = f"""\
 {{
   "format": "dockade-policy",
-  "format_version": 4,
+  "format_version": 5,
   "mcp_servers": [
     {{
       "server": "mcp-azure",
@@ -5426,7 +5441,8 @@ class PolicyExportTests(_CPTestCase):
         "path": "/mcp",
         "path_withheld": false
       }},
-      "created_at": 1767225604.0
+      "created_at": 1767225604.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5443,7 +5459,8 @@ class PolicyExportTests(_CPTestCase):
         "path": "/mcp",
         "path_withheld": false
       }},
-      "created_at": 1767225601.5
+      "created_at": 1767225601.5,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-hexheader",
@@ -5460,7 +5477,8 @@ class PolicyExportTests(_CPTestCase):
         "path": "/v1/mcp",
         "path_withheld": false
       }},
-      "created_at": 1767225602.0
+      "created_at": 1767225602.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-hexpath",
@@ -5477,7 +5495,8 @@ class PolicyExportTests(_CPTestCase):
         "path": null,
         "path_withheld": true
       }},
-      "created_at": 1767225603.0
+      "created_at": 1767225603.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-tailtoken",
@@ -5494,7 +5513,8 @@ class PolicyExportTests(_CPTestCase):
         "path": "/api/mcp/",
         "path_withheld": false
       }},
-      "created_at": 1767225600.0
+      "created_at": 1767225600.0,
+      "fields_withheld": []
     }}
   ],
   "tool_rules": [
@@ -5504,7 +5524,8 @@ class PolicyExportTests(_CPTestCase):
       "action": "ask",
       "run_first": true,
       "source": "operator",
-      "created_at": 1767225701.0
+      "created_at": 1767225701.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5512,7 +5533,8 @@ class PolicyExportTests(_CPTestCase):
       "action": "ask",
       "run_first": false,
       "source": "operator",
-      "created_at": 1767225703.0
+      "created_at": 1767225703.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5520,7 +5542,8 @@ class PolicyExportTests(_CPTestCase):
       "action": "allow",
       "run_first": false,
       "source": "operator",
-      "created_at": 1767225702.25
+      "created_at": 1767225702.25,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5528,7 +5551,8 @@ class PolicyExportTests(_CPTestCase):
       "action": "deny",
       "run_first": false,
       "source": "operator",
-      "created_at": 1767225700.0
+      "created_at": 1767225700.0,
+      "fields_withheld": []
     }}
   ],
   "tool_pins": [
@@ -5539,7 +5563,8 @@ class PolicyExportTests(_CPTestCase):
       "pins_withheld": true,
       "schema_digest": null,
       "schema_digest_withheld": false,
-      "created_at": 1767225714.0
+      "created_at": 1767225714.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-azure",
@@ -5559,7 +5584,8 @@ class PolicyExportTests(_CPTestCase):
       "pins_withheld": false,
       "schema_digest": null,
       "schema_digest_withheld": true,
-      "created_at": 1767225712.0
+      "created_at": 1767225712.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5568,7 +5594,8 @@ class PolicyExportTests(_CPTestCase):
       "pins_withheld": true,
       "schema_digest": "{_PIN_DIGEST}",
       "schema_digest_withheld": false,
-      "created_at": 1767225713.0
+      "created_at": 1767225713.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5583,7 +5610,8 @@ class PolicyExportTests(_CPTestCase):
       "pins_withheld": false,
       "schema_digest": "{_PIN_DIGEST}",
       "schema_digest_withheld": false,
-      "created_at": 1767225715.0
+      "created_at": 1767225715.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5598,7 +5626,8 @@ class PolicyExportTests(_CPTestCase):
       "pins_withheld": false,
       "schema_digest": null,
       "schema_digest_withheld": false,
-      "created_at": 1767225711.0
+      "created_at": 1767225711.0,
+      "fields_withheld": []
     }},
     {{
       "server": "mcp-github",
@@ -5618,7 +5647,8 @@ class PolicyExportTests(_CPTestCase):
       "pins_withheld": false,
       "schema_digest": "{_PIN_DIGEST}",
       "schema_digest_withheld": false,
-      "created_at": 1767225710.0
+      "created_at": 1767225710.0,
+      "fields_withheld": []
     }}
   ],
   "egress_rules": [
@@ -5627,35 +5657,40 @@ class PolicyExportTests(_CPTestCase):
       "client_class": "agent",
       "action": "allow",
       "source": "seed",
-      "created_at": 1767225504.0
+      "created_at": 1767225504.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": "alpha.example",
       "client_class": "agent",
       "action": "allow",
       "source": "operator",
-      "created_at": 1767225502.0
+      "created_at": 1767225502.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": "z-host.example",
       "client_class": "agent",
       "action": "block",
       "source": "operator",
-      "created_at": 1767225500.0
+      "created_at": 1767225500.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": ".example.org",
       "client_class": "mcp-server",
       "action": "block",
       "source": "operator",
-      "created_at": 1767225503.0
+      "created_at": 1767225503.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": "a-host.example",
       "client_class": "mcp-server",
       "action": "allow",
       "source": "operator",
-      "created_at": 1767225501.0
+      "created_at": 1767225501.0,
+      "fields_withheld": []
     }}
   ],
   "repo_rules": [
@@ -5664,35 +5699,40 @@ class PolicyExportTests(_CPTestCase):
       "client_class": "agent",
       "action": "allow",
       "source": "operator",
-      "created_at": 1767225654.0
+      "created_at": 1767225654.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": "github.com/acme/widgets",
       "client_class": "agent",
       "action": "allow",
       "source": "operator",
-      "created_at": 1767225652.0
+      "created_at": 1767225652.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": "github.com/zeta/*",
       "client_class": "agent",
       "action": "block",
       "source": "operator",
-      "created_at": 1767225650.0
+      "created_at": 1767225650.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": "github.com/acme/repo",
       "client_class": "mcp-server",
       "action": "block",
       "source": "operator",
-      "created_at": 1767225653.0
+      "created_at": 1767225653.0,
+      "fields_withheld": []
     }},
     {{
       "pattern": "github.com/acme/widgets",
       "client_class": "mcp-server",
       "action": "allow",
       "source": "operator",
-      "created_at": 1767225651.0
+      "created_at": 1767225651.0,
+      "fields_withheld": []
     }}
   ]
 }}
@@ -5704,14 +5744,17 @@ class PolicyExportTests(_CPTestCase):
     KEYS: ClassVar[dict] = {
         "top": {"format", "format_version", "mcp_servers", "tool_rules", "tool_pins",
                 "egress_rules", "repo_rules"},
-        "server": {"server", "enabled", "auth", "endpoint", "created_at"},
+        "server": {"server", "enabled", "auth", "endpoint", "created_at",
+                   "fields_withheld"},
         "auth": {"type", "header", "header_withheld", "template", "template_withheld"},
         "endpoint": {"port", "path", "path_withheld"},
-        "rule": {"server", "tool", "action", "run_first", "source", "created_at"},
+        "rule": {"server", "tool", "action", "run_first", "source", "created_at",
+                 "fields_withheld"},
         "pin": {"server", "tool", "pins", "pins_withheld", "schema_digest",
-                "schema_digest_withheld", "created_at"},
+                "schema_digest_withheld", "created_at", "fields_withheld"},
         "pin_entry": {"field", "value", "withheld"},
-        "class_rule": {"pattern", "client_class", "action", "source", "created_at"},
+        "class_rule": {"pattern", "client_class", "action", "source", "created_at",
+                       "fields_withheld"},
     }
 
     def _store(self):
@@ -5861,7 +5904,7 @@ class PolicyExportTests(_CPTestCase):
 
     def test_an_empty_store_exports_every_section_empty(self):
         self.assertEqual(self._export(),
-                         b'{\n  "format": "dockade-policy",\n  "format_version": 4,\n'
+                         b'{\n  "format": "dockade-policy",\n  "format_version": 5,\n'
                          b'  "mcp_servers": [],\n  "tool_rules": [],\n'
                          b'  "tool_pins": [],\n  "egress_rules": [],\n'
                          b'  "repo_rules": []\n}\n')
@@ -6002,6 +6045,324 @@ class PolicyExportTests(_CPTestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 cp.api_export._policy_export(conn)
             conn.rollback()
+
+    def test_text_factory_is_restored_after_export_and_after_refusal(self):
+        def custom(raw: bytes) -> str:
+            return raw.decode("utf-8")
+
+        with cp.store._connect() as conn:
+            conn.text_factory = custom
+            cp.api_export._policy_export(conn)
+            self.assertIs(conn.text_factory, custom)
+            # With the swap after BEGIN, the refused call never reaches it; this
+            # guards against moving the swap ahead of BEGIN later.
+            conn.execute("BEGIN")
+            with self.assertRaises(sqlite3.OperationalError):
+                cp.api_export._policy_export(conn)
+            self.assertIs(conn.text_factory, custom)
+            conn.rollback()
+
+    def test_server_copied_fields_withhold_non_json_values(self):
+        # One bad column per row, keyed by a distinct value so each row and its
+        # flag are checked alone.
+        sql = ("INSERT INTO mcp_servers(server, enabled, auth_type, auth_header, "
+               "auth_template, port, path, created_at) VALUES (?,?,?,?,?,?,?,?)")
+        with cp.store._connect() as conn:
+            conn.execute(sql, (b"blob-srv", 1, "none", None, None, 8101, "/a", 1.0))
+            conn.execute(sql, ("srv-auth", 1, b"blob-auth", None, None, 8102, "/a", 2.0))
+            conn.execute(sql, ("srv-port", 1, "none", None, None, b"blob-port", "/a",
+                               3.0))
+            conn.execute(sql, ("srv-time", 1, "none", None, None, 8104, "/a",
+                               b"blob-time"))
+            conn.execute(
+                "INSERT INTO mcp_servers(server, enabled, auth_type, auth_header, "
+                "auth_template, port, path, created_at) "
+                "VALUES (CAST(x'ff' AS TEXT),1,'none',NULL,NULL,8105,'/a',5.0)")
+            conn.execute(
+                "INSERT INTO mcp_servers(server, enabled, auth_type, auth_header, "
+                "auth_template, port, path, created_at) "
+                "VALUES ('srv-bad-auth',1,CAST(x'fe' AS TEXT),NULL,NULL,8106,'/a',6.0)")
+            conn.execute(sql, ("srv-pinf", 1, "none", None, None, 8107, "/a",
+                               float("inf")))
+            conn.execute(sql, ("srv-ninf", 1, "none", None, None, 8108, "/a",
+                               float("-inf")))
+            conn.execute(sql, ("srv-port-pinf", 1, "none", None, None, float("inf"),
+                               "/a", 9.0))
+            conn.execute(sql, ("srv-port-ninf", 1, "none", None, None, float("-inf"),
+                               "/a", 10.0))
+            conn.commit()
+        rows = json.loads(self._export())["mcp_servers"]
+        by_port = {r["endpoint"]["port"]: r for r in rows
+                   if r["endpoint"]["port"] is not None}
+        by_srv = {r["server"]: r for r in rows if r["server"] is not None}
+        self.assertEqual(len(rows), 10)
+        for row, key, val, expected_flag in (
+            (by_port[8101], "server", None, ["server"]),
+            (by_srv["srv-auth"], "auth.type", None, ["auth.type"]),
+            (by_srv["srv-port"], "endpoint.port", None, ["endpoint.port"]),
+            (by_srv["srv-time"], "created_at", None, ["created_at"]),
+            (by_port[8105], "server", None, ["server"]),
+            (by_srv["srv-bad-auth"], "auth.type", None, ["auth.type"]),
+            (by_srv["srv-pinf"], "created_at", None, ["created_at"]),
+            (by_srv["srv-ninf"], "created_at", None, ["created_at"]),
+            (by_srv["srv-port-pinf"], "endpoint.port", None, ["endpoint.port"]),
+            (by_srv["srv-port-ninf"], "endpoint.port", None, ["endpoint.port"]),
+        ):
+            with self.subTest(row=row):
+                self.assertEqual(row["fields_withheld"], expected_flag)
+                self.assertTrue(row["enabled"])
+                self.assertEqual(row["endpoint"]["path"], "/a")
+                self.assertFalse(row["endpoint"]["path_withheld"])
+                if key == "auth.type":
+                    self.assertEqual(row["auth"]["type"], val)
+                elif key == "endpoint.port":
+                    self.assertEqual(row["endpoint"]["port"], val)
+                else:
+                    self.assertEqual(row[key], val)
+        self.assertEqual(by_port[8101]["created_at"], 1.0)
+        self.assertEqual(by_srv["srv-auth"]["created_at"], 2.0)
+        self.assertEqual(by_srv["srv-port"]["created_at"], 3.0)
+        self.assertEqual(by_srv["srv-time"]["endpoint"]["port"], 8104)
+        self.assertEqual(by_port[8105]["created_at"], 5.0)
+        self.assertEqual(by_srv["srv-bad-auth"]["created_at"], 6.0)
+        self.assertEqual(by_srv["srv-pinf"]["endpoint"]["port"], 8107)
+        self.assertEqual(by_srv["srv-ninf"]["endpoint"]["port"], 8108)
+        self.assertEqual(by_srv["srv-port-pinf"]["created_at"], 9.0)
+        self.assertEqual(by_srv["srv-port-ninf"]["created_at"], 10.0)
+
+    def test_tool_rule_copied_fields_withhold_non_json_values(self):
+        sql = ("INSERT INTO tool_rules(server, tool, action, source, created_at, "
+               "run_first) VALUES (?,?,?,?,?,?)")
+        with cp.store._connect() as conn:
+            conn.execute(sql, (b"blob-srv", "t1", "allow", "operator", 1.0, 0))
+            conn.execute(sql, ("s2", b"blob-tool", "allow", "operator", 2.0, 0))
+            conn.execute(sql, ("s3", "t3", b"blob-act", "operator", 3.0, 0))
+            conn.execute(sql, ("s4", "t4", "allow", b"blob-src", 4.0, 0))
+            conn.execute(sql, ("s5", "t5", "allow", "operator", b"blob-time", 0))
+            conn.execute(
+                "INSERT INTO tool_rules(server, tool, action, source, created_at, "
+                "run_first) VALUES ('s6',CAST(x'ff' AS TEXT),'allow','operator',6.0,0)")
+            conn.execute(
+                "INSERT INTO tool_rules(server, tool, action, source, created_at, "
+                "run_first) VALUES ('s7','t7',CAST(x'fe' AS TEXT),'operator',7.0,0)")
+            conn.execute(sql, ("s8", "t8", "allow", "operator", float("inf"), 0))
+            conn.execute(sql, ("s9", "t9", "allow", "operator", float("-inf"), 0))
+            conn.commit()
+        rows = json.loads(self._export())["tool_rules"]
+        by_time = {r["created_at"]: r for r in rows if r["created_at"] is not None}
+        by_tool = {r["tool"]: r for r in rows if r["tool"] is not None}
+        self.assertEqual(len(rows), 9)
+        for row, key, flag in (
+            (by_tool["t1"], "server", "server"),
+            (by_time[2.0], "tool", "tool"),
+            (by_tool["t3"], "action", "action"),
+            (by_tool["t4"], "source", "source"),
+            (by_tool["t5"], "created_at", "created_at"),
+            (by_time[6.0], "tool", "tool"),
+            (by_tool["t7"], "action", "action"),
+            (by_tool["t8"], "created_at", "created_at"),
+            (by_tool["t9"], "created_at", "created_at"),
+        ):
+            with self.subTest(flag=flag, row=row):
+                self.assertIsNone(row[key])
+                self.assertEqual(row["fields_withheld"], [flag])
+                self.assertFalse(row["run_first"])
+        self.assertEqual(by_tool["t1"]["action"], "allow")
+        self.assertEqual(by_time[2.0]["server"], "s2")
+        self.assertEqual(by_tool["t3"]["source"], "operator")
+        self.assertEqual(by_tool["t4"]["action"], "allow")
+        self.assertEqual(by_tool["t5"]["server"], "s5")
+        self.assertEqual(by_time[6.0]["server"], "s6")
+        self.assertEqual(by_tool["t7"]["source"], "operator")
+        self.assertEqual(by_tool["t8"]["server"], "s8")
+        self.assertEqual(by_tool["t9"]["server"], "s9")
+
+    def test_pin_copied_fields_and_utf16_pins_json_are_withheld(self):
+        utf16_pin = '{"repo": "café"}'.encode("utf-16")
+        sql = ("INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+               "created_at, granted_by, expires_at, schema_digest, sandbox) "
+               "VALUES (?,?,?,?,?,?,?,?,?)")
+        with cp.store._connect() as conn:
+            conn.execute(sql, (b"blob-srv", "t1", '{"repo":"acme/a"}', _PIN_APPROVAL,
+                               1.0, _PIN_GRANTER, None, _PIN_DIGEST, ""))
+            conn.execute(sql, ("s2", b"blob-tool", '{"repo":"acme/b"}', _PIN_APPROVAL,
+                               2.0, _PIN_GRANTER, None, _PIN_DIGEST, ""))
+            conn.execute(sql, ("s3", "t3", '{"repo":"acme/c"}', _PIN_APPROVAL,
+                               b"blob-time", _PIN_GRANTER, None, _PIN_DIGEST, ""))
+            conn.execute(
+                "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES (CAST(x'ff' AS TEXT),'t4','{\"repo\":\"acme/d\"}',?,4.0,?,"
+                "NULL,?, '')", (_PIN_APPROVAL, _PIN_GRANTER, _PIN_DIGEST))
+            conn.execute(
+                "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES ('s5',CAST(x'fe' AS TEXT),'{\"repo\":\"acme/e\"}',?,5.0,?,"
+                "NULL,?, '')", (_PIN_APPROVAL, _PIN_GRANTER, _PIN_DIGEST))
+            conn.execute(sql, ("s6", "t6", '{"repo":"acme/f"}', _PIN_APPROVAL,
+                               float("inf"), _PIN_GRANTER, None, _PIN_DIGEST, ""))
+            conn.execute(sql, ("s7", "t7", '{"repo":"acme/g"}', _PIN_APPROVAL,
+                               float("-inf"), _PIN_GRANTER, None, _PIN_DIGEST, ""))
+            conn.execute(
+                "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES ('s8','utf16',CAST(? AS TEXT),?,8.0,?,NULL,?,'')",
+                (utf16_pin, _PIN_APPROVAL, _PIN_GRANTER, _PIN_DIGEST))
+            conn.commit()
+        rows = json.loads(self._export())["tool_pins"]
+        by_time = {r["created_at"]: r for r in rows if r["created_at"] is not None}
+        by_tool = {r["tool"]: r for r in rows if r["tool"] is not None}
+        self.assertEqual(len(rows), 8)
+        for row, key, flag in (
+            (by_tool["t1"], "server", "server"),
+            (by_time[2.0], "tool", "tool"),
+            (by_tool["t3"], "created_at", "created_at"),
+            (by_tool["t4"], "server", "server"),
+            (by_time[5.0], "tool", "tool"),
+            (by_tool["t6"], "created_at", "created_at"),
+            (by_tool["t7"], "created_at", "created_at"),
+        ):
+            with self.subTest(flag=flag, row=row):
+                self.assertIsNone(row[key])
+                self.assertEqual(row["fields_withheld"], [flag])
+                self.assertFalse(row["pins_withheld"])
+                self.assertEqual(row["schema_digest"], _PIN_DIGEST)
+                self.assertFalse(row["schema_digest_withheld"])
+        utf16_row = by_tool["utf16"]
+        self.assertTrue(utf16_row["pins_withheld"])
+        self.assertIsNone(utf16_row["pins"])
+        self.assertEqual(utf16_row["fields_withheld"], [])
+        self.assertEqual(utf16_row["server"], "s8")
+
+    def _assert_class_rule_copied_fields(self, sql: str, bad_pat_sql: str,
+                                         bad_src_sql: str, section: str):
+        with cp.store._connect() as conn:
+            conn.execute(sql, (b"blob-pat", "allow", "operator", 1.0, "c1"))
+            conn.execute(sql, ("p2", "allow", "operator", 2.0, b"blob-cls"))
+            conn.execute(sql, ("p3", b"blob-act", "operator", 3.0, "c3"))
+            conn.execute(sql, ("p4", "allow", b"blob-src", 4.0, "c4"))
+            conn.execute(sql, ("p5", "allow", "operator", b"blob-time", "c5"))
+            conn.execute(bad_pat_sql)
+            conn.execute(bad_src_sql)
+            conn.execute(sql, ("p8", "allow", "operator", float("inf"), "c8"))
+            conn.execute(sql, ("p9", "allow", "operator", float("-inf"), "c9"))
+            conn.commit()
+        rows = json.loads(self._export())[section]
+        by_time = {r["created_at"]: r for r in rows if r["created_at"] is not None}
+        by_pat = {r["pattern"]: r for r in rows if r["pattern"] is not None}
+        self.assertEqual(len(rows), 9)
+        for row, key, flag in (
+            (by_time[1.0], "pattern", "pattern"),
+            (by_pat["p2"], "client_class", "client_class"),
+            (by_pat["p3"], "action", "action"),
+            (by_pat["p4"], "source", "source"),
+            (by_pat["p5"], "created_at", "created_at"),
+            (by_time[6.0], "pattern", "pattern"),
+            (by_pat["p7"], "source", "source"),
+            (by_pat["p8"], "created_at", "created_at"),
+            (by_pat["p9"], "created_at", "created_at"),
+        ):
+            with self.subTest(section=section, flag=flag, row=row):
+                self.assertIsNone(row[key])
+                self.assertEqual(row["fields_withheld"], [flag])
+        self.assertEqual(by_time[1.0]["client_class"], "c1")
+        self.assertEqual(by_pat["p2"]["pattern"], "p2")
+        self.assertEqual(by_pat["p3"]["client_class"], "c3")
+        self.assertEqual(by_pat["p4"]["client_class"], "c4")
+        self.assertEqual(by_pat["p5"]["client_class"], "c5")
+        self.assertEqual(by_time[6.0]["client_class"], "c6")
+        self.assertEqual(by_pat["p7"]["client_class"], "c7")
+        self.assertEqual(by_pat["p8"]["client_class"], "c8")
+        self.assertEqual(by_pat["p9"]["client_class"], "c9")
+
+    def test_egress_rule_copied_fields_withhold_non_json_values(self):
+        self._assert_class_rule_copied_fields(
+            "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+            "VALUES (?,?,?,?,?)",
+            "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+            "VALUES (CAST(x'ff' AS TEXT),'allow','operator',6.0,'c6')",
+            "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+            "VALUES ('p7','allow',CAST(x'fe' AS TEXT),7.0,'c7')",
+            "egress_rules")
+
+    def test_repo_rule_copied_fields_withhold_non_json_values(self):
+        self._assert_class_rule_copied_fields(
+            "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
+            "VALUES (?,?,?,?,?)",
+            "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
+            "VALUES (CAST(x'ff' AS TEXT),'allow','operator',6.0,'c6')",
+            "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
+            "VALUES ('p7','allow',CAST(x'fe' AS TEXT),7.0,'c7')",
+            "repo_rules")
+
+    def test_blob_in_enabled_and_run_first_follows_policy_reading(self):
+        with cp.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO mcp_servers(server, enabled, auth_type, auth_header, "
+                "auth_template, port, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                ("srv-nonempty", b"0", "none", None, None, 8082, "/mcp", 1.0))
+            conn.execute(
+                "INSERT INTO mcp_servers(server, enabled, auth_type, auth_header, "
+                "auth_template, port, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                ("srv-empty", b"", "none", None, None, 8082, "/mcp", 2.0))
+            conn.execute(
+                "INSERT INTO tool_rules(server, tool, action, source, created_at, "
+                "run_first) VALUES (?,?,?,?,?,?)",
+                ("mcp-github", "blob_run", "ask", "operator", 3.0, b"1"))
+            conn.commit()
+        doc = json.loads(self._export())
+        srvs = {s["server"]: s for s in doc["mcp_servers"]}
+        self.assertTrue(srvs["srv-nonempty"]["enabled"])
+        self.assertEqual(srvs["srv-nonempty"]["fields_withheld"], [])
+        self.assertFalse(srvs["srv-empty"]["enabled"])
+        self.assertEqual(srvs["srv-empty"]["fields_withheld"], [])
+        rule = doc["tool_rules"][0]
+        self.assertFalse(rule["run_first"])
+        self.assertEqual(rule["fields_withheld"], [])
+
+    def test_undecodable_text_in_shape_checked_path_uses_path_withheld(self):
+        with cp.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO mcp_servers(server, enabled, auth_type, auth_header, "
+                "auth_template, port, path, created_at) "
+                "VALUES ('srv-bad-path',0,'none',NULL,NULL,8082,CAST(x'ff' AS TEXT),1.0)"
+            )
+            conn.commit()
+        server = json.loads(self._export())["mcp_servers"][0]
+        self.assertIsNone(server["endpoint"]["path"])
+        self.assertTrue(server["endpoint"]["path_withheld"])
+        self.assertEqual(server["fields_withheld"], [])
+
+    def test_fields_withheld_is_sorted_across_sections(self):
+        with cp.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO mcp_servers(server, enabled, auth_type, auth_header, "
+                "auth_template, port, path, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (b"s", 1, b"a", None, None, b"p", "/mcp", b"t"))
+            conn.execute(
+                "INSERT INTO tool_rules(server, tool, action, source, created_at, "
+                "run_first) VALUES (?,?,?,?,?,?)",
+                (b"s", b"t", b"a", b"r", b"c", 0))
+            conn.execute(
+                "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (b"s", b"t", '{"repo":"acme/a"}', _PIN_APPROVAL, b"c", _PIN_GRANTER,
+                 None, _PIN_DIGEST, ""))
+            conn.execute(
+                "INSERT INTO rules(pattern, action, source, created_at, "
+                "client_class) VALUES (?,?,?,?,?)",
+                (b"p", b"a", b"s", b"c", b"k"))
+            conn.commit()
+        doc = json.loads(self._export())
+        self.assertEqual(doc["mcp_servers"][0]["fields_withheld"],
+                         ["auth.type", "created_at", "endpoint.port", "server"])
+        self.assertEqual(doc["tool_rules"][0]["fields_withheld"],
+                         ["action", "created_at", "server", "source", "tool"])
+        self.assertEqual(doc["tool_pins"][0]["fields_withheld"],
+                         ["created_at", "server", "tool"])
+        self.assertEqual(doc["egress_rules"][0]["fields_withheld"],
+                         ["action", "client_class", "created_at", "pattern", "source"])
 
 
 #: The digest of a tool's arguments a call is made under unless a test says otherwise,

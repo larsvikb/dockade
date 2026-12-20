@@ -99,7 +99,7 @@ const PINS = [
 // would save other bytes.
 export const POLICY_EXPORT = `{
   "format": "dockade-policy",
-  "format_version": 4,
+  "format_version": 5,
   "mcp_servers": [
     {
       "server": "mcp-github",
@@ -116,7 +116,8 @@ export const POLICY_EXPORT = `{
         "path": "/mcp",
         "path_withheld": false
       },
-      "created_at": ${NOW - 86400}.0
+      "created_at": ${NOW - 86400}.0,
+      "fields_withheld": []
     }
   ],
   "tool_rules": [
@@ -126,7 +127,8 @@ export const POLICY_EXPORT = `{
       "action": "allow",
       "run_first": false,
       "source": "operator",
-      "created_at": ${NOW - 7200}.0
+      "created_at": ${NOW - 7200}.0,
+      "fields_withheld": []
     }
   ],
   "tool_pins": [],
@@ -136,7 +138,8 @@ export const POLICY_EXPORT = `{
       "client_class": "agent",
       "action": "allow",
       "source": "seed",
-      "created_at": ${NOW - 86400}.0
+      "created_at": ${NOW - 86400}.0,
+      "fields_withheld": []
     }
   ],
   "repo_rules": []

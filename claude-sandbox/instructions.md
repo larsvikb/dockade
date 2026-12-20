@@ -23,6 +23,7 @@ here. It is written down so you spend no turns discovering it.
 {{include cloud-tier/no-push}}
 {{include cloud-tier/no-gh}}
 {{include cloud-tier/no-docker}}
+{{include pipx-yamllint/yaml}}
 {{include every-tier/workspace}}
 {{include cloud-tier/control-plane}}
 {{include every-tier/not-root}}

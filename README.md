@@ -721,7 +721,7 @@ dockade/
     credential-names.sh     # sourced: the names that look like a credential, warned on, never refused
     statusline.sh           # the Claude and agy tiers' sandbox-indicator status line
     dotfiles/               # shared .bashrc / .gitconfig / .inputrc / .vimrc, baked into every tier
-    instructions/           # the agent instructions' shared fragments (every-tier/, cloud-tier/, bashrc-shell/), in no image
+    instructions/           # the agent instructions' shared fragments (every-tier/, cloud-tier/, bashrc-shell/, pipx-yamllint/), in no image
       render.py             #   make instructions: each <tier>/instructions.md to the file it names
   claude-sandbox/           # TIER 1 image — Claude, governed egress
     Dockerfile

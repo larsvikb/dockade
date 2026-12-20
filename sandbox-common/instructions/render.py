@@ -13,9 +13,12 @@ tier whose launcher does not pass ``SANDBOX_MODE=local``. ``bashrc-shell/`` hold
 what is true only where the agent's shell tool reads the shared ``.bashrc``: its
 ``rm`` alias. A tier includes it only on the evidence of the probe in NOTES.md,
 "An agent CLI's shell tool sees the shared `.bashrc`'s aliases only if its shell
-reads it": whether a CLI's tool reads the file cannot be derived from this repo. A
-fragment names no CLI's tool, file or variable: it writes ``{{key}}``, and
-each tier's front matter gives the key its value, which may be empty.
+reads it": whether a CLI's tool reads the file cannot be derived from this repo.
+``pipx-yamllint/`` holds what is true where a tier's Dockerfile pipx-installs
+``yamllint`` (its venv carries PyYAML); ``tests/test_instructions.py`` holds
+membership to that Dockerfile line both ways. A fragment names no CLI's tool, file
+or variable: it writes ``{{key}}``, and each tier's front matter gives the key its
+value, which may be empty.
 
 The rendered files are committed, as the Dockerfiles' COPY sources, and
 tests/test_instructions.py holds them equal to a fresh render. This directory is

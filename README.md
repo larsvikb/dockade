@@ -306,8 +306,16 @@ it from the file: remove it from the config volume's `settings.json`. opencode's
 settings hold no such list: its `/refs` grant and its `tools` switches are keys your
 file can set like any other. And a
 setting can still switch a rule off without removing it: Claude's
-`"disableAllHooks": true` turns off every hook and the status line, though they stay
-in the merged file. The boot line `Operator settings -> merged:` names the keys it
+`"disableAllHooks": true` can turn off your hooks and status line, though they stay
+in the merged file. A hook in Claude's `~/.config/dockade/claude/settings.json` may
+be a gate, refusing a call before any rule sees it, and more than that setting can
+skip it: `disableAllHooks` in a scope that wins (a repo's project settings, a
+`--settings` file), an organization's `allowManagedHooksOnly`, or a session started
+with `--safe-mode` or `--bare`; and `--restricted`, or `--setting-sources` without
+`user`, ignores everything that file adds, rules included. These live outside that
+file, so the boot line below can't see them and dockade gives no warning. Permission
+rules are not hooks: where an ask or deny rule can express a gate's essential part,
+put it in a rule too. The boot line `Operator settings -> merged:` names the keys it
 took; with no such line, it took none. It must be **plain JSON** on every tier, with
 no comments or trailing commas, even for opencode, which accepts them in its own
 file. A file that is not, or that sets a list to something other than a list, is

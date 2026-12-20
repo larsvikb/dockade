@@ -61,6 +61,23 @@ def _function_body(text: str, name: str) -> str:
     return match.group(0)
 
 
+def _bash_parsed(src: str) -> str:
+    """``src`` as bash prints it with ``declare -f``: continuations joined, comments
+    dropped, quoting and heredocs kept, one space between words. Syntax-checked
+    standalone with ``bash -n`` first so an unmatched ``}`` cannot close the wrapper
+    function early and execute commands before ``declare -f`` runs."""
+    bash = shutil.which("bash")
+    if bash is None:
+        raise AssertionError("bash is required to parse shell hooks")
+    subprocess.run(  # noqa: S603 (absolute path from shutil.which; src is a hook or fixture)
+        [bash, "-n"], input=src, capture_output=True, text=True, check=True,
+    )
+    return subprocess.run(  # noqa: S603 (absolute path from shutil.which; src is a hook or fixture)
+        [bash, "-c", f"_hook() {{\n{src}\n}}\ndeclare -f _hook"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+
+
 class FirewallGrantTests(unittest.TestCase):
     """The route to the gateway, and the tier that must not have it."""
 
@@ -364,15 +381,69 @@ class AntigravityWiringTests(unittest.TestCase):
         self.assertIn("COPY antigravity-sandbox/agy-wrapper.sh /usr/local/bin/agy\n",
                       self.DOCKERFILE)
 
+    STATE_LINKS: ClassVar = [
+        ("/config/antigravity-cli", "/home/$USERNAME/.gemini/antigravity-cli"),
+        ("/config/antigravity", "/home/$USERNAME/.config/antigravity"),
+    ]
+
+    def links_in(self, dockerfile: str) -> list[tuple[str, ...]]:
+        """Each ``ln`` command's operands after its options across every instruction
+        ``_dockerfile_instructions`` returns, whatever its flags or path. Any further
+        ``ln`` (hard link included) or a form read oddly (``-t DIR``, three operands)
+        changes the list."""
+        found: list[tuple[str, ...]] = []
+        for _, instruction in _dockerfile_instructions(dockerfile):
+            for command in re.split(r"&&|\|\||[;|&()]", instruction):
+                words = command.split()
+                for idx, word in enumerate(words):
+                    if word == "ln" or word.endswith("/ln"):
+                        operands: list[str] = []
+                        rest = iter(words[idx + 1:])
+                        for arg in rest:
+                            if arg == "--":
+                                operands.extend(rest)
+                                break
+                            if arg.startswith("-") and arg != "-":
+                                continue
+                            operands.append(arg)
+                        found.append(tuple(operands))
+                        break
+        return found
+
     def test_the_state_links_lead_into_the_config_volume(self):
         # The login and settings dirs are links into /config; ~/.gemini/config, which
         # carries the boot's sandbox id, is not, so siblings never share it.
-        links = re.findall(r"ln -s (\S+) (\S+)", self.DOCKERFILE)
-        self.assertEqual(links, [
-            ("/config/antigravity-cli", "/home/$USERNAME/.gemini/antigravity-cli"),
-            ("/config/antigravity", "/home/$USERNAME/.config/antigravity")])
+        # Holds the whole set of `ln` commands (any flags, hard link, or path).
+        self.assertEqual(self.links_in(self.DOCKERFILE), self.STATE_LINKS)
         self.assertIn("ENV SANDBOX_CONFIG_DIR=/config\n", self.DOCKERFILE)
         self.assertIn('MCP_CONFIG="$HOME/.gemini/config/mcp_config.json"', self.HOOK)
+
+    def test_a_continued_or_respelt_ln_is_reported(self):
+        # Every form of an extra `ln` inserted before the chown line changes the list.
+        anchor = "    && chown -R $USERNAME:$USERNAME /workspace /config /home/$USERNAME\n"
+        self.assertEqual(self.DOCKERFILE.count(anchor), 1, "the fixture edit's anchor moved")
+        cases = (
+            ("continued", "    && ln -s \\\n        /tmp/x /home/$USERNAME/.gemini/config \\\n",
+             ("/tmp/x", "/home/$USERNAME/.gemini/config")),  # noqa: S108 (text fixture, not opened)
+            ("sf", "    && ln -sf /a /b \\\n", ("/a", "/b")),
+            ("sfn", "    && ln -sfn /a /b \\\n", ("/a", "/b")),
+            ("symbolic", "    && ln --symbolic /a /b \\\n", ("/a", "/b")),
+            ("hard", "    && ln /a /b \\\n", ("/a", "/b")),
+            ("path", "    && /bin/ln -s /a /b \\\n", ("/a", "/b")),
+            ("env-prefix", "    && env ln -s /a /b \\\n", ("/a", "/b")),
+            ("mid-command", "    && true && ln -s /a /b \\\n", ("/a", "/b")),
+            ("double-space", "    && ln  -s  /a  /b \\\n", ("/a", "/b")),
+            ("end-of-opts", "    && ln -- -a /b \\\n", ("-a", "/b")),
+            ("dash-operand", "    && ln - /b \\\n", ("-", "/b")),
+            ("target-dir", "    && ln -t /dir /a \\\n", ("/dir", "/a")),
+            ("three-operands", "    && ln -s /a /b /c \\\n", ("/a", "/b", "/c")),
+        )
+        for name, inserted, expected in cases:
+            with self.subTest(case=name):
+                mutant = self.DOCKERFILE.replace(anchor, inserted + anchor)
+                found = self.links_in(mutant)
+                self.assertNotEqual(found, self.STATE_LINKS)
+                self.assertEqual(found, [*self.STATE_LINKS, expected])
 
     def test_updates_are_off_by_the_value_measured_to_work(self):
         self.assertIn("ENV AGY_CLI_DISABLE_AUTO_UPDATE=true\n", self.DOCKERFILE)
@@ -607,15 +678,154 @@ class TierHookPrivilegeTests(unittest.TestCase):
             with self.subTest(tier=tier):
                 self.assertIn(self.REEXEC, src)
 
+    @staticmethod
+    def _names_user(value: str, user_names: set[str], *, split_colon: bool) -> bool:
+        clean = value.replace('"', "").replace("'", "")
+        parts = clean.split(":") if split_colon else [clean]
+        return any(part in user_names for part in parts)
+
+    def owner_writes_of(self, hook: str) -> list[str]:
+        """Each simple command in ``hook`` (read through bash's ``declare -f``) that
+        gives a file to the sandbox user via ``chown``, ``chgrp``, or ``install``.
+        Asserts exactly one plain ``USERNAME=word`` assignment so the literal user
+        name is never silently dropped."""
+        parsed = _bash_parsed(hook)
+        names = re.findall(r"(?m)^\s*USERNAME=([A-Za-z0-9_.-]+);?\s*$", parsed)
+        self.assertEqual(len(names), 1, f"expected one USERNAME= assignment, got {names!r}")
+        user_names = {"$USERNAME", "${USERNAME}", names[0]}
+        found: list[str] = []
+        for segment in re.split(r"[;|&()\n]", parsed):
+            words = segment.split()
+            for idx, word in enumerate(words):
+                cmd = word.rsplit("/", 1)[-1]
+                if cmd in ("chown", "chgrp"):
+                    rest = iter(words[idx + 1:])
+                    for arg in rest:
+                        if arg == "--":
+                            owner = next(rest, "")
+                            break
+                        if len(arg) >= 3 and (
+                            "--from".startswith(arg) or "--reference".startswith(arg)
+                        ):
+                            # GNU getopt_long accepts separate words for --from/--reference
+                            # (and unambiguous prefixes). Consuming --reference's operand
+                            # leaves the next word inspected loudly rather than treated as
+                            # the reference file.
+                            next(rest, "")
+                            continue
+                        if arg.startswith("-") and arg != "-":
+                            continue
+                        owner = arg
+                        break
+                    else:
+                        owner = ""
+                    if self._names_user(owner, user_names, split_colon=True):
+                        found.append(segment.strip())
+                    break
+                if cmd == "install":
+                    rest = iter(words[idx + 1:])
+                    for arg in rest:
+                        if arg == "--":
+                            break
+                        if arg.startswith("--"):
+                            opt, sep, attached = arg.partition("=")
+                            if len(opt) >= 3 and (
+                                "--owner".startswith(opt) or "--group".startswith(opt)
+                            ):
+                                value = attached if sep else next(rest, "")
+                            else:
+                                continue
+                        elif (match := re.fullmatch(r"-[A-Za-z]*?[og](.*)", arg)):
+                            value = match.group(1) or next(rest, "")
+                        else:
+                            continue
+                        if self._names_user(value, user_names, split_colon=False):
+                            found.append(segment.strip())
+                            break
+                    break
+        return found
+
     def test_no_hook_writes_agent_owned_files_as_root(self):
-        # `install -o sandbox` is the spelling of "root, writing a file for the
-        # agent" — the exact act the re-exec exists to remove. Its absence is what
-        # keeps the split honest when the next materialized file is added.
+        # Read through bash's `declare -f` so a continued command (such as `chown \`
+        # followed by `-h "$USERNAME"`) is seen whole. The re-exec check is not
+        # redundant with `test_every_hook_hands_itself_to_the_sandbox_user`: that test
+        # reads raw text, so `true # exec gosu "$USERNAME" "$0" "$@"` passes it and is
+        # caught only here once bash drops comments.
         for tier, src in self.HOOKS.items():
             with self.subTest(tier=tier):
-                self.assertNotIn('install -o "$USERNAME"', src)
-                self.assertNotIn('install -d -o "$USERNAME"', src)
-                self.assertNotIn('chown -h "$USERNAME', src)
+                self.assertIn(self.REEXEC, _bash_parsed(src))
+                self.assertEqual(self.owner_writes_of(src), [])
+
+    def test_a_continued_or_respelt_owner_write_is_reported(self):
+        # Repro: a continued `chown \` / `-h "$USERNAME"` before antigravity's re-exec.
+        hook = self.HOOKS["antigravity-sandbox"]
+        anchor = 'if [ "$(id -u)" -eq 0 ]; then\n'
+        self.assertEqual(hook.count(anchor), 1, "the fixture edit's anchor moved")
+        continued = 'chown \\\n    -h "$USERNAME" /config/x\n'
+        self.assertEqual(self.owner_writes_of(hook.replace(anchor, continued + anchor)),
+                         ['chown -h "$USERNAME" /config/x'])
+
+        reported = (
+            ('install-order', 'install -m 0644 -o "$USERNAME" a b'),
+            ('install-attached', 'install -o"$USERNAME" a b'),
+            ('install-attached-literal', 'install -osandbox a b'),
+            ('install-clustered', 'install -Do "$USERNAME" a b'),
+            ('install-owner-eq', 'install --owner="$USERNAME" a b'),
+            ('install-owner-sep', 'install --owner "$USERNAME" a b'),
+            ('install-owner-abbrev-eq', 'install --own="$USERNAME" a b'),
+            ('install-owner-abbrev-sep', 'install --own "$USERNAME" a b'),
+            ('install-group-short', 'install -g "$USERNAME" a b'),
+            ('install-group-long', 'install --group "$USERNAME" a b'),
+            ('install-group-eq', 'install --group="$USERNAME" a b'),
+            ('install-group-abbrev-eq', 'install --gro="$USERNAME" a b'),
+            ('install-group-abbrev-sep', 'install --gro "$USERNAME" a b'),
+            ('chown-no-h', 'chown "$USERNAME" x'),
+            ('chown-literal', 'chown -R sandbox:sandbox x'),
+            ('chown-single-quote', "chown 'sandbox' x"),
+            ('chown-group-braces', 'chown root:"${USERNAME}" x'),
+            ('chown-colon-only', 'chown :$USERNAME x'),
+            ('chown-unquoted-braces', 'chown ${USERNAME} x'),
+            ('chown-end-of-opts', 'chown -- "$USERNAME" x'),
+            ('chown-from-sep', 'chown --from root "$USERNAME" x'),
+            ('chown-from-abbrev', 'chown --fr root "$USERNAME" x'),
+            ('chown-deref-from-sep', 'chown --dereference --from root $USERNAME x'),
+            ('chown-reference-sep', 'chown --reference /etc/passwd "$USERNAME"'),
+            ('chgrp', 'chgrp "$USERNAME" x'),
+            ('chgrp-from-sep', 'chgrp --from root "$USERNAME" x'),
+            ('command-chown', 'command chown "$USERNAME" x'),
+            ('path-chown', '/bin/chown "$USERNAME" x'),
+            ('extra-spaces', 'install  -m  0644  -o  "$USERNAME"  a  b'),
+        )
+        for name, cmd in reported:
+            with self.subTest(reported=name):
+                self.assertEqual(len(self.owner_writes_of(f"USERNAME=sandbox\n{cmd}\n")), 1)
+
+        not_reported = (
+            ('install-root', 'install -o root -g root -m 0644 a b'),
+            ('install-end-of-opts', 'install -o root -- -o "$USERNAME" b'),
+            ('chown-end-of-opts-dash-owner', 'chown -- -root "$USERNAME"'),
+            ('chown-dash-owner', 'chown - "$USERNAME"'),
+            ('chown-root-user-path', 'chown root:root "/home/$USERNAME/x"'),
+            ('comment', '# chown "$USERNAME" x'),
+            ('chown-flags-only', 'chown -h'),
+        )
+        for name, cmd in not_reported:
+            with self.subTest(not_reported=name):
+                self.assertEqual(self.owner_writes_of(f"USERNAME=sandbox\n{cmd}\n"), [])
+
+    def test_owner_writes_requires_one_username_assignment(self):
+        for name, script in (
+            ("none", 'chown "$USERNAME" x\n'),
+            ("two", 'USERNAME=sandbox\nUSERNAME=other\nchown "$USERNAME" x\n'),
+        ):
+            with self.subTest(case=name), self.assertRaises(AssertionError):
+                self.owner_writes_of(script)
+
+    def test_bash_parsed_rejects_unmatched_brace_without_running_code(self):
+        # Leading `:` keeps `_hook()` non-empty so without `bash -n` bash closes it,
+        # executes `echo`, and exits 0.
+        with self.assertRaises(subprocess.CalledProcessError):
+            _bash_parsed(":\n}\necho should-not-run\n_dummy() {\n:\n")
 
     def test_root_owned_artefacts_live_only_in_the_image_layer(self):
         # Claude's gateway pointer, launch settings and managed note are what root

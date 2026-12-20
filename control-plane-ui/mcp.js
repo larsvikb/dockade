@@ -845,7 +845,8 @@ function mountServers() {
     const enable = !row.enabled;
     if (revoking &&
         !window.confirm(
-          `Revoke ${row.server}? The gateway stops dialling it. Its tool rules are ` +
+          `Revoke ${row.server}? The gateway stops dialling it, after one request ` +
+          `ending any session it kept. Its tool rules are ` +
           `not deleted — the backend refuses this while any still name it.`)) {
       return;
     }

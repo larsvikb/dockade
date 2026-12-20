@@ -17,18 +17,27 @@ credential with one (NOTES.md, "Driving the server by hand"), so it is then sent
 `initialize` with the same header, refused alike, and the round's status reads the 400
 twice, "HTTP 400 ...; then initialize failed: HTTP 400 ...".
 
-Discovery's session with a server is kept across rounds, so none is opened per round,
-and no session is ended here: one forgotten or replaced is left to the server to
-expire. The id is never printed, pushed or written anywhere: the log carries a short
-hash of it (``_hash``).
+Discovery's session with a server is kept across rounds, so none is opened per round.
+A session ends with a DELETE, queued to one daemon ender thread (off the caller's
+thread), when its server leaves the roster, when its ``endpoint`` or ``auth`` changes,
+when its credential rotates, or at shutdown (``end_all``, in parallel). A session the
+server already refused (4xx) or one on a server that answered without a session is
+dropped with no DELETE; a failed or timed-out DELETE is logged and left to the server
+to expire. The id is never printed, pushed or written anywhere: the log carries a
+short hash of it (``_hash``).
 
-No network: the caller hands ``request`` the ways it dials and the exception they
-raise, so this module imports neither."""
+No network: the caller hands ``request`` the ways it dials and ends a session, and
+the exception they raise, so this module imports none."""
 from __future__ import annotations
 
+import collections
+import copy
 import hashlib
 import re
 import threading
+import time
+from collections.abc import Callable
+from typing import NamedTuple
 
 import outcomes
 import protocol
@@ -43,11 +52,40 @@ CLIENT_INFO = {"name": "dockade-tool-gateway", "version": protocol.SERVER_VERSIO
 #: How much of a server's counter-offered version a refusal quotes, after repr.
 _VERSION_SHOWN = 60
 
+#: How much of a failed DELETE's reason the log prints, after escaping.
+_REASON_SHOWN = 200
+
+#: The longest ``end_all`` waits for all shutdown DELETEs together, in seconds.
+#: Docker's stop window is 10 s; half leaves room for in-flight requests to drain.
+END_ALL_CAP = 5.0
+
+
+class _Session(NamedTuple):
+    """Discovery's session with one server, and what ending it needs."""
+
+    session_id: str
+    version: str
+    endpoint: object
+    auth: object
+    auth_tag: str
+    ender: Callable[[dict, dict[str, str], float | None], None]
+
+
 _LOCK = threading.Lock()
+_COND = threading.Condition(_LOCK)
+_DRAINED = threading.Condition(_LOCK)
 #: The servers known to need a session.
 _MARKED: set[str] = set()
-#: Discovery's session with each server: its id and the protocol version negotiated.
-_SESSIONS: dict[str, tuple[str, str]] = {}
+#: Discovery's session with each server.
+_SESSIONS: dict[str, _Session] = {}
+#: Sessions waiting for the ender thread to DELETE: (server, session, reason).
+_QUEUE: collections.deque[tuple[str, _Session, str]] = collections.deque()
+#: The single daemon ender thread, started on first queued end.
+_ENDER: threading.Thread | None = None
+#: How many items the ender thread has taken and not finished yet (0 or 1).
+_ACTIVE = 0
+#: True once ``end_all`` has closed the table to new sessions and queued ends.
+_CLOSED = False
 
 
 def marked(server: str) -> bool:
@@ -57,11 +95,11 @@ def marked(server: str) -> bool:
         return server in _MARKED
 
 
-def _headers(session: tuple[str, str]) -> dict[str, str]:
+def _headers(session: _Session) -> dict[str, str]:
     """The headers a request under ``session`` carries; a request under none carries
     neither."""
-    session_id, version = session
-    return {"Mcp-Session-Id": session_id, "MCP-Protocol-Version": version}
+    return {"Mcp-Session-Id": session.session_id,
+            "MCP-Protocol-Version": session.version}
 
 
 def _hash(session_id: str) -> str:
@@ -69,35 +107,213 @@ def _hash(session_id: str) -> str:
     return hashlib.sha256(session_id.encode()).hexdigest()[:12]
 
 
+def _auth_of(entry: dict):
+    """``entry``'s auth descriptor, with absent and null both normalized to ``{}``."""
+    auth = entry.get("auth")
+    return {} if auth is None else auth
+
+
 def _forget(server: str) -> None:
-    """Drop discovery's session with ``server``. The mark stays."""
+    """Drop discovery's session with ``server`` with no DELETE. The mark stays."""
     with _LOCK:
         _SESSIONS.pop(server, None)
 
 
 def _unmark(server: str) -> None:
-    """The server answered as one that needs no session: no mark, no session kept."""
+    """The server answered as one that needs no session: no mark, no session kept,
+    no DELETE."""
     with _LOCK:
         _MARKED.discard(server)
         _SESSIONS.pop(server, None)
 
 
-def request(server: str, message: dict, sessionless, exchange, error) -> dict:
+def _end_session(server: str, session: _Session, reason: str) -> None:
+    """Pop ``session`` if it is still ``server``'s current one and queue its DELETE.
+    Does nothing if another caller already took it."""
+    with _LOCK:
+        if _SESSIONS.get(server) is not session:
+            return
+        _SESSIONS.pop(server)
+        _enqueue_locked(server, session, reason)
+
+
+def _enqueue_locked(server: str, session: _Session, reason: str) -> None:
+    """Queue a DELETE for ``session`` on the ender thread. Caller holds ``_LOCK``."""
+    global _ENDER
+    if _CLOSED:
+        return
+    _QUEUE.append((server, session, reason))
+    if _ENDER is None:
+        # Named only once it runs: a start that raises lets the next end try again.
+        ender = threading.Thread(target=_ender_loop, name="session-ender", daemon=True)
+        ender.start()
+        _ENDER = ender
+    _COND.notify()
+
+
+def _run_end(server: str, session: _Session, reason: str,
+             budget: float | None = None,
+             log_state: tuple[threading.Lock, dict] | None = None) -> None:
+    """Call ``session.ender`` for the remembered endpoint and auth descriptor, and
+    log one line: ended, or not with the reason capped and the id only as ``_hash``.
+    Never raises."""
+    entry = {"server": server, "endpoint": session.endpoint, "auth": session.auth}
+    sid = _hash(session.session_id)
+    try:
+        session.ender(entry, _headers(session), budget)
+    except Exception as exc:  # noqa: BLE001 — one failed end must not stop the rest
+        why = outcomes.printable(str(exc).replace(session.session_id, sid))[:_REASON_SHOWN]
+        line = (f"tool-gateway: {outcomes.printable(server)}: "
+                f"could not end discovery session {sid} (a hash of its id) "
+                f"after {reason}: {why}; left to the server to expire")
+    else:
+        line = (f"tool-gateway: {outcomes.printable(server)}: "
+                f"ended discovery session {sid} (a hash of its id) ({reason})")
+    if log_state is not None:
+        lock, state = log_state
+        with lock:
+            if state["logged"]:
+                return
+            state["logged"] = True
+    print(line, flush=True)
+
+
+def _ender_loop() -> None:
+    """Send queued session DELETEs one at a time, off every caller's thread."""
+    global _ENDER, _ACTIVE
+    try:
+        while True:
+            with _LOCK:
+                while not _QUEUE:
+                    if _CLOSED:
+                        return
+                    _COND.wait()
+                server, session, reason = _QUEUE.popleft()
+                _ACTIVE += 1
+            try:
+                _run_end(server, session, reason)
+            finally:
+                with _LOCK:
+                    _ACTIVE -= 1
+                    if not _QUEUE and not _ACTIVE:
+                        _DRAINED.notify_all()
+    finally:
+        with _LOCK:
+            _ENDER = None
+            _DRAINED.notify_all()
+
+
+def _drain(timeout: float = 5.0) -> bool:
+    """Wait until the ender thread has finished every queued item (for tests)."""
+    deadline = time.monotonic() + timeout
+    with _LOCK:
+        while _QUEUE or _ACTIVE:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _DRAINED.wait(remaining)
+    return True
+
+
+def retire(roster: list) -> None:
+    """End sessions for servers that left ``roster`` or whose ``endpoint`` or
+    ``auth`` changed.
+
+    Receives every entry with a string ``server`` (not only those ``entry_fault``
+    passes), so a rules-only change — including malformed rules — ends nothing and
+    keeps the mark. A server no entry names loses its mark and has its session ended;
+    one whose ``endpoint`` or ``auth`` differs has its session ended and keeps its
+    mark. Never raises on a non-object entry or malformed ``endpoint``/``auth``."""
+    present = {
+        entry["server"]: entry
+        for entry in roster
+        if isinstance(entry, dict) and isinstance(entry.get("server"), str)
+    }
+    with _LOCK:
+        for server in list(_MARKED - present.keys()):
+            _MARKED.discard(server)
+        for server in list(_SESSIONS):
+            entry = present.get(server)
+            if entry is None:
+                session = _SESSIONS.pop(server)
+                _enqueue_locked(server, session, "left the roster")
+            else:
+                session = _SESSIONS[server]
+                endpoint_changed = entry.get("endpoint") != session.endpoint
+                auth_changed = _auth_of(entry) != session.auth
+                if endpoint_changed or auth_changed:
+                    _SESSIONS.pop(server)
+                    reason = ("its endpoint changed"
+                              if endpoint_changed else "its auth changed")
+                    _enqueue_locked(server, session, reason)
+
+
+def end_all(timeout: float = END_ALL_CAP) -> None:
+    """Close the session table to new sessions and DELETE every kept and queued
+    session in parallel under one deadline of at most ``END_ALL_CAP`` seconds.
+
+    An item the ender thread has already taken is its alone. Any shutdown DELETE still
+    running when the deadline passes is logged as unfinished (id as ``_hash``) and
+    left to the server to expire."""
+    global _CLOSED
+    cap = min(max(0.0, timeout), END_ALL_CAP)
+    deadline = time.monotonic() + cap
+    with _LOCK:
+        _CLOSED = True
+        items = [(server, _SESSIONS.pop(server), "shutdown")
+                 for server in list(_SESSIONS)]
+        items.extend(_QUEUE)
+        _QUEUE.clear()
+        _COND.notify_all()
+    if not items:
+        return
+    workers = []
+    for server, session, reason in items:
+        log_state = (threading.Lock(), {"logged": False})
+        remaining = max(0.0, deadline - time.monotonic())
+        thread = threading.Thread(
+            target=_run_end,
+            args=(server, session, reason, remaining, log_state),
+            name="session-ender-shutdown",
+            daemon=True)
+        thread.start()
+        workers.append((thread, server, session, reason, log_state))
+    for thread, server, session, reason, (lock, state) in workers:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            with lock:
+                if state["logged"]:
+                    continue
+                state["logged"] = True
+            print(f"tool-gateway: {outcomes.printable(server)}: "
+                  f"ending discovery session {_hash(session.session_id)} "
+                  f"(a hash of its id) ({reason}) did not finish within "
+                  f"{round(cap, 1)}s; left to the server to expire",
+                  flush=True)
+
+
+def request(server: str, entry: dict, message: dict, sessionless, exchange, ender,
+            error) -> dict:
     """The response to ``message``, sent to ``server`` the way it needs.
 
     ``sessionless()`` sends it without a session, as the gateway always has, and
-    returns the response; ``exchange(message, headers, notification)`` sends a message
-    with ``headers`` added and returns the response, None for a ``notification``, and
-    the reply's session id. Both raise ``error``, whose ``status`` is the HTTP status
-    of a refusal. Every call is under the caller's one deadline.
+    returns the response; ``exchange(message, headers, notification, expected_tag)``
+    sends a message with ``headers`` added and returns the response (None for a
+    ``notification``), the reply's session id, and the HMAC tag of the auth header it
+    built. ``ender(entry, headers, budget)`` sends the DELETE that ends a session.
+    Both dialers raise ``error``, whose ``status`` is the HTTP status of a refusal and
+    whose ``credential_changed`` marks a dial stopped because the credential no longer
+    matched ``expected_tag``. Every call of the round is under the caller's one
+    deadline; ``ender`` builds its own.
 
     Sessionless first, every round, a marked server's too: an answer clears the mark
-    and forgets the session. A 400 sends ``message`` under the session kept from an
-    earlier round, or under one opened now (``_open``). A 404 under a kept session
-    (the server expired it) forgets it and opens another; under one opened this round
-    it fails the round. Any other 4xx under a session forgets the session, not the
-    mark. Any other failure, sessionless or not, leaves both as they were. At most five
-    requests.
+    and forgets the session with no DELETE. A 400 sends ``message`` under the session
+    kept from an earlier round (ending it and opening another if the credential
+    changed before sending), or under one opened now (``_open``). A 404 under a kept
+    session (the server expired it) forgets it with no DELETE and opens another; under
+    one opened this round it fails the round. Any other 4xx under a session forgets
+    the session with no DELETE, not the mark. Any other failure, sessionless or not,
+    leaves both as they were. At most five requests.
 
     A round that fails after the 400 raises an ``error`` leading with the 400, then
     what failed, with that failure's ``kind``; a JSON-RPC error answering ``message``
@@ -113,7 +329,7 @@ def request(server: str, message: dict, sessionless, exchange, error) -> dict:
         _unmark(server)
         return response
     try:
-        response = _under_session(server, message, exchange, error, first)
+        response = _under_session(server, entry, message, exchange, ender, error, first)
     except error as exc:
         if exc is first:
             raise
@@ -123,29 +339,39 @@ def request(server: str, message: dict, sessionless, exchange, error) -> dict:
     return response
 
 
-def _under_session(server: str, message: dict, exchange, error, first) -> dict:
+def _under_session(server: str, entry: dict, message: dict, exchange, ender, error,
+                   first) -> dict:
     """``message`` under discovery's session with ``server``, opening one if none is
-    kept, and another if the kept one has expired."""
+    kept, replacing it if its credential changed, and opening another if the kept one
+    has expired."""
     with _LOCK:
         kept = _SESSIONS.get(server)
     if kept is not None:
         try:
-            return _send(server, kept, message, exchange, error)
+            return _send(server, kept, message, exchange, error,
+                         expected_tag=kept.auth_tag)
         except error as exc:
+            if exc.credential_changed:
+                _end_session(server, kept, "its credential changed")
+                reopened = _open(server, entry, exchange, ender, error, first,
+                                 reason="credential")
+                return _send(server, reopened, message, exchange, error)
             if exc.status != 404:
                 raise
-        return _send(server, _open(server, exchange, error, first, reopened=True),
+        return _send(server, _open(server, entry, exchange, ender, error, first,
+                                   reason="expired"),
                      message, exchange, error)
-    return _send(server, _open(server, exchange, error, first, reopened=False),
+    return _send(server, _open(server, entry, exchange, ender, error, first),
                  message, exchange, error)
 
 
-def _send(server: str, session: tuple[str, str], message: dict, exchange,
-          error) -> dict:
-    """``message`` under ``session``. A 4xx forgets the session: the server will not
-    take it."""
+def _send(server: str, session: _Session, message: dict, exchange, error,
+          expected_tag: str | None = None) -> dict:
+    """``message`` under ``session``. A 4xx forgets the session with no DELETE: the
+    server will not take it."""
     try:
-        response, _session_id = exchange(message, _headers(session), False)
+        response, _session_id, _tag = exchange(
+            message, _headers(session), False, expected_tag)
     except error as exc:
         if exc.status is not None and 400 <= exc.status < 500:
             _forget(server)
@@ -153,20 +379,23 @@ def _send(server: str, session: tuple[str, str], message: dict, exchange,
     return response
 
 
-def _open(server: str, exchange, error, first, reopened: bool) -> tuple[str, str]:
+def _open(server: str, entry: dict, exchange, ender, error, first,
+          reason: str | None = None) -> _Session:
     """A new session with ``server``: `initialize`, offering no client capabilities
     and the newest of ``protocol.PROTOCOL_VERSIONS``, then `notifications/initialized`
-    under the session it issued. Kept, and the server marked, only once both pass.
+    under the session it issued. Kept, and the server marked, only once both pass and
+    the table is still open (``_CLOSED`` is False).
 
     An `initialize` answered with no session id says the server needs none: it is
-    unmarked, nothing more is sent, and the round fails with ``first``, the 400. Any
-    other way the handshake fails refuses it, with the reason and never the id, and
-    leaves the mark as it was."""
+    unmarked with no DELETE, nothing more is sent, and the round fails with ``first``,
+    the 400. Any other way the handshake fails refuses it, with the reason and never
+    the id, and leaves the mark as it was."""
     params = {"protocolVersion": protocol.PROTOCOL_VERSIONS[0], "capabilities": {},
               "clientInfo": dict(CLIENT_INFO)}
     try:
-        response, session_id = exchange(
-            {"jsonrpc": "2.0", "method": "initialize", "params": params}, {}, False)
+        response, session_id, auth_tag = exchange(
+            {"jsonrpc": "2.0", "method": "initialize", "params": params}, {}, False,
+            None)
     except error as exc:
         raise error(f"initialize failed: {exc}") from exc
     if "error" in response:
@@ -181,17 +410,31 @@ def _open(server: str, exchange, error, first, reopened: bool) -> tuple[str, str
                     f"{version!r:.{_VERSION_SHOWN}}, which the gateway does not speak")
     if not _SESSION_ID_RE.fullmatch(session_id):
         raise error("initialize issued a session id that is not visible ASCII")
-    session = (session_id, version)
+    session = _Session(
+        session_id=session_id,
+        version=version,
+        endpoint=copy.deepcopy(entry.get("endpoint")),
+        auth=copy.deepcopy(_auth_of(entry)),
+        auth_tag=auth_tag,
+        ender=ender,
+    )
     try:
         exchange({"jsonrpc": "2.0", "method": "notifications/initialized"},
-                 _headers(session), True)
+                 _headers(session), True, None)
     except error as exc:
         raise error(f"notifications/initialized was not accepted: {exc}") from exc
     with _LOCK:
-        _SESSIONS[server] = session
-        _MARKED.add(server)
+        if not _CLOSED:
+            _SESSIONS[server] = session
+            _MARKED.add(server)
+    if reason == "expired":
+        verb, tail = "re-opened", ", the last having expired"
+    elif reason == "credential":
+        verb, tail = "re-opened", ", replaced for a credential change"
+    else:
+        verb, tail = "opened", ""
     print(f"tool-gateway: {outcomes.printable(server)}: "
-          f"{'re-opened' if reopened else 'opened'} a discovery session "
-          f"{_hash(session_id)} (a hash of its id), protocol {version}"
-          f"{', the last having expired' if reopened else ''}", flush=True)
+          f"{verb} a discovery session "
+          f"{_hash(session_id)} (a hash of its id), protocol {version}{tail}",
+          flush=True)
     return session

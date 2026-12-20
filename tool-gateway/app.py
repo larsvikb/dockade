@@ -8,9 +8,10 @@ the control plane. It is to tool capability what the egress proxy is to network
 capability. See DESIGN.md, "MCP gateway".
 
 THIS MODULE IS THE PLACEMENT. It stands the service up on its three legs and
-refuses to start on a configuration that undoes the split, and it owns nothing
-else: the wire is `protocol.py`, what the agent may see is `surface.py`, and what
-the servers said is `discovery.py`. That order is deliberate and matches how both
+refuses to start on a configuration that undoes the split, and it owns only the
+shutdown lifespan beside that: the wire is `protocol.py`, what the agent may see is
+`surface.py`, and what the servers said is `discovery.py`. That order is deliberate
+and matches how both
 control-plane bridges landed — the surface is asserted while it is still cheap to
 change, and the placement is the part that is expensive to retrofit because every
 other component's guard has to agree with it.
@@ -48,6 +49,7 @@ pins a worker waiting for a human.
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -162,10 +164,31 @@ def _assert_mcp_net_excludes_the_agent() -> None:
             f"(fail closed).")
 
 
+#: Signals ``_reconcile_forever`` to stop. Set during lifespan shutdown so the
+#: background loop exits without waiting out ``ROSTER_INTERVAL``.
+_reconcile_stop = threading.Event()
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    _reconcile_stop.set()
+    # Reached through `discovery.sessions` so a test that swaps `discovery` keeps one
+    # session table. Uvicorn runs lifespan shutdown after closing the listener and
+    # waiting for in-flight requests, and re-raises SIGTERM once `serve` returns —
+    # ending a non-PID-1 process before `uvicorn.run` returns — which is why this
+    # lives here rather than in `main`'s `finally`. Re-check uvicorn's
+    # `Server.shutdown` order whenever the uvicorn pin in requirements.txt moves.
+    await run_in_threadpool(
+        discovery.sessions.end_all,
+        min(discovery.TIMEOUT, discovery.sessions.END_ALL_CAP))
+
+
 # The schema as well as the pages: /openapi.json is still served with the other two
 # off, and this listener faces the agent (tests/test_topology.py).
 app = FastAPI(title="dockade MCP gateway",
-              openapi_url=None, docs_url=None, redoc_url=None)
+              openapi_url=None, docs_url=None, redoc_url=None,
+              lifespan=_lifespan)
 
 
 @app.get("/healthz")
@@ -369,9 +392,10 @@ def _reconcile_forever(stop: threading.Event) -> None:
 
 
 def _reconcile_once(enumerated, reachable, deadline):
-    """One iteration of ``_reconcile_forever``: poll, and speak if there is news.
-    Returns the three pieces of state the next iteration needs. Split out so the
-    loop's guard wraps the whole body and nothing else."""
+    """One iteration of ``_reconcile_forever``: poll, retire any discovery sessions
+    whose server left the roster or changed endpoint or auth, and speak if there is
+    news. Returns the three pieces of state the next iteration needs. Split out so
+    the loop's guard wraps the whole body and nothing else."""
     roster, failure = discovery.poll()
     due = time.monotonic() >= deadline
     if roster is None:
@@ -381,6 +405,11 @@ def _reconcile_once(enumerated, reachable, deadline):
             deadline = time.monotonic() + DISCOVERY_INTERVAL
         reachable = False
     else:
+        # Before reconcile_all, and only on a roster read that arrived (never on a
+        # failed poll), so an outage ends nothing. Every entry with a string `server`
+        # is passed — not only those `entry_fault` passes — so a rules-only fault ends
+        # nothing and keeps the server's session and mark.
+        discovery.sessions.retire(roster)
         digest = discovery.roster_digest(roster)
         if reachable is not True or digest != enumerated or due:
             results = discovery.reconcile_all(roster)
@@ -446,13 +475,13 @@ def main() -> None:
     # Started AFTER the guard and before the listener. A daemon thread rather than a
     # FastAPI startup hook: the work is blocking stdlib HTTP, so on the event loop it
     # would stall the listener for as long as a server takes to answer.
-    stop = threading.Event()
-    threading.Thread(target=_reconcile_forever, args=(stop,),
+    _reconcile_stop.clear()
+    threading.Thread(target=_reconcile_forever, args=(_reconcile_stop,),
                      name="reconcile", daemon=True).start()
     try:
         uvicorn.run(app, host=AGENT_BIND, port=AGENT_PORT, log_level="info")
     finally:
-        stop.set()
+        _reconcile_stop.set()
 
 
 if __name__ == "__main__":

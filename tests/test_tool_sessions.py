@@ -10,6 +10,7 @@ without a session gets a 400, ``initialize`` issues one, an unknown session gets
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import http.server
 import io
@@ -59,6 +60,7 @@ class _Server:
 
     def __init__(self, test):
         self.requests: list[dict] = []
+        self.deletes: list[dict] = []
         self.sessions: set[str] = set()
         self.stateless = False
         self.issue = "sid-0123456789abcdef"
@@ -69,6 +71,9 @@ class _Server:
         self.session_list_error = None
         self.initialized_status = 202
         self.session_list_status = None
+        self.delete_status = 200
+        self.delete_reason = None
+        self.delete_hook = None
         self.expire_after_init = False
         self.ping = False
         self.stall: dict[str, float] = {}
@@ -94,6 +99,39 @@ class _Server:
                 self.close_connection = True
                 with contextlib.suppress(OSError):
                     upstream.handle(self, method, sid, message)
+
+            def do_DELETE(self):
+                sid = self.headers.get("Mcp-Session-Id")
+                with upstream.changed:
+                    upstream.deletes.append({
+                        "path": self.path,
+                        "session": sid,
+                        "version": self.headers.get("MCP-Protocol-Version"),
+                        "auth": self.headers.get("Authorization"),
+                        "headers": dict(self.headers.items()),
+                        "port": upstream.port,
+                    })
+                    upstream.changed.notify_all()
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    if upstream.delete_hook is not None:
+                        upstream.delete_hook(self, sid)
+                        return
+                    upstream.wait("delete")
+                    if isinstance(upstream.delete_status, dict):
+                        status = upstream.delete_status.get(sid, 200)
+                    else:
+                        status = upstream.delete_status
+                    reason = (upstream.delete_reason(sid)
+                              if callable(upstream.delete_reason)
+                              else upstream.delete_reason)
+                    if status is None:
+                        return
+                    if 200 <= status < 300:
+                        upstream.sessions.discard(sid)
+                    self.send_response(status, reason)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
 
             def reply(self, status, message=None, headers=()):
                 body = (b"" if message is None
@@ -300,6 +338,7 @@ class SessionTests(unittest.TestCase):
         self.upstream.sessions.clear()
         self.upstream.issue = "sid-second"
         result, lines = self.round()
+        self._drain_with_logs()
         self.assertEqual(result["status"], "ok")
         self.assertEqual(self.upstream.methods(4),
                          ["tools/list", "tools/list", "initialize",
@@ -307,6 +346,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.upstream.requests[-1]["session"], "sid-second")
         self.assertEqual(lines, [self.opened("re-opened", "sid-second")])
         self.assertTrue(self.marked())
+        self.assertEqual(self.upstream.deletes, [])
 
     def test_a_404_on_a_session_opened_this_round_fails_it_and_keeps_the_mark(self):
         self.upstream.expire_after_init = True
@@ -321,16 +361,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.upstream.methods(4)[:3],
                          ["tools/list", "initialize", "notifications/initialized"])
 
+    def _drain_with_logs(self) -> list[str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.discovery.sessions._drain(5.0))
+        return out.getvalue().splitlines()
+
     def test_an_initialize_with_no_session_id_unmarks_the_server(self):
         self.round()
         self.upstream.sessions.clear()
         self.upstream.issue = None
         result, lines = self.round()
+        self._drain_with_logs()
         self.assertEqual(result["status"], REFUSED)
         self.assertEqual(self.upstream.methods(4),
                          ["tools/list", "tools/list", "initialize"])
         self.assertFalse(self.marked())
         self.assertEqual(lines, [])
+        self.assertEqual(self.upstream.deletes, [])
 
     def test_an_initialize_refused_leaves_a_marked_server_marked(self):
         self.round()
@@ -347,9 +395,11 @@ class SessionTests(unittest.TestCase):
         self.round()
         self.upstream.stateless = True
         result, _lines = self.round()
+        self._drain_with_logs()
         self.assertEqual(result["status"], "ok")
         self.assertEqual(self.upstream.methods(4), ["tools/list"])
         self.assertFalse(self.marked())
+        self.assertEqual(self.upstream.deletes, [])
         self.upstream.stateless = False
         self.round()
         self.assertEqual(self.upstream.methods(5)[:2], ["tools/list", "initialize"])
@@ -410,12 +460,15 @@ class SessionTests(unittest.TestCase):
             with self.subTest(status=status):
                 self.load(timeout="3")
                 self.upstream.requests.clear()
+                self.upstream.deletes.clear()
                 self.round()
                 self.upstream.session_list_status = status
                 result, _lines = self.round()
+                self._drain_with_logs()
                 self.assertTrue(result["status"].startswith(f"{REFUSED}; then HTTP "
                                                             f"{status} from mcp-acme"))
                 self.assertTrue(self.marked())
+                self.assertEqual(self.upstream.deletes, [])
                 self.round()
                 self.assertEqual(self.upstream.methods(6)[:3],
                                  ["tools/list", "initialize",
@@ -555,12 +608,410 @@ class SessionTests(unittest.TestCase):
         self.upstream.sessions.clear()
         self.upstream.issue = "sid-second"
         result, lines = self.round()
+        self.upstream.delete_status = 500
+        self.upstream.delete_reason = lambda sid: f"refused {sid}"
+        self.discovery.sessions.retire([])
+        delete_lines = self._drain_with_logs()
+        self.upstream.delete_status = 200
+        self.upstream.delete_reason = None
+        self.round()
         self.upstream.session_list_status = 401
         failed, more = self.round()
-        text = json.dumps([result, failed, lines, more])
+        text = json.dumps([result, failed, lines, more, delete_lines])
         for sid in ("sid-0123456789abcdef", "sid-second"):
             self.assertNotIn(sid, text)
         self.assertEqual(lines, [self.opened("re-opened", "sid-second")])
+        self.assertEqual(len(delete_lines), 1)
+        self.assertIn(hashlib.sha256(b"sid-second").hexdigest()[:12], delete_lines[0])
+
+
+class SessionEndingTests(unittest.TestCase):
+    """Ending discovery sessions via DELETE (tool-gateway/sessions.py)."""
+
+    def setUp(self):
+        self.load(timeout="3")
+        self.upstream = _Server(self)
+        self.entry = {"server": "mcp-acme",
+                      "auth": {"type": "header", "header": "Authorization",
+                               "template": "Bearer {secret}"},
+                      "endpoint": {"port": self.upstream.port, "path": "/mcp"},
+                      "tools": [{"tool": "get_widget", "action": "allow"}]}
+        self.credential = "token-1"
+        self.secrets_read = 0
+        self.discovery.read_secret = self._read_secret
+        patcher = mock.patch(
+            "socket.getaddrinfo",
+            lambda host, port, *_a, **_k: [(2, 1, 6, "", ("127.0.0.1", port))])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _read_secret(self, _server):
+        self.secrets_read += 1
+        return self.credential
+
+    def load(self, timeout: str):
+        self.discovery = load_discovery({"GATEWAY_MCP_NET": "127.0.0.0/8",
+                                         "GATEWAY_DISCOVERY_TIMEOUT": timeout})
+
+    def _open(self, entry=None, sid="sid-first"):
+        self.upstream.issue = sid
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.discovery.reconcile(entry or self.entry)
+        self.assertEqual(result["status"], "ok")
+        return result, out.getvalue().splitlines()
+
+    def _drain_with_logs(self) -> list[str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.discovery.sessions._drain(5.0))
+        return out.getvalue().splitlines()
+
+    def _retire_and_drain(self, roster):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions.retire(roster)
+            self.assertTrue(self.discovery.sessions._drain(5.0))
+        return out.getvalue().splitlines()
+
+    def _digest(self, sid: str) -> str:
+        return hashlib.sha256(sid.encode()).hexdigest()[:12]
+
+    def test_removal_deletes_at_remembered_endpoint_and_clears_mark(self):
+        self._open(sid="sid-rem")
+        self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+        lines = self._retire_and_drain([])
+        self.assertFalse(self.discovery.sessions.marked("mcp-acme"))
+        [deleted] = self.upstream.deletes
+        self.assertEqual(deleted["session"], "sid-rem")
+        self.assertEqual(deleted["version"], "2025-06-18")
+        self.assertEqual(deleted["auth"], "Bearer token-1")
+        self.assertEqual(deleted["path"], "/mcp")
+        self.assertEqual(deleted["port"], self.upstream.port)
+        self.assertEqual(len(lines), 1)
+        self.assertIn(self._digest("sid-rem"), lines[0])
+        self.assertIn("left the roster", lines[0])
+        self.assertNotIn("sid-rem", lines[0])
+
+    def test_removal_with_no_kept_session_still_clears_mark(self):
+        self._open(sid="sid-gone")
+        self.discovery.sessions._forget("mcp-acme")
+        self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+        lines = self._retire_and_drain([])
+        self.assertFalse(self.discovery.sessions.marked("mcp-acme"))
+        self.assertEqual(self.upstream.deletes, [])
+        self.assertEqual(lines, [])
+
+    def test_endpoint_change_deletes_old_endpoint_and_keeps_mark(self):
+        self._open(sid="sid-ep")
+        changed = {**self.entry, "endpoint": {"port": self.upstream.port + 1,
+                                              "path": "/other"}}
+        lines = self._retire_and_drain([changed])
+        self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+        [deleted] = self.upstream.deletes
+        self.assertEqual(deleted["session"], "sid-ep")
+        self.assertEqual(deleted["path"], "/mcp")
+        self.assertEqual(deleted["port"], self.upstream.port)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("endpoint changed", lines[0])
+
+    def test_endpoint_change_to_non_object_deletes_old_and_keeps_mark(self):
+        self._open(sid="sid-ep-bad")
+        changed = {**self.entry, "endpoint": "not-an-object"}
+        lines = self._retire_and_drain([changed])
+        self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+        [deleted] = self.upstream.deletes
+        self.assertEqual(deleted["session"], "sid-ep-bad")
+        self.assertIn("endpoint changed", lines[0])
+
+    def test_auth_change_deletes_with_remembered_auth_and_keeps_mark(self):
+        self._open(sid="sid-auth")
+        changed = {**self.entry,
+                   "auth": {"type": "header", "header": "X-Api-Key",
+                            "template": "{secret}"}}
+        lines = self._retire_and_drain([changed])
+        self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+        [deleted] = self.upstream.deletes
+        self.assertEqual(deleted["session"], "sid-auth")
+        self.assertEqual(deleted["auth"], "Bearer token-1")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("auth changed", lines[0])
+
+    def test_rules_change_malformed_rules_and_non_object_beside_server_send_no_delete(self):
+        self._open(sid="sid-keep")
+        cases = [
+            [{"server": "mcp-acme", "auth": self.entry["auth"],
+              "endpoint": self.entry["endpoint"],
+              "tools": [{"tool": "get_widget", "action": "deny"}]}],
+            [{"server": "mcp-acme", "auth": self.entry["auth"],
+              "endpoint": self.entry["endpoint"],
+              "tools": [{"tool": "get_widget"}]}],
+            [{"server": "mcp-acme", "auth": self.entry["auth"],
+              "endpoint": self.entry["endpoint"],
+              "tools": "not-a-list"}],
+            [self.entry, "not-an-object", {"server": 123}, {"server": ["bad"]}],
+        ]
+        for roster in cases:
+            with self.subTest(roster=roster):
+                lines = self._retire_and_drain(roster)
+                self.assertEqual(self.upstream.deletes, [])
+                self.assertEqual(lines, [])
+                self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+        # Session is still kept and reused.
+        since = len(self.upstream.requests)
+        self._open(sid="sid-unused")
+        self.assertEqual(self.upstream.methods(since), ["tools/list", "tools/list"])
+        self.assertEqual(self.upstream.requests[-1]["session"], "sid-keep")
+
+    def test_absent_and_null_auth_match_empty_dict_and_send_no_delete(self):
+        entry = {"server": "mcp-acme", "auth": None,
+                 "endpoint": self.entry["endpoint"], "tools": []}
+        self._open(entry=entry, sid="sid-noauth")
+        for auth in (None, {}):
+            roster = [{"server": "mcp-acme", "endpoint": self.entry["endpoint"],
+                       "auth": auth}]
+            self._retire_and_drain(roster)
+        roster = [{"server": "mcp-acme", "endpoint": self.entry["endpoint"]}]
+        self._retire_and_drain(roster)
+        self.assertEqual(self.upstream.deletes, [])
+        self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+
+    def test_replaced_secret_deletes_old_and_never_lists_under_it(self):
+        self._open(sid="sid-old")
+        since = len(self.upstream.requests)
+        self.credential = "token-2"
+        self.upstream.issue = "sid-new"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.discovery.reconcile(self.entry)
+            self.assertTrue(self.discovery.sessions._drain(5.0))
+        self.assertEqual(result["status"], "ok")
+        printed = out.getvalue()
+        self.assertIn("replaced for a credential change", printed)
+        self.assertIn(self._digest("sid-new"), printed)
+        self.assertIn(self._digest("sid-old"), printed)
+        self.assertNotIn("sid-old", printed)
+        self.assertNotIn("sid-new", printed)
+        # Old session was never sent tools/list after rotation.
+        sent = [(r["method"], r["session"]) for r in self.upstream.requests[since:]]
+        self.assertEqual(sent, [("tools/list", None),
+                                ("initialize", None),
+                                ("notifications/initialized", "sid-new"),
+                                ("tools/list", "sid-new")])
+        [deleted] = self.upstream.deletes
+        self.assertEqual(deleted["session"], "sid-old")
+        self.assertEqual(deleted["auth"], "Bearer token-2")
+
+    def test_server_off_mcp_net_reads_secret_zero_times_in_list_tools(self):
+        self.secrets_read = 0
+        with mock.patch(
+                "socket.getaddrinfo",
+                lambda host, port, *_a, **_k: [(2, 1, 6, "", ("192.0.2.1", port))]), \
+                self.assertRaises(self.discovery.DiscoveryError):
+            self.discovery.list_tools(self.entry)
+        self.assertEqual(self.secrets_read, 0)
+
+    def test_normal_stateless_list_tools_reads_secret_once(self):
+        self.upstream.stateless = True
+        self.secrets_read = 0
+        tools, _ = self.discovery.list_tools(self.entry)
+        self.assertEqual([t["name"] for t in tools], ["get_widget"])
+        self.assertEqual(self.secrets_read, 1)
+
+    def test_refused_and_unreachable_deletes_log_one_line_and_drop_session(self):
+        # Refused (HTTP 500 with long reason phrase).
+        self._open(sid="sid-refused")
+        self.upstream.delete_status = 500
+        self.upstream.delete_reason = "x" * 500
+        lines = self._retire_and_drain([])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("could not end discovery session", lines[0])
+        self.assertIn(self._digest("sid-refused"), lines[0])
+        self.assertNotIn("sid-refused", lines[0])
+        self.assertNotIn("x" * 250, lines[0])
+        self.assertFalse(self.discovery.sessions.marked("mcp-acme"))
+        # Unreachable (closed port / connection error).
+        self.upstream.delete_status = 200
+        self.upstream.delete_reason = None
+        self._open(sid="sid-unreach")
+        with mock.patch("socket.getaddrinfo",
+                        side_effect=OSError("no route")):
+            lines = self._retire_and_drain([])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("could not end discovery session", lines[0])
+        self.assertIn(self._digest("sid-unreach"), lines[0])
+        self.assertNotIn("sid-unreach", lines[0])
+        # Next round opens a fresh session.
+        self.assertNotIn("mcp-acme", self.discovery.sessions._SESSIONS)
+
+    def test_duplicate_end_session_sends_only_one_delete(self):
+        self._open(sid="sid-once")
+        session = self.discovery.sessions._SESSIONS["mcp-acme"]
+        self.discovery.sessions._end_session("mcp-acme", session, "first")
+        self.discovery.sessions._end_session("mcp-acme", session, "second")
+        self._drain_with_logs()
+        self.assertEqual(len(self.upstream.deletes), 1)
+
+    def test_end_all_runs_in_parallel_and_closes_the_table(self):
+        stall = 0.6
+        self.upstream.stall = {"delete": stall}
+        for name, sid in (("mcp-a", "sid-a"), ("mcp-b", "sid-b"), ("mcp-c", "sid-c")):
+            entry = {**self.entry, "server": name}
+            self._open(entry=entry, sid=sid)
+        out = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions.end_all(5.0)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2 * stall)
+        self.assertEqual({d["session"] for d in self.upstream.deletes},
+                         {"sid-a", "sid-b", "sid-c"})
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 3)
+        for sid in ("sid-a", "sid-b", "sid-c"):
+            self.assertNotIn(sid, out.getvalue())
+            self.assertIn(self._digest(sid), out.getvalue())
+        # Session opened after end_all is not kept, and enqueue after end_all is ignored.
+        self.upstream.stall = {}
+        self._open(entry={**self.entry, "server": "mcp-after"}, sid="sid-after")
+        self.assertFalse(self.discovery.sessions.marked("mcp-after"))
+        self.assertEqual(self.discovery.sessions._SESSIONS, {})
+        dummy = self.discovery.sessions._Session(
+            session_id="sid-late", version="2025-06-18",
+            endpoint=self.entry["endpoint"], auth=self.entry["auth"],
+            auth_tag="t", ender=lambda *_a: self.fail("ender ran after close"))
+        with self.discovery.sessions._LOCK:
+            self.discovery.sessions._enqueue_locked("mcp-late", dummy, "late")
+            self.assertEqual(len(self.discovery.sessions._QUEUE), 0)
+
+    def test_end_all_deletes_an_item_still_queued_without_waiting_on_ender(self):
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        self.addCleanup(release_first.set)
+
+        def hook(handler, sid):
+            if sid == "sid-busy":
+                first_entered.set()
+                release_first.wait(5)
+            handler.send_response(200)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        self.upstream.delete_hook = hook
+        self._open(entry={**self.entry, "server": "mcp-busy"}, sid="sid-busy")
+        self._open(entry={**self.entry, "server": "mcp-queued"}, sid="sid-queued")
+        # Retire mcp-busy first so the ender thread takes it and blocks.
+        self.discovery.sessions.retire([{**self.entry, "server": "mcp-queued"}])
+        self.assertTrue(first_entered.wait(3))
+        # Now retire mcp-queued so it sits in _QUEUE behind mcp-busy.
+        self.discovery.sessions.retire([])
+        out = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions.end_all(2.0)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assertIn("sid-queued", {d["session"] for d in self.upstream.deletes})
+        self.assertEqual([d["session"] for d in self.upstream.deletes].count("sid-busy"),
+                         1)
+        release_first.set()
+        self._drain_with_logs()
+        self.assertEqual([d["session"] for d in self.upstream.deletes].count("sid-queued"),
+                         1)
+
+    def test_end_all_returns_at_cap_and_logs_unfinished_hash_only(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hook(handler, _sid):
+            release.wait(5)
+            handler.send_response(200)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        self.upstream.delete_hook = hook
+        self._open(entry=self.entry, sid="sid-hang")
+        seen_deadlines = []
+        real_end_session = self.discovery.end_session
+
+        def spy_end_session(entry, headers, deadline=None):
+            seen_deadlines.append(deadline.budget if deadline is not None else None)
+            # Stall past the cap here, not in the socket: the deadline handed in
+            # equals the cap, so a real DELETE's own timeout races it and can end
+            # the thread first ("could not end"), never reaching the cap's line.
+            release.wait(5)
+            return real_end_session(entry, headers, deadline)
+
+        out = io.StringIO()
+        started = time.monotonic()
+        with mock.patch.object(self.discovery, "end_session", spy_end_session), \
+                mock.patch.object(self.discovery.sessions, "END_ALL_CAP", 0.3), \
+                contextlib.redirect_stdout(out):
+            self.discovery.sessions.end_all(10.0)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(seen_deadlines), 1)
+        self.assertIsNotNone(seen_deadlines[0])
+        self.assertLessEqual(seen_deadlines[0], 0.35)
+        printed = out.getvalue()
+        self.assertIn("did not finish within 0.3s", printed)
+        self.assertIn(self._digest("sid-hang"), printed)
+        self.assertNotIn("sid-hang", printed)
+        release.set()
+
+    def test_end_all_with_no_sessions_closes_table(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions.end_all(1.0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertTrue(self.discovery.sessions._CLOSED)
+
+    def test_mutating_entry_after_open_does_not_affect_stored_endpoint_or_auth(self):
+        original = copy.deepcopy(self.entry)
+        self._open(entry=self.entry, sid="sid-copy")
+        self.entry["endpoint"]["path"] = "/mutated"
+        self.entry["auth"]["header"] = "X-Mutated"
+        # Comparing against the original shape ends nothing.
+        lines = self._retire_and_drain([original])
+        self.assertEqual(self.upstream.deletes, [])
+        self.assertEqual(lines, [])
+        # Comparing against the mutated dict triggers DELETE to the original endpoint/auth.
+        lines = self._retire_and_drain([self.entry])
+        self.assertEqual(len(lines), 1)
+        [deleted] = self.upstream.deletes
+        self.assertEqual(deleted["session"], "sid-copy")
+        self.assertEqual(deleted["path"], "/mcp")
+        self.assertEqual(deleted["auth"], "Bearer token-1")
+
+    def test_escaped_and_long_session_id_is_redacted_before_truncation_in_delete_log(self):
+        sid = "sid-a\\b'c\"d-" + "z" * 60
+        sid_hash = self._digest(sid)
+        # 500 reason phrase
+        self._open(sid=sid)
+        self.upstream.delete_status = 500
+        self.upstream.delete_reason = f"refused {sid}"
+        lines = self._retire_and_drain([])
+        self.assertEqual(len(lines), 1)
+        self.assertIn(sid_hash, lines[0])
+        self.assertNotIn("sid-a", lines[0])
+        self.assertNotIn("z" * 10, lines[0])
+        # 302 Location header
+        self.upstream.delete_status = 200
+        self.upstream.delete_reason = None
+        self._open(sid=sid)
+
+        def redirect_hook(handler, _sid):
+            handler.send_response(302)
+            handler.send_header("Location", f"http://127.0.0.1:9/{'p' * 80}/{sid}")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        self.upstream.delete_hook = redirect_hook
+        lines = self._retire_and_drain([])
+        self.assertEqual(len(lines), 1)
+        self.assertIn(sid_hash, lines[0])
+        self.assertNotIn("sid-a", lines[0])
+        self.assertNotIn("z" * 10, lines[0])
 
 
 if __name__ == "__main__":

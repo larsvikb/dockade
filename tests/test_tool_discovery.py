@@ -16,6 +16,7 @@ vanishes on error is worse than one that was never written.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import http.client
 import http.server
 import io
@@ -2869,6 +2870,207 @@ class PushInventoryReplyTests(unittest.TestCase):
         with control_plane_answering(discovery, on_open=TypeError("a bug")), \
                 self.assertRaises(TypeError):
             discovery.push_inventory(RESULTS)
+
+
+class EndSessionTests(unittest.TestCase):
+    """``end_session`` sends a DELETE through the real ``_dial`` with every check a
+    POST makes."""
+
+    def _listen(self, handler):
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def _load(self):
+        discovery = load_discovery({"GATEWAY_MCP_NET": "127.0.0.0/8"})
+        self.secrets_read = 0
+
+        def read_secret(_server):
+            self.secrets_read += 1
+            return "the-token"
+
+        discovery.read_secret = read_secret
+        return discovery
+
+    def test_end_session_sends_delete_with_no_body_and_reads_secret_once(self):
+        seen = []
+
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_DELETE(self):
+                seen.append({
+                    "path": self.path,
+                    "host": self.headers.get("Host"),
+                    "auth": self.headers.get("Authorization"),
+                    "session": self.headers.get("Mcp-Session-Id"),
+                    "version": self.headers.get("MCP-Protocol-Version"),
+                    "content_length": self.headers.get("Content-Length"),
+                    "body": (self.rfile.read(int(self.headers["Content-Length"]))
+                             if self.headers.get("Content-Length") else b""),
+                })
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        port = self._listen(Answer)
+        discovery = self._load()
+        entry = {**ENTRY, "endpoint": {"port": port, "path": "/mcp"}}
+        with mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")):
+            discovery.end_session(
+                entry, {"Mcp-Session-Id": "sid-1",
+                        "MCP-Protocol-Version": "2025-06-18"})
+        [req] = seen
+        self.assertEqual(req["path"], "/mcp")
+        self.assertEqual(req["host"], f"mcp-github:{port}")
+        self.assertEqual(req["auth"], "Bearer the-token")
+        self.assertEqual(req["session"], "sid-1")
+        self.assertEqual(req["version"], "2025-06-18")
+        self.assertIsNone(req["content_length"])
+        self.assertEqual(req["body"], b"")
+        self.assertEqual(self.secrets_read, 1)
+
+    def test_post_reads_secret_once_per_normal_dial(self):
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = sse({"tools": []}).encode()
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        port = self._listen(Answer)
+        discovery = self._load()
+        entry = {**ENTRY, "endpoint": {"port": port, "path": "/mcp"}}
+        with mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")):
+            discovery.post(entry, {"jsonrpc": "2.0", "method": "tools/list"})
+        self.assertEqual(self.secrets_read, 1)
+
+    def test_end_session_dials_nothing_and_reads_no_secret_off_mcp_net(self):
+        discovery = self._load()
+        with mock.patch("socket.getaddrinfo", _resolves_to("192.0.2.9")), \
+                self.assertRaises(discovery.DiscoveryError) as caught:
+            discovery.end_session(ENTRY, {"Mcp-Session-Id": "sid-1"})
+        self.assertIn("mcp-net", str(caught.exception))
+        self.assertEqual(self.secrets_read, 0)
+
+    def test_end_session_refuses_redirects_and_keeps_the_credential(self):
+        sink_seen = []
+
+        class Sink(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                sink_seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+
+            do_DELETE = do_GET
+
+            def log_message(self, *_args):
+                pass
+
+        sink = self._listen(Sink)
+        discovery = self._load()
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                class Redirect(http.server.BaseHTTPRequestHandler):
+                    def do_DELETE(self):
+                        self.send_response(code)
+                        self.send_header("Location", f"http://127.0.0.1:{sink}/other")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+
+                    def log_message(self, *_args):
+                        pass
+
+                port = self._listen(Redirect)
+                entry = {**ENTRY, "endpoint": {"port": port, "path": "/mcp"}}
+                with mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")), \
+                        self.assertRaises(discovery.DiscoveryError) as caught:
+                    discovery.end_session(entry, {"Mcp-Session-Id": "sid-1"})
+                self.assertEqual(caught.exception.status, code)
+                self.assertIn("not followed", str(caught.exception))
+        self.assertEqual(sink_seen, [])
+
+    def test_end_session_ignores_proxy_environment(self):
+        proxy_seen = []
+        target_seen = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_DELETE(self):
+                proxy_seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_DELETE(self):
+                target_seen.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        proxy_port = self._listen(Proxy)
+        target_port = self._listen(Target)
+        discovery = self._load()
+        entry = {**ENTRY, "endpoint": {"port": target_port, "path": "/mcp"}}
+        env = {"http_proxy": f"http://127.0.0.1:{proxy_port}",
+               "HTTP_PROXY": f"http://127.0.0.1:{proxy_port}"}
+        with mock.patch.dict("os.environ", env), \
+                mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")):
+            discovery.end_session(entry, {"Mcp-Session-Id": "sid-1"})
+        self.assertEqual(proxy_seen, [])
+        self.assertEqual(target_seen, ["/mcp"])
+
+    def test_end_session_redacts_escaped_and_long_session_id_in_errors(self):
+        # Backslash, single/double quotes, and >60 chars: repr and slicing in _dial
+        # would break a post-format string replacement.
+        sid = "sid-a\\b'c\"d-" + "z" * 60
+        sid_hash = self._hash(sid)
+        for label, status, reason, headers in (
+                ("500-reason", 500, f"bad {sid} here", ()),
+                ("302-location", 302, "Found",
+                 [("Location", f"http://127.0.0.1:9/{'p' * 80}/{sid}")])):
+            with self.subTest(label):
+                class Answer(http.server.BaseHTTPRequestHandler):
+                    def do_DELETE(self):
+                        self.send_response(status, reason)
+                        for name, value in headers:
+                            self.send_header(name, value)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+
+                    def log_message(self, *_args):
+                        pass
+
+                port = self._listen(Answer)
+                discovery = self._load()
+                entry = {**ENTRY, "endpoint": {"port": port, "path": "/mcp"}}
+                with mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")), \
+                        self.assertRaises(discovery.DiscoveryError) as caught:
+                    discovery.end_session(entry, {"Mcp-Session-Id": sid})
+                message = str(caught.exception)
+                self.assertIn(sid_hash, message)
+                self.assertNotIn("sid-a", message)
+                self.assertNotIn("z" * 10, message)
+
+    @staticmethod
+    def _hash(sid: str) -> str:
+        return hashlib.sha256(sid.encode()).hexdigest()[:12]
 
 
 if __name__ == "__main__":

@@ -4,10 +4,10 @@
 
 The executing half of the gateway. Every call the agent makes arrives here, and the
 shape of the module is the shape of the rule: NOTHING RUNS BEFORE THE CONTROL PLANE
-HAS ANSWERED. There is exactly one function that dials a server (`_run`), it is
-reached from exactly three places, and each of them has an answer in hand — an `allow`
-or a `run_first` from `/tool/authorize`, or a successful claim on an ask a human
-approved.
+HAS ANSWERED. There is exactly one function that runs a tool call against a server
+(`_run`), it is reached from exactly three places, and each of them has an answer in
+hand — an `allow` or a `run_first` from `/tool/authorize`, or a successful claim on an
+ask a human approved.
 
 NOTHING A CALL RUN FIRST RETURNS REACHES THE AGENT BEFORE A HUMAN APPROVES. A
 `run_first` answer, for a tool the operator set to run before asking, makes the call
@@ -32,7 +32,7 @@ and there is no caller to strand (DESIGN.md, "An `ask` answers immediately").
 HOW IT ENDED IS RECORDED HERE, and only here. The control plane audits the decision,
 and structurally cannot audit the outcome: its claim row is written before the call, so
 by the time one succeeds or fails the authority has already answered. Every path that
-dials a server goes through `_run`, which writes to `outcomes.py`'s stream — so an
+runs a tool call goes through `_run`, which writes to `outcomes.py`'s stream — so an
 approved call that failed upstream is a row rather than a silence.
 
 WHAT THE REPLY CARRIED is recorded in the same place. An allowed read-only tool is
@@ -357,8 +357,8 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
     reasons to be called, and one of them would eventually be wrong.
 
     The outcome audit lives HERE for the same reason, and it is what makes the record
-    complete rather than best-effort: every path that dials a server passes through this
-    function, so there is no way to run a tool call without writing how it went. Every
+    complete rather than best-effort: every path that runs a tool call passes through
+    this function, so there is no way to run one without writing how it went. Every
     RETURN below is audited, including the two that never reach the wire — a spent grant
     that produced nothing is the gap this exists to close, so it cannot be the one case
     that goes unrecorded. (``resume`` records the third such path, where the claim

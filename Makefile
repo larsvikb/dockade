@@ -1154,10 +1154,22 @@ mcp-tools: ## List one server's tools and read-only hints: make mcp-tools SERVER
 	  echo "mcp-tools: mcp-$(SERVER) is not running — make mcp-up SERVER=$(SERVER)"
 	  exit 2
 	fi
+	addr=$$(docker inspect --type container \
+	  --format '{{with index .NetworkSettings.Networks "mcp-net"}}{{.IPAddress}}{{end}}' \
+	  'mcp-$(SERVER)')
+	if [ -z "$$addr" ]; then
+	  echo "mcp-tools: mcp-$(SERVER) has no mcp-net address — make mcp-up SERVER=$(SERVER)" >&2
+	  exit 2
+	fi
 	# A throwaway container ON mcp-net, because the network is internal with no
 	# published ports: nothing on the host has a path in, which is the property
-	# boundary-check.sh proves from the other side. It also takes the same route the
-	# gateway will — dialling a sibling by name. The image pull happens before the
+	# boundary-check.sh proves from the other side. It dials the inspected mcp-net
+	# address of the container named mcp-$(SERVER), keeping the name as Host, because
+	# the name alone can also answer from a same-named service of another project and
+	# MCP_PROBE_TOKEN may be a real token. The gateway instead refuses a name with two
+	# mcp-net answers (`_placed`, tool-gateway/discovery.py), so where the gateway would
+	# refuse, this still lists the catalogue server's tools: it shows what the server
+	# serves, not whether the gateway can reach it. The image pull happens before the
 	# network is attached, so `internal:` does not block it, and the container takes a
 	# dynamic address out of mcp-net's pool, which is why the real servers pin theirs.
 	#
@@ -1168,6 +1180,7 @@ mcp-tools: ## List one server's tools and read-only hints: make mcp-tools SERVER
 	# 400, where the gateway goes on to open one (tool-gateway/sessions.py).
 	docker run --rm --network mcp-net $(CURL_IMAGE) \
 	  -sS -X POST 'http://mcp-$(SERVER):$(MCP_PORT)$(MCP_PATH)' \
+	  --resolve "mcp-$(SERVER):$(MCP_PORT):$$addr" \
 	  -H 'Authorization: Bearer $(MCP_PROBE_TOKEN)' \
 	  -H 'Content-Type: application/json' \
 	  -H 'Accept: application/json, text/event-stream' \

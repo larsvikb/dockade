@@ -424,6 +424,21 @@ def _unsendable_char(value: str) -> tuple[int, str] | None:
 _LINE_END = re.compile(rb"\r\n|\r|\n")
 
 
+def _join_and_clear(parts: list[bytes]) -> bytes:
+    """Join ``parts`` and drop its references before returning, so ``_lines`` holds no
+    chunks of a line across its yield."""
+    joined = b"".join(parts)
+    parts.clear()
+    return joined
+
+
+def _decode_event(data: list[bytes]) -> str:
+    """Join ``data`` lines, drop their references, and decode once as UTF-8."""
+    joined = data.pop() if len(data) == 1 else b"\n".join(data)
+    data.clear()
+    return joined.decode("utf-8", "replace")
+
+
 def _lines(stream) -> Iterator[bytes]:
     """The lines of an SSE reply as they arrive, without their ends, split on bytes.
 
@@ -431,7 +446,11 @@ def _lines(stream) -> Iterator[bytes]:
     than when the stream does. Neither CR nor LF occurs inside a multi-byte UTF-8
     sequence, so a split here never cuts a character; a read can, which is why nothing
     is decoded until its event is whole (``_events``). A CR that ends one read and an
-    LF that starts the next are one line end, not two."""
+    LF that starts the next are one line end, not two.
+
+    A line's chunks are cleared before it is yielded (``_join_and_clear``), and no
+    local holds the yielded bytes, so the caller can release them before the next line
+    arrives."""
     parts: list[bytes] = []
     after_cr = False
     while chunk := stream.read1(_CHUNK):
@@ -439,12 +458,13 @@ def _lines(stream) -> Iterator[bytes]:
             chunk = chunk[1:]
         start = 0
         for end in _LINE_END.finditer(chunk):
-            yield b"".join([*parts, chunk[start:end.start()]])
-            parts, start = [], end.end()
+            parts.append(chunk[start:end.start()])
+            start = end.end()
+            yield _join_and_clear(parts)
         parts.append(chunk[start:])
         after_cr = chunk.endswith(b"\r")
     if any(parts):
-        yield b"".join(parts)
+        yield _join_and_clear(parts)
 
 
 def _events(stream) -> Iterator[str]:
@@ -452,18 +472,21 @@ def _events(stream) -> Iterator[str]:
     each decoded once it is whole: an event ends at a blank line, its ``data`` lines
     join with a newline, the space after the colon is optional, and ``event:``, ``id:``
     and ``:`` comments are not data. A last event with no blank line after it still
-    counts when the stream ends."""
+    counts when the stream ends.
+
+    Each data line's prefix is sliced once rather than twice, and ``line`` is dropped
+    at the end of every iteration (including before the final yield when the stream
+    has no trailing blank line); ``_decode_event`` clears ``data`` before decoding."""
     data: list[bytes] = []
     for line in _lines(stream):
         if not line:
             if data:
-                yield b"\n".join(data).decode("utf-8", "replace")
-                data = []
+                yield _decode_event(data)
         elif line.startswith(b"data:"):
-            value = line[5:]
-            data.append(value[1:] if value.startswith(b" ") else value)
+            data.append(line[6:] if line.startswith(b"data: ") else line[5:])
+        del line
     if data:
-        yield b"\n".join(data).decode("utf-8", "replace")
+        yield _decode_event(data)
 
 
 def _is_request_id(value) -> bool:
@@ -549,10 +572,14 @@ def response_message(raw: bytes, request_id: int) -> dict:
     silently failed on either would be worse than one that kept working. A request in
     such a body goes unanswered, since the server ended the reply before it was read.
     ``raw`` is already bounded: ``_exchange`` reads it whole only to ``REPLY_MAX`` bytes
-    (``_Reply.read``)."""
+    (``_Reply.read``). On the plain-JSON path, the reference to ``raw`` is dropped
+    after decoding and before ``strip`` and parsing, so only the decoded text and the
+    parsed message overlap (``read_reply`` keeps no reference of its own)."""
     if re.search(rb"(?m)^data:", raw):
         return _response(_events(io.BytesIO(raw)), request_id, _unanswered)
-    body = raw.decode("utf-8", "replace").strip()
+    body = raw.decode("utf-8", "replace")
+    del raw
+    body = body.strip()
     if not body:
         raise DiscoveryError("empty reply — not an MCP response")
     return _response([body], request_id, _unanswered)

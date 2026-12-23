@@ -139,8 +139,15 @@ class ExecutionTestCase(unittest.TestCase):
         # patched module cannot leak into another file's tests.
         self.execute.discovery.post = self._real_post
 
-    def text(self, result: dict) -> str:
-        return "".join(block.get("text", "") for block in result.get("content") or [])
+    def unwrap(self, result) -> dict:
+        if isinstance(result, self.execute.protocol.EncodedResult):
+            return (result.result if result.result is not None
+                    else json.loads(result.wire))
+        return result
+
+    def text(self, result) -> str:
+        body = self.unwrap(result)
+        return "".join(block.get("text", "") for block in body.get("content") or [])
 
 
 class DecisionTests(ExecutionTestCase):
@@ -151,7 +158,7 @@ class DecisionTests(ExecutionTestCase):
         self.assertEqual([path for path, _ in self.asked], ["/tool/authorize"])
         self.assertEqual(len(self.called), 1)
         self.assertEqual(self.text(result), "the issue")
-        self.assertFalse(result.get("isError"))
+        self.assertFalse(self.unwrap(result).get("isError"))
 
     def test_the_pair_is_what_governance_is_asked_about(self):
         # Not the flattened string. The rule an operator wrote is keyed on
@@ -191,7 +198,7 @@ class DecisionTests(ExecutionTestCase):
         self.answer = {"decision": "deny", "reason": "no rule for 'delete_repo'"}
         result = self.execute.call("mcp-github__delete_repo", {}, "172.30.0.5")
         self.assertEqual(self.called, [])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("no rule for 'delete_repo'", self.text(result))
 
     def test_a_deny_says_retrying_will_not_help(self):
@@ -298,7 +305,7 @@ class DecisionTests(ExecutionTestCase):
         self.execute._ask_control = boom
         result = self.execute.call("mcp-github__get_issue", {}, None)
         self.assertEqual(self.called, [])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("Nothing ran", self.text(result))
 
     def test_a_name_that_does_not_resolve_asks_nothing_and_runs_nothing(self):
@@ -321,7 +328,7 @@ class DecisionTests(ExecutionTestCase):
         self.answer = {"decision": "allow", "reason": "ok"}
         result = self.execute.call("mcp-github__get_issue", {}, None)
         self.assertEqual(self.called, [])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
 
 
 #: Two dispatchers whose arguments differ only in an enum value.
@@ -609,7 +616,7 @@ class ResumeTests(ExecutionTestCase):
         self.assertEqual([path for path, _ in self.asked],
                          [f"/tool/asks/{TOKEN}/claim"])
         self.assertEqual(len(self.called), 1)
-        self.assertFalse(result.get("isError"))
+        self.assertFalse(self.unwrap(result).get("isError"))
 
     def test_the_arguments_that_run_are_the_approved_ones(self):
         # The agent never re-sends the payload, so what executes is necessarily what
@@ -749,7 +756,7 @@ class ResumeTests(ExecutionTestCase):
         self.execute._ask_control = boom
         result = self.resume()
         self.assertEqual(self.called, [])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("untouched", self.text(result))
 
     def test_a_claim_with_no_answer_does_not_promise_the_approval_is_intact(self):
@@ -762,7 +769,7 @@ class ResumeTests(ExecutionTestCase):
         result = self.resume()
         text = self.text(result)
         self.assertEqual(self.called, [])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertNotIn("untouched", text)
         self.assertIn("may have gone through", text)
         self.assertIn(TOKEN, text)
@@ -812,7 +819,7 @@ class ResumeTests(ExecutionTestCase):
         result = self.resume()
         text = self.text(result)
         self.assertEqual(self.called, [])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("A human approved this request, but the approval lapsed", text)
         self.assertNotIn("before anyone answered", text)
         self.assertIn("final", text)
@@ -861,7 +868,7 @@ class ResumeTests(ExecutionTestCase):
         text = self.text(result)
         self.assertEqual(len(self.asked), 1)
         self.assertEqual(self.called, [])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("not releasable (server disabled)", text)
         self.assertIn("final", text)
         self.assertNotIn("before anyone answered", text)
@@ -1127,7 +1134,7 @@ class UpstreamReplyTests(ExecutionTestCase):
         self.execute.discovery.post = boom
         self.answer = {"decision": "allow", "reason": "ok"}
         result = self.execute.call("mcp-github__get_issue", {}, None)
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("could not call", self.text(result))
 
     def test_a_call_gets_the_longer_timeout_not_the_discovery_one(self):
@@ -1163,11 +1170,11 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.rows: list[dict] = []
 
         def record(status, server, tool, reason=None, resume_token=None, client=None,
-                   result=None, duration=None, call_token=None, disposition=None):
+                   wire=None, duration=None, call_token=None, disposition=None):
             # `disposition` only where a line has one, a call run before its card.
             self.rows.append({"status": status, "server": server, "tool": tool,
                               "reason": reason, "resume_token": resume_token,
-                              "client": client, "result": result,
+                              "client": client, "wire": wire,
                               "duration": duration, "call_token": call_token,
                               **({"disposition": disposition} if disposition else {})})
 
@@ -1218,8 +1225,8 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.assertEqual([(r["call_token"], r["resume_token"]) for r in self.rows],
                          [(CALL_TOKEN, None)])
         self.assertNotIn(DECOY_ID, json.dumps(self.rows, default=str))
-        self.assertNotIn(CALL_TOKEN, json.dumps(result))
-        self.assertNotIn(DECOY_ID, json.dumps(result))
+        self.assertNotIn(CALL_TOKEN, json.dumps(self.unwrap(result)))
+        self.assertNotIn(DECOY_ID, json.dumps(self.unwrap(result)))
 
     def test_a_malformed_call_token_is_recorded_as_none(self):
         for token in ("C" * 32, "c" * 31, "c" * 33, "../" + "c" * 29, 12, None,
@@ -1280,7 +1287,7 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.reply = ('data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
                       + sse({"content": [{"type": "text", "text": "the issue"}]}))
         result = self.allow()
-        self.assertFalse(result.get("isError"))
+        self.assertFalse(self.unwrap(result).get("isError"))
         self.assertEqual([r["status"] for r in self.rows], ["ok"])
 
     def test_a_successful_call_records_no_reason(self):
@@ -1342,7 +1349,7 @@ class OutcomeRecordTests(ExecutionTestCase):
             raise TypeError("something new")
         self.execute.discovery.post = boom
         result = self.granted()
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertEqual(len(self.rows), 1)
         self.assertEqual(self.rows[0]["status"], "transport-error")
         self.assertIn("TypeError: something new", self.rows[0]["reason"])
@@ -1380,7 +1387,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                                lambda host, port, *_a, **_k:
                                [(2, 1, 6, "", ("172.28.0.11", port))]):
                 result = self.allow()
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertEqual(opened, [])
         self.assertEqual(len(self.rows), 1)
         self.assertEqual(self.rows[0]["status"], "transport-error")
@@ -1407,11 +1414,11 @@ class OutcomeRecordTests(ExecutionTestCase):
                                lambda host, port, *_a, **_k:
                                [(2, 1, 6, "", ("172.28.0.11", port))]):
                 result = self.allow()
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertEqual(opened, [])
         self.assertEqual(len(self.rows), 1)
         self.assertNotIn(secret, self.rows[0]["reason"])
-        self.assertNotIn(secret, json.dumps(result))
+        self.assertNotIn(secret, json.dumps(self.unwrap(result)))
         self.assertIn("cannot be sent", self.rows[0]["reason"])
 
     def test_a_name_with_two_mcp_net_answers_is_recorded_as_never_sent(self):
@@ -1428,7 +1435,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                            [(2, 1, 6, "", ("172.28.0.11", port)),
                             (2, 1, 6, "", ("172.28.0.4", port))]):
             result = self.allow()
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertEqual(opened, [])
         read_secret.assert_not_called()
         self.assertEqual(len(self.rows), 1)
@@ -1483,7 +1490,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                                           lambda *a, **k: opened.append(a)), \
                         mock.patch("socket.getaddrinfo", getaddrinfo):
                     result = run()
-                self.assertTrue(result["isError"])
+                self.assertTrue(self.unwrap(result)["isError"])
                 self.assertIn("so it was never sent", self.text(result))
                 self.assertEqual((resolved, opened), ([], []))
                 self.assertEqual(len(self.rows), 1)
@@ -1602,7 +1609,9 @@ class OutcomeRecordTests(ExecutionTestCase):
                 self._fresh()
                 returned = run()
                 self.assertEqual(len(self.rows), 1)
-                self.assertIs(self.rows[0]["result"], returned)
+                self.assertIsInstance(returned, self.execute.protocol.EncodedResult)
+                self.assertIs(self.rows[0]["wire"], returned.wire)
+                self.assertEqual(json.loads(returned.wire), returned.result)
 
     def test_duration_is_null_only_where_nothing_was_dialled(self):
         for label, run in self._returns().items():
@@ -1646,7 +1655,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                 self._fresh()
                 run()
                 self.assertEqual(len(self.rows), 1)
-                self.assertIsNone(self.rows[0]["result"])
+                self.assertIsNone(self.rows[0]["wire"])
                 self.assertIsNone(self.rows[0]["duration"])
 
     #: Results `protocol.encode` refuses, as a server's raw reply text so each passes
@@ -1669,18 +1678,20 @@ class OutcomeRecordTests(ExecutionTestCase):
     def _reply(self, result_text: str) -> str:
         return f'data: {{"jsonrpc": "2.0", "id": 1, "result": {result_text}}}\n\n'
 
-    def _assert_substituted(self, returned: dict, why: str, server_status: str) -> None:
+    def _assert_substituted(self, returned, why: str, server_status: str) -> None:
         self.assertEqual(len(self.rows), 1)
         row = self.rows[0]
+        self.assertIsInstance(returned, self.execute.protocol.EncodedResult)
         self.assertEqual(row["status"], "transport-error")
         self.assertIn(why, row["reason"])
         self.assertIn("ran on the server", row["reason"])
         self.assertIn(f"its {server_status} result", row["reason"])
-        self.assertIs(row["result"], returned)
-        self.assertTrue(returned["isError"])
+        self.assertIs(row["wire"], returned.wire)
+        body = returned.result
+        self.assertTrue(body["isError"])
         self.assertIn("ran on the server", self.text(returned))
         self.assertIn(why, self.text(returned))
-        self.execute.protocol.encode(returned)
+        self.assertEqual(self.execute.protocol.encode(body), returned.wire)
 
     def test_a_result_the_reply_cannot_carry_is_replaced_and_recorded_so(self):
         # The defect: `ok` was recorded, then `app.py`'s encode raised and the agent got
@@ -1716,13 +1727,22 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.assertIn(self.SURROGATE, row["reason"])
         self.assertNotIn("ran on the server", row["reason"])
         self.assertNotIn("ran on the server", self.text(returned))
-        self.assertIs(row["result"], returned)
-        self.execute.protocol.encode(returned)
+        self.assertIsInstance(returned, self.execute.protocol.EncodedResult)
+        self.assertIs(row["wire"], returned.wire)
+        self.assertEqual(self.execute.protocol.encode(returned.result), returned.wire)
 
     def test_any_other_encode_failure_is_replaced_and_never_raises(self):
         # Escaping `recorded`, it would skip the record and leave a 500 with no row.
-        with mock.patch.object(self.execute.protocol, "encode",
-                               side_effect=RecursionError("too deep")):
+        real_encode = self.execute.protocol.encode
+        self.reply = self._reply('{"content": [{"type": "text", "text": "boom"}]}')
+
+        def refusing_boom(value):
+            if isinstance(value, dict) and value.get("content") == [
+                    {"type": "text", "text": "boom"}]:
+                raise RecursionError("too deep")
+            return real_encode(value)
+
+        with mock.patch.object(self.execute.protocol, "encode", refusing_boom):
             returned = self.allow()
         self._assert_substituted(returned, "the gateway failed while encoding it", "ok")
         self.assertNotIn("too deep", self.rows[0]["reason"])
@@ -1733,9 +1753,28 @@ class OutcomeRecordTests(ExecutionTestCase):
             '{"content": [{"type": "text", "text": "r\\u00e4k \\ud83d\\ude00"}]}')
         returned = self.allow()
         self.assertEqual(self.rows[0]["status"], "ok")
-        self.assertEqual(returned, {"content": [{"type": "text",
-                                                 "text": "räk \U0001f600"}]})
-        self.assertIs(self.rows[0]["result"], returned)
+        self.assertIsInstance(returned, self.execute.protocol.EncodedResult)
+        self.assertEqual(returned.result, {"content": [{"type": "text",
+                                                        "text": "räk \U0001f600"}]})
+        self.assertIs(self.rows[0]["wire"], returned.wire)
+
+    def test_allow_and_resume_encode_once_and_reuse_the_bytes(self):
+        real_encode = self.execute.protocol.encode
+        for label, run in (("allow", self.allow), ("resume", self.granted)):
+            with self.subTest(path=label):
+                self._fresh()
+                calls = 0
+
+                def counting(value):
+                    nonlocal calls
+                    calls += 1
+                    return real_encode(value)
+
+                with mock.patch.object(self.execute.protocol, "encode", counting):
+                    returned = run()
+                self.assertEqual(calls, 1)
+                self.assertIsInstance(returned, self.execute.protocol.EncodedResult)
+                self.assertIs(self.rows[0]["wire"], returned.wire)
 
     #: Content values a server can send that are not a list: every other JSON type.
     NOT_A_LIST = (("integer", 5), ("float", 1.5), ("true", True), ("false", False),
@@ -1803,7 +1842,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                 result = {"content": [block, {"type": "text", "text": self.SAID}],
                           "isError": True}
                 self.reply = sse(result)
-                self.assertEqual(self.allow(), result)
+                self.assertEqual(self.unwrap(self.allow()), result)
                 self.assertEqual([(r["status"], r["reason"]) for r in self.rows],
                                  [("tool-error", self.SAID)])
 
@@ -1813,7 +1852,7 @@ class OutcomeRecordTests(ExecutionTestCase):
             with self.subTest(status=status):
                 self._fresh()
                 self.reply = sse(result)
-                self.assertEqual(self.allow(), result)
+                self.assertEqual(self.unwrap(self.allow()), result)
                 self.assertEqual([(r["status"], r["reason"]) for r in self.rows],
                                  [(status, None)])
 
@@ -1868,9 +1907,9 @@ class OutcomeRecordTests(ExecutionTestCase):
             result = self._through_loopback(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 b"Connection: close\r\n\r\n" + b" " * 1001)
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("the request was sent and may have run",
-                      result["content"][0]["text"])
+                      self.text(result))
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
                          [("too-large", "the reply from mcp-github passed 1000 "
                            "bytes and was not read further; the request was sent and "
@@ -1883,7 +1922,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 b"Content-Length: 99999\r\n\r\n", b" ")
         self.assertLess(time.monotonic() - started, 0.5 + 1.0)
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
                          [("timeout", "no complete reply from mcp-github within 0.5s")])
 
@@ -1895,8 +1934,8 @@ class OutcomeRecordTests(ExecutionTestCase):
         with mock.patch.object(self.execute, "CALL_TIMEOUT", 5), \
                 mock.patch("socket.create_connection", create_connection):
             result = self._through_real_post(9)
-        self.assertTrue(result["isError"])
-        self.assertEqual(result["content"][0]["text"],
+        self.assertTrue(self.unwrap(result)["isError"])
+        self.assertEqual(self.text(result),
                          f"could not call get_issue on mcp-github: {never_sent}")
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
                          [("transport-error", never_sent)])
@@ -1908,7 +1947,7 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.addCleanup(silent.close)
         with mock.patch.object(self.execute, "CALL_TIMEOUT", 0.5):
             result = self._through_real_post(silent.getsockname()[1])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
                          [("timeout", "no complete reply from mcp-github within 0.5s")])
 
@@ -1932,7 +1971,7 @@ class OutcomeRecordTests(ExecutionTestCase):
         thread.start()
         self.addCleanup(thread.join, 2)
         result = self._through_real_post(listener.getsockname()[1])
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("may have run", self.text(result))
         self.assertEqual(len(self.rows), 1)
         self.assertEqual(self.rows[0]["status"], "transport-error")
@@ -1955,7 +1994,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                  b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(event), event))
         with contextlib.redirect_stdout(BrokenStdout()):
             result = self._through_loopback(reply)
-        self.assertTrue(result["isError"])
+        self.assertTrue(self.unwrap(result)["isError"])
         self.assertIn("gateway failed while handling it", self.text(result))
         self.assertEqual(len(self.rows), 1)
         self.assertEqual(self.rows[0]["status"], "transport-error")
@@ -2001,10 +2040,10 @@ class RunFirstTests(ExecutionTestCase):
         self.rows: list[dict] = []
 
         def record(status, server, tool, reason=None, resume_token=None, client=None,
-                   result=None, duration=None, call_token=None, disposition=None):
+                   wire=None, duration=None, call_token=None, disposition=None):
             self.rows.append({"status": status, "server": server, "tool": tool,
                               "reason": reason, "resume_token": resume_token,
-                              "client": client, "result": result,
+                              "client": client, "wire": wire,
                               "disposition": disposition})
 
         self.addCleanup(setattr, self.execute.outcomes, "record",
@@ -2148,17 +2187,39 @@ class RunFirstTests(ExecutionTestCase):
         self.assertEqual(self.execute.held.take(TOKEN, CLIENT).status, "transport-error")
 
     def test_the_release_is_the_held_result_byte_for_byte_with_no_dial(self):
-        self.run_first()
-        self.granted()
-        released = self.resume()
-        self.assertEqual(released, HELD_RESULT)
-        self.assertEqual(self.wire(released), self.wire())
+        real_encode = self.execute.protocol.encode
+        expected_wire = self.wire()
+        expected_sha = hashlib.sha256(expected_wire).hexdigest()
+        calls = 0
+
+        def counting(value):
+            nonlocal calls
+            calls += 1
+            return real_encode(value)
+
+        with mock.patch.object(self.execute.protocol, "encode", counting):
+            self.run_first()
+            held_entry = self.execute.held._HELD[TOKEN]
+            self.assertFalse(hasattr(held_entry, "result"))
+            self.assertIsNone(held_entry.reason)
+            self.assertIs(held_entry.wire, self.rows[0]["wire"])
+            self.replies["claim"] = {"ok": True, "status": "allowed",
+                                     "server": "mcp-github", "tool": "create_pr",
+                                     "args_json": '{"id":"1a"}', "run_first": True,
+                                     "result_sha256": expected_sha}
+            released = self.resume()
+        self.assertEqual(calls, 1)
+        self.assertIsInstance(released, self.execute.protocol.EncodedResult)
+        self.assertIsNone(released.result)
+        self.assertEqual(released.wire, expected_wire)
+        self.assertIs(released.wire, held_entry.wire)
         self.assertEqual(len(self.called), 1)
         self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
-        self.assertEqual([(r["status"], r["disposition"], r["result"])
+        self.assertEqual([(r["status"], r["disposition"], r["reason"])
                           for r in self.rows],
-                         [("ok", "held", HELD_RESULT),
-                          ("ok", "released", HELD_RESULT)])
+                         [("ok", "held", None), ("ok", "released", None)])
+        self.assertIs(self.rows[0]["wire"], self.rows[1]["wire"])
+        self.assertIs(self.rows[1]["wire"], released.wire)
         # Once: a second claim is the control plane's to refuse, and nothing is held.
         self.assertIsNone(self.execute.held.take(TOKEN, CLIENT))
 
@@ -2176,21 +2237,32 @@ class RunFirstTests(ExecutionTestCase):
                           "(text/markdown)]\n# Widgets", True))
         self.assertEqual(report["sha256"], self.sha(whole))
         self.granted(result_sha256=self.sha(whole))
-        self.assertEqual(self.resume(), whole)
+        released = self.resume()
+        self.assertIsInstance(released, self.execute.protocol.EncodedResult)
+        self.assertIsNone(released.result)
+        self.assertEqual(released.wire, self.wire(whole))
 
-    def test_a_held_failure_is_released_with_its_reason(self):
-        self.reply = sse({"content": [{"type": "text", "text": "unknown id"}],
-                          "isError": True})
+    def test_a_held_failure_is_released_with_its_reason_capped(self):
+        long_err = "e" * (self.execute.outcomes.FIELD_MAX + 100)
+        body = {"content": [{"type": "text", "text": long_err}], "isError": True}
+        self.reply = sse(body)
         self.run_first()
-        entry_sha = hashlib.sha256(self.execute.protocol.encode(
-            {"content": [{"type": "text", "text": "unknown id"}],
-             "isError": True})).hexdigest()
+        # Held entry keeps the capped reason, not the parsed dict, and held row has none.
+        held_entry = self.execute.held._HELD[TOKEN]
+        self.assertFalse(hasattr(held_entry, "result"))
+        self.assertEqual(len(held_entry.reason), self.execute.outcomes.FIELD_MAX)
+        self.assertEqual(held_entry.reason, long_err[:self.execute.outcomes.FIELD_MAX])
+        self.assertIsNone(self.rows[-1]["reason"])
+        entry_sha = hashlib.sha256(self.execute.protocol.encode(body)).hexdigest()
         self.granted(result_sha256=entry_sha)
         released = self.resume()
-        self.assertTrue(released["isError"])
+        self.assertIsInstance(released, self.execute.protocol.EncodedResult)
+        self.assertIsNone(released.result)
+        self.assertTrue(json.loads(released.wire)["isError"])
         self.assertEqual((self.rows[-1]["status"], self.rows[-1]["reason"],
                           self.rows[-1]["disposition"]),
-                         ("tool-error", "unknown id", "released"))
+                         ("tool-error", long_err[:self.execute.outcomes.FIELD_MAX],
+                          "released"))
 
     def test_a_mismatch_or_a_missing_result_releases_nothing_and_never_dials(self):
         cases = {"mismatch": dict(result_sha256="0" * 64),
@@ -2226,7 +2298,9 @@ class RunFirstTests(ExecutionTestCase):
         # The control plane's word and the gateway's own disagree: never run twice.
         self.run_first()
         self.granted(run_first=False)
-        self.assertEqual(self.resume(), HELD_RESULT)
+        released = self.resume()
+        self.assertIsInstance(released, self.execute.protocol.EncodedResult)
+        self.assertEqual(released.wire, self.wire())
         self.assertEqual(len(self.called), 1)
 
     def test_every_closed_answer_discards_it(self):
@@ -2246,7 +2320,7 @@ class RunFirstTests(ExecutionTestCase):
                               "final", self.text(result))
                 self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
                 self.assertEqual(self.rows[-1]["disposition"], "discarded")
-                self.assertIsNone(self.rows[-1]["result"])
+                self.assertIsNone(self.rows[-1]["wire"])
 
     def test_a_still_pending_claim_says_the_call_was_made(self):
         self.run_first()
@@ -2332,7 +2406,7 @@ class RunFirstTests(ExecutionTestCase):
 
     def test_a_run_first_call_and_a_resume_drop_what_is_due(self):
         other = "e" * 32
-        due = self.execute.held.Held({}, b"{}", "s", "ok", "mcp-github", "create_pr",
+        due = self.execute.held.Held(b"{}", "s", "ok", None, "mcp-github", "create_pr",
                                      CLIENT, NOW - 1)
         for name, act in (("run first", self.run_first), ("resume", self.resume)):
             with self.subTest(name):
@@ -2585,7 +2659,7 @@ class HeldMapTests(unittest.TestCase):
         self.addCleanup(self.held.clear)
 
     def entry(self, size=10, drop_at=100.0):
-        return self.held.Held({}, b"x" * size, "s", "ok", "srv", "tool", None, drop_at)
+        return self.held.Held(b"x" * size, "s", "ok", None, "srv", "tool", None, drop_at)
 
     def test_entries_are_bounded(self):
         with mock.patch.object(self.held, "MAX_ENTRIES", 2):

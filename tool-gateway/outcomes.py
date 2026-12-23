@@ -29,17 +29,18 @@ the ingestible copy; the stdout line is the one a human watches.
 
 WHAT CAME BACK, as well as how it ended, and split by destination. The outcome line
 carries three facts about the result ``_run`` returned: its size and SHA-256 over the
-exact bytes the agent was sent (``protocol.encode``), and how long the dial took. The
-body itself goes to a second file, the CONTENT stream, on a volume only this
-container mounts: what entered the agent's context stays answerable for as long as
-the file holds it, while the control plane gets the facts and never the
-attacker-authored text (DESIGN.md, "Only the gateway can say how a call ended"). The
-one exception is not this stream's: a call run first sends its card a cut view of its
-result until the ask closes (DESIGN.md, "Run then ask"), and its held line here carries
-no reason, so the server's text reaches the store only with an approved release.
-That file's window is BYTES, not time: it rotates at a size, and how many calls it
-covers depends on how large their results were. It is not drained, not backed up,
-and never printed: `make tool-content SHA=<hash>` reads it, inside this container.
+exact bytes the agent was sent (encoded once by ``protocol.encode`` and spliced
+verbatim into the reply), and how long the dial took. The body itself goes to a second
+file, the CONTENT stream, on a volume only this container mounts: what entered the
+agent's context stays answerable for as long as the file holds it, while the control
+plane gets the facts and never the attacker-authored text (DESIGN.md, "Only the
+gateway can say how a call ended"). The one exception is not this stream's: a call run
+first sends its card a cut view of its result until the ask closes (DESIGN.md, "Run
+then ask"), and its held line here carries no reason, so the server's text reaches the
+store only with an approved release. That file's window is BYTES, not time: it rotates
+at a size, and how many calls it covers depends on how large their results were. It is
+not drained, not backed up, and never printed: `make tool-content SHA=<hash>` reads it,
+inside this container.
 
 Nothing here decides anything. It is called after the fact, by the one function that
 runs a tool call, and a failure to record must never turn into a failure to answer the
@@ -54,8 +55,6 @@ import logging.handlers
 import os
 import re
 import time
-
-import protocol
 
 #: Where the JSONL lands, on a volume the control plane mounts read-only. Set to the
 #: EMPTY STRING to run with no file at all; anything else is a path that has to work.
@@ -284,19 +283,6 @@ def _printable(value: object) -> str:
     return printable(_field(value))
 
 
-def _wire(result: dict | None) -> bytes | None:
-    """``result`` as the agent received it, or None for no result or one that could
-    not be sent: ``app.py`` fails the reply on the same error, so no bytes reached the
-    agent to describe. ``execute._run`` replaces such a result before it records one,
-    so the swallow is this function's own never-raise guard, not a path it takes."""
-    if result is None:
-        return None
-    try:
-        return protocol.encode(result)
-    except Exception:  # noqa: BLE001 — ``record`` never raises
-        return None
-
-
 def _keep(ts: float, server: str, tool: str, client: str | None, body: bytes,
           digest: str) -> None:
     """Write one body to the content file. Never raises, for ``record``'s reason.
@@ -321,7 +307,7 @@ def _keep(ts: float, server: str, tool: str, client: str | None, body: bytes,
 
 def record(status: str, server: str, tool: str, reason: str | None = None,
            resume_token: str | None = None, client: str | None = None,
-           result: dict | None = None, duration: float | None = None,
+           wire: bytes | None = None, duration: float | None = None,
            call_token: str | None = None, disposition: str | None = None) -> None:
     """Write one outcome. Returns nothing and RAISES NOTHING.
 
@@ -340,10 +326,11 @@ def record(status: str, server: str, tool: str, reason: str | None = None,
     else — a line it does not fully recognise is dropped rather than guessed at, the
     same discipline `_egress_row` already applies to the proxy's file.
 
-    ``result`` is the ``CallToolResult`` the agent is handed, and ``duration`` the
-    seconds the dial took, None where nothing was dialled. The line carries the
-    result's ``bytes`` and ``sha256`` and the content file its body; all three keys
-    are null without a result, so a line always has them.
+    ``wire`` is the already-encoded bytes of the ``CallToolResult`` the agent is
+    handed (encoded once by ``execute._run`` and spliced verbatim into the reply),
+    and ``duration`` the seconds the dial took, None where nothing was dialled. The
+    line carries the bytes' length and ``sha256`` and the content file their body;
+    all three keys are null without ``wire``, so a line always has them.
 
     ``resume_token`` names the ask a resumed call spent, and ``call_token`` the pin's
     answer to an allowed one; the control plane maps either to its card. Both keys are
@@ -351,14 +338,13 @@ def record(status: str, server: str, tool: str, reason: str | None = None,
     line written before the key existed. ``disposition``, one of ``DISPOSITIONS`` or
     None, is on every line the same way."""
     ts = round(time.time(), 3)
-    body = _wire(result)
-    digest = None if body is None else hashlib.sha256(body).hexdigest()
+    digest = None if wire is None else hashlib.sha256(wire).hexdigest()
     entry = {"ts": ts, "stage": "tool-result",
              "status": status, "server": _field(server), "tool": _field(tool),
              "resume_token": _field(resume_token), "call_token": _field(call_token),
              "disposition": disposition, "client": _field(client),
              "reason": _field(reason),
-             "bytes": None if body is None else len(body), "sha256": digest,
+             "bytes": None if wire is None else len(wire), "sha256": digest,
              "duration": None if duration is None else round(duration, 3)}
     line = json.dumps(entry)
     try:
@@ -366,8 +352,8 @@ def record(status: str, server: str, tool: str, reason: str | None = None,
     except Exception as exc:  # noqa: BLE001 — see the docstring: never fail the call
         print(f"tool-gateway: OUTCOME AUDIT FAILED to write ({exc!r}) — the record "
               f"below is the only copy", flush=True)
-    if body is not None and _content_to_file:
-        _keep(ts, server, tool, client, body, digest)
+    if wire is not None and _content_to_file:
+        _keep(ts, server, tool, client, wire, digest)
     # After the file, and unconditionally: if the write above failed this is the
     # remaining copy, and if it succeeded this is the live feed. The hash and never
     # the body: it is what `make tool-content` looks a body up by.

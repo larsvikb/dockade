@@ -56,20 +56,59 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 
+class EncodedResult:
+    """A ``CallToolResult`` paired with its pre-encoded wire bytes.
+
+    Returned by ``execute._run`` (with ``result`` set) and ``execute._release`` (with
+    ``result`` None, since nothing on that path reads the dict). ``protocol.handle``
+    passes it through untouched, and ``protocol.encode`` splices ``wire`` verbatim into
+    the JSON-RPC response envelope instead of re-encoding the dict, so the hash
+    ``outcomes.record`` writes over ``wire`` is of the bytes the agent receives by
+    construction. A plain class rather than a ``NamedTuple`` so it cannot be silently
+    serialized as a JSON array if it ever reaches ``json.dumps``."""
+
+    __slots__ = ("result", "wire")
+
+    def __init__(self, result: dict | None, wire: bytes):
+        self.result = result
+        self.wire = wire
+
+
+def _splice_result(message: dict, wire: bytes) -> bytes:
+    """Serialize response dict ``message`` with its ``"result"`` value replaced by
+    ``wire`` verbatim, preserving ``message``'s key order and compact separators."""
+    parts = [b"{"]
+    first = True
+    for key, value in message.items():
+        if not first:
+            parts.append(b",")
+        first = False
+        parts.append(encode(key))
+        parts.append(b":")
+        parts.append(wire if key == "result" else encode(value))
+    parts.append(b"}")
+    return b"".join(parts)
+
+
 def encode(message: object) -> bytes:
     """The bytes a message goes out as: compact, key order kept, non-ASCII as UTF-8.
 
-    The one serializer for the reply. ``app.py`` sends a response in it,
-    ``execute._run`` checks a result can be sent in it before recording it, and
-    ``outcomes.record`` hashes a result in it, so a recorded hash is of bytes the agent
-    received: JSON nests a value's own serialization unchanged, so the result's text is
-    a substring of the reply's. Raises ``ValueError`` on NaN or infinity, which JSON
+    The one serializer for the reply. ``execute._run`` encodes a result in it once
+    (returning an ``EncodedResult`` whose bytes also feed ``outcomes.record`` and
+    ``held.Held``), and ``app.py`` sends every response through it; when ``message``
+    is a response dict whose ``result`` is an ``EncodedResult``, those bytes are
+    spliced verbatim into the envelope so the recorded hash is of bytes the agent
+    received by construction. Raises ``ValueError`` on NaN or infinity, which JSON
     cannot carry, and ``UnicodeEncodeError`` on a lone surrogate, which UTF-8 cannot."""
+    if isinstance(message, dict):
+        result = message.get("result")
+        if isinstance(result, EncodedResult):
+            return _splice_result(message, result.wire)
     return json.dumps(message, ensure_ascii=False, allow_nan=False,
                       separators=(",", ":")).encode("utf-8")
 
 
-def _result(message_id, result: dict) -> dict:
+def _result(message_id, result: dict | EncodedResult) -> dict:
     return {"jsonrpc": "2.0", "id": message_id, "result": result}
 
 
@@ -94,11 +133,12 @@ def negotiate(requested: object) -> str:
 def handle(message: object, listing: list[dict], execute=None) -> dict | None:
     """One message in, one message out — or None when there is nothing to say.
 
-    ``execute`` is what runs a tool call — ``(name, arguments) -> CallToolResult`` —
-    and it is INJECTED rather than imported so this module keeps no I/O in it: every
-    branch below is reachable from a test with no control plane, no server and no
-    socket. It also carries the caller's identity, bound by whoever supplies it, so
-    nothing here has to be trusted to pass a client address along correctly.
+    ``execute`` is what runs a tool call — ``(name, arguments) -> CallToolResult |
+    EncodedResult`` — and it is INJECTED rather than imported so this module keeps no
+    I/O in it: every branch below is reachable from a test with no control plane, no
+    server and no socket. It also carries the caller's identity, bound by whoever
+    supplies it, so nothing here has to be trusted to pass a client address along
+    correctly.
 
     Absent, `tools/call` is refused. That is the honest answer for a gateway whose
     executing half is not wired up, and it is the same answer an unruled tool gets.

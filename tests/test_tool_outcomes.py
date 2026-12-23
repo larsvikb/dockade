@@ -329,8 +329,9 @@ RESULT = {"content": [{"type": "text", "text": "the PR body"}], "isError": False
 class ContentRecordTests(ContentTestCase):
 
     def test_size_and_hash_match_the_body_kept(self):
+        wire = self.wire(RESULT)
         self.outcomes.record("ok", "mcp-github", "get_pr", client="172.30.0.5",
-                             result=RESULT, duration=0.25)
+                             wire=wire, duration=0.25)
         [kept] = self.bodies()
         body = kept["body"].encode("utf-8")
         self.assertFalse(kept["truncated"])
@@ -342,7 +343,7 @@ class ContentRecordTests(ContentTestCase):
     def test_the_outcome_line_carries_the_records_hash_size_and_time(self):
         # The join: an audit row's hash finds this record, and ts tells apart two
         # records that share one.
-        self.outcomes.record("ok", "mcp-github", "get_pr", result=RESULT,
+        self.outcomes.record("ok", "mcp-github", "get_pr", wire=self.wire(RESULT),
                              duration=0.25)
         [line], [kept] = self.lines(), self.bodies()
         self.assertEqual(line["sha256"], kept["sha256"])
@@ -350,19 +351,19 @@ class ContentRecordTests(ContentTestCase):
         self.assertEqual(line["ts"], kept["ts"])
         self.assertEqual(line["duration"], 0.25)
 
-    def test_the_hash_is_of_the_bytes_the_agent_is_sent(self):
-        # `protocol.encode`, the serializer the reply goes out in: key order as the
-        # server sent it, not sorted, so the hashed text is the reply's own.
-        result = {"z": 1, "content": [{"type": "text", "text": "x"}], "a": 2}
-        self.outcomes.record("ok", "s", "t", result=result)
-        self.assertEqual(self.lines()[0]["sha256"],
-                         hashlib.sha256(self.wire(result)).hexdigest())
-        self.assertEqual(self.bodies()[0]["body"], self.wire(result).decode())
+    def test_the_hash_is_of_the_exact_bytes_given(self):
+        # `record` hashes and keeps the wire bytes it is given verbatim, without
+        # re-encoding: key order and spacing are preserved as supplied.
+        raw = b'{"z": 1, "content":[{"type":"text","text":"x"}], "a": 2}'
+        self.outcomes.record("ok", "s", "t", wire=raw)
+        self.assertEqual(self.lines()[0]["bytes"], len(raw))
+        self.assertEqual(self.lines()[0]["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(self.bodies()[0]["body"], raw.decode("utf-8"))
 
     def test_non_ascii_is_hashed_as_utf8_and_written_escaped(self):
         result = {"content": [{"type": "text", "text": "r\u00e4ksm\u00f6rg\u00e5s \U0001f600"}]}
-        self.outcomes.record("ok", "s", "t", result=result)
         wire = self.wire(result)
+        self.outcomes.record("ok", "s", "t", wire=wire)
         self.assertEqual(self.lines()[0]["bytes"], len(wire))
         self.assertEqual(self.lines()[0]["sha256"], hashlib.sha256(wire).hexdigest())
         with open(self.content_path, "rb") as f:
@@ -370,7 +371,7 @@ class ContentRecordTests(ContentTestCase):
         self.assertTrue(raw.isascii())
         self.assertEqual(self.bodies()[0]["body"], wire.decode("utf-8"))
 
-    def test_no_result_writes_null_facts_and_no_body(self):
+    def test_no_wire_writes_null_facts_and_no_body(self):
         # The lines written outside `_run` describe no result; the keys are there
         # anyway, so a line always has them.
         self.outcomes.record("transport-error", "(unknown)", "(unknown)")
@@ -379,21 +380,11 @@ class ContentRecordTests(ContentTestCase):
                          (None, None, None))
         self.assertEqual(self.bodies(), [])
 
-    def test_a_result_that_cannot_be_sent_has_no_facts_and_raises_nothing(self):
-        # `execute._run` replaces such a result before recording it; this is
-        # `record`'s own never-raise guard. The outcome is still written.
-        for result in ({"x": float("nan")}, {"x": "\ud800"}):
-            with self.subTest(result=repr(result)):
-                self.outcomes.record("ok", "s", "t", result=result, duration=1.0)
-                self.assertIsNone(self.lines()[-1]["sha256"])
-                self.assertEqual(self.lines()[-1]["duration"], 1.0)
-        self.assertEqual(self.bodies(), [])
-
     def test_no_body_reaches_stdout(self):
         # `make logs-tg` is a feed a human reads; the body has a file of its own.
         result = {"content": [{"type": "text", "text": "SECRET-ish body text"}]}
         with _captured() as out:
-            self.outcomes.record("ok", "s", "t", result=result)
+            self.outcomes.record("ok", "s", "t", wire=self.wire(result))
         self.assertNotIn("SECRET-ish", out.getvalue())
         self.assertIn("sha256=" + self.lines()[0]["sha256"], out.getvalue())
 
@@ -403,8 +394,8 @@ class ContentCapTests(ContentTestCase):
 
     def test_an_oversized_body_is_cut_marked_and_keeps_the_whole_size_and_hash(self):
         result = {"content": [{"type": "text", "text": "\u00e5" * 100}]}
-        self.outcomes.record("ok", "s", "t", result=result)
         wire = self.wire(result)
+        self.outcomes.record("ok", "s", "t", wire=wire)
         [kept] = self.bodies()
         self.assertTrue(kept["truncated"])
         self.assertEqual(kept["body"], wire.decode("utf-8")[:10])
@@ -415,15 +406,15 @@ class ContentCapTests(ContentTestCase):
         # `{"a":"` and then four-byte characters: the first ten characters are 22
         # bytes, so a cut taken in bytes would keep fewer than the cap.
         result = {"a": "\U0001f600" * 20}
-        self.outcomes.record("ok", "s", "t", result=result)
+        self.outcomes.record("ok", "s", "t", wire=self.wire(result))
         [kept] = self.bodies()
         self.assertEqual(kept["body"], '{"a":"' + "\U0001f600" * 4)
         self.assertTrue(kept["truncated"])
 
     def test_a_body_exactly_at_the_cap_is_not_marked(self):
         # On the wire `{"a":"12"}` is 10 characters, the cap, and one more is over it.
-        self.outcomes.record("ok", "s", "t", result={"a": "12"})
-        self.outcomes.record("ok", "s", "t", result={"a": "123"})
+        self.outcomes.record("ok", "s", "t", wire=self.wire({"a": "12"}))
+        self.outcomes.record("ok", "s", "t", wire=self.wire({"a": "123"}))
         self.assertEqual([b["truncated"] for b in self.bodies()], [False, True])
         self.assertEqual(self.bodies()[0]["body"], '{"a":"12"}')
 
@@ -433,7 +424,7 @@ class ContentFieldCapTests(ContentTestCase):
 
     def test_the_names_in_a_content_record_are_capped_like_the_outcome_lines(self):
         self.outcomes.record("ok", "s" * 5000, "t" * 5000, client="c" * 5000,
-                             result=RESULT)
+                             wire=self.wire(RESULT))
         kept = self.bodies()[0]
         self.assertEqual((len(kept["server"]), len(kept["tool"]), len(kept["client"])),
                          (32, 32, 32))
@@ -446,7 +437,7 @@ class ContentRotationTests(ContentTestCase):
     def test_the_file_rotates_at_its_bound_and_drops_the_oldest(self):
         for n in range(12):
             self.outcomes.record("ok", "s", "t",
-                                 result={"n": n, "pad": "x" * 100})
+                                 wire=self.wire({"n": n, "pad": "x" * 100}))
         names = sorted(os.listdir(self.content_dir.name))
         self.assertEqual(names, ["responses.jsonl", "responses.jsonl.1",
                                  "responses.jsonl.2"])
@@ -467,7 +458,7 @@ class ContentSinkFailureTests(ContentTestCase):
         _detach_content(self.outcomes)
         self.outcomes.content_logger.addHandler(Exploding())
         with _captured() as out:
-            self.outcomes.record("ok", "s", "t", result=RESULT)   # must not raise
+            self.outcomes.record("ok", "s", "t", wire=self.wire(RESULT))  # must not raise
         self.assertIn("RESPONSE CONTENT FAILED", out.getvalue())
         self.assertIn(self.content_path, out.getvalue())
         self.assertNotIn(self.path, out.getvalue())
@@ -515,7 +506,7 @@ class ContentSetupTests(unittest.TestCase):
                                       "GATEWAY_CONTENT_LOG": ""})
             with _captured() as out:
                 outcomes.setup()
-                outcomes.record("ok", "s", "t", result=RESULT)
+                outcomes.record("ok", "s", "t", wire=load_protocol().encode(RESULT))
             _detach(outcomes)
             self.assertEqual(outcomes.content_logger.handlers, [])
             self.assertIn("NOT KEPT", out.getvalue())
@@ -551,7 +542,7 @@ class ContentSetupTests(unittest.TestCase):
                                       "GATEWAY_CONTENT_LOG": content})
             with _captured():
                 outcomes.setup()
-                outcomes.record("ok", "s", "t", result=RESULT)
+                outcomes.record("ok", "s", "t", wire=load_protocol().encode(RESULT))
             _detach_content(outcomes)
             with open(content) as f:
                 lines = f.read().splitlines()

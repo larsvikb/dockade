@@ -2430,8 +2430,8 @@ identifier is left unresolved — is the page's own code, and is designed in
   anything that renders it, bar one bounded exception the operator opts into: a call
   run first puts a cut view of its result on its card until the ask closes (see "Run
   then ask"). The hash is over the bytes the agent was sent
-  (`protocol.encode` serializes both), so it finds the body, and proves it when the
-  record kept the body whole.
+  (`protocol.encode` encodes the result once and splices those same bytes into the
+  reply), so it finds the body, and proves it when the record kept the body whole.
 
 **Which servers may be admitted: narrow, named tools.** The three states only have
 purchase when a tool is narrow and named. A tool whose payload is a **program** —

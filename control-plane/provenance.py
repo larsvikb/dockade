@@ -3,11 +3,12 @@
 
 Whoever resolves an approval or changes policy is recorded as ``_actor(request)`` in
 the audit row's ``actor``, and for a resolution also on the row it writes
-(``resolved_by``, a lease's ``granted_by``). It is detection, not prevention: a process on the host can
-forge every self-reported field, and only a human-presence gesture the host cannot
-replay would close that (DESIGN.md, "Approval provenance — detection where prevention
-is not available"). Until then, a forged act should at least read differently in the
-record from an operator's click.
+(``resolved_by``, a lease's ``granted_by``). It is detection, not prevention: a process
+on the host calling the API can forge every self-reported field (DESIGN.md, "Approval
+provenance — detection where prevention is not available"), and a human-presence
+gesture the host cannot replay would narrow that, not close it (DESIGN.md, "The ceiling
+on host-local forgery"). Either way, a forged act should at least read differently in
+the record from an operator's click.
 """
 from __future__ import annotations
 

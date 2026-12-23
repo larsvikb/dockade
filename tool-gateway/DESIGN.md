@@ -101,7 +101,7 @@ name, or arguments that are not an object — gets a JSON-RPC error, since nothi
 it. An agent can act on a result — read the reason, do something else, come back —
 where an error is something it records as a failed call, carrying nothing it can use.
 The corollary is that the text has to carry
-the distinction the agent needs: a `deny` says retrying will not help, a pending ask
+the distinction the agent needs: a `deny` says whether retrying can help, a pending ask
 says come back with the same token, and a `denied`/`expired`/`spent` approval says the
 matter is final. An agent that cannot tell a refusal from a delay retries one forever,
 and that is a property of the wording rather than of the protocol.

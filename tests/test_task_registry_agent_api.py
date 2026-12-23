@@ -296,6 +296,9 @@ class ListingTests(unittest.TestCase):
         self.assertEqual(plan_schema["properties"]["blocked_by"]["type"], "array")
         self.assertEqual(plan_schema["properties"]["blocked_by"]["items"],
                          {"type": "integer"})
+        for part, limit in reg.plans.TEXTS_MAX.items():
+            with self.subTest(part=part):
+                self.assertEqual(plan_schema["properties"][part]["maxLength"], limit)
         edit_proposal = next(t for t in tools.listing() if t["name"] == "edit_proposal")
         edit_schema = edit_proposal["inputSchema"]
         self.assertNotIn("parent", edit_schema["required"])
@@ -344,6 +347,10 @@ class DescriptionTests(unittest.TestCase):
                 self.assertIn(f"{label}, up to {reg.plans.TEXTS[part]} characters",
                               " ".join(said.split()))
         self.assertIn("the footprint", said)
+        normalized = " ".join(said.split())
+        self.assertIn("These character caps are defaults", normalized)
+        self.assertIn("a repo's instructions may change them per part", normalized)
+        self.assertIn("within the bound `submit_plan`'s schema publishes", normalized)
 
     def test_claim_plan_keeps_what_every_review_needs_and_defers_the_rest(self):
         said = " ".join(self.described("claim_plan").split())

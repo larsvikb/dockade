@@ -15,10 +15,14 @@ import notes
 import tasks
 from taskdb import Refused, quoted_names
 
-# The caps are the plan's shape as much as storage: a plan that does not fit is over-
-# detailed, or more than one task (`task-registry/DESIGN.md`, "Plans").
+#: Default per-part character caps `claim_plan`'s description states, which a repo's
+#: instructions may change per part: the shape a review judges against
+#: (`task-registry/DESIGN.md`, "Plans"). The store does not apply them because a repo
+#: may change them and the store has no per-repo setting; `TEXTS_MAX` is the bound the
+#: store enforces and `submit_plan`'s schema publishes.
 TEXTS = {"approach": 4000, "tests": 2000, "out_of_scope": 1500, "risks": 1500,
          "review_verdict": 1000}
+TEXTS_MAX = {part: limit * 2 for part, limit in TEXTS.items()}
 
 #: The most review rounds a refiner runs before handing a plan in when its repo's
 #: instructions set none: the default `claim_plan`'s description states, which a repo's
@@ -28,8 +32,9 @@ TEXTS = {"approach": 4000, "tests": 2000, "out_of_scope": 1500, "risks": 1500,
 REVIEW_ROUNDS_CAP = 5
 REVIEW_ROUNDS_MAX = 20
 
-#: A plan's decisions, capped as its parts are and for the same reason: more than a few
-#: is judgement handed back.
+#: A plan's decisions, capped and refused by the store: a decision is the operator's
+#: question, and more than a few is judgement handed back, which no repo's instructions
+#: change.
 DECISIONS_MAX = 5
 OPTIONS_MIN, OPTIONS_MAX = 2, 5
 DECISION_TEXTS = {"question": 300, "why": 1000}
@@ -43,10 +48,10 @@ _ANSWER_FIELDS = frozenset({"options", "other"})
 
 def check(approach: object, footprint: object, tests: object, out_of_scope: object,
           risks: object, review_rounds: object, review_verdict: object) -> list[str]:
-    """Refuse a plan missing a part or past its caps; return its footprint, normalized."""
+    """Refuse a plan missing a part or past its bounds; return its footprint, normalized."""
     given = {"approach": approach, "tests": tests, "out_of_scope": out_of_scope,
              "risks": risks, "review_verdict": review_verdict}
-    for name, limit in TEXTS.items():
+    for name, limit in TEXTS_MAX.items():
         tasks.check_text(given[name], limit, f"a plan's {name}", required=True)
     if type(review_rounds) is not int or not 0 < review_rounds <= REVIEW_ROUNDS_MAX:
         raise Refused(f"review_rounds is how many times a fresh-context reviewer read "

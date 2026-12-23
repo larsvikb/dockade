@@ -126,13 +126,16 @@ two together and approves them with `approve`, which answers the plan's decision
 (see "Decisions").
 
 **A plan's parts are fields, each required and capped** (`plans.TEXTS`): the approach,
-a footprint, the tests, what is out of scope, the risks, and the review it had. The caps
-are a shape as much as storage: a plan past them is over-detailed, or more than one
-task. The footprint is a claim's, but `.` is refused, since saying where is the point of
-a plan; when the work is claimed it is the claim's footprint unless the claim names one.
-The review fields are the agent's word that a fresh-context reviewer read the plan, not
-proof; the operator's approval is the check. Overlaps with other plans are reported, as
-a claim's are, and never refused.
+a footprint, the tests, what is out of scope, the risks, and the review it had. Those
+caps are defaults for review, not fixed store limits: a plan past them is over-detailed,
+or more than one task, and a repo's instructions may change the default per part as they
+may its rounds. The store refuses only past `plans.TEXTS_MAX` (twice each default), which
+`submit_plan`'s schema publishes, because a repo may change the defaults and the store
+has no per-repo setting. The footprint is a claim's, but `.` is refused, since saying
+where is the point of a plan; when the work is claimed it is the claim's footprint
+unless the claim names one. The review fields are the agent's word that a fresh-context
+reviewer read the plan, not proof; the operator's approval is the check. Overlaps with
+other plans are reported, as a claim's are, and never refused.
 
 **A review round is one reviewer with a fresh context reading the whole plan,** and the
 task as written rather than the drafter's account of it; a narrowed re-check between
@@ -167,8 +170,9 @@ question, why it could not be settled, its options, each a label and what it mea
 the option the plan as written assumes, the refiner's recommendation; several where the
 decision is multi-select, its options genuinely combining. It is part of its plan:
 kept, read and superseded with it, and never changed. Its caps (`plans.DECISIONS_MAX`
-and the ones beside it) are a shape, as a plan's are: many decisions is judgement
-handed back. Most plans have none.
+and the ones beside it) stay enforced by the store and are not defaults a repo's
+instructions change: a decision is the operator's question, and many decisions is
+judgement handed back. Most plans have none.
 
 **An answer is the operator's, and only the operator writes one.** It is given with the
 approve, never as a step of its own (`operator_moves.approve`): one per decision, its

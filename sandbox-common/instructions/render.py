@@ -20,6 +20,11 @@ membership to that Dockerfile line both ways. A fragment names no CLI's tool, fi
 or variable: it writes ``{{key}}``, and each tier's front matter gives the key its
 value, which may be empty.
 
+A fragment describing a skippable default carries the ``- *paved road* — `` mark at
+the head of its bullet, and every tier-1 source, or any tier including one, defines
+``marked *paved road*`` in its preamble (``tests/test_instructions.py`` holds that
+link).
+
 The rendered files are committed, as the Dockerfiles' COPY sources, and
 tests/test_instructions.py holds them equal to a fresh render. This directory is
 repo-side only: no image ships it, and ``.dockerignore`` keeps it out of the build

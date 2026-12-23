@@ -1021,6 +1021,29 @@ class AddressAllocationTests(unittest.TestCase):
                                   f"{svc} pins {addr}, outside {net} ({subnet})")
 
 
+class StatusLineAddressAssumptionTests(unittest.TestCase):
+    """``sandbox-common/statusline.sh`` shows only the last IPv4 octet beside the
+    session id, which maps an egress card's IP back to a terminal only while every
+    sandbox shares a single /24 (or smaller) IPv4 subnet."""
+
+    def test_the_agent_network_fits_in_one_last_octet(self):
+        ipam = _mapping(_network("sandbox-net").get("ipam", {}), "sandbox-net's ipam")
+        config = _sequence(ipam.get("config", []), "sandbox-net's ipam config")
+        self.assertEqual(
+            len(config), 1,
+            f"sandbox-net declares {len(config)} ipam.config entries — "
+            "sandbox-common/statusline.sh assumes a single /24 (or smaller) IPv4 subnet")
+        subnet = ipaddress.ip_network(_subnet_of("sandbox-net"))
+        self.assertEqual(
+            subnet.version, 4,
+            f"sandbox-net ({subnet}) is not IPv4 — sandbox-common/statusline.sh "
+            "shows only the last IPv4 octet")
+        self.assertGreaterEqual(
+            subnet.prefixlen, 24,
+            f"sandbox-net ({subnet}) is wider than /24 — sandbox-common/statusline.sh "
+            "assumes one last octet uniquely identifies a sandbox")
+
+
 class ControlPlaneBindTests(unittest.TestCase):
     """The management listener is out of the proxy's reach because of WHERE it
     binds, not merely which port it uses. Both halves are asserted here because

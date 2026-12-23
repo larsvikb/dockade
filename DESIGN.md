@@ -345,7 +345,8 @@ writable directory. There is no client-side immutability against the agent;
 containment is capability + egress, not file bits or any settings scope.
 
 The default **status line** ships this way. It shows a sandbox indicator,
-directory, git branch, the session id's first eight characters (why, in
+directory, git branch, the session id's first eight characters with the last
+octet of the sandbox's `sandbox-net` address (why, in
 `sandbox-common/statusline.sh`), **used context window** (tokens + %), and
 subscription rate-limit usage with reset countdowns: Claude's 5h/7d windows, or agy's
 quota buckets. The **script

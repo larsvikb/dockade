@@ -24,6 +24,14 @@
 #     turn and empty before it, is not (NOTES.md, "agy 1.5.17's status line, before
 #     and after a turn"). Nothing sets it for Claude, whose payload id is its
 #     registry id
+#   - the last octet of the sandbox's `sandbox-net` IPv4 address beside the id
+#     (`id c653c65a@.129`). The control plane's egress cards name a requester only
+#     by its `sandbox-net` address (`from 172.30.0.129 (sandbox)`), so this maps a
+#     card to its terminal by eye. The last octet is unique only because
+#     `sandbox-net` is one /24 (`docker-compose.yml`, guarded in
+#     `tests/test_topology.py`); if sandboxes ever span networks, show the whole
+#     address. `$DOCKADE_SANDBOX_ADDR` is set by no image and is only a test seam,
+#     checked for set-ness so tests can pass empty for "no address"
 #   - used context window (tokens + %)
 #   - subscription rate-limit usage: Claude's rolling 5-hour and 7-day windows,
 #     or agy's quota buckets, each with a ⟳ countdown to when it resets
@@ -62,6 +70,16 @@ cwd="$(field '(.workspace | objects | .current_dir | strings) // (.cwd | strings
 session="${DOCKADE_SESSION_ID:-}"
 [ -n "$session" ] || session="$(field '.session_id // ""')"
 session="${session//[^0-9A-Za-z_-]/}"
+
+# Only a whole dotted-quad IPv4 address counts, so an IPv6 first entry, fragment,
+# or control character drops the suffix rather than misattributing an octet.
+addr=""
+if [ "${DOCKADE_SANDBOX_ADDR+set}" = set ]; then
+    addr="$DOCKADE_SANDBOX_ADDR"
+elif out="$(hostname -I 2>/dev/null)"; then
+    read -r addr _ <<< "$out"
+fi
+[[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || addr=""
 
 dir="workspace"
 [ -n "$cwd" ] && dir="$(basename "$cwd")"
@@ -165,7 +183,7 @@ limseg() {
 
 line="${yellow}🔒 sandbox${reset} ${dim}·${reset} ${green}${dir}${reset}"
 [ -n "$branch" ] && line="${line} ${dim}·${reset} ${cyan}⎇ ${branch}${reset}"
-[ -n "$session" ] && line="${line} ${dim}· id ${session:0:8}${reset}"
+[ -n "$session" ] && line="${line} ${dim}· id ${session:0:8}${addr:+@.${addr##*.}}${reset}"
 
 if [ -n "$used" ] && [ -n "$ctx_limit" ]; then
     pct=$(( used * 100 / ctx_limit ))

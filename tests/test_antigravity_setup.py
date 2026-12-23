@@ -544,20 +544,29 @@ class StatusLineTests(unittest.TestCase):
         self.plain = Path(tmp.name) / "widgets"
         self.plain.mkdir()
 
-    def raw(self, payload: object, launch_id: str | None = None) -> str:
-        """What the script prints, colours and all."""
-        env = {k: v for k, v in os.environ.items() if k != "DOCKADE_SESSION_ID"}
+    def raw(self, payload: object, launch_id: str | None = None,
+            addr: str | None = "", path: str | None = None) -> str:
+        """What the script prints, colours and all. ``addr`` defaults to empty so
+        existing whole-line expectations never see the test host's address; pass
+        ``None`` to exercise the ``hostname -I`` fallback."""
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("DOCKADE_SESSION_ID", "DOCKADE_SANDBOX_ADDR")}
         if launch_id is not None:
             env["DOCKADE_SESSION_ID"] = launch_id
+        if addr is not None:
+            env["DOCKADE_SANDBOX_ADDR"] = addr
+        if path is not None:
+            env["PATH"] = path
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
             [_BASH, str(self.SCRIPT)], input=json.dumps(payload), capture_output=True,
             text=True, env=env, timeout=60)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         return proc.stdout
 
-    def line(self, payload: object, launch_id: str | None = None) -> str:
+    def line(self, payload: object, launch_id: str | None = None,
+             addr: str | None = "", path: str | None = None) -> str:
         """What the script prints, with its own colours taken out."""
-        return self._SGR.sub("", self.raw(payload, launch_id))
+        return self._SGR.sub("", self.raw(payload, launch_id, addr, path))
 
     def agy(self, **over) -> dict:
         """agy 1.5.17's payload before the first turn, as measured, with the cwd."""
@@ -705,6 +714,67 @@ class StatusLineTests(unittest.TestCase):
             with self.subTest(id=name):
                 self.assertEqual(self.line(payload, launch_id),
                                  "🔒 sandbox · widgets · id a0bcde-_")
+
+    def test_the_sandbox_address_shows_its_last_octet_beside_the_id(self):
+        self.assertEqual(
+            self.line(self.claude(), addr="172.30.0.129"),
+            "🔒 sandbox · widgets · id abcdef01@.129 · ctx 142k/1M 14% · 5h 30% · 7d 60%")
+        self.assertIn("\x1b[2m· id abcdef01@.129\x1b[0m",
+                      self.raw(self.claude(), addr="172.30.0.129"))
+        self.assertEqual(
+            self.line(self.agy(), self.LAUNCH_ID, addr="172.30.0.129"),
+            "🔒 sandbox · widgets · id 0f1e2d3c@.129")
+
+    def test_an_empty_or_non_ipv4_sandbox_address_shows_no_suffix(self):
+        for name, addr in (
+                ("empty", ""),
+                ("IPv6", "fd00::1"),
+                ("escape sequence", "172.30.0.129\x1b]0;title\x07"),
+                ("newline", "172.30.0.129\n172.30.0.130"),
+                ("three parts", "172.30.0"),
+                ("five parts", "172.30.0.129.1"),
+                ("over-long last part", "172.30.0.1234"),
+                ("over-long middle part", "172.1234.0.129"),
+                ("over-long first part", "1234.30.0.129"),
+                ("trailing space", "172.30.0.129 "),
+                ("trailing junk", "172.30.0.129x")):
+            with self.subTest(addr=name):
+                self.assertEqual(self.line(self.agy(), self.LAUNCH_ID, addr=addr),
+                                 "🔒 sandbox · widgets · id 0f1e2d3c")
+
+    def test_no_id_shows_no_address_suffix(self):
+        self.assertEqual(self.line(self.agy(), addr="172.30.0.129"),
+                         "🔒 sandbox · widgets")
+
+    def test_hostname_fallback_takes_the_first_word_and_tolerates_failure(self):
+        with tempfile.TemporaryDirectory() as stub_dir:
+            stub = Path(stub_dir) / "hostname"
+            path = f"{stub_dir}{os.pathsep}{os.environ['PATH']}"
+            for name, body, shown in (
+                    ("first IPv4 word",
+                     '[ "${1:-}" = "-I" ] || exit 2\nprintf "172.30.0.129 fd00::1\\n"\n',
+                     "🔒 sandbox · widgets · id 0f1e2d3c@.129"),
+                    ("IPv6 first word",
+                     'printf "fd00::1 172.30.0.129\\n"\n',
+                     "🔒 sandbox · widgets · id 0f1e2d3c"),
+                    ("failure with stderr",
+                     'printf "hostname: failed\\n" >&2\nexit 1\n',
+                     "🔒 sandbox · widgets · id 0f1e2d3c"),
+                    ("failure with stdout",
+                     'printf "172.30.0.129\\n"\nexit 1\n',
+                     "🔒 sandbox · widgets · id 0f1e2d3c"),
+                    ("backslash in output",
+                     'printf "172.30.0.12\\\\9\\n"\n',
+                     "🔒 sandbox · widgets · id 0f1e2d3c"),
+                    ("empty output",
+                     '',
+                     "🔒 sandbox · widgets · id 0f1e2d3c")):
+                with self.subTest(case=name):
+                    stub.write_text(f"#!/bin/sh\n{body}")
+                    stub.chmod(0o755)
+                    self.assertEqual(
+                        self.line(self.agy(), self.LAUNCH_ID, addr=None, path=path),
+                        shown)
 
     def test_no_control_character_in_the_directory_reaches_the_terminal(self):
         evil = str(self.plain / "x\x1b]0;title\x07y\x7fz")

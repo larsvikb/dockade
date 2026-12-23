@@ -12053,7 +12053,9 @@ class ApiSurfaceSplitTests(unittest.TestCase):
     a security property rather than a layout choice.
 
     Each enforcer has a network route to its own bridge and none to the management
-    listener or to the other enforcer's. That topology is in docker-compose.yml, but
+    listener or to the other enforcer's, and the authorize listener refuses peers
+    outside authorize-net and loopback even if a route existed. That topology is in
+    docker-compose.yml, but
     it is only worth anything if the listeners an enforcer CAN reach stay harmless —
     so each roster below is asserted exactly, and adding to one has to be a deliberate
     act rather than the side effect of putting a new endpoint next to an existing one.
@@ -12287,6 +12289,51 @@ class ListenerSeparationTests(unittest.TestCase):
         self._check(manage_bind="172.31.0.2", manage_port=8090,
                     authorize_bind="172.31.0.2", authorize_port=8091)
 
+    def test_authorize_from_typo_is_refused(self):
+        # Host bits set (172.29.0.2/24) is a typo too, not silently normalized.
+        for bad in ("not-a-cidr", "172.29.0.0/24,not-a-cidr",
+                    "172.29.0.0/33", "172.29.0.2/24"):
+            with self.subTest(value=bad), \
+                    mock.patch.object(cp, "_AUTHORIZE_FROM", bad):
+                with self.assertRaises(SystemExit) as caught:
+                    self._check(manage_bind="172.31.0.2")
+                self.assertIn("CONTROL_AUTHORIZE_FROM", str(caught.exception))
+
+    def test_authorize_from_empty_is_refused(self):
+        for empty in ("", "   ", ", ,"):
+            with self.subTest(value=empty), \
+                    mock.patch.object(cp, "_AUTHORIZE_FROM", empty):
+                with self.assertRaises(SystemExit) as caught:
+                    self._check(manage_bind="172.31.0.2")
+                self.assertIn("CONTROL_AUTHORIZE_FROM", str(caught.exception))
+                self.assertIn("empty", str(caught.exception))
+
+    def test_authorize_from_containing_another_listeners_bind_is_refused(self):
+        # Catches 0.0.0.0/0, a widened /12, or naming either one-address listener's
+        # subnet directly at runtime.
+        cases = (
+            ("0.0.0.0/0", "CONTROL_MANAGE_BIND"),
+            ("172.16.0.0/12", "CONTROL_MANAGE_BIND"),
+            ("172.31.0.0/24", "CONTROL_MANAGE_BIND"),
+            ("172.27.0.0/24", "CONTROL_TOOL_BIND"),
+            ("172.29.0.0/24,172.27.0.2/32", "CONTROL_TOOL_BIND"),
+        )
+        for value, expected_var in cases:
+            with self.subTest(value=value), \
+                    mock.patch.object(cp, "_AUTHORIZE_FROM", value):
+                with self.assertRaises(SystemExit) as caught:
+                    self._check(manage_bind="172.31.0.2")
+                msg = str(caught.exception)
+                self.assertIn("CONTROL_AUTHORIZE_FROM", msg)
+                self.assertIn(expected_var, msg)
+
+    def test_authorize_from_does_not_refuse_loopback_default_binds(self):
+        # Only CONTROL_AUTHORIZE_FROM is checked against single-address binds, not
+        # _LOOPBACK_NETS, so a bind left at its 127.0.0.1 default still fails as
+        # today (the peer cannot connect) rather than here.
+        self._check(manage_bind="127.0.0.1", tool_bind="172.27.0.2")
+        self._check(manage_bind="172.31.0.2", tool_bind="127.0.0.1")
+
 
 class ActorHeaderAgreementTests(unittest.TestCase):
     def test_actor_header_agrees_with_the_relay(self):
@@ -12351,6 +12398,95 @@ class BodyCapTests(unittest.TestCase):
                            "the tool bridge must accept what the gateway lets through")
 
 
+class AuthorizeOnlyFromTests(unittest.TestCase):
+    """``OnlyFrom`` wraps ``authorize_app`` outside FastAPI, refusing every peer
+    outside authorize-net and loopback before any handler or middleware runs."""
+
+    def _call(self, scope: dict) -> tuple[list[dict], list[dict]]:
+        seen, sent = [], []
+
+        async def inner(s, receive, send):
+            seen.append(s)
+
+        async def send(message):
+            sent.append(message)
+
+        admitted = (*cp._authorize_from_nets(), *cp._LOOPBACK_NETS)
+        wrapped = cp.OnlyFrom(inner, admitted)
+        asyncio.run(wrapped(scope, None, send))
+        return seen, sent
+
+    def test_outside_peers_get_static_403_and_inner_app_never_runs(self):
+        clients = (
+            ("172.27.0.3", 40000),        # tool-authorize-net
+            ("172.27.0.5", 40000),        # tool-authorize-net
+            ("172.31.0.10", 40000),       # control-net
+            ("10.0.0.5", 40000),          # unrelated
+            ("::ffff:172.27.0.5", 40000),  # IPv4-mapped tool-authorize-net
+            ("not-an-ip", 40000),
+            (),
+            None,
+        )
+        expected_body = {
+            "ok": False,
+            "detail": "this listener answers authorize-net and loopback only",
+        }
+        for path in ("/authorize", "/healthz"):
+            for client in clients:
+                scope = {
+                    "type": "http",
+                    "path": path,
+                    "query_string": b"client=probe-sentinel",
+                    "client": client,
+                }
+                with self.subTest(path=path, client=client):
+                    seen, sent = self._call(scope)
+                    self.assertEqual(seen, [])
+                    self.assertEqual(len(sent), 2)
+                    self.assertEqual(sent[0]["type"], "http.response.start")
+                    self.assertEqual(sent[0]["status"], 403)
+                    self.assertEqual(sent[0]["headers"],
+                                     [(b"content-type", b"application/json")])
+                    self.assertEqual(sent[1]["type"], "http.response.body")
+                    self.assertEqual(json.loads(sent[1]["body"]), expected_body)
+            # Missing client key altogether.
+            scope = {"type": "http", "path": path,
+                     "query_string": b"client=probe-sentinel"}
+            with self.subTest(path=path, client="<absent>"):
+                seen, sent = self._call(scope)
+                self.assertEqual(seen, [])
+                self.assertEqual(sent[0]["status"], 403)
+                self.assertEqual(json.loads(sent[1]["body"]), expected_body)
+
+    def test_admitted_peers_reach_the_inner_app(self):
+        clients = (
+            ("172.29.0.10", 40000),        # authorize-net
+            ("127.0.0.1", 40000),          # IPv4 loopback
+            ("::1", 40000),                # IPv6 loopback
+            ("::ffff:172.29.0.3", 40000),  # IPv4-mapped authorize-net
+            ("::ffff:127.0.0.1", 40000),   # IPv4-mapped loopback
+        )
+        for path in ("/authorize", "/healthz"):
+            for client in clients:
+                scope = {"type": "http", "path": path, "client": client}
+                with self.subTest(path=path, client=client):
+                    self.assertEqual(self._call(scope), ([scope], []))
+
+    def test_lifespan_scope_passes_without_client(self):
+        scope = {"type": "lifespan"}
+        self.assertEqual(self._call(scope), ([scope], []))
+
+    def test_outside_websocket_is_closed_before_handshake(self):
+        for client in (("172.27.0.3", 1), ("::ffff:172.27.0.5", 1), None):
+            with self.subTest(client=client):
+                seen, sent = self._call({"type": "websocket", "client": client})
+                self.assertEqual((seen, sent), ([], [{"type": "websocket.close"}]))
+
+    def test_admitted_websocket_reaches_the_inner_app(self):
+        scope = {"type": "websocket", "client": ("172.29.0.10", 1)}
+        self.assertEqual(self._call(scope), ([scope], []))
+
+
 class MainSupervisesIngestTests(unittest.TestCase):
     """``app.main`` starts the drain supervisor before serving and stops it however
     serving ends, and starts none when ingest is disabled. uvicorn is a stub: only the
@@ -12408,6 +12544,97 @@ class MainSupervisesIngestTests(unittest.TestCase):
     def test_a_disabled_ingest_starts_no_supervisor(self):
         self.run_main(self._returns, interval=0)
         self.assertEqual(self.events, ["serve", "serve", "serve"])
+
+
+class AuthorizeMainWiringTests(unittest.TestCase):
+    """``app.main`` wraps ``authorize_app`` in ``OnlyFrom`` with ``proxy_headers=False``
+    and names the admitted networks in its boot line, and refuses a bad
+    ``CONTROL_AUTHORIZE_FROM`` before bootstrapping or binding any listener."""
+
+    def _run(self, **patches):
+        configs = []
+
+        class Config:
+            def __init__(self, app, host, port, **kwargs):
+                self.app, self.host, self.port, self.kwargs = app, host, port, kwargs
+
+        class Server:
+            def __init__(self, config):
+                self.config = config
+
+            async def serve(self):
+                configs.append(self.config)
+
+        uvicorn = types.ModuleType("uvicorn")
+        uvicorn.Config = Config
+        uvicorn.Server = Server
+        bootstrapped = []
+        out = io.StringIO()
+        defaults = {
+            "MANAGE_BIND": "172.31.0.2",
+            "TOOL_BIND": "172.27.0.2",
+            **patches,
+        }
+        with mock.patch.dict(sys.modules, {"uvicorn": uvicorn}), \
+                mock.patch.multiple(cp, **defaults), \
+                mock.patch.object(cp, "_bootstrap",
+                                  side_effect=lambda: bootstrapped.append(True)), \
+                mock.patch.object(cp.ingest, "DRAIN_INTERVAL", 0), \
+                contextlib.redirect_stdout(out):
+            asyncio.run(cp.main())
+        return configs, bootstrapped, out.getvalue()
+
+    def test_authorize_listener_is_wrapped_in_only_from_without_proxy_headers(self):
+        configs, bootstrapped, output = self._run()
+        self.assertEqual(bootstrapped, [True])
+        by_port = {c.port: c for c in configs}
+        self.assertEqual(set(by_port),
+                         {cp.AUTHORIZE_PORT, cp.TOOL_PORT, cp.MANAGE_PORT})
+        auth = by_port[cp.AUTHORIZE_PORT]
+        self.assertEqual(auth.host, cp.AUTHORIZE_BIND)
+        self.assertIs(auth.kwargs.get("proxy_headers"), False)
+        self.assertIsInstance(auth.app, cp.OnlyFrom)
+        self.assertIs(auth.app.app, cp.authorize_app)
+        expected = (*cp._authorize_from_nets(), *cp._LOOPBACK_NETS)
+        self.assertEqual(auth.app.networks, expected)
+        # Other two listeners serve their apps directly.
+        self.assertIs(by_port[cp.TOOL_PORT].app, cp.tool_app)
+        self.assertIs(by_port[cp.MANAGE_PORT].app, cp.app)
+        # Boot line names the admitted networks.
+        for net in ("172.29.0.0/24", "127.0.0.0/8", "::1/128"):
+            self.assertIn(net, output)
+
+    def test_bad_authorize_from_fails_before_bootstrap_or_serving(self):
+        configs = []
+        bootstrapped = []
+
+        class Config:
+            def __init__(self, app, host, port, **kwargs):
+                configs.append((app, host, port, kwargs))
+
+        class Server:
+            def __init__(self, config):
+                self.config = config
+
+            async def serve(self):
+                raise AssertionError("should not serve")
+
+        uvicorn = types.ModuleType("uvicorn")
+        uvicorn.Config = Config
+        uvicorn.Server = Server
+        with mock.patch.dict(sys.modules, {"uvicorn": uvicorn}), \
+                mock.patch.multiple(cp, MANAGE_BIND="172.31.0.2",
+                                    TOOL_BIND="172.27.0.2",
+                                    _AUTHORIZE_FROM="0.0.0.0/0"), \
+                mock.patch.object(cp, "_bootstrap",
+                                  side_effect=lambda: bootstrapped.append(True)), \
+                mock.patch.object(cp.ingest, "DRAIN_INTERVAL", 0), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as caught:
+            asyncio.run(cp.main())
+        self.assertIn("CONTROL_AUTHORIZE_FROM", str(caught.exception))
+        self.assertEqual(bootstrapped, [])
+        self.assertEqual(configs, [])
 
 
 class OwnStoreTests(unittest.TestCase):

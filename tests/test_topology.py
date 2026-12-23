@@ -1909,6 +1909,39 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
                          "control-net is forbidden to the listener that is required "
                          "to bind it")
 
+    def test_the_authorize_from_default_is_authorize_net_and_compose_leaves_it_unset(self):
+        # Held equal to authorize-net's subnet in compose so renumbering cannot
+        # silently lock out the egress proxy (which fails closed with every
+        # healthcheck green).
+        default = re.search(
+            r'"CONTROL_AUTHORIZE_FROM", "([^"]+)"', APP)
+        self.assertIsNotNone(default, "could not find the authorize-from default")
+        listed = [c.strip() for c in default.group(1).split(",") if c.strip()]
+        self.assertEqual(
+            listed, [_subnet_of("authorize-net")],
+            "CONTROL_AUTHORIZE_FROM default must equal authorize-net's compose subnet")
+        self.assertNotIn(
+            "CONTROL_AUTHORIZE_FROM", _environment_of("control-plane"),
+            "docker-compose.yml must not override CONTROL_AUTHORIZE_FROM")
+
+    def test_no_other_control_network_overlaps_the_authorize_from_default(self):
+        # States the allowlist property directly: no other control network overlaps
+        # what CONTROL_AUTHORIZE_FROM admits, whether existing or added later.
+        default = re.search(
+            r'"CONTROL_AUTHORIZE_FROM", "([^"]+)"', APP)
+        self.assertIsNotNone(default, "could not find the authorize-from default")
+        admitted = [ipaddress.ip_network(c.strip())
+                    for c in default.group(1).split(",") if c.strip()]
+        overlaps = []
+        for network in sorted(_control_networks() - {"authorize-net"}):
+            subnet = ipaddress.ip_network(_subnet_of(network))
+            for net in admitted:
+                if subnet.overlaps(net):
+                    overlaps.append(f"{network} ({subnet}) overlaps {net}")
+        self.assertEqual(overlaps, [],
+                         "CONTROL_AUTHORIZE_FROM overlaps other control network(s): "
+                         + "; ".join(overlaps))
+
     def _assert_pool_inside_subnet(self, network: str) -> None:
         subnet = ipaddress.ip_network(_subnet_of(network))
         pool = ipaddress.ip_network(_pool_of(network))
@@ -2144,6 +2177,36 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
                 self.assertIsNotNone(failure, f"{method} passes a control network "
                                               f"no guard lists")
                 self.assertIn(self.NETWORK, failure)
+
+    def test_renumbering_authorize_net_fails_the_authorize_from_guard(self):
+        failure = self.failure_with(
+            self.renumbered("authorize-net"), RelayGuardAgreesWithComposeTests,
+            "test_the_authorize_from_default_is_authorize_net_and_compose_leaves_it_unset")
+        self.assertIsNotNone(failure, "renumbered authorize-net passes")
+        self.assertIn("authorize-net", failure)
+
+    def test_widening_authorize_from_fails_the_overlap_guard(self):
+        failure = self.failure_in_source(
+            "APP", '"CONTROL_AUTHORIZE_FROM", "172.29.0.0/24"',
+            '"CONTROL_AUTHORIZE_FROM", "172.16.0.0/12"',
+            RelayGuardAgreesWithComposeTests,
+            "test_no_other_control_network_overlaps_the_authorize_from_default")
+        self.assertIsNotNone(failure, "widened CONTROL_AUTHORIZE_FROM passes")
+        for network in sorted(_control_networks() - {"authorize-net"}):
+            self.assertIn(network, failure)
+
+    def test_a_new_control_network_passes_the_authorize_from_guards(self):
+        # CONTROL_AUTHORIZE_FROM is an allowlist, so an invented fourth network is
+        # refused by construction and needs no listing in the default.
+        for method in (
+            "test_the_authorize_from_default_is_authorize_net_and_compose_leaves_it_unset",
+            "test_no_other_control_network_overlaps_the_authorize_from_default",
+        ):
+            with self.subTest(test=method):
+                failure = self.failure_with(
+                    self.mutant(), RelayGuardAgreesWithComposeTests, method)
+                self.assertIsNone(failure, f"{method} failed on an unrelated network: "
+                                           f"{failure}")
 
     def test_a_new_control_network_in_the_lifeline_range_fails_it(self):
         # The lifeline-range test, apart: only a network inside the range can fail

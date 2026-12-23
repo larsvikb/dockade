@@ -1316,14 +1316,16 @@ enforcers sharing a bridge is the lateral edge the original split bought its way
 of.
 
 The bind asymmetry between the two bridges is deliberate and worth reading once. The
-authorize listener binds the **wildcard** — it is the safe surface, it answers a
-policy question and nothing more, and the container's healthcheck reaches it over
-loopback. The tool listener binds **one address**, like the management one, because
-its claim endpoint has a side effect to release; `app.py` refuses to start on a
-wildcard there for the same reason it does for management. The consequence of the
-wildcard, stated rather than left to be found: the gateway *can* reach `/authorize`.
-That is accepted on the same grounds that make it safe for the proxy, and the
-direction that mattered — proxy to claim — is the one the bind closes.
+authorize listener keeps its **wildcard** bind so the container's healthcheck reaches
+it over loopback, and sits behind an `OnlyFrom` ASGI wrapper (`control-plane/app.py`)
+that admits only `authorize-net` (`CONTROL_AUTHORIZE_FROM`, held to compose by
+`tests/test_topology.py`) and loopback, with `proxy_headers=False`. On every other
+leg — `tool-authorize-net`, `control-net`, or a bridge added later — the wildcard
+completes the TCP handshake and answers a static 403 before FastAPI runs, raising no
+hold, card or audit row, so the gateway can no longer ask `/authorize` (or raise
+egress cards naming another `client`). The tool listener binds **one address**, like
+the management one, because its claim endpoint has a side effect to release; `app.py`
+refuses to start on a wildcard there for the same reason it does for management.
 
 Three guards stand where no compiler can: `tests/test_topology.py` reads
 `docker-compose.yml` and asserts who is attached to what (the app cannot see its

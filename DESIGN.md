@@ -1696,7 +1696,7 @@ it (`tool-gateway/discovery.py` dials only addresses on `mcp-net`).
 **A server outside the catalogue is a compose project of its own.** A custom,
 employer-internal or one-off server runs as a separate compose project that joins
 `mcp-net` as an external network (`mcp-local.example.yml`), and is registered by name in
-the MCP tab. Not as an overlay merged with a third `-f`: compose merges `-f` files, so an
+the Tools tab. Not as an overlay merged with a third `-f`: compose merges `-f` files, so an
 overlay could redefine a catalogue server or give one a `sandbox-net` leg while the repo
 files still read correctly, where a separate project cannot touch dockade's services.
 The line is reviewability, not capability: `mcp-servers.yml` is the curated baseline
@@ -2319,7 +2319,7 @@ default-allow this whole path is built to avoid.
 **Run then ask: the card shows a view of the result, and Allow releases it.**
 For a call naming an opaque id (a message id, a DM's channel) the arguments give the
 operator nothing to judge by, and only the server can resolve the id. So an `ask` rule
-can be set to *run first* (`tool_rules.run_first`, in the MCP tab): the control plane
+can be set to *run first* (`tool_rules.run_first`, in the Tools tab): the control plane
 answers the call `run_first`, the gateway makes it at once, holds the result in its own
 memory (`tool-gateway/held.py`), and reports a view of it, its size and the SHA-256
 of its wire bytes to `/tool/asks/{token}/result`. Only that report puts the card up.
@@ -2340,7 +2340,7 @@ an uncollected grant discards it. What makes it safe to offer:
 - **The call has happened before anyone says yes.** A message marked read, an
   access-log entry, rate limit spent: a denial has them too. A gateway whose held map
   is full refuses before the call rather than after it. That is the price of the
-  mode, which is why it is per tool and off unless set, and why the MCP tab says so
+  mode, which is why it is per tool and off unless set, and why the Tools tab says so
   before it sets it.
 - **The operator approves what is released.** The release is checked against the hash
   the card showed, and a gateway that restarted holds nothing: the agent is told the
@@ -2589,7 +2589,7 @@ The work list agent sessions and the operator share. Who writes what, and why, i
 reach each of its two surfaces.
 
 **Behind the gateway, so an agent's write is a governed tool call.** Agents reach it
-only as `mcp__gateway__tasks__…`: the operator registers server `tasks` in the MCP tab,
+only as `mcp__gateway__tasks__…`: the operator registers server `tasks` in the Tools tab,
 with the descriptor's template `Bearer {secret}`, and each tool is denied until a rule
 allows it. The gateway's audit row records an agent's write; the operator's writes
 have no gateway in front of them, so the registry records those itself, in its history.
@@ -2626,7 +2626,7 @@ in `mcp-servers.yml`, whose servers sit on `mcp-net` alone: a second leg is topo
 `make up` starts none of it; `make tasks-up` starts it with its page. A registry that
 stops keeps the tools the gateway has already listed, since a restart
 must not look like a withdrawal (`tool-gateway/surface.py`), and each call fails as
-unreachable; disabling `tasks` in the MCP tab is what withdraws them. That memory is
+unreachable; disabling `tasks` in the Tools tab is what withdraws them. That memory is
 the gateway process's own: a gateway that starts while the registry is down lists none
 of its tools until it next dials it and is answered (on a roster change, or the slow
 tick in `tool-gateway/app.py`), and a tool with no allow or ask rule is never listed.
@@ -2986,7 +2986,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | governed git path — clone/fetch (writes are the gateway's) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — no route calls the hold yet, and the page does not draw a repo card |
 | — | GitHub write set — `GITHUB_READ_ONLY` off behind the gateway, with per-tool repo scoping | planned |
-| — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the MCP tab | **done** |
+| — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |
 | — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |
 | — | pinning from a tool card — `allow_pinned` and the field picker | **done** |
 | — | timed pins — `allow_pinned_lease`, `expires_at` on `tool_pins`, the pin panel's timed button | **done** |

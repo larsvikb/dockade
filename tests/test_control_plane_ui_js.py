@@ -602,7 +602,7 @@ console.log(JSON.stringify({
       })(),
     };
   })(),
-  // A pin as the MCP tab shows it, and which of the decision's conditions it fails.
+  // A pin as the Tools tab shows it, and which of the decision's conditions it fails.
   pins: (() => {
     const pin = (fields) => ({ server: "mcp-github", tool: "list_commits",
                                pins: { repo: "dockade" }, rule: "ask",
@@ -4721,7 +4721,7 @@ class RecordViewWiringSourceTests(unittest.TestCase):
 
 
 class McpTabStartupSourceTests(unittest.TestCase):
-    """The MCP tab's one-off loads run at startup, not when the SSE stream opens.
+    """The Tools tab's one-off loads run at startup, not when the SSE stream opens.
 
     They sat inside `es.onopen` from #41 to here, under a comment saying "once", so
     with the stream down at page load the servers, rules and pins never loaded at all
@@ -6869,7 +6869,7 @@ class ApprovalPageTests(PageChecks, unittest.TestCase):
 @unittest.skipIf(not _NODE and not _STRICT,
                  "node is not installed — skipping control-plane-ui unit tests")
 class PinnedAllowViewTests(unittest.TestCase):
-    """How the MCP tab shows a pin: as stored, every non-ASCII character spelled out,
+    """How the Tools tab shows a pin: as stored, every non-ASCII character spelled out,
     and in words when it decides nothing."""
 
     probe: dict
@@ -7194,7 +7194,7 @@ console.log(JSON.stringify({
                  "node is not installed — skipping the run-then-ask UI tests")
 class RunFirstUiTests(unittest.TestCase):
     """Run then ask on the page: the held result's section on the card, the words
-    after a click on such a card, and the run-first toggle in the MCP tab."""
+    after a click on such a card, and the run-first toggle in the Tools tab."""
 
     probe: dict
 
@@ -8328,17 +8328,17 @@ class GrantedStepTests(unittest.TestCase):
                          "✓ allowed · pinned for good on owner (pin 5) · waiting for the "
                          "agent · its pin may answer other calls")
         self.assertEqual(self.probe["pin_stream"]["text"],
-                         "✓ allowed · pinned · see the MCP tab · waiting for the agent · "
+                         "✓ allowed · pinned · see the Tools tab · waiting for the agent · "
                          "its pin may answer other calls")
         # Its own result needs no warning about the pin's other calls.
         self.assertEqual(self.probe["pin_stream_ended"]["text"],
-                         "✓ allowed · pinned · see the MCP tab · ok")
+                         "✓ allowed · pinned · see the Tools tab · ok")
         self.assertEqual(self.probe["pin_stream_withdrawn"]["text"],
-                         "✓ allowed · pinned · see the MCP tab · withdrawn by the agent · "
+                         "✓ allowed · pinned · see the Tools tab · withdrawn by the agent · "
                          "its pin may answer other calls")
         # An entry that dropped out of the push still came from a pinned card.
         self.assertEqual(self.probe["pin_carried"]["text"],
-                         "✓ allowed · pinned · see the MCP tab · no result on this card · "
+                         "✓ allowed · pinned · see the Tools tab · no result on this card · "
                          "see the record under tool-1 · its pin may answer other calls")
 
 

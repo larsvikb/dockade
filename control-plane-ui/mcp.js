@@ -2,8 +2,8 @@
 /* The MCP surface as the operator configures it — the backend's api_mcp.py, seen
  * from the form: what a server registration will record, the tool policy picker
  * with what a rule written from it will do, and how a pin reads. The backend
- * decides; these shape the previews and have to agree with it. Below them, the MCP
- * tab itself, which `mountMcp` wires when `start()` calls it.
+ * decides; these shape the previews and have to agree with it. Below them, the
+ * Tools tab itself, which `mountMcp` wires when `start()` calls it.
  *
  * No DOM at import, so the unit tests import this file under node
  * (tests/test_control_plane_ui_js.py).
@@ -507,7 +507,7 @@ export function pinText(pinsJson) {
   return { text, escaped: text !== raw };
 }
 
-// A pin's expiry as its cell in the MCP tab: "never" for a permanent pin, and for a
+// A pin's expiry as its cell in the Tools tab: "never" for a permanent pin, and for a
 // timed one the lease countdown, read from the pin's own absolute deadline. `lapsed`
 // means the row should be asked about (`pinLapsesDue`).
 export function pinExpiry(expiresAt, nowMs) {
@@ -578,7 +578,7 @@ export function pinState(pin) {
   return { live: false, text: `${server} is disabled, so this decides nothing` };
 }
 
-// ── the MCP tab ──────────────────────────────────────────────────────────────
+// ── the Tools tab ────────────────────────────────────────────────────────────
 // The DOM half of this surface, wired by `mountMcp`, which `start()` calls. The
 // elements are looked up there rather than at import, so the node tests can still
 // import this file with no DOM.

@@ -113,7 +113,7 @@ export const STEPS = [
   // Both stale cards go, so no later step carries them.
   ["the departed asks are swept", async ({ clock }) => { await clock(10000); }],
 
-  // The MCP tab (mcp.js): the servers form both ways, the tool policy form and
+  // The Tools tab (mcp.js): the servers form both ways, the tool policy form and
   // table, and the pins table. The lists are fixed, so a write changes what the page
   // sends and says, not what it lists next.
   ["tools tab, again", async ({ page }) => { await page.click("#tab-tools"); }],

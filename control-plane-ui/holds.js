@@ -130,13 +130,13 @@ function pinClause(pin) {
 //
 // Every message starts as the allow's did, "✓ allowed" and what it pinned, so the
 // decision stays on the card; a pin known only from the stream reads "pinned · see the
-// MCP tab". A pinned card that has no result says its pin may answer other calls,
+// Tools tab". A pinned card that has no result says its pin may answer other calls,
 // whose results are in the record under the same id and never on this card.
 export function grantedStep(prev, g, leftS, live, card) {
   if (prev && prev.final) return prev;
   const pinned = Boolean(card.pin || (g && g.pinned) || (prev && prev.pinned));
   const head = "✓ allowed"
-    + (card.pin ? pinClause(card.pin) : pinned ? " · pinned · see the MCP tab" : "");
+    + (card.pin ? pinClause(card.pin) : pinned ? " · pinned · see the Tools tab" : "");
   const say = (state, final, words, tone, dwellMs) => ({
     state, final, tone, dwellMs, pinned,
     text: [head, words, pinned && state !== "ended" ? " · its pin may answer other calls"

@@ -4231,7 +4231,7 @@ class ResolveToolAskTests(_CPTestCase):
     def test_the_egress_vocabulary_is_refused_on_a_tool_card(self):
         # Per-surface action sets, not a union. `allow_persist` on a tool ask would
         # have to mean "allow this tool forever", which is promoting the rule in the
-        # MCP tab and never a rung reached by clicking the same button twice.
+        # Tools tab and never a rung reached by clicking the same button twice.
         ask = self._ask()
         for action in ("allow_once", "allow_persist", "deny_once", "deny_persist"):
             resp = _resolve(ask, action)

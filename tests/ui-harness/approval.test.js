@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // The approval page's cards, against values written down in advance: what a confirm
 // panel says it will write and what the click then sends, the countdowns, and what a
-// card says once its resolve is answered; and the MCP view's tool rules table, which
-// shows the rules of the server picked in its form, and how the MCP tab's three tables
+// card says once its resolve is answered; and the Tools view's tool rules table, which
+// shows the rules of the server picked in its form, and how the Tools tab's three tables
 // fit a 390 px window. ui-diff's oracle is the previous version of the page; this
 // one's is the fixture in backend.js and the spec in the page's comments, so every
 // expected value below is worked out from those by hand and none is copied from a run.
@@ -786,7 +786,7 @@ test("a push naming a resolving card follows the call; a late answer adds its pi
                    ["✓ allowed · pinned for good on owner (pin 5) · waiting for the agent "
                     + "· its pin may answer other calls", "cardmsg ok", ["done-allow"]]);
   assert.deepEqual(shown, [false, false]);
-  // The pin the late answer made is read, so the MCP view's pins table shows it.
+  // The pin the late answer made is read, so the Tools view's pins table shows it.
   assert.equal(pinReads, 1);
 });
 
@@ -937,11 +937,11 @@ for (const [name, tab, button, statusEl, otherStatus] of [
   }
 }
 
-// ── the MCP tab's tables on a phone-width window ────────────────────────────
+// ── the Tools tab's tables on a phone-width window ──────────────────────────
 
 const PHONE = { width: 390, height: 844 };
 
-test("on a 390 px window the MCP tab is no wider than the window", TIMEOUT, async t => {
+test("on a 390 px window the Tools tab is no wider than the window", TIMEOUT, async t => {
   const { page } = await toolsTab(t, { viewport: PHONE });
   const { scroll, client } = await page.evaluate(() => ({
     scroll: document.documentElement.scrollWidth,
@@ -993,7 +993,7 @@ for (const [tbody, buttons] of [["#servers", 6], ["#toolrules", 7], ["#toolpins"
 
 // Where the tables fit, the box each sits in takes the table's own width: the desktop
 // layout is main's.
-test("on a 1280 px window each MCP table is as wide as the tab", TIMEOUT, async t => {
+test("on a 1280 px window each Tools table is as wide as the tab", TIMEOUT, async t => {
   const { page } = await toolsTab(t);
   const widths = await page.locator("#view-tools").evaluate(view => {
     const style = getComputedStyle(view);
@@ -1006,7 +1006,7 @@ test("on a 1280 px window each MCP table is as wide as the tab", TIMEOUT, async 
   assert.deepEqual(widths.map(w => [w.id, w.row]), widths.map(w => [w.id, w.content]));
 });
 
-// ── the MCP view: the tool rules table follows the form's server ────────────
+// ── the Tools view: the tool rules table follows the form's server ──────────
 
 // backend.js's tool rules, mcp-github's two, with two for mcp-notes after them in the
 // order `/api/mcp/rules` gives (server, then allow/ask/deny, then tool), and the
@@ -1024,7 +1024,7 @@ function bothServers() {
   return { "/api/mcp/rules": rules, "/api/mcp/servers": servers };
 }
 
-// The page loaded at the MCP view on a reset backend, its GETs for the paths in `gets`
+// The page loaded at the Tools view on a reset backend, its GETs for the paths in `gets`
 // answered from there, every POST under /api/mcp/rules recorded in `sent`, and every
 // GET's path in `answered` in the order it was answered. `last` names the GET answered
 // after every other one held.
@@ -1115,7 +1115,7 @@ test("rules that arrive before the servers show once the servers do", TIMEOUT,
   assert.equal(await text(page.locator("#toolrulecount")), "· 2 rules of 4");
 });
 
-// ── run then ask in the MCP tab ─────────────────────────────────────────────
+// ── run then ask in the Tools tab ───────────────────────────────────────────
 
 test("an ask rule offers run first, confirms it with its effects, and sends the flag",
      TIMEOUT, async t => {

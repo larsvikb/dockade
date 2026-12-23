@@ -73,7 +73,7 @@ def approvals() -> dict:
 #: The tool set is `allow` (this call), `allow_pinned` (this call, and every later one
 #: carrying the pinned values), `allow_pinned_lease` (the same, for
 #: ``policy.PIN_LEASE_SECONDS``) and `deny`. "This tool always" is promoting the rule,
-#: in the MCP tab, and is not a rung reached from a card. There is no pinned deny
+#: in the Tools tab, and is not a rung reached from a card. There is no pinned deny
 #: (DESIGN.md, "A pin only allows").
 #:
 #: The repo set is the egress ladder without `allow_once`, the operator's answer on the

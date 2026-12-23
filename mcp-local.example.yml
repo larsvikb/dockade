@@ -43,7 +43,7 @@
 #        docker compose -f ~/.config/dockade/mcp-local/widgets/compose.yml down
 #    `down`, not `stop`: a stopped container may still name the `mcp-net` it
 #    joined after a later `make up` has recreated it.
-# 6. Register it by name in the approval UI's MCP tab, with the port and path it
+# 6. Register it by name in the approval UI's Tools tab, with the port and path it
 #    listens on, then give its tools rules there as for any server.
 # 7. A credential: one the server reads from its own environment stays in this copy
 #    or an env file beside it, outside the checkout. One the gateway injects goes

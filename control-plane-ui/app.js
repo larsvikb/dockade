@@ -151,7 +151,7 @@ function start() {
   //: would render buttons that 400. `allow_pinned` is the one that writes standing
   //: policy, so it opens a confirm panel, whose buttons send it or its timed twin
   //: `allow_pinned_lease`. "Allow this tool forever" is not here: it is promoting the
-  //: rule in the MCP tab, not a rung anyone should reach by clicking twice.
+  //: rule in the Tools tab, not a rung anyone should reach by clicking twice.
   const TOOL_CARD_ACTIONS = [["allow", "Allow", "allow"],
                              ["allow_pinned", "Allow + pin…", "allow"],
                              ["deny", "Deny", "deny"]];
@@ -851,7 +851,7 @@ function start() {
             setMessage(entry, m.text, m.tone);
           }
           refreshAudit();
-          // A pin is standing policy in the MCP tab's table, so it appears there now.
+          // A pin is standing policy in the Tools tab's table, so it appears there now.
           if (d.pin) refreshToolPins();
           return;
         }
@@ -1162,7 +1162,7 @@ function start() {
   // has to work while the SSE feed is down — which is exactly when an operator is most
   // likely to be writing policy by hand rather than clicking cards.
   refreshConfig();
-  // Once, not polled, and not on the stream's open either: the MCP tab must load while
+  // Once, not polled, and not on the stream's open either: the Tools tab must load while
   // the feed is down, for the reason the line above gives. Server registration changes
   // when an operator changes it, and each action refreshes after itself. Another tab
   // can change it too, which is why a server write fetches it again first

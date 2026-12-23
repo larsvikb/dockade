@@ -1043,7 +1043,7 @@ tasks-up: secrets-perm-check ## Start the task registry and its page (optional);
 	$(COMPOSE) --profile tasks up -d --build --wait --wait-timeout 120 tasks tasks-ui
 	# Asked of compose rather than spelled here, so a port set in .env is the one shown.
 	echo "The work list: http://$$($(COMPOSE) --profile tasks port tasks-ui 8091)/"
-	echo "Registered yet? The UI's MCP tab: server tasks, port 8110, path /mcp, header"
+	echo "Registered yet? The UI's Tools tab: server tasks, port 8110, path /mcp, header"
 	echo "Authorization, template 'Bearer {secret}'. Its tools are denied until rules allow them."
 
 tasks-down: ## Stop the task registry and its page (keeps its store and its secret)

@@ -633,7 +633,7 @@ dockade/
                             #   table itself, which start() mounts
     mcp.js                  #   the MCP surface from the form: what a server registration
                             #   records, the tool picker, what a tool rule will do — and
-                            #   the MCP tab itself, which start() mounts
+                            #   the Tools tab itself, which start() mounts
     payload.js              #   a tool ask's payload and held result as the operator sees them — imported by app.js
     policy-export.js        #   whole-policy JSON download across the Policy and Tools tabs
     provenance.js           #   who acted, cut to what a table cell can hold

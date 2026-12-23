@@ -331,7 +331,7 @@ function resolved(id, body) {
   return answer;
 }
 
-// The MCP tab's writes. Each answers as the backend does when the write lands; the
+// The Tools tab's writes. Each answers as the backend does when the write lands; the
 // lists it would change stay as they were, since every read above is fixed.
 const MCP_WRITES = [
   [/^\/api\/mcp\/servers$/, () => ({ ok: true })],
@@ -439,7 +439,7 @@ export function respond(method, path, body, query) {
     return { status: 200, json: EVENTS_OLDER };
   }
   // Lease 2 lapsed between the table being drawn and the click, as the backend's 404
-  // says; any other revoke lands. The list stays fixed, like the MCP tab's.
+  // says; any other revoke lands. The list stays fixed, like the Tools tab's.
   const lease = path.match(/^\/api\/egress\/leases\/([^/]+)\/revoke$/);
   if (method === "POST" && lease) {
     return lease[1] === "2"

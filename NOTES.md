@@ -248,6 +248,30 @@ for a marker no other process holds exits 0 and lists that shell. A wait that po
 `make ui-test` by about 18 minutes. Bash's `run_in_background` notifies the agent when
 the command exits, a subagent included, so no poll is needed.
 
+## A Bash call's stdin can be an open socket, depending on the call's text
+
+Measured on Claude Code 2.1.353 in the tier-1 sandbox, 2026-12-23, by a planning
+session and again by the session that wrote the instruction, one Bash call per case,
+each reading `/proc/$$/fd/0` and running `timeout 3 grep x`:
+
+- a call with no `<` in its text: fd 0 is `/dev/null`, and `grep` exits 1 at once;
+- a call whose text holds `true </dev/null`: fd 0 is a `socket:[…]`, and `grep`
+  never sees EOF, so `timeout` ends it with 124;
+- a call starting `exec </dev/null`, with the same later `true </dev/null`: fd 0 is
+  `/dev/null` again, and `grep` exits 1.
+
+So the socket follows the call's text, not the command that reads it. A sibling repo met
+the trap independently: a call with no `timeout` became a 120 s background job. (Its
+other example, `sleep 6 | timeout 3 make help` exiting 124, shows only that a stdin
+reader blocks on an open stdin: there `make`'s stdin is the pipe from `sleep`, which
+stays open 6 s whatever the call's own stdin is.) Not verified: the mechanism behind the
+socket and whether other Claude Code versions do the same. The move to the background is
+from Claude Code's interactive-mode docs, which give two cases: in the main conversation
+a command moves at its timeout, while in a background subagent it can move after 3
+minutes, before its timeout. The one seen here was the second: a background subagent's
+waiting loop, its stdin on `/dev/null` and its Bash `timeout` 600 s, moved after 180 s.
+The instruction this backs is the `timeout` bullet in `claude-sandbox/instructions.md`.
+
 ## An MCP server can be declared four ways, and `settings.json` is not one of them
 
 Measured in-container on Claude Code 2.1.234, because the channel that looks most

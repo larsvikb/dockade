@@ -964,9 +964,10 @@ sc_overlay_guard() (
 
     # 1. Inspect both images once: id, layers, Entrypoint, User, Healthcheck,
     #    and Env one JSON-encoded entry per line (keeps embedded newlines on one line).
-    #    Use `index` rather than dotted field access because `docker image inspect`
-    #    runs Go templates with `missingkey=error` on JSON maps where optional OCI
-    #    keys (such as `Healthcheck` when none is set) are omitted.
+    #    `{{.Id}}` fails on the CLI's typed response (its Go field is `ID`), so the
+    #    CLI re-runs the whole template on the raw JSON with `missingkey=error`,
+    #    where optional OCI keys (such as `Healthcheck` when none is set) are
+    #    omitted. Hence `index` rather than dotted access for those lookups.
     local fmt
     fmt='{{.Id}}
 {{json (index .RootFS "Layers")}}
@@ -2046,7 +2047,12 @@ sc_operator_image_prepare() {
         echo "ERROR: could not create temporary file for image label inspection." >&2
         exit 1
     fi
-    if docker image inspect -f '{{with (index .Config "Labels")}}{{index . "dockade.overlay.context"}}{{"\x00"}}{{index . "dockade.overlay.base"}}{{"\x00"}}{{index . "dockade.overlay.guard"}}{{"\x00"}}{{index . "dockade.overlay.manifest"}}{{"\x00"}}{{end}}' "$_SC_OVERLAY_TAG" >"$inspect_tmp" 2>/dev/null; then
+    # `index` on the CLI's typed `.Config` (a struct pointer) always errors, so the
+    # CLI runs this template on the raw JSON, the Engine API's shape and the path
+    # sc_overlay_guard's template takes: a missing label key renders `<no value>`,
+    # normalised below. The `else` gives a label-less image the same four empty
+    # fields, so the CLI's trailing newline is never read into a field.
+    if docker image inspect -f '{{with (index .Config "Labels")}}{{index . "dockade.overlay.context"}}{{"\x00"}}{{index . "dockade.overlay.base"}}{{"\x00"}}{{index . "dockade.overlay.guard"}}{{"\x00"}}{{index . "dockade.overlay.manifest"}}{{"\x00"}}{{else}}{{"\x00"}}{{"\x00"}}{{"\x00"}}{{"\x00"}}{{end}}' "$_SC_OVERLAY_TAG" >"$inspect_tmp" 2>/dev/null; then
         {
             IFS= read -r -d '' _SC_OVERLAY_REC_HASH || true
             IFS= read -r -d '' _SC_OVERLAY_REC_BASE || true

@@ -592,7 +592,7 @@ class JdkVariantWiringTests(unittest.TestCase):
     def test_the_layer_sits_below_the_toolchain_and_above_the_copies(self):
         # Above the pipx RUN it would rebuild the toolchain per variant; below the
         # COPYs every script edit would refetch the JDK.
-        order = [DOCKERFILE.index("RUN pipx install ruff"),
+        order = [DOCKERFILE.index('RUN pipx install "ruff==${RUFF_VERSION}"'),
                  DOCKERFILE.index("\nUSER root\n"),
                  DOCKERFILE.index('\nARG JDK=""\n'),
                  DOCKERFILE.index(self.GUARD),

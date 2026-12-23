@@ -199,8 +199,17 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
 # Self-contained: no plugins to fetch at runtime, so they work under the sandbox's
 # default-deny egress. Part of the paved-road toolchain; installed here as the
 # non-root user, like Claude Code.
-RUN pipx install ruff \
-    && pipx install yamllint \
+#
+# Pinned so CI and the tier-1 sandboxes run the same linter versions: a newer ruff
+# can add rules inside ruff.toml's selected families and fail a pushed PR that
+# passed locally. CI reads both ARGs from here (.github/workflows/check.yml);
+# antigravity-sandbox/Dockerfile carries copies, held equal by
+# tests/test_topology.py's SandboxToolchainPinsAgreeTests. A bump updates both
+# files as a reviewed diff with `make lint` run on the new version.
+ARG RUFF_VERSION=0.17.7
+ARG YAMLLINT_VERSION=1.38.0
+RUN pipx install "ruff==${RUFF_VERSION}" \
+    && pipx install "yamllint==${YAMLLINT_VERSION}" \
     && ruff --version \
     && yamllint --version
 

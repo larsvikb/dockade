@@ -36,12 +36,14 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Weekly, because this repo floats its tooling ON PURPOSE: ruff.toml pins the rule
-  # SELECTION and lets the binary drift ("rebuild-to-update"), and base images are
-  # pinned by tag, not digest. The consequence is that a green commit can go red with
-  # no code change — a new ruff rule family, a rebuilt python base image. A scheduled
-  # run is how that surfaces on its own schedule instead of ambushing whoever happens
-  # to open the next pull request.
+  # Weekly, because the service and sandbox base images float by tag (the egress
+  # proxy's base is digest-pinned), and the runner image's shellcheck and node float
+  # with the runner. The linters (hadolint, ruff, yamllint) are pinned in
+  # claude-sandbox/Dockerfile and read below, so a bump is a reviewed diff rather
+  # than a weekly surprise. The consequence of what still floats is that a green
+  # commit can go red with no code change — a rebuilt python base image, a newer
+  # shellcheck on the runner. A scheduled run is how that surfaces on its own
+  # schedule instead of ambushing whoever happens to open the next pull request.
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -84,14 +86,15 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       # ruff and yamllint via pipx, which is how claude-sandbox/Dockerfile installs
-      # them too — CI and the agent image get the linters the same way. Unpinned, per
-      # the ruff.toml rationale; the scheduled run above is what catches drift.
+      # them too — CI and the agent image get the linters the same way, at the
+      # versions read from that Dockerfile rather than restated, so CI and the
+      # tier-1 sandboxes cannot drift apart and bumping an ARG moves both at once.
       #
       # Into a pipx home of OUR OWN, which is the part worth knowing. The runner image
       # ships its own pipx tools in a shared, ROOT-OWNED PIPX_HOME (/opt/pipx), and
       # yamllint is one of them — so both obvious spellings are wrong there. A plain
       # `pipx install` is a silent no-op ("already seems to be installed"), leaving the
-      # version pinned by the runner image rather than floating from PyPI as intended.
+      # version pinned by the runner image rather than the Dockerfile's pin.
       # `pipx install --force` is worse: it tries to recreate a venv it has no
       # permission to remove, declines ("not removing existing venv ... because it was
       # not created in this session"), and fails the job — `Operation not permitted:
@@ -101,23 +104,31 @@ jobs:
       # is needed, and the binaries land where this step says they do rather than
       # wherever the image decided. RUNNER_TEMP is per-job and disposable, so nothing
       # leaks between runs either.
-      - name: Install ruff + yamllint
+      - name: Install ruff + yamllint (versions pinned by claude-sandbox/Dockerfile)
         env:
           PIPX_HOME: ${{ runner.temp }}/pipx
           PIPX_BIN_DIR: ${{ runner.temp }}/pipx/bin
         run: |
-          pipx install ruff
-          pipx install yamllint
+          ruff_version=$(sed -n 's/^ARG RUFF_VERSION=//p' claude-sandbox/Dockerfile)
+          yamllint_version=$(sed -n 's/^ARG YAMLLINT_VERSION=//p' claude-sandbox/Dockerfile)
+          if [ -z "$ruff_version" ] || [ -z "$yamllint_version" ]; then
+            echo "could not read ARG RUFF_VERSION / YAMLLINT_VERSION from" >&2
+            echo "claude-sandbox/Dockerfile — refusing to silently fall back to unpinned" >&2
+            echo "pipx installs. Did an ARG get renamed or moved?" >&2
+            exit 1
+          fi
+          echo "pinned ruff: $ruff_version; yamllint: $yamllint_version"
+          pipx install "ruff==$ruff_version"
+          pipx install "yamllint==$yamllint_version"
           echo "${{ runner.temp }}/pipx/bin" >> "$GITHUB_PATH"
 
-      # hadolint is the one linter this repo PINS (ruff and yamllint float via pipx,
-      # here and in the image alike), so the version is read out of the Dockerfile
-      # that pins it rather than restated — CI and the sandbox image cannot drift
-      # apart, and bumping HADOLINT_VERSION moves both at once. The checksum is read
-      # the same way, so the binary CI lints with is byte-identical to the image's.
-      # An earlier version of this step fetched releases/latest and failed the gate
-      # on rules the pinned version did not have, while `make check` stayed green
-      # locally. A linter version is part of the verdict.
+      # hadolint's version is read out of claude-sandbox/Dockerfile rather than
+      # restated, as ruff's and yamllint's are above — CI and the sandbox image
+      # cannot drift apart, and bumping HADOLINT_VERSION moves both at once. The
+      # checksum is read the same way, so the binary CI lints with is byte-identical
+      # to the image's. An earlier version of this step fetched releases/latest and
+      # failed the gate on rules the pinned version did not have, while `make check`
+      # stayed green locally. A linter version is part of the verdict.
       - name: Install hadolint (version and checksum pinned by claude-sandbox/Dockerfile)
         run: |
           version=$(sed -n 's/^ARG HADOLINT_VERSION=//p' claude-sandbox/Dockerfile)
@@ -140,17 +151,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends age
 
       # Recorded in the log so a run's verdict can be traced to the exact tool
-      # versions that produced it — the necessary counterpart to floating them.
-      # shellcheck and node come with the runner image; strict mode fails loudly
-      # rather than skipping if a future image drops one. python3 is setup-python's.
-      # A setup-python step that went missing or moved after the tests would leave
-      # them on the runner's default; this fails the job once that default is not
-      # PYTHON_VERSION (while it matches, only tests/test_python_pin.py notices).
+      # versions that produced it, including the tools that still float (shellcheck,
+      # node) and the runner's base image. shellcheck and node come with the runner
+      # image; strict mode fails loudly rather than skipping if a future image drops
+      # one. python3 is setup-python's. A setup-python step that went missing or moved
+      # after the tests would leave them on the runner's default; this fails the job
+      # once that default is not PYTHON_VERSION (while it matches, only
+      # tests/test_python_pin.py notices).
       #
       # The PATHS are printed for the two we install ourselves, because "which yamllint
       # is this?" is precisely the question the pipx-home failure above raised, and the
-      # version alone cannot answer it: the image's copy and ours can report the same
-      # number while only one of them is floating.
+      # version alone cannot answer it: the runner image's copy and ours can report
+      # the same number while only ours follows claude-sandbox/Dockerfile's pin.
       - name: Toolchain versions
         run: |
           shellcheck --version | sed -n 2p

@@ -1534,10 +1534,25 @@ what a client has: curl, wget, git, pip, npm, urllib and Node print it, Chromium
 WebFetch do not. WebFetch is the one client that reads the
 header, and it reads only the header: the pre-change 403, which had none, and the 503
 both reach it as `proxy refused the connection`. Its domain preflight goes to
-`api.anthropic.com`, which the proxy passes on the lifeline. WebFetch's own 60 s
-timeout is inside the control plane's default hold window, so a fresh hold reaches it as
-a timeout and never as the 503; only a request that joins a card late in its window
-can see the 503. That was not measured here, as no stub holds.
+`api.anthropic.com`, which the proxy passes on the lifeline.
+
+WebFetch's timers on a held host are documented and reasoned, not measured. Claude
+Code's env-vars docs (code.claude.com/docs/en/env-vars, read 2026-12-21 and
+2026-12-23) give two: `CLAUDE_CODE_WEBFETCH_SILENCE_MS`, after which a fetch with no
+data arriving fails "with a message such as `No data for 30s`", default `30000` on
+v2.1.336 or later, and with `0` or above `60000` "a fetch can still time out after 60
+seconds with no data"; and `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, the whole download,
+default `300000`. The sandbox ran 2.1.353, with both at their defaults. A held CONNECT
+sends nothing, so a first fetch to a held host most likely fails with the silence
+message well inside the default hold window (`HOLD_TIMEOUT` in
+`control-plane/holds.py`), never with the 503. A retry about a minute after that failure
+starts while that card is still pending, so it joins it (`_group_key` in
+`control-plane/holds.py`: same client, host, port and proto) rather than raising a new
+card, and waits out only the card's remainder. Its own silence limit ends near the
+card's expiry, so it may show the silence message or the 503 for the expired card,
+which the table's WebFetch row says reaches WebFetch as `proxy refused the
+connection`; if the operator answers within the window, the joined retry gets the
+answer. Task 633 is the measurement that would graduate this.
 
 Retrying by itself: pip's urllib3 retries a refused CONNECT whatever the status, so
 over HTTPS the 503 changes nothing for it; over plain HTTP it retries the 503 five

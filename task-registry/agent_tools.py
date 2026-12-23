@@ -288,7 +288,9 @@ TOOLS: dict[str, Tool] = {
         f"footprint, the paths the change touches; the tests, {_capped('tests')}; what "
         f"is out of scope, {_capped('out_of_scope')}; the risks, {_capped('risks')}; and "
         f"the review it had, its rounds and the last verdict, "
-        f"{_capped('review_verdict')}. Plan the shape, not the implementation: the "
+        f"{_capped('review_verdict')}. These character caps are defaults, not fixed "
+        f"limits: a repo's instructions may change them per part within the bound "
+        f"`submit_plan`'s schema publishes. Plan the shape, not the implementation: the "
         f"modules and patterns, and what the tests prove, never the code or the test "
         f"bodies. The operator should be able to judge the plan in minutes. Name any "
         f"same-repo tasks the plan needs closed first in `blocked_by`; they are added "
@@ -367,24 +369,24 @@ TOOLS: dict[str, Tool] = {
         AGENT, REPO, TASK, TOKEN,
         Param("approach", "string", "The change's structure and the requirements it "
               "meets: what goes where, and why that way.", required=True,
-              max_length=plans.TEXTS["approach"]),
+              max_length=plans.TEXTS_MAX["approach"]),
         Param("footprint", "array", "The paths the change touches, files or "
               "directories, new files by their intended name; not `.`, since saying "
               "where is the point of a plan. One spread across many components "
               "suggests child tasks under this one.", required=True, items="string"),
         Param("tests", "string", "What the tests prove, and where they go.",
-              required=True, max_length=plans.TEXTS["tests"]),
+              required=True, max_length=plans.TEXTS_MAX["tests"]),
         Param("out_of_scope", "string", "What this change leaves alone.", required=True,
-              max_length=plans.TEXTS["out_of_scope"]),
+              max_length=plans.TEXTS_MAX["out_of_scope"]),
         Param("risks", "string", "What could go wrong, and what would show it.",
-              required=True, max_length=plans.TEXTS["risks"]),
+              required=True, max_length=plans.TEXTS_MAX["risks"]),
         Param("review_rounds", "integer", "How many review rounds the plan had. A "
               "round is one reviewer with a fresh context reading the whole plan. A "
               "narrowed re-check between rounds, such as asking a reviewer only "
               "whether its findings were fixed, is not a round: do not count it.",
               required=True),
         Param("review_verdict", "string", "The last round's verdict, in its words.",
-              required=True, max_length=plans.TEXTS["review_verdict"]),
+              required=True, max_length=plans.TEXTS_MAX["review_verdict"]),
         DECISIONS,
         dataclasses.replace(BLOCKED_BY, description=(
             "Tasks in the same repo the plan needs closed first, added to the task's "

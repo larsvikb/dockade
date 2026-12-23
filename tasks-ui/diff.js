@@ -10,8 +10,8 @@
 
 // The most edits a diff looks for before it calls the text rewritten. The search costs
 // time in the texts' length times the edits found, and memory in the edits squared, so
-// this is what keeps agent text from hanging the tab; a plan's caps
-// (task-registry/plans.py) bound the length.
+// this is what keeps agent text from hanging the tab; `plans.TEXTS_MAX`
+// (task-registry/plans.py) bounds the length.
 export const EDIT_MAX = 1000;
 
 // Words and the whitespace between them, each a token, so a change to the spacing is

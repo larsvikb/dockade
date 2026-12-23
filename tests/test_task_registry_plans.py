@@ -93,7 +93,7 @@ class RefiningTests(_Store):
 
     def test_every_part_of_a_plan_is_required_and_capped(self):
         token = self.claim()
-        for part, limit in plans.TEXTS.items():
+        for part, limit in plans.TEXTS_MAX.items():
             for bad in (None, "", "  ", "x" * (limit + 1), 7):
                 with self.subTest(part=part, value=repr(bad)[:20]):
                     self.refused(agent.submit_plan, ALICE, "widgets", self.task, token,
@@ -103,6 +103,17 @@ class RefiningTests(_Store):
                 self.refused(agent.submit_plan, ALICE, "widgets", self.task, token,
                              **(PLAN | {"review_rounds": bad}))
         self.assertEqual((self.got()["state"], self.got()["plan"]), ("proposed", None))
+
+    def test_plan_parts_past_their_default_up_to_texts_max_are_stored(self):
+        self.assertEqual(plans.TEXTS_MAX, {p: d * 2 for p, d in plans.TEXTS.items()})
+        for label, extra in (
+                ("one past default", {p: "x" * (d + 1) for p, d in plans.TEXTS.items()}),
+                ("at TEXTS_MAX", {p: "x" * m for p, m in plans.TEXTS_MAX.items()})):
+            with self.subTest(case=label):
+                self.plan(**extra)
+                stored = self.got()["plan"]
+                for part, text in extra.items():
+                    self.assertEqual(stored[part], text)
 
     def test_a_plans_footprint_says_where(self):
         token = self.claim()

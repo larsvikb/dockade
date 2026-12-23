@@ -5268,12 +5268,13 @@ class LeaseTableSourceTests(unittest.TestCase):
         self.assertNotIn("data-lease", summary.group(1))
 
     def test_the_lease_button_is_one_click_and_not_a_confirm_step(self):
-        """A persist opens the confirm panel because it names a PATTERN and nothing in
-        this UI removes a rule. A lease chooses nothing, expires on its own, and is
-        revocable from the table below — so the second click would be friction with no
-        question behind it. Asserted because the obvious "safer" edit is to route it
-        through `askPersist` like its neighbours, which would then 400: the confirm
-        panel sends a `pattern` the lease path does not accept."""
+        """A persist opens the confirm panel because it names a PATTERN, and the rule
+        it writes decides every later match with nobody asked. A lease chooses
+        nothing, expires on its own, and is revocable from the table below — so the
+        second click would be friction with no question behind it. Asserted because
+        the obvious "safer" edit is to route it through `askPersist` like its
+        neighbours, which would then 400: the confirm panel sends a `pattern` the lease
+        path does not accept."""
         # The card's code, which is still in `start()`.
         cards = APP_JS.read_text()
         self.assertRegex(

@@ -564,9 +564,10 @@ function start() {
       //
       // `allow_lease` is a single click too, and that is a judgement rather than an
       // oversight. The confirm panel exists to name the PATTERN a persist would write,
-      // because the choice is irreversible and nothing in this UI removes a rule; a
-      // lease chooses nothing, expires on its own, and can be revoked from the table
-      // below — so a second click would be friction with no question behind it.
+      // because that choice is a question one click cannot answer, and the rule it
+      // writes decides every later match with nobody asked; a lease chooses nothing,
+      // expires on its own, and can be revoked from the table below — so a second
+      // click would be friction with no question behind it.
       b.addEventListener("click", () => action.endsWith("persist")
         ? askPersist(a, action)
         : resolve(a, action));
@@ -604,11 +605,16 @@ function start() {
   }
 
   // ── the confirm step for a `+ persist` ────────────────────────────────────
-  // Justified by IRREVERSIBILITY rather than by risk. A persisted rule outlives the
-  // session, is what makes every future request to that host skip the hold entirely,
-  // and nothing in this UI removes it — undoing a mis-click means hand-editing SQLite
-  // in a named volume. So the click that writes policy is now two clicks, and the
-  // second one names the pattern and lets the operator narrow or widen it.
+  // Justified by the QUESTION it asks and by what the answer goes on deciding. A
+  // persist has to choose which pattern to write — the exact host or a wider
+  // candidate, a wildcard among them — and one click cannot ask that. The rule it
+  // writes is standing policy: it outlives the session and decides every later
+  // request it matches with no hold, so nobody is asked again and those requests
+  // show only in the audit afterwards. Undoing it is possible (the Policy view's
+  // revoke and edit) but is a separate trip to another view, after the fact, and does
+  // not undo what the rule already decided. So the click that writes policy is two
+  // clicks, and the second one names the pattern and lets the operator narrow or
+  // widen it.
   //
   // Laid out BELOW the action row, which stays exactly where it was. That is
   // deliberate, and the same concern that drove keyed rendering: if the confirm button
@@ -1175,8 +1181,10 @@ function start() {
   refreshToolRules();
   refreshInventory();
   refreshToolPins();
-  // Both keep polling regardless of which VIEW is showing — otherwise the badges
-  // could not report a hidden view's state, which is the whole reason they exist.
+  // Both keep polling regardless of which VIEW is showing. The rules poll is the one
+  // that has to: it feeds the Policy tab's badge, which exists to report a hidden
+  // view's state. (The Approvals badge needs no poll; its pending count comes from
+  // the event stream.)
   //
   // A hidden TAB is a different matter. Nobody is reading either list, the badges
   // are not on screen either, and the cost is real now that /api/audit counts the
@@ -1192,12 +1200,13 @@ function start() {
   // seconds bounds is only how long a lease that was revoked elsewhere, or that has
   // just lapsed, stays listed.
   setInterval(() => { if (visible()) refreshLeases(); }, 4000);
-  // Gated on the VIEW as well, which the three above deliberately are not. They feed
-  // badges that have to report a hidden view's state; this feeds a picker and a column
-  // nobody can see from anywhere else, so polling it while another view is up would be
-  // work with no reader. Paced to the gateway's own roster tick (GATEWAY_ROSTER_INTERVAL,
-  // 10s) rather than to the four seconds the others use: pushes cannot arrive faster
-  // than that, so a shorter poll could only re-fetch what it already has.
+  // Gated on the VIEW as well, which the three above deliberately are not. Of those,
+  // the rules poll feeds a badge that has to report a hidden view's state; this feeds
+  // a picker and a column nobody can see from anywhere else, so polling it while
+  // another view is up would be work with no reader. Paced to the gateway's own
+  // roster tick (GATEWAY_ROSTER_INTERVAL, 10s) rather than to the four seconds the
+  // others use: pushes cannot arrive faster than that, so a shorter poll could only
+  // re-fetch what it already has.
   setInterval(() => {
     if (visible() && current === "tools") refreshInventory();
   }, 10000);

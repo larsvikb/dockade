@@ -2742,7 +2742,7 @@ class PersistCandidateTests(unittest.TestCase):
 
     The old ``resolve`` stored the requested host verbatim, and a leading dot is a
     subdomain wildcard — so a host spelled ``.example.com`` persisted a rule covering
-    every subdomain of example.com, permanently (nothing revokes a rule)."""
+    every subdomain of example.com, standing until someone revoked it."""
 
     def test_the_narrowest_choice_is_first_because_it_is_the_default(self):
         self.assertEqual(

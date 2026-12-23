@@ -213,7 +213,8 @@
   .countdown.urgent .bar i { background: var(--deny); }
 
   /* ── the confirm step on a "+ persist" ────────────────────────────────────
-     Both persist actions write standing policy that nothing in this UI removes, so
+     Both persist actions write standing policy, which decides every later match
+     with nobody asked and can be taken back only afterwards, from the Policy view, so
      they take a second click that names the pattern and lets the operator narrow or
      widen it. Sits BELOW the action row, which stays put: the confirm button must not
      appear under a pointer still resting on the button that opened it. */
@@ -362,7 +363,7 @@
     max-width: 380px; }
 
   /* ── tabs ────────────────────────────────────────────────────────────────
-     Tabs hide two of the three views at any moment, and one of those (standing
+     Tabs hide every view but one at any moment, and one of those (standing
      policy) has SILENT DRIFT as its failure mode — it accumulated unnoticed for
      weeks before it was surfaced at all. So the badges below are not decoration:
      they are what keeps a hidden view's state legible from the visible one. */

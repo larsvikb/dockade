@@ -32,13 +32,14 @@ export function isHidden(ch) {
   return HIDDEN_ONE.test(ch);
 }
 
-// JSON's own escaping applied to a string that already IS JSON: every code point
-// outside printable ASCII becomes `\uXXXX`, astral ones as the surrogate pair JSON
-// would write. Lossless and byte-for-byte reversible — this is the form
-// `json.dumps(ensure_ascii=True)` would have produced — so showing it is the opposite
-// of the unescaping the payload rule forbids. Nothing is dropped, summarized or
-// reordered; what changes is that an override is spelled out where it sits instead
-// of acting on the text around it.
+// Every code point outside printable ASCII becomes `\uXXXX`, an astral one as its
+// surrogate pair, and everything else passes through as it is. Nothing is dropped,
+// summarized or reordered; what changes is that a hidden character is spelled out where
+// it sits instead of acting on the text around it. Not reversible for every input: a
+// backslash passes through, so `café` and `caf` followed by the six characters `\u00e9`
+// escape alike. On text that already IS JSON it is reversible, the form
+// `json.dumps(ensure_ascii=True)` would have produced, which is why the payload view
+// (payload.js) may show it under the payload rule that forbids unescaping.
 export function escapeNonAscii(text) {
   return text.replace(NON_ASCII_RE, (ch) => {
     const code = ch.codePointAt(0);

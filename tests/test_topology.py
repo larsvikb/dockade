@@ -4976,10 +4976,15 @@ esac
 
 
 class McpToolsRecipeTests(_MakeRun):
-    """``mcp-tools`` against a stub ``docker`` answering ``ps`` with ``mcp-acme`` and
-    ``run`` with a canned SSE reply, so the recipe's pipe, ``MCP_RAW`` wiring, and
-    ``-d`` request id are exercised directly. Responses follow
-    ``tool-gateway/discovery.py`` ``_response``'s rule, checked here for agreement."""
+    """``mcp-tools`` against a stub ``docker`` answering ``ps`` with ``mcp-acme``,
+    ``inspect`` with ``mcp-acme``'s mcp-net address, and ``run`` with a canned SSE
+    reply, so the recipe's pin, pipe, ``MCP_RAW`` wiring, and ``-d`` request id are
+    exercised directly. The stub answers ``inspect`` only for the container
+    ``mcp-acme`` and a format naming ``mcp-net``, and refuses any other call. Responses
+    follow ``tool-gateway/discovery.py`` ``_response``'s rule, checked here for
+    agreement."""
+
+    ADDRESS = "172.28.0.42"
 
     NOTIFICATION = json.dumps(
         {"jsonrpc": "2.0", "method": "notifications/progress", "params": {}})
@@ -5038,6 +5043,12 @@ class McpToolsRecipeTests(_MakeRun):
         (stub / "docker").write_text(f"""#!/bin/sh
 case "$1" in
   ps) printf '%s\\n' mcp-acme;;
+  inspect)
+    case " $* " in *" --type container "*) ;; *) echo "unexpected docker call: $*" >&2; exit 99;; esac
+    case "$*" in *'"mcp-net"'*) ;; *) echo "unexpected docker call: $*" >&2; exit 99;; esac
+    case " $* " in *" mcp-acme ") ;; *) echo "unexpected docker call: $*" >&2; exit 99;; esac
+    printf '%s\\n' "$INSPECT_ADDR"
+    ;;
   run)
     printf '%s\\0' "$@" > "{self.args_file}"
     cat "$FIXTURE_FILE"
@@ -5048,19 +5059,45 @@ esac
         (stub / "docker").chmod(0o755)
         self.path = f"{stub}{os.pathsep}{os.environ['PATH']}"
 
-    def probe(self, fixture: str, *, raw: bool = False
-              ) -> subprocess.CompletedProcess[str]:
+    def probe(self, fixture: str, *extra: str, raw: bool = False,
+              address: str = ADDRESS) -> subprocess.CompletedProcess[str]:
         self.fixture_file.write_text(fixture)
         self.args_file.unlink(missing_ok=True)
-        args = ["mcp-tools", "SERVER=acme"]
+        args = ["mcp-tools", "SERVER=acme", *extra]
         if raw:
             args.append("RAW=1")
         result = self.make(*args, path=self.path,
-                           env={"FIXTURE_FILE": str(self.fixture_file)},
-                           unset=("RAW", "MCP_RAW"))
+                           env={"FIXTURE_FILE": str(self.fixture_file),
+                                "INSPECT_ADDR": address},
+                           unset=("RAW", "MCP_RAW", "MCP_PORT", "MCP_PATH"))
         self.assertNotIn("Traceback", result.stderr)
         self.assertNotIn("command not found", result.stderr)
         return result
+
+    def _run_argv(self) -> list[str]:
+        return self.args_file.read_bytes().decode().rstrip("\0").split("\0")
+
+    def test_probe_dials_the_inspected_address_with_the_name_as_host(self):
+        run = self.probe(self._sse(self.RESPONSE))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        argv = self._run_argv()
+        self.assertEqual(argv[argv.index("--resolve") + 1],
+                         f"mcp-acme:8082:{self.ADDRESS}")
+        self.assertIn("http://mcp-acme:8082/mcp", argv)
+
+    def test_resolve_port_follows_mcp_port(self):
+        run = self.probe(self._sse(self.RESPONSE), "MCP_PORT=3000")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        argv = self._run_argv()
+        self.assertEqual(argv[argv.index("--resolve") + 1],
+                         f"mcp-acme:3000:{self.ADDRESS}")
+        self.assertIn("http://mcp-acme:3000/mcp", argv)
+
+    def test_no_mcp_net_address_stops_before_the_probe_runs(self):
+        run = self.probe(self._sse(self.RESPONSE), address="")
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("mcp-tools: mcp-acme has no mcp-net address", run.stderr)
+        self.assertFalse(self.args_file.exists(), "docker run was called")
 
     def _assert_agrees(self, fixture: str, raw_stdout: str) -> None:
         expected = self.discovery.response_message(fixture.encode(), self.request_id)

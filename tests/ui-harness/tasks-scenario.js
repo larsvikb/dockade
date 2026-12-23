@@ -126,12 +126,12 @@ export const STEPS = [
   ["the task closed", async ({ page }) => {
     await page.click('#task-detail button[data-verb="close"]');
   }],
-  // A plan that replaced another opens on what changed, the whole one toggle away.
-  ["a re-refined task, on what changed", async ({ page }) => {
+  // A plan that replaced another opens whole, what changed one toggle away.
+  ["a re-refined task, on the whole plan", async ({ page }) => {
     await toList(page);
     await page.click('#inbox button[data-task="6"]');
   }],
-  ["the whole plan", async ({ page }) => {
+  ["what changed", async ({ page }) => {
     await page.click("#task-detail button[data-plan-view]");
   }],
   // Another session changes the task while it is read: the poll on coming back to the

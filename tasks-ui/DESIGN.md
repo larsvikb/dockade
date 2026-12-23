@@ -393,10 +393,14 @@ last field, and its spelled preview comes after them, so the line beside them co
 what that preview has to show (`storedCount`) and keeps one line's height, so filling it
 moves neither button.
 
-**A revised plan is drawn as what changed.** A refiner's revision is mostly the plan it
-replaced, so a plan with a predecessor (`planPredecessor`: the next lower id, not the one
-the operator last read) opens on what changed from it, section by section in the same
-order (`planDiff`), and the whole plan is one toggle away. A section is unchanged,
+**A revised plan opens whole, with what changed a toggle away.** A plan reaches the
+operator once, after its review rounds, and a new plan on a task usually follows a
+send-back with a rewritten body, so it differs throughout from a predecessor the
+operator may never have read closely; the diff is a reading aid beside the whole, not
+instead of it. A plan with a predecessor (`planPredecessor`: the next lower id, not
+the one the operator last read) opens on the whole plan, and what changed from that
+predecessor, section by section in the same order (`planDiff`), is one toggle away. A
+section is unchanged,
 added, removed or changed; a changed one is its words, kept, added and removed
 (`diff.js`), each run spelled as the body is, added and removed marked by their element
 as well as their colour. Equality is on the raw text, so a change only a hidden

@@ -3420,9 +3420,9 @@ class TaskRenderingSourceTests(unittest.TestCase):
                       _function(self.TASKS, "markEdit"))
 
     def test_the_plans_are_drawn_against_what_they_are(self):
-        # The task's own plan is read against its state and drawn as what changed from
-        # the one before; an earlier plan against none, since a newer one is the
-        # task's, and whole; the shown one stays out of the earlier list.
+        # The task's own plan is read against its state, opening whole with what changed
+        # from the one before a toggle away; an earlier plan against none, since a newer
+        # one is the task's, and whole; the shown one stays out of the earlier list.
         self.assertIn("planBlock(task.plan, task,\n"
                       "                                     planPredecessor(held.plans, "
                       "task.plan.id))", self.TASKS)

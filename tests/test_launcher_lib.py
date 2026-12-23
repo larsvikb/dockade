@@ -2723,5 +2723,88 @@ class CdpathStaticTests(unittest.TestCase):
                                         f"{name}:{number}: {line.strip()}")
 
 
+# The launchers' shell options, then the function with every path in a scratch dir,
+# then proof the caller is still running: a `set -e` exit would never reach the echo.
+_TZ_HARNESS = ('set -euo pipefail; source "$1"; _sc_host_timezone_from "$2" "$3" "$4"; '
+               'printf "SC_TZ=%s\\n" "$SC_TZ"')
+
+# A `readlink` with no `-f`, as on macOS before 12.3: it refuses the option, the only
+# one the function passes.
+_READLINK_NO_F_STUB = '#!/bin/sh\necho "readlink: illegal option -- f" >&2\nexit 1\n'
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class HostTimezoneTests(unittest.TestCase):
+    """``sc_host_timezone`` on the ``/etc/localtime`` symlink branch. The launchers call
+    it under ``set -euo pipefail`` on every launch without ``TZ``, so a ``readlink`` that
+    rejects ``-f`` must fall to UTC, as the function's comment says a bad guess does,
+    rather than end the launch. The tests call ``_sc_host_timezone_from``, which it
+    wraps, with the paths passed in, so the branch is reached whatever the runner's own
+    ``/etc`` holds, and the zoneinfo root is a scratch directory, so no tzdata is
+    needed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Resolved, because `readlink -f` answers with the canonical path.
+        self.root = Path(tmp.name).resolve()
+        self.zoneinfo = self.root / "zoneinfo"
+        (self.zoneinfo / "Europe").mkdir(parents=True)
+        (self.zoneinfo / "Europe" / "Stockholm").write_text("TZif")
+        self.localtime = self.root / "localtime"
+        self.localtime.symlink_to(self.zoneinfo / "Europe" / "Stockholm")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+
+    def run_lib(self, *, readlink_has_f: bool, timezone_file: str = "no-timezone",
+                localtime: Path | None = None) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in os.environ.items() if k != "TZ"}
+        if not readlink_has_f:
+            stub = self.bin / "readlink"
+            stub.write_text(_READLINK_NO_F_STUB)
+            stub.chmod(0o755)
+            env["PATH"] = f"{self.bin}{os.pathsep}{env['PATH']}"
+        return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [_BASH, "-c", _TZ_HARNESS, "_sc_host_timezone_from", str(LIB),
+             str(self.root / timezone_file), str(localtime or self.localtime),
+             str(self.zoneinfo)],
+            capture_output=True, text=True, env=env, timeout=60)
+
+    def test_a_working_readlink_yields_the_zone_name(self):
+        proc = self.run_lib(readlink_has_f=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "SC_TZ=Europe/Stockholm\n")
+
+    def test_a_readlink_without_f_falls_to_utc_and_the_caller_runs_on(self):
+        proc = self.run_lib(readlink_has_f=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "SC_TZ=UTC\n")
+        # The shim's complaint stays out of the launcher's output.
+        self.assertEqual(proc.stderr, "")
+
+    def test_a_localtime_that_is_not_a_symlink_is_utc(self):
+        # A regular file inside the zoneinfo tree: resolving it would name a zone, so
+        # only the symlink check keeps a copied-in /etc/localtime at UTC.
+        proc = self.run_lib(readlink_has_f=True,
+                            localtime=self.zoneinfo / "Europe" / "Stockholm")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "SC_TZ=UTC\n")
+
+    def test_the_launchers_entry_point_passes_the_real_paths(self):
+        harness = ('set -euo pipefail; source "$1"; '
+                   '_sc_host_timezone_from() { printf "%s\\n" "$*"; }; sc_host_timezone')
+        proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [_BASH, "-c", harness, "sc_host_timezone", str(LIB)],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "/etc/timezone /etc/localtime /usr/share/zoneinfo\n")
+
+    def test_a_timezone_file_still_wins_over_the_symlink(self):
+        (self.root / "timezone").write_text("America/Denver\n")
+        proc = self.run_lib(readlink_has_f=True, timezone_file="timezone")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "SC_TZ=America/Denver\n")
+
+
 if __name__ == "__main__":
     unittest.main()

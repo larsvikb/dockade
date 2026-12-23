@@ -33,6 +33,7 @@ _DOCKER_STUB = r"""#!/usr/bin/env python3
 import base64
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -83,18 +84,38 @@ if args[:2] == ["image", "inspect"]:
         fail(f"No such image: {ref}", 1)
     img = images[ref]
     if "dockade.overlay.context" in fmt:
-        if ".Config.Labels" in fmt and "Labels" not in img:
-            msg = 'template parsing error: map has no entry for key "Labels"'
-            (state_dir / "template_error.txt").write_text(msg, encoding="utf-8")
-            fail(msg, 1)
-        labels = img.get("Labels") or {}
-        payload = (
-            labels.get("dockade.overlay.context", "").encode("utf-8") + b"\x00"
-            + labels.get("dockade.overlay.base", "").encode("utf-8") + b"\x00"
-            + labels.get("dockade.overlay.guard", "").encode("utf-8") + b"\x00"
-            + labels.get("dockade.overlay.manifest", "").encode("utf-8") + b"\x00\n"
+        # Renders the label template as the real CLI's raw-JSON path does, the
+        # path `index .Config` forces: `with` over Config.Labels (false when absent,
+        # null or empty), `index . "<key>"` giving the value or `<no value>`, then
+        # the CLI's trailing newline. The image's "Labels" stands for Config.Labels.
+        # The code discards this inspect's stderr and status, so a template of any
+        # other shape is recorded as unmodelled for the tests to fail on.
+        def render(body: str, labels: dict):
+            out = b""
+            for tok in re.split(r"(\{\{.*?\}\})", body):
+                key = re.fullmatch(r'\{\{index \. "([^"]+)"\}\}', tok)
+                if tok == r'{{"\x00"}}':
+                    out += b"\x00"
+                elif key and labels:
+                    out += labels.get(key.group(1), "<no value>").encode("utf-8")
+                elif tok:
+                    return None
+            return out
+        shape = re.fullmatch(
+            r'\{\{with \(index \.Config "Labels"\)\}\}(.*?)(?:\{\{else\}\}(.*?))?\{\{end\}\}',
+            fmt,
         )
-        sys.stdout.buffer.write(payload)
+        labels = img.get("Labels") or {}
+        payload = None
+        if shape:
+            if labels:
+                payload = render(shape.group(1), labels)
+            else:
+                payload = render(shape.group(2) or "", {})
+        if payload is None:
+            (state_dir / "unmodelled_label_template.txt").write_text(fmt, encoding="utf-8")
+            fail(f"stub models only the index .Config \"Labels\" template: {fmt}", 98)
+        sys.stdout.buffer.write(payload + b"\n")
         sys.exit(0)
     if fmt == "{{.Id}}":
         if img.get("inspect_id_fail"):
@@ -419,10 +440,18 @@ class OperatorImageTests(unittest.TestCase):
         self.calls_log.write_text("", encoding="utf-8")
         if self.snap_record.exists():
             self.snap_record.unlink()
-        return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+        proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
             [_BASH, "-c", _HARNESS, "overlay_test", str(LIB), tier,
              str(workspace or self.workspace), base_tag, rebuild, no_cache, *left_out],
             capture_output=True, text=True, env=self.base_env(**env_over), timeout=60)
+        # The code discards the label inspect's failures, so a label template the
+        # stub does not model would show only as wrong recorded values: pin it here.
+        unmodelled = self.state / "unmodelled_label_template.txt"
+        self.assertFalse(unmodelled.exists(),
+                         "label inspect template is not the index .Config \"Labels\" form "
+                         "the stub models: "
+                         + (unmodelled.read_text(encoding="utf-8") if unmodelled.exists() else ""))
+        return proc
 
     @staticmethod
     def kv(stdout: str) -> dict[str, str]:
@@ -781,18 +810,39 @@ class OperatorImageTests(unittest.TestCase):
         self.assertEqual((out["REC_HASH"], out["REC_BASE"], out["REC_GUARD"], out["REC_MANIFEST"]),
                          ("", "", "", ""))
 
-        # Existing <base>-operator omitting "Labels" from its Config inspects safely
-        # without triggering missingkey=error on dotted .Config.Labels.
-        tpl_err = self.state / "template_error.txt"
-        if tpl_err.exists():
-            tpl_err.unlink()
+        # An existing <base>-operator whose Config.Labels is absent, null or empty:
+        # the template's `else` gives four empty fields, so the gate sees no
+        # recorded hash rather than the CLI's trailing newline.
+        for case, op in (("absent", {"Id": "sha256:op-nolabels"}),
+                         ("null", {"Id": "sha256:op-nolabels", "Labels": None}),
+                         ("empty", {"Id": "sha256:op-nolabels", "Labels": {}})):
+            with self.subTest(labels=case):
+                self.set_images({
+                    "claude-sandbox": {"Id": "sha256:base-1", "Labels": {}},
+                    "claude-sandbox-operator": op,
+                })
+                proc = self.run_overlay(TEST_PRINT_REC="1")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.helper_calls()[0], [
+                    "GATE", str(self.folder), str(df), "", "", "CLAUDE.md", "settings.json",
+                ])
+                out = self.kv(proc.stdout)
+                self.assertEqual(
+                    (out["REC_HASH"], out["REC_BASE"], out["REC_GUARD"], out["REC_MANIFEST"]),
+                    ("", "", "", ""))
+
+        # Only unrelated labels: each overlay key renders `<no value>` on the CLI's
+        # raw-JSON path, and all four come back empty.
         self.set_images({
             "claude-sandbox": {"Id": "sha256:base-1", "Labels": {}},
-            "claude-sandbox-operator": {"Id": "sha256:op-nolabels"},
+            "claude-sandbox-operator": {"Id": "sha256:op-other",
+                                        "Labels": {"org.acme.widgets": "1"}},
         })
         proc = self.run_overlay(TEST_PRINT_REC="1")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertFalse(tpl_err.exists(), "docker inspect hit missingkey=error on .Config.Labels")
+        self.assertEqual(self.helper_calls()[0], [
+            "GATE", str(self.folder), str(df), "", "", "CLAUDE.md", "settings.json",
+        ])
         out = self.kv(proc.stdout)
         self.assertEqual((out["REC_HASH"], out["REC_BASE"], out["REC_GUARD"], out["REC_MANIFEST"]),
                          ("", "", "", ""))

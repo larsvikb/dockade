@@ -108,6 +108,27 @@ and confirm that this prints nothing:
 find . -path ./.claude/worktrees -prune -o -name __pycache__ -prune -print
 ```
 
+A mutant can also remove the checks that keep a test contained, so give each test
+process a mutant runs — and the unmutated baseline first — its own temporary directory,
+a file-size limit and a timeout, in the same command as `PYTHONDONTWRITEBYTECODE=1`
+(the `__pycache__` deletes stay). Create the directory explicitly with
+`mktemp -d -p /tmp` (or `mktemp -d` before any `TMPDIR` is exported) so it lands beside
+any clone in `/tmp` rather than inside a checkout or clone — reviewers' `D` is the
+clone itself, and `.claude/agents/implementer.md` creates no temporary directory — and
+pass it as `TMPDIR`; it must exist, since Python's `tempfile` silently falls back to
+`/tmp` for a missing directory, and it must be outside the clone, since
+`tests/test_suite_layout.py`'s `test_a_directory_git_cannot_read_fails` fails when git
+finds the clone around the temp directory. Delete it afterwards with `command rm -rf`
+(so no `rm` alias can skip it) in a step that runs whatever the bounded command's exit
+status, so a failing or timed-out run is cleaned up too. Run the covering tests — not
+the whole suite — under `timeout -k 10 120` with stdin from `/dev/null` and
+`prlimit --fsize=104857600 --` (100 MiB; `prlimit` is Linux `util-linux`, with
+`ulimit -f` in a subshell as the fallback elsewhere): a single runaway file fails with
+`OSError` [Errno 27] (a non-Python child gets `SIGXFSZ`) instead of growing until the
+disk fills, though the limit is per file and does not cap total bytes across many files,
+which the timeout bounds by time. The unmutated covering tests must pass under the same
+bounds first, or every mutant counts as caught.
+
 Behaviour that touches the DOM — `start()` in `control-plane-ui/app.js`, and the DOM
 half of a surface's own module, which `start()` mounts — runs only in a browser, so it
 is not in `make test`. The approval page's cards, approvals stream, favicon lamp, title,

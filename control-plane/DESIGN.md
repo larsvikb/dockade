@@ -62,15 +62,17 @@ race they didn't cause. The candidate list travels with each pending approval, s
 UI offers exactly what the backend will accept instead of reimplementing the derivation
 in JavaScript and drifting into offering a pattern that then 400s.
 
-On the card, both `*_persist` buttons now open a confirm panel — justified by
-**irreversibility rather than risk**: undoing a mis-click means hand-editing SQLite in
-a named volume. It names the pattern verbatim in a `<code>` (not described — exact-host
-and whole-subtree differ by one dot, and that dot *is* the grant), offers the
-candidates in a select, shouts specifically about a wildcard ("covers … and every
-subdomain of it, including hosts nothing has requested yet"), and labels its own button
-`Confirm — allow .example.com from now on`. It sits **below** the action row, which
-stays exactly where it was: if the confirm button appeared where the pointer already
-is, a double-click on "Allow + persist rule" would sail straight through the
+On the card, both `*_persist` buttons now open a confirm panel — justified by **the
+question it asks rather than by risk**: which pattern to write, a choice one click
+cannot make, for a rule that then decides every later match with no hold. Undoing a
+mis-click is a separate revoke, after the fact (see "Taking a rule back"), and does not
+undo what the rule already decided. It names the pattern verbatim in a `<code>` (not
+described — exact-host and whole-subtree differ by one dot, and that dot *is* the
+grant), offers the candidates in a select, shouts specifically about a wildcard ("covers
+… and every subdomain of it, including hosts nothing has requested yet"), and labels its
+own button `Confirm — allow .example.com from now on`. It sits **below** the action row,
+which stays exactly where it was: if the confirm button appeared where the pointer
+already is, a double-click on "Allow + persist rule" would sail straight through the
 confirmation it had just opened — the same concern that drove keyed rendering. The
 action row is disabled while the panel is open, so the only live buttons are Confirm
 and Cancel, and Escape backs out.

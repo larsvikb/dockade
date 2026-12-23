@@ -394,8 +394,9 @@ browser's.
 **Tabbed views + traffic-light favicon, both driven by "don't hide a failing state."**
 Approvals / Audit / Policy / Tools are tabs (via `location.hash`, with arrow-key nav), and
 the hazard tabs introduce — a hidden view drifting unnoticed — is answered by badges
-that keep polling even the hidden views: a live pending count, and a policy **unseen**
-marker keyed on each rule's pattern, action and client class (a flipped rule leaves the
+that stay current while their views are hidden: a live pending count, pushed by the
+event stream, and a policy **unseen** marker, fed by a rules poll that runs under every
+view, keyed on each rule's pattern, action and client class (a flipped rule leaves the
 count unchanged). The favicon is an inline SVG data URI (never a CDN — a governance UI
 must not fetch its own control logic or icons per page load) whose lit lamp means
 **red = blind** (SSE down or silent past the watchdog; an unseen hold default-denies

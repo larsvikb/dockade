@@ -398,7 +398,8 @@ export function persistPreview(action, option) {
     pattern,
     scope: (option && option.scope) || "",
     // Flagged separately so the UI can shout about it: a wildcard covers hosts that
-    // have never been requested, and nothing in this UI removes a rule once written.
+    // have never been requested, and decides them with nobody asked until the rule is
+    // revoked or narrowed.
     wild: pattern.startsWith("."),
     // A standing rule already holding this pattern. `conflict` is the case the backend
     // REFUSES: nothing here replaces a rule, so persisting the opposite action would

@@ -13,12 +13,14 @@ much as a missed one.
 
 Read and probe the commit in a scratch clone, never in the author's checkout, which
 may move while you work. One git command per call, with literal paths: in a worktree
-session the harness refuses a command it cannot prove keeps git in the worktree, and
-these steps passed in a worktree-isolated subagent (NOTES.md, "A worktree-isolated
-session refuses a command that might run git elsewhere"):
+session the harness refuses a command it cannot prove keeps git in the worktree; each
+step is a plain command of a form NOTES.md allows, and `.claude/agents/relevance-checker.md`
+runs `git rev-parse --path-format=absolute --git-dir --git-common-dir` under
+`isolation: worktree` (NOTES.md, "A worktree-isolated session refuses a command that
+might run git elsewhere"):
 
-    git rev-parse --git-common-dir                  → the shared repository, R
-    mktemp -d /tmp/review-<sha>.XXXXXX              → your directory, D
+    git rev-parse --path-format=absolute --git-common-dir  → the shared repository, R
+    mktemp -d /tmp/review-<sha>.XXXXXX                     → your directory, D
     git clone -q --no-checkout R D
     git -C D checkout -q --detach <sha>
 

@@ -103,8 +103,13 @@ networks:
       config:
         - subnet: 172.27.0.0/24
   # MCP data path. internal:true. Carries two conversations and no others: the MCP
-  # gateway dialing the MCP server containers, and those containers reaching the
-  # egress proxy for their own upstream calls.
+  # gateway dialing the MCP server containers, in the catalogue or not, and, while its
+  # profile runs, the task registry's agent listener (an operator's `make mcp-tools`
+  # probe takes the gateway's side of it against a server, from a throwaway
+  # container); and the server containers reaching the egress proxy for their own
+  # upstream calls, where the registry dials nothing. It is one flat bridge, so any
+  # member can dial any other: the registry's listener answers a call only with the
+  # gateway's secret (task-registry/DESIGN.md, "The agent listener").
   #
   # The servers live HERE and never on sandbox-net, and that placement is the whole
   # boundary: each one holds a credential the sandbox must not have, so a server the

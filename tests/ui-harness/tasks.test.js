@@ -923,7 +923,6 @@ test("each markdown field draws its spelled source less exactly its delimiters, 
   p.page.on("request", r => {
     if (!r.url().startsWith(ORIGIN) && !r.url().startsWith("data:")) offOrigin.push(r.url());
   });
-  await p.click('#task-detail button[data-plan-view="whole"]');
   const fields = await mdFields(p.page);
   assert.deepEqual(fields.map(f => [f.text, f.hidden]),
                    DRAWN.map(([, drawn, hidden]) => [drawn, hidden]));
@@ -1014,6 +1013,51 @@ test("an agent's heading never looks like the detail's own", TIMEOUT, async t =>
 });
 
 for (const [name, viewport] of [["desktop", DESKTOP], ["narrow", PHONE]]) {
+  test(`${name}: a revised plan opens whole, its toggle flips both ways, `
+       + "and its label stays on one line", TIMEOUT, async t => {
+    const p = await tasksPage(t, { viewport, hash: "#task=18" });
+    const toggle = "#task-detail button[data-plan-view]";
+    const whole = p.page.locator("#task-detail .plan-whole");
+    const changes = p.page.locator("#task-detail .plan-changes");
+    const labelMetrics = () => p.page.locator(toggle).evaluate(el => {
+      const style = getComputedStyle(el);
+      return {
+        height: el.getBoundingClientRect().height,
+        lineHeight: parseFloat(style.lineHeight),
+        padding: parseFloat(style.paddingTop) + parseFloat(style.paddingBottom),
+        border: parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth),
+      };
+    });
+    const assertOneLine = async which => {
+      const m = await labelMetrics();
+      assert.ok(m.height <= m.lineHeight + m.padding + m.border + 2,
+                `${name} (${which}): height ${m.height} > `
+                + `${m.lineHeight + m.padding + m.border + 2}`);
+    };
+    assert.equal(await whole.evaluate(el => el.hidden), false);
+    assert.equal(await changes.evaluate(el => el.hidden), true);
+    assert.equal(await p.page.locator(toggle).getAttribute("data-plan-view"), "changes");
+    assert.equal(await text(p.page.locator(toggle)), "show what changed from plan 20");
+    assert.equal(await text(p.page.locator(toggle).locator("..")),
+                 "show what changed from plan 20");
+    await assertOneLine("changes toggle");
+    await p.click(toggle);
+    assert.equal(await whole.evaluate(el => el.hidden), true);
+    assert.equal(await changes.evaluate(el => el.hidden), false);
+    assert.equal(await p.page.locator(toggle).getAttribute("data-plan-view"), "whole");
+    assert.equal(await text(p.page.locator(toggle)), "show the whole plan");
+    assert.equal(await text(p.page.locator(toggle).locator("..")), "show the whole plan");
+    await assertOneLine("whole toggle");
+    await p.click(toggle);
+    assert.equal(await whole.evaluate(el => el.hidden), false);
+    assert.equal(await changes.evaluate(el => el.hidden), true);
+    assert.equal(await p.page.locator(toggle).getAttribute("data-plan-view"), "changes");
+    assert.equal(await text(p.page.locator(toggle)), "show what changed from plan 20");
+    assert.equal(await text(p.page.locator(toggle).locator("..")),
+                 "show what changed from plan 20");
+    await assertOneLine("changes toggle again");
+  });
+
   test(`${name}: show source shows every field as typed and back, keeping what was typed `
        + "and the plan's view, and its box stays put", TIMEOUT, async t => {
     const p = await tasksPage(t, { viewport, hash: "#task=18" });
@@ -1023,7 +1067,7 @@ for (const [name, viewport] of [["desktop", DESKTOP], ["narrow", PHONE]]) {
       const r = el.getBoundingClientRect();
       return [r.left + window.scrollX, r.top + window.scrollY, r.width, r.height];
     });
-    await p.click('#task-detail button[data-plan-view="whole"]');
+    await p.click('#task-detail button[data-plan-view="changes"]');
     await p.click('#task-detail input[data-decision="0"][data-option="other"]');
     await p.page.fill('#task-detail textarea[data-other="0"]', "Neither: *both*.");
     await p.settle();
@@ -1031,8 +1075,8 @@ for (const [name, viewport] of [["desktop", DESKTOP], ["narrow", PHONE]]) {
     await p.click(toggle);
     assert.deepEqual(await box(), at);
     assert.equal(await text(p.page.locator(toggle)), "show rendered");
-    assert.ok((await mdFields(p.page)).every(f => !f.drawn && f.source),
-              "the source shows, the drawn form not");
+    assert.ok((await mdFields(p.page)).filter(f => f.shown).every(f => !f.drawn && f.source),
+              "the shown fields show source, not the drawn form");
     assert.equal(await p.page.locator("#task-detail .task-body > .md-source").textContent(),
                  "## Head\\u202eing ##\n\nA *em\\u200b* and **strong** and `co\\u202ede`, a "
                  + "[link](https://example.invalid/x).\n![img](https://example.invalid/i.png) "
@@ -1043,20 +1087,25 @@ for (const [name, viewport] of [["desktop", DESKTOP], ["narrow", PHONE]]) {
     await p.click(toggle);
     assert.deepEqual(await box(), at);
     assert.equal(await text(p.page.locator(toggle)), "show source");
-    assert.ok((await mdFields(p.page)).every(f => f.drawn && !f.source));
-    // Nothing was redrawn: the other text and the whole plan are as they were left.
+    assert.ok((await mdFields(p.page)).filter(f => f.shown).every(f => f.drawn && !f.source));
+    // Nothing was redrawn: the other text and the diff view are as they were left.
     assert.equal(await p.page.inputValue('#task-detail textarea[data-other="0"]'),
                  "Neither: *both*.");
     assert.equal(await text(p.page.locator("#task-detail button[data-plan-view]")),
-                 "show what changed");
+                 "show the whole plan");
+    // Toggling back to the whole plan shows all of its fields rendered too.
+    await p.click('#task-detail button[data-plan-view="whole"]');
+    const backWhole = await mdFields(p.page);
+    assert.equal(backWhole.filter(f => f.shown).length, DRAWN.length);
+    assert.ok(backWhole.filter(f => f.shown).every(f => f.drawn && !f.source));
     // Shown as source, it stays so through opening an edit, which redraws the detail.
     await p.click(toggle);
     await p.click("#task-detail button[data-spec-open]");
     assert.deepEqual(await box(), at);
     assert.equal(await text(p.page.locator(toggle)), "show rendered");
-    // The plan is redrawn on what changed, so its whole view's fields are not shown.
+    // The plan is redrawn whole, and the spec form replaces the body.
     const redrawn = (await mdFields(p.page)).filter(f => f.shown);
-    assert.equal(redrawn.length, 8);
+    assert.equal(redrawn.length, DRAWN.length - 1);
     assert.ok(redrawn.every(f => !f.drawn && f.source));
   });
 }

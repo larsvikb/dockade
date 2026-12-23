@@ -184,7 +184,8 @@ const SHELVED_UNAPPROVED = { ...REFINED, id: 17, title: "Shelved unapproved",
 // detail draws as markdown: each construct of the subset carries a hidden character,
 // beside a link, an image, an HTML tag and comment, an ASCII info string, closing
 // hashes, a list numbered 1, 2, 5 and a CR LF, which are drawn as typed. Its plan 21
-// replaced plan 20, so its plan opens on what changed; its note's headings are an h2 the
+// replaced plan 20, so its plan opens whole, with what changed a toggle away; its
+// note's headings are an h2 the
 // page's own rule would capitalise and an h3 reading as the detail's "Plan", and its two
 // items, a blank line apart, are two lists. An option's label holds a heading and an
 // item, which a label, drawn inline, draws as typed.

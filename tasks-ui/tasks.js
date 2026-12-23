@@ -1868,7 +1868,7 @@ function line(label, value) {
 // One plan, its parts as the agent wrote them, and under its heading what it means for
 // its task (`planNotice`). Among the earlier plans `task` is null: a newer plan is the
 // task's, and the heading's "superseded" is enough. With the plan it replaced,
-// `previous`, it is drawn as what changed from it, the whole a toggle away.
+// `previous`, it opens whole, what changed from it a toggle away.
 function planBlock(plan, task, previous = null) {
   const block = document.createElement("div");
   block.className = "plan";
@@ -1896,14 +1896,15 @@ function planBlock(plan, task, previous = null) {
   const changes = document.createElement("div");
   changes.className = "plan-changes";
   for (const section of planDiff(plan, previous)) changes.appendChild(diffLine(section));
-  whole.hidden = true;
+  changes.hidden = true;
   const toggle = document.createElement("button");
   toggle.type = "button";
   toggle.className = "group-toggle";
-  toggle.dataset.planView = "whole";
-  toggle.textContent = "show the whole plan";
+  toggle.dataset.planView = "changes";
+  toggle.dataset.previousPlan = String(previous.id);
+  toggle.textContent = `show what changed from plan ${previous.id}`;
   const about = document.createElement("div");
-  about.append(`What changed from plan ${previous.id} `, toggle);
+  about.append(toggle);
   block.append(about, changes, whole);
   return block;
 }
@@ -2095,14 +2096,15 @@ function diffLine(section) {
   return line(section.label, wrap);
 }
 
-// The plan block's toggle: what changed, or the whole plan.
+// The plan block's toggle: the whole plan, or what changed from the previous one.
 function togglePlanView(btn) {
   const block = btn.closest(".plan");
   const whole = btn.dataset.planView === "whole";
   block.querySelector(".plan-changes").hidden = whole;
   block.querySelector(".plan-whole").hidden = !whole;
   btn.dataset.planView = whole ? "changes" : "whole";
-  btn.textContent = whole ? "show what changed" : "show the whole plan";
+  btn.textContent = whole ? `show what changed from plan ${btn.dataset.previousPlan}`
+    : "show the whole plan";
 }
 
 // Every plan the task had but the one shown, newest first, under the button that

@@ -16,6 +16,7 @@ vanishes on error is worse than one that was never written.
 from __future__ import annotations
 
 import contextlib
+import gc
 import hashlib
 import http.client
 import http.server
@@ -27,6 +28,7 @@ import struct
 import sys
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.error
 from unittest import mock
@@ -1812,6 +1814,79 @@ class ReaderTests(unittest.TestCase):
             self.read(b"data:\n\ndata: \n\n")
         self.assertEqual(str(caught.exception),
                          "the reply carried no response to the request")
+
+    def test_framing_edges_and_invalid_utf8_on_both_paths(self):
+        # Several data lines, optional space after colon, CR / CRLF / LF endings,
+        # split across reads and inside a multi-byte character, last event without a
+        # trailing blank line, and invalid UTF-8 read as U+FFFD on both paths.
+        multi = (b'event: message\r\n'
+                 b': comment\r'
+                 b'id: 42\n'
+                 b'data: {"jsonrpc":"2.0","id":1,\r\n'
+                 b'data:"result":{"t":"a\xffb"}}')
+        self.assertEqual(
+            self.read(multi[:20], multi[20:55], multi[55:])["result"],
+            {"t": "a\ufffdb"})
+        plain = b'{"jsonrpc":"2.0","id":1,"result":{"t":"a\xffb"}}\n'
+        self.assertEqual(
+            self.discovery.read_reply(io.BytesIO(plain), "application/json", 1,
+                                      self.handed.append)["result"],
+            {"t": "a\ufffdb"})
+
+    def test_reader_memory_is_bounded_on_both_paths(self):
+        # 4 MiB base64-text reply ending in a newline, fed by streams that make fresh
+        # bytes and keep none. Each path peaks at ~2x once raw bytes, line chunks, and
+        # data-line bytes are released before the next step; retaining any of them
+        # pushes the peak to 3x or more.
+        size = 4 << 20
+
+        class FreshWhole:
+            def read(self, _size=-1) -> bytes:
+                return (b'{"jsonrpc":"2.0","id":1,"result":{"content":'
+                        b'[{"type":"text","text":"' + (b"A" * size)
+                        + b'"}],"isError":false}}\n')
+
+        class FreshSSE:
+            def __init__(self, trailing_blank: bool):
+                self._stage = 0
+                self._rem = size
+                self._suffix = (b'"}],"isError":false}}\n\n' if trailing_blank
+                                else b'"}],"isError":false}}')
+
+            def read1(self, n: int = 65536) -> bytes:
+                if self._stage == 0:
+                    self._stage = 1
+                    return (b'data: {"jsonrpc":"2.0","id":1,"result":{"content":'
+                            b'[{"type":"text","text":"')
+                if self._stage == 1:
+                    if self._rem <= 0:
+                        self._stage = 2
+                        return bytes(self._suffix)
+                    take = min(n, self._rem)
+                    self._rem -= take
+                    return b"A" * take
+                return b""
+
+        cases = (
+            ("whole-body", "application/json", FreshWhole),
+            ("sse trailing blank", "text/event-stream", lambda: FreshSSE(True)),
+            ("sse no trailing blank", "text/event-stream", lambda: FreshSSE(False)),
+        )
+        for label, content_type, stream_factory in cases:
+            with self.subTest(path=label):
+                gc.collect()
+                tracemalloc.start()
+                try:
+                    message = self.discovery.read_reply(
+                        stream_factory(), content_type, 1, self.handed.append)
+                    _cur, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(len(message["result"]["content"][0]["text"]), size)
+                del message
+                gc.collect()
+                self.assertLess(peak, size * 2.5,
+                                f"{label} peaked at {peak / size:.2f}x ({peak:,d} B)")
 
 
 def _list_tools_of(discovery, entries: list):

@@ -321,7 +321,8 @@ async def mcp(request: Request) -> Response:
         # A notification. Accepted with no body, which is what the transport asks for
         # and what keeps a client from waiting on a reply that is not coming.
         return Response(status_code=202)
-    # Serialized by `protocol.encode`, the bytes the outcome record's hash is over.
+    # Serialized by `protocol.encode`, which splices an `EncodedResult`'s pre-encoded
+    # bytes verbatim so the outcome record's hash is over what goes out.
     return Response(protocol.encode(answer), media_type="application/json")
 
 

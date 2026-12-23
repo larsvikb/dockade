@@ -37,10 +37,11 @@ approved call that failed upstream is a row rather than a silence.
 
 WHAT THE REPLY CARRIED is recorded in the same place. An allowed read-only tool is
 intake of the same shape as WebSearch, and the egress proxy sees where a server's
-traffic goes, not what it carries. So the result `_run` returns goes to
-`outcomes.record` whole: the outcome line gets its size and hash and the dial's
-duration, and the gateway's own content file gets the body (`outcomes.py` says where
-each goes and why).
+traffic goes, not what it carries. So `_run` encodes the result once
+(`protocol.encode`), hands those wire bytes to `outcomes.record` (the outcome line gets
+their size and hash and the dial's duration, and the gateway's own content file gets
+the body — `outcomes.py` says where each goes and why), and returns them in a
+`protocol.EncodedResult` that `protocol.encode` splices verbatim into the reply.
 """
 from __future__ import annotations
 
@@ -346,9 +347,10 @@ def _unsendable(status: str, why: str,
 
 def _run(server: str, tool: str, arguments: object, client: str | None = None,
          resume_token: str | None = None, call_token: str | None = None,
-         disposition: str | None = None) -> tuple[dict, str]:
+         disposition: str | None = None) -> tuple[protocol.EncodedResult, str]:
     """Dial the server, make the call, and RECORD HOW IT ENDED. The only side effect
-    in this file. Returns the result and the status it was recorded under.
+    in this file. Returns the ``EncodedResult`` (the result paired with the exact wire
+    bytes sent and recorded) and the status it was recorded under.
 
     Deliberately reachable from three places and no others, each of which holds a
     decision — ``call`` on an `allow` or a `run_first`, and ``resume`` on a claim the
@@ -379,34 +381,41 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
     # body. ``duration`` describes the dial, so it stays None until one starts.
     started: float | None = None
 
-    def recorded(result: dict, status: str, reason: str | None = None) -> dict:
+    def recorded(result: dict, status: str,
+                 reason: str | None = None) -> tuple[protocol.EncodedResult, str]:
         # DECIDED HERE, before anything is written: unchecked, a result `app.py` cannot
         # send would get a 500 there after an `ok` row here, and one the agent's client
         # cannot take would be recorded as delivered, so the record would hide the
         # failure it exists to show. On either, the substitute is both what is recorded
         # and what is returned, so the row describes what the agent received. The
         # shape first, and outside the try because `_misshapen` cannot raise. Encoded
-        # with the reply's own serializer, catching any exception, not only the two
-        # named: one that escaped here would skip the record and leave a 500 with no row.
+        # once with the reply's own serializer, catching any exception, not only the two
+        # named: one that escaped here would skip the record and leave a 500 with no
+        # row. Those same bytes feed `outcomes.record`, `held.Held`, and the carrier
+        # `protocol.encode` splices into the reply.
+        wire: bytes | None = None
         if _misshapen(result):
             result, reason = _unsendable(status, MISSHAPEN, reason)
             status = "transport-error"
         else:
             try:
-                protocol.encode(result)
+                wire = protocol.encode(result)
             except Exception as exc:  # noqa: BLE001 — must reach the record below
                 result, reason = _unsendable(status, _unencodable(exc))
                 status = "transport-error"
+        if wire is None:
+            # `_unsendable` returns fixed ASCII text, encodable by construction.
+            wire = protocol.encode(result)
         # A held line carries no reason: on a failure it is the server's text, a
         # result no human has approved, and the line reaches the store for good. The
         # release line carries it, as an allowed call's does.
         outcomes.record(status, server, tool,
                         reason=None if disposition == "held" else reason,
                         resume_token=resume_token,
-                        call_token=call_token, client=client, result=result,
+                        call_token=call_token, client=client, wire=wire,
                         duration=None if started is None
                         else time.monotonic() - started, disposition=disposition)
-        return result, status
+        return protocol.EncodedResult(result, wire), status
 
     entry = surface.server_entry(server)
     if entry is None:
@@ -482,7 +491,7 @@ def _served_digest(server: str, tool: str) -> str | None:
 
 
 def call(name: str, arguments: object, client: str | None,
-         sandbox: str | None = None) -> dict:
+         sandbox: str | None = None) -> dict | protocol.EncodedResult:
     """Decide and then run one tool call. The whole agent-facing path in one function.
 
     ``name`` is the flattened name the agent was shown. It is resolved back to a
@@ -662,16 +671,21 @@ def _run_first(server: str, tool: str, arguments: object, client: str | None,
         return text_result(
             f"Refused: {tool} on {server} is set to run before a human is asked, but "
             f"{why}. Nothing ran; try again later.", is_error=True)
-    result, status = _run(server, tool, arguments, client=client,
-                          resume_token=resume_token, disposition="held")
-    # `_run` returns only what the agent could be sent, so the encode cannot fail.
-    wire = protocol.encode(result)
+    carried, status = _run(server, tool, arguments, client=client,
+                           resume_token=resume_token, disposition="held")
+    # `_run` already encoded the result once; reuse its wire bytes and drop the dict
+    # after taking the view and capped release reason so only wire bytes stay held.
+    result, wire = carried.result, carried.wire
     digest = hashlib.sha256(wire).hexdigest()
+    reason = None if status == "ok" else _first_text(result)
+    if reason is not None:
+        reason = reason[:outcomes.FIELD_MAX]
+    view, cut = _view(result)
+    del result, carried
     kept = held.put(resume_token, held.Held(
-        result, wire, digest, status, server, tool, client,
+        wire, digest, status, reason, server, tool, client,
         _drop_at(answer.get("deadline"), answer.get("grant_window"))))
     if kept:
-        view, cut = _view(result)
         report = {"client": client, "held": True, "view": view, "cut": cut,
                   "size": len(wire), "sha256": digest}
     else:
@@ -975,7 +989,7 @@ def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
         is_error=True)
 
 
-def resume(arguments: object, client: str | None) -> dict:
+def resume(arguments: object, client: str | None) -> dict | protocol.EncodedResult:
     """Finish a call that was held: claim the approval, then run what it released.
 
     THE CLAIM IS THE GRANT, and it is single-use. The control plane's conditional
@@ -1107,12 +1121,15 @@ def resume(arguments: object, client: str | None) -> dict:
                 client=client, resume_token=resume_token)[0]
 
 
-def _release(resume_token: str, answer: dict, client: str | None) -> dict:
+def _release(resume_token: str, answer: dict,
+             client: str | None) -> dict | protocol.EncodedResult:
     """Hand the agent the result a human approved, for a call run first: the one held
     under ``resume_token``, and only if its hash is the one the claim names, which is
     the one the card showed. Never dials. The claim spent the approval either way, so
     a result missing (the gateway restarted, or dropped it) or not matching releases
-    nothing and writes the line that ends the card on it."""
+    nothing and writes the line that ends the card on it. Returns an
+    ``EncodedResult`` carrying the held wire bytes and no dict, so the reply is byte
+    for byte what the card's hash names."""
     entry = held.take(resume_token, client)
     want = answer.get("result_sha256")
     server = answer.get("server") or (entry.server if entry else "(unknown)")
@@ -1131,9 +1148,9 @@ def _release(resume_token: str, answer: dict, client: str | None) -> dict:
             f"is spent; call the tool again if you still need the result, which makes "
             f"the call again.", is_error=True)
     outcomes.record(entry.status, entry.server, entry.tool, resume_token=resume_token,
-                    client=client, result=entry.result, disposition="released",
-                    reason=None if entry.status == "ok" else _first_text(entry.result))
-    return entry.result
+                    client=client, wire=entry.wire, disposition="released",
+                    reason=entry.reason)
+    return protocol.EncodedResult(None, entry.wire)
 
 
 def withdraw(arguments: object, client: str | None) -> dict:

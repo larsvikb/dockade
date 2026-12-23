@@ -771,14 +771,36 @@ blast radius, not boundary"): its servers' replies decide what it holds, and the
 size costs very different amounts depending on what the reply is made of. Measured
 2026-11-25, while the reply size cap was being planned.
 
-**Over the gateway's whole path, with tracemalloc in the container.** The path measured
-is a call's reply from the read to the answer: the raw read, `response_message`,
-`parse_call`, the encode in `execute._run`, the encode in `outcomes._wire`, and the reply
-`app.py` sends. At the 16 MiB reply cap (`GATEWAY_REPLY_MAX`'s default):
+**Over the gateway's whole path, with tracemalloc in the container.** The 2026-11-25
+path figure below was taken before later changes to the read and reply path (when
+`execute._run`, `outcomes._wire`, and `app.py` each encoded the result separately). At
+the 16 MiB reply cap (`GATEWAY_REPLY_MAX`'s default):
 
 - 16 MiB of base64 text peaked at about **73 MiB**, plus the 16 MiB raw read;
 - 16 MiB of small JSON values (lists, objects, numbers) peaked at **420–440 MiB**, past
   the default 256m cap.
+
+Re-measured 2026-12-23 in the container (Python 3.13.5, `tracemalloc`, 16 MiB of base64
+text from fresh-bytes streams that keep no copy of the input) across the path as it now
+is — `discovery.read_reply`, `execute._run` (one `protocol.encode`, returning a
+`protocol.EncodedResult`), `outcomes.record` (hashing those wire bytes, with both log
+paths off), and `app.mcp` (`protocol.encode` splicing the bytes verbatim into the
+envelope) — before and after releasing the bytes/line references and encoding once:
+
+- `read_reply` whole-body (`application/json`): **48.00 MiB (3.00x)** before,
+  **32.00 MiB (2.00x)** after;
+- `read_reply` SSE (trailing blank line): **64.08 MiB (4.00x)** before,
+  **32.10 MiB (2.01x)** after;
+- `read_reply` SSE (no trailing blank line): **80.07 MiB (5.00x)** before,
+  **32.10 MiB (2.01x)** after;
+- `read_reply` SSE-framed (`application/json`): **80.01 MiB (5.00x)** before,
+  **48.03 MiB (3.00x)** after;
+- end-to-end whole-body (`application/json`): **52.02 MiB (3.25x)** before,
+  **52.02 MiB (3.25x)** after (the single `protocol.encode` sets the floor);
+- end-to-end SSE (trailing blank line): **64.09 MiB (4.01x)** before,
+  **52.02 MiB (3.25x)** after;
+- end-to-end SSE (no trailing blank line): **80.08 MiB (5.01x)** before,
+  **52.02 MiB (3.25x)** after.
 
 **`json.loads` alone, by shape,** as a multiple of the reply's size: about **2x** for
 long strings such as base64, **5–9x** for numbers in a list, **21–25x** for small

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import hashlib
 import io
 import ipaddress
@@ -24,6 +25,7 @@ import re
 import sys
 import threading
 import time
+import tracemalloc
 import types
 import unittest
 from unittest import mock
@@ -593,9 +595,10 @@ class BodyCapTests(unittest.TestCase):
 class ResponseBodyTests(unittest.TestCase):
     """The hash on an outcome line is of bytes the agent received.
 
-    `/mcp` sends its reply in `protocol.encode`, and `outcomes.record` hashes the result
-    in it, so the hashed text is a substring of the response body: JSON writes a nested
-    value as it would write it alone."""
+    ``execute._run`` encodes a result once in ``protocol.encode`` and returns an
+    ``EncodedResult`` carrying both the dict and those bytes; ``outcomes.record``
+    hashes those bytes and ``protocol.encode`` splices them verbatim into ``/mcp``'s
+    reply envelope, so the recorded hash matches what went out by construction."""
 
     class _Request:
         client = type("Peer", (), {"host": "172.30.0.5"})()
@@ -614,11 +617,12 @@ class ResponseBodyTests(unittest.TestCase):
         result = {"z": 1, "content": [{"type": "text",
                                        "text": "räk \U0001f600 \"q\" \\ </x>\n"}],
                   "isError": False}
+        hashed = gateway.protocol.encode(result)
 
         def call(name, arguments, client, sandbox=None):
             gateway.outcomes.record("ok", "mcp-github", "get_pr", client=client,
-                                    result=result)
-            return result
+                                    wire=hashed)
+            return gateway.protocol.EncodedResult(result, hashed)
 
         request = self._Request(json.dumps(
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
@@ -634,9 +638,120 @@ class ResponseBodyTests(unittest.TestCase):
         # `JSONResponse` sent this.
         self.assertEqual(response.kwargs.get("media_type"), "application/json")
         self.assertEqual(json.loads(body)["result"], result)
-        hashed = gateway.protocol.encode(result)
         self.assertEqual(hashlib.sha256(hashed).hexdigest(), sha)
         self.assertIn(hashed, body)
+
+    def test_a_carrier_is_spliced_verbatim_with_matching_envelope(self):
+        gateway = load_tool_gateway(GOOD)
+        # Pre-encoded bytes intentionally differ from `encode(dict)` (different key
+        # order and spacing), so re-encoding the dict cannot pass.
+        dict_result = {"a": 1, "b": 2}
+        raw_wire = b'{"b": 2, "a": 1}'
+        carried = gateway.protocol.EncodedResult(dict_result, raw_wire)
+        response = {"jsonrpc": "2.0", "id": "req-7", "result": carried}
+        spliced = gateway.protocol.encode(response)
+        self.assertEqual(
+            spliced,
+            b'{"jsonrpc":"2.0","id":"req-7","result":{"b": 2, "a": 1}}')
+        # Plain response with the same id and key order matches byte for byte on the
+        # envelope around the result.
+        plain = gateway.protocol.encode(
+            {"jsonrpc": "2.0", "id": "req-7", "result": {"b": 2, "a": 1}})
+        self.assertEqual(
+            spliced.replace(raw_wire, b"X"),
+            plain.replace(b'{"b":2,"a":1}', b"X"))
+        # Also with non-default key order and a carrier carrying no dict (release path).
+        reordered = {"result": gateway.protocol.EncodedResult(None, raw_wire),
+                     "id": 9, "jsonrpc": "2.0"}
+        self.assertEqual(
+            gateway.protocol.encode(reordered),
+            b'{"result":{"b": 2, "a": 1},"id":9,"jsonrpc":"2.0"}')
+        # Passing a carrier directly to `json.dumps` must fail loudly, not emit a list.
+        self.assertNotIsInstance(carried, tuple)
+        with self.assertRaises(TypeError):
+            json.dumps(carried)
+        # An unencodable envelope field is still rejected by `_splice_result`.
+        with self.assertRaises(ValueError):
+            gateway.protocol.encode({"jsonrpc": "2.0", "id": float("nan"),
+                                     "result": carried})
+
+    def test_end_to_end_reply_memory_is_bounded_on_both_paths(self):
+        # 4 MiB base64-text reply through the real reader, `execute._run`, and
+        # `app.mcp`. Before this change, whole-body peaked at ~3.25x, SSE with a
+        # trailing blank at ~4.01x, and SSE without one at ~5.01x.
+        size = 4 << 20
+        req_body = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "mcp-acme__big", "arguments": {}}}).encode()
+
+        class FreshWhole:
+            def read(self, _size=-1) -> bytes:
+                return (b'{"jsonrpc":"2.0","id":1,"result":{"content":'
+                        b'[{"type":"text","text":"' + (b"A" * size)
+                        + b'"}],"isError":false}}\n')
+
+        class FreshSSE:
+            def __init__(self, trailing_blank: bool):
+                self._stage = 0
+                self._rem = size
+                self._suffix = (b'"}],"isError":false}}\n\n' if trailing_blank
+                                else b'"}],"isError":false}}')
+
+            def read1(self, n: int = 65536) -> bytes:
+                if self._stage == 0:
+                    self._stage = 1
+                    return (b'data: {"jsonrpc":"2.0","id":1,"result":{"content":'
+                            b'[{"type":"text","text":"')
+                if self._stage == 1:
+                    if self._rem <= 0:
+                        self._stage = 2
+                        return bytes(self._suffix)
+                    take = min(n, self._rem)
+                    self._rem -= take
+                    return b"A" * take
+                return b""
+
+        cases = (
+            ("whole-body", "application/json", FreshWhole),
+            ("sse trailing blank", "text/event-stream", lambda: FreshSSE(True)),
+            ("sse no trailing blank", "text/event-stream", lambda: FreshSSE(False)),
+        )
+        for label, content_type, stream_factory in cases:
+            with self.subTest(path=label):
+                gateway = load_tool_gateway({**GOOD, "GATEWAY_AUDIT_LOG": "",
+                                             "GATEWAY_CONTENT_LOG": ""})
+                gateway.execute.surface.publish(
+                    [{"server": "mcp-acme", "auth": {"type": "none"},
+                      "endpoint": {"port": 8082, "path": "/mcp"},
+                      "tools": [{"tool": "big", "action": "allow"}]}],
+                    [{"server": "mcp-acme", "status": "ok", "rules": 1, "exposed": 1,
+                      "tools": [{"name": "big", "description": "",
+                                 "inputSchema": {"type": "object"}}],
+                      "ruled_but_absent": [], "exposed_but_unruled": []}])
+
+                def post(_entry, _message, deadline=None,
+                         ct=content_type, sf=stream_factory):
+                    return gateway.execute.discovery.read_reply(
+                        sf(), ct, 1, lambda _req: None)
+
+                gc.collect()
+                tracemalloc.start()
+                try:
+                    with mock.patch.object(
+                            gateway.execute, "_ask_control",
+                            lambda _p, _payload: {"decision": "allow", "reason": "ok"}), \
+                            mock.patch.object(gateway.execute.discovery, "post", post), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        response = asyncio.run(gateway.mcp(self._Request(req_body)))
+                    _cur, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(response.status_code, 200)
+                self.assertGreater(len(response.body), size)
+                del response
+                gc.collect()
+                self.assertLess(peak, size * 3.6,
+                                f"{label} peaked at {peak / size:.2f}x ({peak:,d} B)")
 
     def test_a_result_holding_nan_is_answered_and_recorded_as_what_was_sent(self):
         # Only the control plane's answer and the dial are stubbed; `execute`,

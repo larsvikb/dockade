@@ -44,14 +44,16 @@ MAX_BYTES = int(os.environ.get("GATEWAY_HELD_MAX_BYTES", str(32 << 20)))
 
 
 class Held(NamedTuple):
-    """One held result: the ``CallToolResult`` and its wire bytes as the agent would
-    receive them (``protocol.encode``), their SHA-256, the call's outcome status, what
-    it was a call to and from whom, and when it is dropped uncollected (wall clock,
-    as the control plane's deadlines are)."""
-    result: dict
+    """One held result: its wire bytes as the agent would receive them
+    (``protocol.encode``), their SHA-256, the call's outcome status, its release
+    line's reason (cut to ``outcomes.FIELD_MAX`` when held, None on ``ok``), what it
+    was a call to and from whom, and when it is dropped uncollected (wall clock, as the
+    control plane's deadlines are). No parsed dict is kept: the card's view is built
+    before holding, and release returns the wire bytes verbatim."""
     wire: bytes
     sha256: str
     status: str
+    reason: str | None
     server: str
     tool: str
     client: str | None

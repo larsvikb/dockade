@@ -51,7 +51,10 @@ self-approve, while an enforcer's bridge can only answer a policy question:
 
   - the AUTHORIZE listener (CONTROL_AUTHORIZE_PORT, on authorize-net) serves
     exactly POST /authorize and GET /healthz — ``authorize_app`` below. It is the
-    only surface the egress proxy has a route to.
+    only surface the egress proxy has a route to. It keeps a wildcard bind so the
+    container's loopback healthcheck reaches it, wrapped in ``OnlyFrom`` so only
+    authorize-net (``CONTROL_AUTHORIZE_FROM``) and loopback are answered; every
+    other peer gets a static 403 before FastAPI runs.
   - the TOOL listener (CONTROL_TOOL_PORT, on tool-authorize-net) serves the MCP
     gateway's bridge and nothing else — ``tool_app`` below.
   - the MANAGEMENT listener (CONTROL_MANAGE_PORT, bound to the control-net address
@@ -62,7 +65,8 @@ The two enforcer bridges are separate networks and sockets, not one shared "ask
 policy" surface. The proxy's relay guard is best-effort by construction, and a
 bypassed proxy must not gain a route to the gateway's claim endpoint, the one place
 a side effect is released. That is why the TOOL listener binds ONE address where the
-authorize listener binds the wildcard (``_assert_listeners_separated``).
+authorize listener keeps the wildcard behind ``OnlyFrom``
+(``_assert_listeners_separated``).
 
 This is blast-radius containment, not the primary control: the agent is kept off
 this service by network topology, by the proxy's relay guard and by the proxy's
@@ -108,11 +112,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 # ── the three listeners (see the module docstring) ──────────────────────────
-# The proxy-facing surface binds a WILDCARD on purpose: it is the safe one, it
-# only answers policy questions, and the container's healthcheck reaches it over
-# loopback. The management surface binds ONE address, and the default is loopback
-# so that a deployment which forgets to set it fails VISIBLY (the UI cannot reach
-# the backend) instead of silently re-exposing `resolve` to the proxy's network.
+# The proxy-facing surface keeps its WILDCARD bind so the container's healthcheck
+# reaches it over loopback, and is wrapped in ``OnlyFrom`` so it answers only
+# authorize-net (``CONTROL_AUTHORIZE_FROM``) and loopback — every other peer gets a
+# static 403 before FastAPI sees it. The management surface binds ONE address, and
+# the default is loopback so that a deployment which forgets to set it fails VISIBLY
+# (the UI cannot reach the backend) instead of silently re-exposing `resolve` to the
+# proxy's network.
 AUTHORIZE_BIND = os.environ.get("CONTROL_AUTHORIZE_BIND", "0.0.0.0")  # noqa: S104
 AUTHORIZE_PORT = int(os.environ.get("CONTROL_AUTHORIZE_PORT", "8091"))
 MANAGE_BIND = os.environ.get("CONTROL_MANAGE_BIND", "127.0.0.1")
@@ -122,8 +128,10 @@ MANAGE_PORT = int(os.environ.get("CONTROL_MANAGE_PORT", "8090"))
 # instead of serving the claim endpoint on authorize-net, where the egress proxy
 # could burn an approved ask the agent is coming back for.
 #
-# The other direction is open and accepted: the gateway CAN reach /authorize, which
-# answers on every interface, and only ever answers a policy question.
+# The other direction is closed by peer address: ``OnlyFrom`` wraps the authorize
+# listener so a peer on tool-authorize-net (or any other control bridge) gets a
+# static 403 before any handler runs, and cannot raise egress cards naming another
+# client.
 TOOL_BIND = os.environ.get("CONTROL_TOOL_BIND", "127.0.0.1")
 TOOL_PORT = int(os.environ.get("CONTROL_TOOL_PORT", "8092"))
 #: Every spelling of "listen on every interface", including the empty string, which
@@ -149,6 +157,18 @@ _TOOL_BIND_FORBIDDEN = os.environ.get(
 #: not, because that is the address this listener is required to bind.
 _MANAGE_BIND_FORBIDDEN = os.environ.get(
     "CONTROL_MANAGE_BIND_FORBIDDEN", "172.29.0.0/24,172.27.0.0/24")
+#: Networks admitted to the authorize listener beside loopback, as CIDRs. Default
+#: mirrors authorize-net in docker-compose.yml (held equal by tests/test_topology.py).
+#: An allowlist, so a control bridge added later is refused without listing it.
+_AUTHORIZE_FROM = os.environ.get("CONTROL_AUTHORIZE_FROM", "172.29.0.0/24")
+#: Always admitted to the authorize listener so the container's own healthcheck
+#: reaches /healthz over loopback. Kept out of the bind-overlap check in
+#: ``_assert_listeners_separated`` so a bind left at its 127.0.0.1 default fails
+#: as before (the peer cannot connect).
+_LOOPBACK_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+)
 
 #: The most either enforcer-facing listener accepts in one request body, in bytes.
 #: Both peers relay what the SANDBOX sent, and FastAPI parses the whole body into the
@@ -221,6 +241,54 @@ def _body_cap(cap: int):
 # what the sandbox can lean on.
 authorize_app.middleware("http")(_body_cap(AUTHORIZE_BODY_MAX))
 tool_app.middleware("http")(_body_cap(TOOL_BODY_MAX))
+
+
+#: What the authorize listener answers a peer outside authorize-net and loopback.
+#: Static and echoes nothing from the request.
+_OFF_NETWORK = (
+    b'{"ok": false, "detail": "this listener answers authorize-net and loopback only"}'
+)
+
+
+class OnlyFrom:
+    """ASGI wrapper answering only peers inside ``networks`` before any app code runs.
+
+    The authorize listener keeps its wildcard bind so the container's loopback
+    healthcheck reaches it, which also puts its socket on the other control bridges.
+    This sits outside FastAPI, so a refused peer reaches no handler, ``_body_cap``,
+    validation handler or threadpool worker, and raises no hold, card or audit row.
+
+    A ``::ffff:``-mapped IPv6 peer is judged as its IPv4 address. Written here rather
+    than reusing ``ui-common/guards.py``'s ``OnlyFrom``: that one is a UI's
+    (text/plain, browser security headers, one network), and this image ships only
+    control-plane modules. Uvicorn runs with ``proxy_headers=False``, so the peer is
+    the socket's."""
+
+    def __init__(self, app: object,
+                 networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+                 ) -> None:
+        self.app, self.networks = app, networks
+
+    def _admits(self, client: object) -> bool:
+        try:
+            addr = ipaddress.ip_address(client[0])
+        except (TypeError, IndexError, ValueError):
+            return False
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in self.networks)
+
+    async def __call__(self, scope: dict, receive: object, send: object) -> None:
+        if scope["type"] != "lifespan" and not self._admits(scope.get("client")):
+            if scope["type"] == "http":
+                await send({"type": "http.response.start", "status": 403,
+                            "headers": [(b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": _OFF_NETWORK})
+            else:
+                # Refused before the handshake, which uvicorn answers with a 403.
+                await send({"type": "websocket.close"})
+            return
+        await self.app(scope, receive, send)
 
 
 def invalid(errors: list[dict]) -> tuple[int, dict]:
@@ -364,6 +432,30 @@ def _forbidden_manage_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Netw
     return _forbidden_nets("CONTROL_MANAGE_BIND_FORBIDDEN", _MANAGE_BIND_FORBIDDEN)
 
 
+def _authorize_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """The networks ``CONTROL_AUTHORIZE_FROM`` admits to the authorize listener.
+
+    An empty list or an unparseable entry is FATAL (fail closed): the default is
+    authorize-net alone, so empty cannot mean "admit none" quietly or "admit all",
+    and dropping a typo would silently change who may ask."""
+    nets = []
+    for raw in (part.strip() for part in _AUTHORIZE_FROM.split(",")):
+        if not raw:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(raw))
+        except ValueError as exc:
+            raise SystemExit(
+                f"control-plane: CONTROL_AUTHORIZE_FROM entry {raw!r} is not a CIDR "
+                f"({exc}), so the authorize peer guard cannot be evaluated. Refusing "
+                f"to start (fail closed).") from exc
+    if not nets:
+        raise SystemExit(
+            "control-plane: CONTROL_AUTHORIZE_FROM is empty, so the authorize peer "
+            "guard cannot be evaluated. Refusing to start (fail closed).")
+    return tuple(nets)
+
+
 def _bind_within(bind: str, net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
     """Whether ``bind`` names an address inside ``net``.
 
@@ -437,6 +529,23 @@ def _assert_listeners_separated() -> None:
                 f"{b_name} listener ({b_bind}:{b_port}) share a port, so which "
                 f"surface answers depends on which bind is more specific. Give each "
                 f"listener its own port. Refusing to start.")
+    # Every one-address listener's bind, in one list so a listener added here is
+    # covered without adding another loop. Only CONTROL_AUTHORIZE_FROM is checked
+    # against these, not _LOOPBACK_NETS, so a bind left at its 127.0.0.1 default
+    # still fails as today (the peer cannot connect) rather than here. This catches
+    # 0.0.0.0/0 or a widened /12 at runtime.
+    single_binds = (
+        ("CONTROL_MANAGE_BIND", MANAGE_BIND),
+        ("CONTROL_TOOL_BIND", TOOL_BIND),
+    )
+    for net in _authorize_from_nets():
+        for var, bind in single_binds:
+            if _bind_within(bind, net):
+                raise SystemExit(
+                    f"control-plane: CONTROL_AUTHORIZE_FROM entry {net} contains "
+                    f"{var}={bind!r}, which is another listener's network — the "
+                    f"authorize listener must refuse peers on other bridges. "
+                    f"Refusing to start (fail closed).")
 
 
 # ── entry point ─────────────────────────────────────────────────────────────
@@ -450,8 +559,10 @@ async def main() -> None:
     import uvicorn
 
     _assert_listeners_separated()
+    admitted = (*_authorize_from_nets(), *_LOOPBACK_NETS)
     _bootstrap()
-    print(f"control-plane: authorize on {AUTHORIZE_BIND}:{AUTHORIZE_PORT}, "
+    print(f"control-plane: authorize on {AUTHORIZE_BIND}:{AUTHORIZE_PORT} "
+          f"(from {', '.join(str(n) for n in admitted)}), "
           f"tool on {TOOL_BIND}:{TOOL_PORT}, "
           f"management on {MANAGE_BIND}:{MANAGE_PORT}", flush=True)
 
@@ -480,8 +591,9 @@ async def main() -> None:
     # displaces asyncio's), so there are none.
     servers = [
         uvicorn.Server(uvicorn.Config(
-            authorize_app, host=AUTHORIZE_BIND, port=AUTHORIZE_PORT,
-            log_level="info")),
+            OnlyFrom(authorize_app, admitted),
+            host=AUTHORIZE_BIND, port=AUTHORIZE_PORT,
+            proxy_headers=False, log_level="info")),
         uvicorn.Server(uvicorn.Config(
             tool_app, host=TOOL_BIND, port=TOOL_PORT, log_level="info")),
         uvicorn.Server(uvicorn.Config(

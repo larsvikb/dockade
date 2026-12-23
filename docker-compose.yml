@@ -417,8 +417,9 @@ services:
       # The management listener binds THIS ADDRESS ALONE, which is the mechanism
       # that keeps it off authorize-net — a wildcard bind would serve `resolve` to
       # the egress proxy, so app.py refuses to start on one. The authorize
-      # listener binds the wildcard on purpose: it is the safe surface, and the
-      # healthcheck below reaches it over loopback.
+      # listener keeps the wildcard bind so the healthcheck below reaches it over
+      # loopback, and OnlyFrom in app.py refuses every peer outside authorize-net
+      # (CONTROL_AUTHORIZE_FROM) and loopback with a static 403 before FastAPI runs.
       CONTROL_MANAGE_BIND: 172.31.0.2
       # The gateway's bridge binds ONE address for the same reason the management
       # listener does, and it is the narrower case of the two: this surface can
@@ -442,7 +443,8 @@ services:
       - tool-audit:/var/log/tool-gateway:ro
     # /healthz on the AUTHORIZE listener (8091), which is the one the proxy's
     # service_healthy gate is actually about. Probed over loopback, which reaches it
-    # because that listener binds the wildcard. It is the ONLY one of the three that
+    # because that listener binds the wildcard and OnlyFrom admits loopback. It is
+    # the ONLY one of the three that
     # is probeable from here, and by construction: the management listener binds
     # 172.31.0.2 alone and the gateway's bridge binds 172.27.0.2 alone, which is the
     # same single-address rule that keeps each off the others' networks. The tool

@@ -148,10 +148,14 @@ ENV LANG=C.UTF-8
 ENV EDITOR=vim \
     VISUAL=vim
 
-# ruff and yamllint, pipx-isolated as in claude-sandbox/Dockerfile.
+# ruff and yamllint, pipx-isolated as in claude-sandbox/Dockerfile. The two ARGs
+# are copies of that file's, which CI reads, and tests/test_topology.py's
+# SandboxToolchainPinsAgreeTests holds them equal.
 USER $USERNAME
-RUN pipx install ruff \
-    && pipx install yamllint \
+ARG RUFF_VERSION=0.17.7
+ARG YAMLLINT_VERSION=1.38.0
+RUN pipx install "ruff==${RUFF_VERSION}" \
+    && pipx install "yamllint==${YAMLLINT_VERSION}" \
     && ruff --version \
     && yamllint --version
 

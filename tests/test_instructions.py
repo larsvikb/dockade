@@ -123,10 +123,11 @@ class BashrcShellTests(unittest.TestCase):
 class PipxYamllintTests(unittest.TestCase):
     """The ``pipx-yamllint/`` group describes the PyYAML that a tier's pipx-installed
     ``yamllint`` carries. A tier includes every fragment in the group if and only if
-    its Dockerfile runs ``pipx install yamllint`` (which may sit mid-line in a ``RUN``
-    continuation, so the match is not anchored at ``RUN``)."""
+    its Dockerfile runs ``pipx install`` for ``yamllint`` (pinned as
+    ``"yamllint==..."`` or unpinned, and possibly mid-line in a ``RUN`` continuation,
+    so the match is not anchored at ``RUN``)."""
 
-    INSTALL = re.compile(r"\bpipx install yamllint\b")
+    INSTALL = re.compile(r'\bpipx install (?:"yamllint==[^"\s]+"|yamllint\b)')
 
     def test_each_tier_includes_the_fragments_iff_its_dockerfile_installs_yamllint(self):
         sources = render.sources()

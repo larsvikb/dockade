@@ -2896,16 +2896,18 @@ class EveryMultiHomedServiceForwardsNothingTests(unittest.TestCase):
 
 class SandboxToolchainPinsAgreeTests(unittest.TestCase):
     """Each sandbox image that copies claude-sandbox/Dockerfile's toolchain copies its
-    pins too: the hadolint ARGs, which CI reads from Claude's file alone, and the
-    NodeSource major. Both tier-1 images also share the ``chromium-headless-shell``
-    ``RUN`` layer (package, flags and build-time render check), so a copy left behind
-    or edited alone would build with another render check, silently. The baseline apt
-    set and the pipx installs are unpinned in every image, so there is nothing of
-    theirs to hold equal."""
+    pins too: the hadolint, ruff and yamllint ARGs, which CI reads from Claude's file
+    alone, and the NodeSource major. Both tier-1 images also share the
+    ``chromium-headless-shell`` ``RUN`` layer (package, flags and build-time render
+    check), so a copy left behind or edited alone would build with another render
+    check, silently. The baseline apt set is unpinned in every image, so there is
+    nothing in it to hold equal."""
 
     CLAUDE = "claude-sandbox/Dockerfile"
     TIER_1 = (CLAUDE, "antigravity-sandbox/Dockerfile")
     HADOLINT = re.compile(r"^ARG (HADOLINT_[A-Z0-9_]+)=(\S+)$", re.M)
+    PIPX_PINS: ClassVar = {"ruff": "RUFF_VERSION", "yamllint": "YAMLLINT_VERSION"}
+    PLAIN_VERSION = re.compile(r"\d+(?:\.\d+)+(?:(?:a|b|rc)\d+)?")
     NODESOURCE = re.compile(r"deb\.nodesource\.com/setup_(\d+)\.x")
 
     def _dockerfiles(self) -> dict[str, str]:
@@ -2914,6 +2916,84 @@ class SandboxToolchainPinsAgreeTests(unittest.TestCase):
         self.assertIn(self.CLAUDE, found)
         self.assertIn("antigravity-sandbox/Dockerfile", found)
         return found
+
+    @classmethod
+    def _pipx_pin_lines(cls, text: str) -> dict[str, list[str]]:
+        """Every ``ARG <name>=...`` line for each pipx linter ARG, with its raw RHS."""
+        names = "|".join(cls.PIPX_PINS.values())
+        found: dict[str, list[str]] = {arg: [] for arg in cls.PIPX_PINS.values()}
+        for name, value in re.findall(rf"^ARG ({names})=(.*)$", text, re.M):
+            found[name].append(value)
+        return found
+
+    @classmethod
+    def _pipx_install_specs(cls, text: str) -> list[tuple[int, str]]:
+        """Each ``(line, spec)`` passed to ``pipx install`` in ``RUN`` instructions
+        that names one of ``PIPX_PINS``' tools."""
+        names = "|".join(cls.PIPX_PINS)
+        spec_re = re.compile(rf"""\A['"]?(?:{names})(?:[^A-Za-z0-9_-]|\Z)""", re.I)
+        specs: list[tuple[int, str]] = []
+        for lineno, instr in _dockerfile_instructions(text):
+            if instr.split(None, 1)[0].upper() != "RUN":
+                continue
+            for seg in re.split(r"&&|\|\||[;|&()]", instr):
+                words = seg.split()
+                for idx, word in enumerate(words):
+                    if word != "pipx":
+                        continue
+                    pos = idx + 1
+                    while pos < len(words) and words[pos].startswith("-"):
+                        pos += 1
+                    if pos < len(words) and words[pos] == "install":
+                        for arg in words[pos + 1:]:
+                            if arg == "--" or arg.startswith("-"):
+                                continue
+                            if spec_re.match(arg):
+                                specs.append((lineno, arg))
+                    break
+        return specs
+
+    def test_every_pipx_linter_copy_carries_the_pins_ci_reads(self):
+        files = self._dockerfiles()
+        claude_lines = self._pipx_pin_lines(files[self.CLAUDE])
+        expected: dict[str, str] = {}
+        for tool, arg in self.PIPX_PINS.items():
+            values = claude_lines[arg]
+            with self.subTest(dockerfile=self.CLAUDE, arg=arg):
+                self.assertEqual(len(values), 1, f"{self.CLAUDE}: expected one ARG {arg}")
+                self.assertRegex(
+                    values[0], rf"\A{self.PLAIN_VERSION.pattern}\Z",
+                    f"{self.CLAUDE}: ARG {arg}={values[0]!r} is not a plain version")
+                expected[tool] = values[0]
+        if len(expected) != len(self.PIPX_PINS):
+            return
+        want_lines = {arg: [expected[tool]] for tool, arg in self.PIPX_PINS.items()}
+        want_specs = sorted(f'"{tool}==${{{arg}}}"' for tool, arg in self.PIPX_PINS.items())
+        copies = 0
+        for name, text in files.items():
+            lines = self._pipx_pin_lines(text)
+            specs = self._pipx_install_specs(text)
+            if not any(lines.values()) and not specs:
+                continue
+            copies += 1
+            arg_lines = {
+                arg: [lineno for lineno, instr in _dockerfile_instructions(text)
+                      if re.match(rf"\AARG\s+{arg}=", instr)]
+                for arg in self.PIPX_PINS.values()
+            }
+            with self.subTest(dockerfile=name):
+                self.assertEqual(lines, want_lines)
+                self.assertEqual(sorted(spec for _, spec in specs), want_specs)
+                for tool, arg in self.PIPX_PINS.items():
+                    want = f'"{tool}==${{{arg}}}"'
+                    self.assertEqual(len(arg_lines[arg]), 1)
+                    for lineno, spec in specs:
+                        if spec == want:
+                            self.assertLess(
+                                arg_lines[arg][0], lineno,
+                                f"{name}: ARG {arg} (line {arg_lines[arg][0]}) must "
+                                f"precede pipx RUN (line {lineno})")
+        self.assertGreaterEqual(copies, 2)
 
     def test_every_hadolint_copy_carries_the_pins_ci_reads(self):
         files = self._dockerfiles()

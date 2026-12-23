@@ -221,9 +221,10 @@ has to be verified by doing work in it.
 as the non-root user, which also means the agent can npm-install at runtime without
 ever holding root.
 
-**Tier 2 pins opencode rather than floating.** Root `DESIGN.md` → "The tooling floats
-on purpose" lets tooling float and pins per component where drift would surprise or
-change behaviour unreviewed. Tier 2 meets that reason: it depends on `opencode.json`'s
+**Tier 2 pins opencode rather than floating.** Root `DESIGN.md` → "The linters are
+pinned; base images and runner-image tools still float." pins the linters and lets
+base images and runner-image tools float, pinning per component where drift would
+surprise or change behaviour unreviewed. Tier 2 meets that reason: it depends on `opencode.json`'s
 `tools` and `permission` keys, which are mid-migration upstream (a moved key goes
 inert rather than failing; this tier sets no `prompt`), and on comparing prompt-token
 measurements across builds. So `opencode-sandbox/Dockerfile` pins `OPENCODE_VERSION`

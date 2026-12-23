@@ -2906,39 +2906,51 @@ in the **Makefile, not the workflow YAML**, because the Makefile already owns
 what-must-be-true and a requirement encoded only in CI is invisible to whoever runs the
 checks by hand.
 
-**The tooling floats on purpose, so the workflow is built around that.** `ruff.toml`
-pins the rule *selection* and lets the binary drift; base images are pinned by tag, not
-digest. The accepted cost is that a green commit can go red with no code change, so a
-weekly schedule surfaces it on its own rather than ambushing the next pull request, and
-every tool's version is printed so a verdict traces to what produced it. Three
-consequences that are load-bearing rather than incidental:
+**The linters are pinned; base images and runner-image tools still float.**
+`hadolint`, `ruff` and `yamllint` are pinned in `claude-sandbox/Dockerfile` and read
+from there by CI, so a bump is a reviewed diff rather than drift — and nothing
+announces a new release automatically, the weekly run included; bumps come from
+periodic version surveys. `ruff.toml` still pins the rule *selection* as well, since
+a bump brings rules newly added to the selected families. Service and sandbox base
+images float by tag (the egress proxy's base is digest-pinned), and `shellcheck` and
+`node` come from the runner image. For what still floats, the accepted cost is that a
+green commit can go red with no code change, so a weekly schedule surfaces it on its
+own rather than ambushing the next pull request, and every tool's version is printed
+so a verdict traces to what produced it. Three consequences that are load-bearing
+rather than incidental:
 
-- **hadolint's version and checksum are *derived* from `claude-sandbox/Dockerfile`'s
-  `ARG`s**, not restated, and the step fails loudly rather than falling back to
-  `latest` or installing an unverified binary. It is the one linter this repo pins, so CI and the image cannot
-  drift apart and a deliberate bump moves both.
-- **The linters install into a private `PIPX_HOME` under `RUNNER_TEMP`.** The runner
-  image ships its own pipx tools in a shared, root-owned `/opt/pipx`, where a plain
-  install silently no-ops (pinning the version to the image) and `--force` fails
+- **The three linters' pins are *derived* from `claude-sandbox/Dockerfile`'s `ARG`s**,
+  not restated (for hadolint, the checksum too), and CI fails loudly rather than
+  falling back to `latest` or unpinned pipx installs, or to an unverified binary.
+  `antigravity-sandbox/Dockerfile` copies those `ARG`s, held equal by
+  `tests/test_topology.py`'s `SandboxToolchainPinsAgreeTests`, so CI and the tier-1
+  images cannot drift apart and a deliberate bump moves all three together.
+  `.hadolint.yaml` leaves `DL3013` enabled so a future unpinned pip or pipx install
+  fails the gate.
+- **The pipx linters install into a private `PIPX_HOME` under `RUNNER_TEMP`.** The
+  runner image ships its own pipx tools in a shared, root-owned `/opt/pipx`, where a
+  plain install silently no-ops (leaving the image's version) and `--force` fails
   outright. Ours cannot collide with either.
 - **A divergence is harmful when it produces surprise *after* a push** — not "CI should
-  be stricter". hadolint was harmful because CI was the stricter side, so the failure
-  could only appear post-push. shellcheck is the reverse (the local gate is newer, so it
-  catches first) and needs no pin. The interpreter is pinned for the same reason: the
-  service images and CI's tests run one Python minor, the images' base tag and the
-  `checks` job's `PYTHON_VERSION`, moved together and held equal by
+  be stricter". Unpinned `hadolint` and `ruff` were harmful because CI was the newer,
+  stricter side (CI fetched every run while a sandbox kept what it was built with), so
+  a failure could appear only post-push. `shellcheck` is the reverse (the local gate is
+  newer, so it catches first) and needs no pin. The interpreter is pinned for the same
+  reason: the service images and CI's tests run one Python minor, the images' base tag
+  and the `checks` job's `PYTHON_VERSION`, moved together and held equal by
   `tests/test_python_pin.py`, so CI tests on production's Python. The workflow restates
-  the minor rather than deriving it from a Dockerfile as it does hadolint's version: a
-  restated value with its guard in `make test` fails before the push, while a derived
+  the minor rather than deriving it from a Dockerfile as it does the linters' versions:
+  a restated value with its guard in `make test` fails before the push, while a derived
   one is first read in CI. The sandbox's Debian `python3` is the divergence left: a test
   that depends on the minor can pass there and fail on CI. It is accepted because
   matching it costs a second interpreter in the sandbox image.
 
-The services' Python dependencies do the opposite of the tooling: each FastAPI
-service's `requirements.txt` is locked to its full resolved closure, installed with
-`--no-deps` and `pip check` so an incomplete lock fails the build, and held together
-by `tests/test_service_pins.py`. Their behaviour is the services' behaviour, so a
-change to any of them is a reviewed diff rather than whatever a rebuild resolves.
+The services' Python dependencies follow the same reviewed-bump posture as the
+linters, and go further by locking transitives: each FastAPI service's
+`requirements.txt` is locked to its full resolved closure, installed with `--no-deps`
+and `pip check` so an incomplete lock fails the build, and held together by
+`tests/test_service_pins.py`. Their behaviour is the services' behaviour, so a change
+to any of them is a reviewed diff rather than whatever a rebuild resolves.
 
 **The build job earns its minutes.** Its first run found a bug unobservable locally:
 `run-opencode-sandbox.sh` was `100644` in the git index while `755` on disk, so it

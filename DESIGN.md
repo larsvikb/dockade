@@ -180,13 +180,18 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
   rather than a share of `authorize-net`, so a bypassed egress proxy gains no route
   to the gateway's claim endpoint — the one place an approved side effect is
   released. Sandbox not attached.
-- `mcp-net` (`internal: true`) — the MCP data path, two conversations only: the
-  MCP gateway dialing the server containers, and those containers reaching the
-  egress proxy for their own upstream calls. The servers live here and never on
-  `sandbox-net`, which is their whole boundary — each holds a credential the agent
-  must not have. Sandbox not attached. Its tenants are in `mcp-servers.yml`, and a
-  server outside that catalogue joins from a compose project of its own (see "A server
-  outside the catalogue is a compose project of its own").
+- `mcp-net` (`internal: true`) — the MCP data path, two conversations only: the MCP
+  gateway dialing the server containers, in the catalogue or not (`make mcp-tools`
+  probes a server from the gateway's side), and the task registry's agent listener
+  while its profile runs; and the server containers reaching the egress proxy for
+  their own upstream calls, which the registry never dials. One flat bridge, so any
+  member can dial any other, and the registry's listener answers a call only with
+  the gateway's secret (`task-registry/DESIGN.md`, "The agent listener"). The
+  servers live here and never on `sandbox-net`, which is their whole boundary — each
+  holds a credential the agent must not have. Sandbox not attached. Its tenants are
+  in `mcp-servers.yml`, and a server outside that catalogue joins from a compose
+  project of its own (see "A server outside the catalogue is a compose project of
+  its own").
 - `egress-net` — only outbound-capable governed proxies + internet.
 - `control-ui-net` — non-internal bridge carrying ONLY the control-plane-ui
   frontend's host-loopback UI publish; masquerade disabled so it is

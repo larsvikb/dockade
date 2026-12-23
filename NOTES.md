@@ -539,6 +539,11 @@ row naming the *server's* address, which is the only observation that distinguis
  "client": "172.28.0.2", "reason": "allowed by rule (.github.com)", "central": true}
 ```
 
+(When this was measured the servers' addresses were not yet pinned, and the server
+took `172.28.0.2`, an address the tool gateway has held since. A server's address
+today is its `ipv4_address` in `mcp-servers.yml`, or, for a server outside the
+catalogue, in its own project's file.)
+
 …and the tool returns `GET https://api.github.com/user: 401 Bad credentials`. **A 401
 from GitHub is the success case**: it proves a full TLS round trip completed, so the
 egress path can be verified with a deliberately bogus token and no real credential.

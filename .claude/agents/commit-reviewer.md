@@ -66,8 +66,9 @@ production runs, what was tested where — check it.
    containment and audit first. A survivor the author did not list has turned up in
    many code commits. Many mutants in quick succession can leave a stale `.pyc`:
    NOTES.md, "A cached `.pyc` can stand in for a mutant, and `-B` alone does not stop
-   it". Do not rerun the whole suite: the author runs it, and CI runs the strict `make
-   check` and the boundary check on every PR.
+   it". Bound each mutant's run as `CONTRIBUTING.md`, "Tests" says. Do not rerun the
+   whole suite: the author runs it, and CI runs the strict `make check` and the
+   boundary check on every PR.
 6. **The code against the invariants:** governance, containment, credentials,
    default-deny, audit.
 7. **Where this repo's defects cluster:** prose about migration, rollback and restore;

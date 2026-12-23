@@ -73,9 +73,10 @@ reason holds it is not a finding, and when it does not, that is the finding.
 
 ## How to verify
 
-Reproduce each finding before you list it: the line it rests on, the mutation run in D,
-the doc passage. Drop what you cannot confirm, or mark it a judgement call. Don't run
-the `claude` CLI beyond `--help` and `--version`: a session spends the operator's usage.
+Reproduce each finding before you list it: the line it rests on, a mutation run in D
+bounded as `CONTRIBUTING.md`, "Tests" says, the doc passage. Drop what you cannot
+confirm, or mark it a judgement call. Don't run the `claude` CLI beyond `--help` and
+`--version`: a session spends the operator's usage.
 
 ## The report
 

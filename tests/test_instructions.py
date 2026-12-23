@@ -148,6 +148,69 @@ class PipxYamllintTests(unittest.TestCase):
         self.assertEqual(seen, {True, False})
 
 
+class PavedRoadMarkTests(unittest.TestCase):
+    """A skippable default carries the paved-road mark at the head of its bullet, and
+    any tier that can include one defines it in its preamble. The pair are constants
+    here so rewording either side prompts updating the other."""
+
+    #: The literal opening a marked bullet's first line.
+    MARK = "- *paved road* — "
+    #: The phrase in a tier's preamble defining what the mark means.
+    DEFINITION = "marked *paved road*"
+
+    def _has_marked_item(self, text: str) -> bool:
+        return any(line.startswith(self.MARK) for line in text.splitlines())
+
+    def _preamble(self, body: str) -> str:
+        lines = []
+        for line in body.splitlines():
+            if line.startswith(("{{include ", "- ")):
+                break
+            lines.append(line)
+        return "\n".join(lines)
+
+    def test_every_tier_1_source_defines_the_mark(self):
+        launchers = sorted(ROOT.glob("run-*-sandbox.sh"))
+        tier_1 = [lnch.name.removeprefix("run-").removesuffix(".sh")
+                  for lnch in launchers
+                  if LOCAL not in lnch.read_text(encoding="utf-8")]
+        self.assertTrue(tier_1)
+        for tier in tier_1:
+            with self.subTest(tier=tier):
+                preamble = self._preamble(render.parse(ROOT / tier / "instructions.md").body)
+                self.assertIn(self.DEFINITION, preamble,
+                              f"{tier}/instructions.md omits the definition "
+                              f"{self.DEFINITION!r} for the {self.MARK!r} mark "
+                              "from its preamble")
+
+    def test_every_source_rendering_a_marked_item_defines_the_mark(self):
+        sources = render.sources()
+        self.assertTrue(sources)
+        marked_tiers = []
+        for path in sources:
+            source = render.parse(path)
+            rendered = render.render(source)
+            if self._has_marked_item(rendered):
+                marked_tiers.append(source.path)
+                with self.subTest(source=source.path):
+                    self.assertIn(self.DEFINITION, self._preamble(source.body),
+                                  f"{source.path} renders an item opening with "
+                                  f"{self.MARK!r} but omits {self.DEFINITION!r} "
+                                  "from its preamble")
+        self.assertTrue(marked_tiers,
+                        f"no tier renders an item opening with {self.MARK!r}")
+
+    def test_at_least_one_marked_fragment_exists_and_is_included(self):
+        marked = {f"{p.parent.name}/{p.stem}"
+                  for p in FRAGMENTS.glob("*/*.md")
+                  if self._has_marked_item(p.read_text(encoding="utf-8"))}
+        self.assertTrue(marked,
+                        f"no fragment in {render.FRAGMENTS} opens with {self.MARK!r}")
+        included = set().union(*(set(render.parse(p).includes) for p in render.sources()))
+        self.assertTrue(marked & included,
+                        f"marked fragments {sorted(marked)} are not included by any tier")
+
+
 class VocabularyTests(unittest.TestCase):
     """No fragment hard-codes a name Claude's source fills from its front matter. A
     deny-list of the names Claude's source fills today, not of every Claude Code name:

@@ -1,9 +1,13 @@
 # You are in a sandbox
 
 This is dockade's tier-1 container: a capability-limited environment with one
-governed route out. Everything below is enforced by the container and the
-firewall rather than by settings, so none of it can be worked around from in
-here. It is written down so you spend no turns discovering it.
+governed route out. Below is how the container works and how to work in it,
+written down so you spend no turns discovering it. Its limits are enforced
+outside your reach — by the container, its network and the governed services it
+goes through — rather than by settings, so they cannot be worked around from in
+here. An item marked *paved road* is different: a default that helps prevent
+mistakes, supporting tooling and not a control. It does not guarantee a mistake
+is caught and can be skipped, and the item says how.
 
 - **Egress goes through the governed proxy or not at all.** Allowlisted hosts
   work normally. An unknown host is not refused outright — it is **held for a
@@ -75,7 +79,7 @@ here. It is written down so you spend no turns discovering it.
   Docker run here; take a repo's commands for them from its instructions
   (`AGENTS.md` or `CLAUDE.md`) or its build files, never from these instructions.
 - **YAML parses with yamllint's interpreter.** The system `python3` has no `yaml`
-  module: the paved-road tools are pipx-isolated from it. To parse YAML, run
+  module: the image's tools are pipx-isolated from it. To parse YAML, run
   `~/.local/share/pipx/venvs/yamllint/bin/python`, which has PyYAML, or `yamllint`
   itself to check a file.
 - **`/workspace/<folder-name>` is the human's checkout, live.** It is mounted under

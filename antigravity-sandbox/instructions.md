@@ -12,9 +12,13 @@ id_shared_clause: , and your subagents and a chat started with `/new` share it; 
 # You are in a sandbox
 
 This is dockade's tier-1 container: a capability-limited environment with one
-governed route out. Everything below is enforced by the container and the
-firewall rather than by settings, so none of it can be worked around from in
-here. It is written down so you spend no turns discovering it.
+governed route out. Below is how the container works and how to work in it,
+written down so you spend no turns discovering it. Its limits are enforced
+outside your reach — by the container, its network and the governed services it
+goes through — rather than by settings, so they cannot be worked around from in
+here. An item marked *paved road* is different: a default that helps prevent
+mistakes, supporting tooling and not a control. It does not guarantee a mistake
+is caught and can be skipped, and the item says how.
 
 {{include cloud-tier/egress}}
 {{include cloud-tier/held-calls}}

@@ -1149,11 +1149,9 @@ def _init_db() -> None:
             CREATE TABLE IF NOT EXISTS audit (
                 id       INTEGER PRIMARY KEY,
                 ts       REAL NOT NULL,
-                -- WHAT KIND of thing this row records, not what was decided: four
-                -- of its values are not decisions anyone made (`observe` is a
-                -- server's claim about itself, `outcome` is how a call ended, and
-                -- create/edit/revoke are configuration changes). The vocabulary lives
-                -- in `audit.KINDS`.
+                -- WHAT KIND of thing this row records, not what was decided: some
+                -- of its values are not decisions anyone made. The vocabulary, and
+                -- which of it is not a decision and why, live at `audit.KINDS`.
                 --
                 -- NOT the same word as the `decision` in AuthorizeResponse and on the
                 -- tool bridge. That one really is a decision — the answer to a policy
@@ -1185,15 +1183,40 @@ def _init_db() -> None:
                 -- The TOOL columns, so the trail can be QUERIED rather than grepped:
                 -- which rows concern one server, and which belong to one approval.
                 --
-                -- `approval_id` is the one that earns the set. A tool ask writes rows
-                -- at four separate moments (the hold, the human's click, the claim,
-                -- and how the call ended), and this column is what joins them, so the
-                -- UI can put an outcome on the card that produced it.
+                -- `approval_id` is the one that earns the set: it joins the rows of
+                -- one card, so the UI can put an outcome on the card that produced
+                -- it. The rows that carry a card's id:
+                --   - an egress or repo hold's hold row, its joined duplicates, its
+                --     final row, and the boot-sweep deny standing in for a final row
+                --     a dead process never wrote;
+                --   - an allow a lease decided, and a lease's revoke, egress or repo;
+                --   - a tool ask's rows: the hold, the operator's click, the claim,
+                --     a withdraw or retire, the held-result rows, and the expiry deny
+                --     of an ask unanswered, a grant never resumed, or a run-first
+                --     call whose held result never arrived, though no card was raised;
+                --   - a refused call presenting another caller's resume token or the
+                --     operator's approval id, which joins that card's history on
+                --     purpose, the caller as `client`;
+                --   - the pin rows: an allow a pin decided, the create or edit rows
+                --     the pinning click writes, a pin's revoke (a timed pin's click
+                --     revoking a pin names the revoked pin's card, not the clicked
+                --     one), and the revoke a schema step writes for each pin it drops;
+                --   - a tool outcome ingest settles to a card, by the ask's resume
+                --     token or by a pinned call's call token; `settled_by` below says
+                --     which (ingest._settle_tool_row).
+                -- A row's `client` need not be its card's: a lease answers its whole
+                -- client class and a permanent pin every sandbox, so both credit
+                -- their card on other clients' rows.
                 --
-                -- NULL on every egress row and on every tool row written before v3,
-                -- for the reason `client_class` is nullable: these are records, not
-                -- constraints, and a row that predates the column genuinely has no
-                -- value for it.
+                -- NULL on a row a rule decided, egress, repo or tool (a tool call no
+                -- pin answered, an unencodable name's deny among them), on the egress
+                -- proxy's own decisions ingested from its stream, on an ask or hold
+                -- refused before it had a card, on a resume token naming no ask, on
+                -- a write to a rule or an MCP server, on `observe` and `ingest` rows,
+                -- on an outcome ingest could not name, and on every tool row written
+                -- before v3, for the reason `client_class` is nullable: these are
+                -- records, not constraints, and a row that predates the column
+                -- genuinely has no value for it.
                 server       TEXT,
                 tool         TEXT,
                 approval_id  TEXT,

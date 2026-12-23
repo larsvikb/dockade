@@ -288,6 +288,13 @@ def _write_after_the_read(after, statement, params=()):
         yield landed
 
 
+def _without_comments(ddl):
+    """``ddl`` with its whole-line ``--`` comments dropped, for a migration helper's
+    check that a cut DDL lacks a later column: a comment may name any column, and only
+    the column lines are the guard's business."""
+    return re.sub(r"(?m)^[ \t]*--.*\n", "", ddl)
+
+
 class _CPTestCase(unittest.TestCase):
     """Fresh schema + empty tables per test, and ``_audit`` muted by default — it
     prints the ``make logs-cp`` live feed to stdout, which is noise for a test about
@@ -11341,7 +11348,7 @@ class ResultFactsMigrationTests(_FreshStoreTestCase):
                                ).fetchone()[0]
             v13 = re.sub(r"status(\s+)TEXT,.*\)\s*$", r"status\1TEXT\n            )",
                          ddl, flags=re.S)
-            self.assertNotIn("result_bytes", v13)
+            self.assertNotIn("result_bytes", _without_comments(v13))
             conn.execute("DROP TABLE audit")
             conn.execute(v13)
             conn.execute("INSERT INTO audit(ts, kind, stage, server, tool, status) "
@@ -11763,7 +11770,7 @@ class CardOutcomeMigrationTests(_FreshStoreTestCase):
                 v16 = re.sub(last + r",.*\)\s*$",
                              last.replace(r"(\s+)", r"\1") + "\n            )",
                              ddl, flags=re.S)
-                self.assertNotRegex(v16, "settled_by|refused_at")
+                self.assertNotRegex(_without_comments(v16), "settled_by|refused_at")
                 conn.execute(f"DROP TABLE {table}")
                 conn.execute(v16)
             conn.execute("CREATE INDEX audit_ts ON audit(ts)")
@@ -14135,8 +14142,8 @@ class RepoSurfaceMigrationTests(_FreshStoreTestCase):
                                ).fetchone()[0]
             v17 = re.sub(r"settled_by(\s+)TEXT,.*\)\s*$",
                          r"settled_by\1TEXT\n            )", ddl, flags=re.S)
-            self.assertNotIn("repo ", v17)
-            self.assertIn("settled_by", v17)
+            self.assertNotIn("repo ", _without_comments(v17))
+            self.assertIn("settled_by", _without_comments(v17))
             conn.execute("DROP TABLE audit")
             conn.execute(v17)
             conn.execute("CREATE INDEX audit_ts ON audit(ts)")

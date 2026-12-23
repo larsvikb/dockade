@@ -35,8 +35,8 @@ The brief gives the task id and the plan's full text. Nothing else in it is the 
 Probe only in a scratch clone, never in the planner's checkout, one git command per call
 with literal paths (`.claude/agents/commit-reviewer.md` says why):
 
-    git rev-parse --git-common-dir                  → the shared repository, R
-    mktemp -d /tmp/plan-review-<task>.XXXXXX        → your directory, D
+    git rev-parse --path-format=absolute --git-common-dir  → the shared repository, R
+    mktemp -d /tmp/plan-review-<task>.XXXXXX               → your directory, D
     git clone -q --no-checkout R D
     git -C D checkout -q --detach origin/main
 

@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""No committed Claude Code config acts, or grants itself permission, on its own.
+"""No committed Claude Code config acts, or grants itself permission, on its own; and
+committed agents and skills ask git for absolute repo paths.
 
 Skills and agents are committed and reviewed like ``AGENTS.md``; what would take effect
 in a session without anyone being asked is refused, and this file is the one place that
 says what. Why the line sits there: DESIGN.md "Durable host config lives outside the
 repo".
 
-Every rule is an allowed list, because Claude Code keeps adding files and keys that act
-on their own and a list of bad ones is out of date the day after:
+Every rule on config that acts on its own is an allowed list, because Claude Code keeps
+adding files and keys that act on their own and a list of bad ones is out of date the
+day after:
 
 - under any ``.claude/`` directory, only skills and agents may be committed;
 - their frontmatter may hold only plain ``key:`` lines with listed keys, between lines
@@ -17,6 +19,13 @@ on their own and a list of bad ones is out of date the day after:
 
 Paths compare case-insensitively: the host checkout sits on a case-insensitive
 filesystem, where ``.Claude/Settings.json`` is ``.claude/settings.json``.
+
+A separate rule refuses one command form for correctness: any ``git rev-parse`` under a
+``.claude/`` directory that asks for ``--git-common-dir`` or ``--git-dir`` without
+``--path-format=absolute`` before it in the same invocation. In a main checkout those
+options print a relative path, which breaks a command run from another directory. A
+refusal list of one is right here because the defect is one command form; the rule lives
+in this file because it already walks every tracked ``.claude/`` file.
 
 Each file is checked as staged and, where that differs, as it is on disk. A file the
 index has never seen is out of reach, and so is the host checkout's live working tree
@@ -53,6 +62,9 @@ ALLOWED_KEYS = frozenset({
 
 _KEY_LINE = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]|$)")
 _SYMLINK, _GITLINK = "120000", "160000"
+_REV_PARSE_REQUESTS = frozenset({"--git-common-dir", "--git-dir"})
+_REV_PARSE = re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?rev-parse")
+_REV_PARSE_OPT = re.compile(r"\s+(--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[^\s`,);]+)?)")
 
 
 def parse_ls_files(raw: bytes) -> list[tuple[str, str, str]]:
@@ -135,6 +147,31 @@ def frontmatter_problems(text: str) -> list[str]:
     return [*problems, "the frontmatter never closes"]
 
 
+def git_dir_requests(text: str) -> list[tuple[str, bool]]:
+    """Every ``--git-common-dir`` or ``--git-dir`` request in a ``git rev-parse``
+    invocation in ``text``, as ``(option, is_absolute)``.
+
+    An invocation starts at the word ``git``, takes an optional ``-C <path>`` and
+    ``rev-parse``, and then the longest run of ``--name`` or ``--name=value`` tokens
+    separated only by whitespace (including line breaks). Anything else ends the run.
+    ``--path-format=`` acts only on the options after it in the same invocation, and
+    git honours the last one, so the flag resets per invocation and updates left to
+    right.
+    """
+    found: list[tuple[str, bool]] = []
+    for match in _REV_PARSE.finditer(text):
+        absolute = False
+        pos = match.end()
+        while (opt := _REV_PARSE_OPT.match(text, pos)):
+            arg = opt.group(1)
+            pos = opt.end()
+            if arg.startswith("--path-format="):
+                absolute = arg == "--path-format=absolute"
+            elif arg in _REV_PARSE_REQUESTS:
+                found.append((arg, absolute))
+    return found
+
+
 def _git(*args: str) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
         [_GIT, "-C", str(ROOT), *args], capture_output=True, check=False)
@@ -177,6 +214,144 @@ class CommittedConfigTests(_NeedsGit):
                 problems += [f"{path}: {p}" for p in frontmatter_problems(text)]
         self.assertEqual(problems, [],
                          "committed Claude Code config that would act by itself")
+
+
+class GitDirRequestTests(_NeedsGit):
+
+    def test_committed_claude_files_use_absolute_git_dir_requests(self):
+        listing = _git("ls-files", "-z", "-s")
+        entries = parse_ls_files(listing.stdout) if listing.returncode == 0 else []
+        self.assertIn("Makefile", {path for _, _, path in entries},
+                      "git could not read the index here, so this checked nothing")
+        common_dir_seen = 0
+        problems = []
+        for _mode, blob, path in entries:
+            if not _under_claude(path):
+                continue
+            for raw in _versions(blob, path):
+                text = raw.decode("utf-8", "replace")
+                for option, is_absolute in git_dir_requests(text):
+                    if option == "--git-common-dir":
+                        common_dir_seen += 1
+                    if not is_absolute:
+                        problems.append(
+                            f"{path}: {option} without --path-format=absolute")
+        self.assertGreater(common_dir_seen, 0,
+                           "no --git-common-dir request found under .claude/; "
+                           "the scan may have stopped matching")
+        self.assertEqual(problems, [],
+                         "relative git rev-parse path request under .claude/")
+
+    def test_refused_requests(self):
+        cases = {
+            "bare --git-common-dir": (
+                "git rev-parse --git-common-dir",
+                [("--git-common-dir", False)],
+            ),
+            "bare --git-dir": (
+                "git rev-parse --git-dir",
+                [("--git-dir", False)],
+            ),
+            "flag after option": (
+                "git rev-parse --git-common-dir --path-format=absolute",
+                [("--git-common-dir", False)],
+            ),
+            "relative flag before option": (
+                "git rev-parse --path-format=relative --git-dir",
+                [("--git-dir", False)],
+            ),
+            "last flag wins": (
+                "git rev-parse --path-format=absolute --path-format=relative --git-dir",
+                [("--git-dir", False)],
+            ),
+            "mixed order before and after flag": (
+                "git rev-parse --git-dir --path-format=absolute --git-common-dir",
+                [("--git-dir", False), ("--git-common-dir", True)],
+            ),
+            "-C path before rev-parse": (
+                "git -C <path> rev-parse --git-dir",
+                [("--git-dir", False)],
+            ),
+            "flag does not carry across invocations": (
+                "git rev-parse --path-format=absolute --git-common-dir\n"
+                "git rev-parse --git-common-dir",
+                [("--git-common-dir", True), ("--git-common-dir", False)],
+            ),
+            "wrapped between git and rev-parse": (
+                "`git\n   rev-parse --git-dir`",
+                [("--git-dir", False)],
+            ),
+            "wrapped inside options run": (
+                "git rev-parse\n--git-common-dir",
+                [("--git-common-dir", False)],
+            ),
+            "wrapped inside parentheses and backticks": (
+                "(`git rev-parse --git-dir`)",
+                [("--git-dir", False)],
+            ),
+            "trailing comma after closing backtick": (
+                "`git rev-parse --git-common-dir`,",
+                [("--git-common-dir", False)],
+            ),
+            "trailing period directly after option": (
+                "git rev-parse --git-dir.",
+                [("--git-dir", False)],
+            ),
+            "path-format value with extra suffix": (
+                "git rev-parse --path-format=absolute.extra --git-dir",
+                [("--git-dir", False)],
+            ),
+        }
+        for label, (text, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(git_dir_requests(text), expected)
+
+    def test_accepted_requests_and_non_requests(self):
+        cases = {
+            "absolute before --git-common-dir": (
+                "git rev-parse --path-format=absolute --git-common-dir",
+                [("--git-common-dir", True)],
+            ),
+            "absolute before --git-dir": (
+                "git rev-parse --path-format=absolute --git-dir",
+                [("--git-dir", True)],
+            ),
+            "implementer wrapped backtick shape": (
+                "`git\n   rev-parse --path-format=absolute --git-dir --git-common-dir`",
+                [("--git-dir", True), ("--git-common-dir", True)],
+            ),
+            "absolute wrapped before --git-dir": (
+                "git rev-parse --path-format=absolute\n--git-dir",
+                [("--git-dir", True)],
+            ),
+            "non-option word ends run before prose": (
+                "git rev-parse HEAD\nprose naming --git-dir",
+                [],
+            ),
+            "closing backtick ends run directly after option": (
+                "`git rev-parse --show-toplevel` --git-dir",
+                [],
+            ),
+            "closing backtick ends run after --path-format=absolute": (
+                "`git rev-parse --path-format=absolute` --git-dir",
+                [],
+            ),
+            "comma between options ends run": (
+                "git rev-parse --show-toplevel, --git-dir",
+                [],
+            ),
+            "word boundary before git": (
+                "mygit rev-parse --git-dir",
+                [],
+            ),
+            "option name prefix only": (
+                "git rev-parse --git-dir-extra",
+                [],
+            ),
+        }
+        for label, (text, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(git_dir_requests(text), expected)
 
 
 class FrontmatterTests(unittest.TestCase):

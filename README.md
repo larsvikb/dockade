@@ -736,7 +736,7 @@ dockade/
     tier-setup.sh           # tier hook: materialize Claude user settings, the operator's merged over them
     claude-wrapper.sh       # the `claude` on PATH: adds --mcp-config and this launch's --settings
     user-settings.json      # baked template, materialized to /config each boot
-    instructions.md         # source of user-CLAUDE.md: its header, includes and vocabulary
+    instructions.md         # source of user-CLAUDE.md: its header, includes, own text and vocabulary
     user-CLAUDE.md          # the agent's user-scope instructions, rendered; installed the same way
     dotfiles/               # .bashrc.tier — tier-1 shell hook (claude-yolo alias)
   antigravity-sandbox/      # TIER 1 image — agy (Google's Antigravity CLI), governed egress

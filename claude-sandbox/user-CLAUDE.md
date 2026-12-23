@@ -100,3 +100,11 @@ is caught and can be skipped, and the item says how.
   a bulk one from a non-interactive caller does nothing while **still exiting 0**.
   Use `rm -f` or `command rm` when deleting many at once, and confirm a
   destructive step by its result rather than by its exit status.
+
+What follows is the Claude Code client's own behaviour, observed rather than
+enforced, and it may change with a release.
+
+- **A command that may read stdin or hang runs under `timeout N` from the first
+  try.** A Bash call's stdin may be an open socket, so a command reading it never
+  sees EOF and, without a `timeout`, runs on until the tool moves it to the
+  background. Start such a call with `exec </dev/null`.

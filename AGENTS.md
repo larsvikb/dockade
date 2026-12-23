@@ -82,6 +82,8 @@ only the invariants and conventions for working in the repo.
   - for new work, `tasks__propose`;
   - asked whether proposed tasks are still relevant,
     `.claude/skills/relevance-pass/SKILL.md`, launching `relevance-checker` agents;
+  - asked to help triage refined tasks, `.claude/skills/refined-triage/SKILL.md`, one
+    task at a time;
   - before drafting a plan for one of its tasks, `tasks__claim_plan`;
   - once the plan's review rounds are done, `tasks__submit_plan`;
   - asked to refine a task, the `planner` agent, which drafts it with a fresh

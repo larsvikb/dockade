@@ -1423,14 +1423,33 @@ class ToolAskCapTests(_ToolAskTestCase):
         self._ask(1), self._ask(2)
         refused = self._ask(3)
         self.assertIsNone(refused.approval_id)
-        self.assertIn("global tool asks", refused.refused)
+        self.assertEqual(refused.cap, "global")
+        self.assertIn("global tool asks, 2 at once", refused.refused)
         self.assertEqual(len(self._rows()), 2)
+
+    def test_a_non_positive_global_cap_is_permanent_and_still_counts(self):
+        for cap in (0, -1):
+            with self.subTest(cap=cap):
+                self._wipe()
+                cp.holds.MAX_TOOL_PENDING = cap
+                cp.holds.MAX_TOOL_PENDING_PER_CLIENT = 0
+                refused = self._ask(1)
+                self.assertIsNone(refused.approval_id)
+                self.assertIsNone(refused.cap)
+                self.assertIn(f"global tool asks, {cap} at once", refused.refused)
+                self.assertIn("refuses every ask", refused.refused)
+                self.assertEqual(cp.holds._saturation()["rejections"], 1)
+                self.assertEqual(cp.holds._saturation()["last_scope"],
+                                 "global tool asks")
 
     def test_over_the_per_client_cap_fails_closed_for_that_client_alone(self):
         cp.holds.MAX_TOOL_PENDING = 100
         cp.holds.MAX_TOOL_PENDING_PER_CLIENT = 2
         self._ask(1), self._ask(2)
-        self.assertIsNone(self._ask(3).approval_id)
+        refused = self._ask(3)
+        self.assertIsNone(refused.approval_id)
+        self.assertEqual(refused.cap, "client")
+        self.assertIn("client 172.30.0.2 tool asks, 2 at once", refused.refused)
         # Another sandbox is unaffected, which is the whole point of the scope.
         self.assertIsNotNone(self._ask(3, client="172.30.0.9").approval_id)
 
@@ -1451,7 +1470,7 @@ class ToolAskCapTests(_ToolAskTestCase):
         self._ask(1)
         self._ask(2)
         self.assertEqual(cp.holds._saturation()["rejections"], 1)
-        self.assertIn("tool asks", cp.holds._saturation()["last_scope"])
+        self.assertEqual(cp.holds._saturation()["last_scope"], "global tool asks")
 
     def test_a_joiner_is_never_refused_for_capacity_it_does_not_use(self):
         # The join sits BELOW the caps here and above them in ``_reserve_hold``, and
@@ -1483,6 +1502,8 @@ class ToolAskCapTests(_ToolAskTestCase):
         self.assertIsNotNone(self._ask(3).approval_id)
         refused = self._ask(4)
         self.assertIsNone(refused.approval_id)
+        self.assertEqual(refused.cap, "client")
+        self.assertIn("client 172.30.0.2 tool asks, 3 at once", refused.refused)
         # Says it was the agent's own withdrawals, and when the first slot comes back,
         # so the refusal does not read as an operator who is swamped.
         self.assertIn("2 of them withdrawn in the last 60s", refused.refused)
@@ -1506,6 +1527,17 @@ class ToolAskCapTests(_ToolAskTestCase):
         self.assertEqual(len(self._rows("expired")), 1)
         self.assertIsNotNone(self._ask(2).approval_id)
 
+    def test_a_finite_cooldown_filled_by_withdrawals_alone_is_still_busy(self):
+        cp.holds.MAX_TOOL_PENDING = 100
+        cp.holds.MAX_TOOL_PENDING_PER_CLIENT = 2
+        cp.holds.TOOL_WITHDRAW_COOLDOWN = 60
+        self._withdraw_ago(self._ask(1), 20)
+        self._withdraw_ago(self._ask(2), 10)
+        refused = self._ask(3)
+        self.assertIsNone(refused.approval_id)
+        self.assertEqual(refused.cap, "client")
+        self.assertIn("2 of them withdrawn in the last 60s", refused.refused)
+
     def test_an_infinite_cooldown_refuses_rather_than_raising(self):
         # A setting that means "a withdrawal never frees its slot" must still come
         # back as a refusal, which is audited, and not as an exception.
@@ -1515,6 +1547,19 @@ class ToolAskCapTests(_ToolAskTestCase):
         self._withdraw_ago(self._ask(1), 10 ** 6)
         refused = self._ask(2)
         self.assertIsNone(refused.approval_id)
+        self.assertIsNone(refused.cap)
+        self.assertIn("stops counting never", refused.refused)
+        self.assertEqual(cp.holds._saturation()["rejections"], 1)
+
+    def test_an_infinite_cooldown_with_a_pending_ask_is_still_busy(self):
+        cp.holds.MAX_TOOL_PENDING = 100
+        cp.holds.MAX_TOOL_PENDING_PER_CLIENT = 2
+        cp.holds.TOOL_WITHDRAW_COOLDOWN = float("inf")
+        self._withdraw_ago(self._ask(1), 10 ** 6)
+        self.assertIsNotNone(self._ask(2).approval_id)
+        refused = self._ask(3)
+        self.assertIsNone(refused.approval_id)
+        self.assertEqual(refused.cap, "client")
         self.assertIn("stops counting never", refused.refused)
 
     def test_the_slot_comes_back_once_the_cooldown_has_passed(self):
@@ -1557,6 +1602,7 @@ class ToolAskCapTests(_ToolAskTestCase):
         refused = cp.holds._register_tool_ask("mcp-github", "issue_write",
                                               {"body": "x" * 200})
         self.assertIsNone(refused.approval_id)
+        self.assertIsNone(refused.cap)
         self.assertIn("ceiling", refused.refused)
         self.assertEqual(self._rows(), [])
         self.assertEqual(cp.holds._saturation()["rejections"], 0)

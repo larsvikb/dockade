@@ -6540,6 +6540,8 @@ class ToolAuthorizeDecisionTests(_ToolBridgeTestCase):
                             args={"body": "x" * (cp.holds.TOOL_ARGS_MAX + 1)})
         self.assertEqual(answer["decision"], "deny")
         self.assertIn("ceiling", answer["reason"])
+        self.assertNotIn("refusal", answer)
+        self.assertNotIn("cap", answer)
         self.assertEqual(cp.holds._list_tool_asks(), [])
 
     def test_a_saturated_queue_denies_and_is_reported_in_the_one_banner(self):
@@ -6553,6 +6555,8 @@ class ToolAuthorizeDecisionTests(_ToolBridgeTestCase):
                 "ask")
             answer = _tool_call(tool="create_pull_request", args={"n": 2})
         self.assertEqual(answer["decision"], "deny")
+        self.assertEqual(answer["refusal"], "busy")
+        self.assertEqual(answer["cap"], "global")
         self.assertIn("fail-closed", answer["reason"])
         saturation = cp.holds._saturation()
         self.assertEqual(saturation["rejections"], 1)
@@ -12688,6 +12692,8 @@ class PreparingAskTests(_RunFirstCase):
         with mock.patch.object(cp.holds, "MAX_TOOL_PENDING_PER_CLIENT", 1):
             answer = _tool_call(tool="get_message", args={"id": "other"})
         self.assertEqual(answer["decision"], "deny")
+        self.assertEqual(answer["refusal"], "busy")
+        self.assertEqual(answer["cap"], "client")
         self.assertIn("tool ask capacity exceeded", answer["reason"])
 
     def test_a_claim_answers_pending_marked_run_first(self):

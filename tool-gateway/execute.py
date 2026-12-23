@@ -569,10 +569,38 @@ def call(name: str, arguments: object, client: str | None,
              if ran else "Nothing has run."),
             ran,
             joined_note=bool(answer.get("joined")) and not ran)
+    if decision == "deny" and answer.get("refusal") == "busy":
+        return _busy_text(why, answer.get("cap"))
     # Every other answer is a deny, INCLUDING one this code does not recognise. The
     # control plane already refuses that way; repeating it here means a bridge that
     # answered something new could not turn into a grant on the way through.
     return text_result(f"Denied: {why}. This will not succeed on retry.", is_error=True)
+
+
+def _busy_text(why: str, cap: object) -> dict:
+    """The result for a capacity refusal (``decision == "deny"`` and
+    ``refusal == "busy"``): why, that nothing ran, when it can clear, and the bound
+    on retrying. Numbers stay in ``why`` so none here can go stale. A missing or
+    unknown ``cap`` gets the global wording."""
+    if cap == "client":
+        scope = (
+            "This was refused because too many held calls are waiting from this "
+            "sandbox, pending or recently withdrawn, every session in it counted; this "
+            "call can succeed once one is answered or expires, or once a withdrawn "
+            "one stops counting where the reason says so.")
+    else:
+        scope = (
+            "This was refused because too many held calls are waiting across all "
+            "sandboxes, counting this sandbox's if any; this call can succeed once any "
+            "clears.")
+    return text_result(
+        f"Denied: {why}. Nothing ran. {scope} Collect your own pending calls with "
+        f"{surface.RESUME_TOOL}, passing wait_seconds, before calling this again; "
+        f"with none pending, retry one refused call once after a minute; refused "
+        f"again, say so and send no more held calls until one clears; calling a tool "
+        f"again with identical arguments while its first call is pending joins it "
+        f"rather than counting.",
+        is_error=True)
 
 
 def _pending_text(tool: str, server: str, resume_token: str, answer: dict,

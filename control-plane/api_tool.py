@@ -132,8 +132,9 @@ def tool_authorize(req: ToolCallRequest) -> dict:
     return with).
 
     Always a 200 and always an answer, like ``authorize``. A malformed name, an
-    unregistered or disabled server, an oversized payload and a saturated queue all
-    come back as `deny` with a reason, since the gateway acts on each the same way.
+    unregistered or disabled server and an oversized payload come back as `deny` with
+    a reason; a saturated queue's `deny` (when waiting can clear it) also carries
+    ``refusal: "busy"`` and ``cap``, and the gateway words it apart.
 
     NOTHING HERE IS CACHEABLE: an operator's `deny` that waits for a TTL is not a deny
     (DESIGN.md, "The gateway pulls"). The roster is the half that may be polled.
@@ -210,7 +211,11 @@ def tool_authorize(req: ToolCallRequest) -> dict:
         store._audit("deny", stage="tool-call", client=req.client,
                      client_class=client_class, server=server or None, tool=tool or None,
                      reason=f"{tool} on {server}: {ask.refused}")
-        return {"decision": "deny", "reason": ask.refused}
+        answer = {"decision": "deny", "reason": ask.refused}
+        if ask.cap is not None:
+            answer["refusal"] = "busy"
+            answer["cap"] = ask.cap
+        return answer
 
     # `hold`, not a new word: the vocabulary (audit.KINDS) is shared with the audit
     # filters and the page's <option> list, with no compiler between them. The reason

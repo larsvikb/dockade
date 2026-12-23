@@ -15,4 +15,6 @@
   want a held call, `withdraw_tool_call` with the same id takes the question back —
   use it the moment your plan changes. A tool whose description begins
   "Approval required" is one of these, so you can plan around it rather than
-  discover it. A refusal says retrying will not help, and means it.
+  discover it. A refusal says whether retrying can help, and means it: most say it
+  will not; one saying "too many held calls are waiting" says when it can succeed
+  and how often to try.

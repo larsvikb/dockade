@@ -699,13 +699,17 @@ class ToolAsk(NamedTuple):
 
     Two handles on one ask, for two parties: ``approval_id`` is the operator's, and
     never leaves the control plane; ``resume_token`` is the agent's, and is the only
-    one claim and withdraw accept (``_ask_by_token``)."""
+    one claim and withdraw accept (``_ask_by_token``).
+
+    ``cap`` is ``"global"`` or ``"client"`` only on a capacity refusal that waiting
+    can clear (``_refuse_tool``); every other refusal leaves it None."""
     approval_id: str | None
     joined: bool
     refused: str | None
     deadline: float
     resume_token: str | None = None
     run_first: bool = False
+    cap: str | None = None
 
 
 def _expire_tool_asks() -> int:
@@ -868,7 +872,7 @@ def _register_tool_ask(server: str, tool: str, args: object,
                                or row["result_sha256"] is not None)
 
         if len(pending) >= MAX_TOOL_PENDING:
-            return _refuse_tool("global tool asks")
+            return _refuse_tool("global tool asks", MAX_TOOL_PENDING)
         if client is not None and MAX_TOOL_PENDING_PER_CLIENT > 0:
             # Withdrawn WHILE PENDING only (``resolved_by`` NULL): an approved ask
             # withdrawn later already cost a human decision, which paces it.
@@ -883,14 +887,19 @@ def _register_tool_ask(server: str, tool: str, args: object,
             if (sum(1 for r in pending if r["client"] == client) + len(cooling)
                     >= MAX_TOOL_PENDING_PER_CLIENT):
                 detail = ""
+                clearable = True
                 if cooling:
                     # Not finite when the cooldown is set to inf: then it never does.
                     frees = cooling[0] + TOOL_WITHDRAW_COOLDOWN - now
+                    clearable = (math.isfinite(frees)
+                                 or len(cooling) < MAX_TOOL_PENDING_PER_CLIENT)
                     detail = (f"; {len(cooling)} of them withdrawn in the last "
                               f"{TOOL_WITHDRAW_COOLDOWN:g}s, and the oldest stops "
                               + (f"counting in {math.ceil(frees)}s"
                                  if math.isfinite(frees) else "counting never"))
-                return _refuse_tool(f"client {client} tool asks", detail)
+                return _refuse_tool(f"client {client} tool asks",
+                                    MAX_TOOL_PENDING_PER_CLIENT, detail,
+                                    clearable=clearable)
 
         approval_id = uuid.uuid4().hex
         # Minted apart from the id, never derived from it, so knowing one says
@@ -908,19 +917,34 @@ def _register_tool_ask(server: str, tool: str, args: object,
         return ToolAsk(approval_id, False, None, deadline, resume_token, run_first)
 
 
-def _refuse_tool(scope: str, detail: str = "") -> ToolAsk:
+def _refuse_tool(scope: str, limit: int, detail: str = "",
+                 clearable: bool = True) -> ToolAsk:
     """Record an over-cap tool ask in the ONE saturation account and refuse it.
     Caller holds ``_LOCK``.
 
     One account for every surface, so an operator reads one banner. ``last_host`` is
     left alone: the banner's subject field is host-shaped, and the scope string says
     what this was. ``detail`` reaches the refusal only, since it may be relative to
-    now and the account outlives the moment."""
+    now and the account outlives the moment.
+
+    ``cap`` names the scope only when waiting can clear the refusal: a global cap at
+    0 or below refuses every ask by configuration, and an unclearable per-client
+    refusal (withdrawn asks alone filling the cap under an infinite cooldown) never
+    drains either."""
     _SATURATION["count"] = int(_SATURATION["count"]) + 1  # type: ignore[arg-type]
     _SATURATION["last_ts"] = time.time()
     _SATURATION["last_scope"] = scope
+    where = f"{scope}, {limit} at once"
+    if limit <= 0:
+        cap = None
+        where = f"{where}; refuses every ask"
+    elif clearable:
+        cap = "global" if scope == "global tool asks" else "client"
+    else:
+        cap = None
     return ToolAsk(None, False,
-                   f"tool ask capacity exceeded ({scope}{detail}) — fail-closed", 0.0)
+                   f"tool ask capacity exceeded ({where}{detail}) — fail-closed",
+                   0.0, cap=cap)
 
 
 # What either ask lookup returns. Of the sandbox id only whether there is one, which a

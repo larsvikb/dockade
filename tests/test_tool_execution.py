@@ -23,6 +23,7 @@ import hashlib
 import io
 import ipaddress
 import json
+import pathlib
 import re
 import socket
 import threading
@@ -198,6 +199,85 @@ class DecisionTests(ExecutionTestCase):
         self.answer = {"decision": "deny", "reason": "disabled"}
         self.assertIn("not succeed on retry",
                       self.text(self.execute.call("mcp-github__x", {}, None)))
+
+    def test_a_busy_deny_explains_when_it_clears_and_bounds_retries(self):
+        fragment = (pathlib.Path(__file__).resolve().parent.parent
+                    / "sandbox-common" / "instructions" / "cloud-tier"
+                    / "held-calls.md").read_text()
+        match = re.search(r'one saying "([^"]+)"', fragment)
+        self.assertIsNotNone(match)
+        quoted = match.group(1)
+
+        texts = {}
+        for cap, why in (
+            ("client", "tool ask capacity exceeded (client 172.30.0.5 tool asks, "
+                       "4 at once; 1 of them withdrawn in the last 60s, and the oldest "
+                       "stops counting in 12s) — fail-closed"),
+            ("global", "tool ask capacity exceeded (global tool asks, 12 at once) "
+                       "— fail-closed"),
+        ):
+            with self.subTest(cap=cap):
+                self.called.clear()
+                self.answer = {"decision": "deny", "reason": why,
+                               "refusal": "busy", "cap": cap}
+                result = self.execute.call("mcp-github__create_pr", {}, "172.30.0.5")
+                self.assertEqual(self.called, [])
+                self.assertTrue(result["isError"])
+                text = self.text(result)
+                texts[cap] = text
+                self.assertTrue(text.startswith(f"Denied: {why}. Nothing ran. "))
+                self.assertNotIn("not succeed on retry", text)
+                self.assertIn(quoted, text)
+                self.assertIn("resume_tool_call", text)
+                self.assertIn("wait_seconds", text)
+                self.assertIn("once after a minute", text)
+                self.assertIn("send no more held calls", text)
+                self.assertIn("identical arguments while its first call is pending "
+                              "joins it rather than counting", text)
+
+        self.assertIn("pending or recently withdrawn", texts["client"])
+        self.assertIn("every session in it counted", texts["client"])
+        self.assertIn("once one is answered or expires, or once a withdrawn one "
+                      "stops counting where the reason says so",
+                      texts["client"])
+        self.assertIn("across all sandboxes, counting this sandbox's if any",
+                      texts["global"])
+        self.assertIn("once any clears", texts["global"])
+        self.assertNotIn("withdraw", texts["global"].lower())
+
+        # Missing or unknown cap falls back to the global wording.
+        why = "tool ask capacity exceeded (global tool asks, 12 at once) — fail-closed"
+        for answer in (
+            {"decision": "deny", "reason": why, "refusal": "busy"},
+            {"decision": "deny", "reason": why, "refusal": "busy", "cap": "other"},
+            {"decision": "deny", "reason": why, "refusal": "busy", "cap": None},
+        ):
+            with self.subTest(answer=answer):
+                self.called.clear()
+                self.answer = answer
+                result = self.execute.call("mcp-github__create_pr", {}, "172.30.0.5")
+                self.assertEqual(self.called, [])
+                self.assertTrue(result["isError"])
+                self.assertEqual(self.text(result), texts["global"])
+
+    def test_an_unknown_refusal_or_non_deny_busy_keeps_the_permanent_text(self):
+        for answer in (
+            {"decision": "deny", "reason": "nope", "refusal": "later"},
+            {"decision": "deny", "reason": "nope", "refusal": None},
+            {"decision": "deny", "reason": "nope", "refusal": ""},
+            {"decision": "maybe", "reason": "nope", "refusal": "busy"},
+            {"decision": "DENY", "reason": "nope", "refusal": "busy"},
+            {"decision": None, "reason": "nope", "refusal": "busy"},
+        ):
+            with self.subTest(answer=answer):
+                self.called.clear()
+                self.answer = answer
+                result = self.execute.call("mcp-github__create_pr", {}, "172.30.0.5")
+                self.assertEqual(self.called, [])
+                self.assertTrue(result["isError"])
+                text = self.text(result)
+                self.assertEqual(text, "Denied: nope. This will not succeed on retry.")
+                self.assertNotIn("send no more held calls", text)
 
     def test_an_unrecognised_decision_is_a_deny(self):
         # The store is a file on a volume and the bridge is another process. Anything

@@ -18,7 +18,15 @@ Everything else here is mechanics.
 
 ## Setting up
 
-You need **Docker** and **GNU make**. That is enough to run the project.
+Every launch needs **Docker** and `bash`: the launchers (`./run-claude-sandbox.sh` and
+its siblings) are bash scripts and need no make. Running the project through make
+(`make up`, `make check`) also needs **GNU make 3.82 or later**: the Makefile sets
+`.ONESHELL` and `.SHELLFLAGS`, which make 3.81, still macOS's stock make, ignores without
+a word, so multi-line recipes such as `make up`'s secrets checks break. A launch with an
+operator image layer (`~/.config/dockade/<tier>/Dockerfile`; README.md, "Your own tools
+in the image") also needs `bash` 4 or later and the GNU userland the gate paragraph
+below names: the layer's manifest is built with GNU `find`'s `-printf`, which BSD `find`
+lacks, and refuses to build without `sha256sum`.
 
 For the full gate you also want `shellcheck`, `hadolint`, `ruff`, `yamllint`, `node`,
 `git`, `python3`, `jq` and `age` (which provides `age-keygen` too). You do not have to

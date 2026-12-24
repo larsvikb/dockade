@@ -2814,14 +2814,27 @@ sc_clamp_cpus() {
 #
 # Deliberately NOT `timedatectl`: it is the tidy answer and it needs systemd,
 # which this launcher has already been bitten by once on hosts without
-# systemd-resolved. A file read and a readlink work everywhere.
+# systemd-resolved. A file read works everywhere; `readlink -f` does not (macOS
+# before 12.3 and other non-GNU builds reject `-f`), and under the launchers'
+# `set -e` its failure would end the launch, so a failed one leaves the zone to UTC.
+#
+# The work is in _sc_host_timezone_from, which takes the three paths as arguments
+# only so tests/test_launcher_lib.py can reach the symlink branch whatever the
+# runner's /etc holds. Nothing is read from the environment, so this adds no
+# launcher setting.
 #
 # Only ever a zone NAME, passed as an env var — no host path is mounted to
 # achieve it, so "never give the sandbox a direct path to anything" is untouched.
 # And a name the image's tzdata does not carry degrades to UTC inside glibc, which
 # is where this started, so a bad guess costs nothing.
-# shellcheck disable=SC2034  # SC_TZ is consumed by the sourcing launcher, not here
 sc_host_timezone() {
+    _sc_host_timezone_from /etc/timezone /etc/localtime /usr/share/zoneinfo
+}
+
+# _sc_host_timezone_from <timezone-file> <localtime> <zoneinfo>   -> sets SC_TZ
+# shellcheck disable=SC2034  # SC_TZ is consumed by the sourcing launcher, not here
+_sc_host_timezone_from() {
+    local timezone_file="$1" localtime="$2" zoneinfo="$3"
     SC_TZ="UTC"
 
     if [ -n "${TZ:-}" ]; then
@@ -2830,18 +2843,18 @@ sc_host_timezone() {
     fi
 
     local zone
-    if [ -r /etc/timezone ]; then
-        zone="$(tr -d '[:space:]' < /etc/timezone)"
+    if [ -r "$timezone_file" ]; then
+        zone="$(tr -d '[:space:]' < "$timezone_file")"
         if [ -n "$zone" ]; then
             SC_TZ="$zone"
             return 0
         fi
     fi
 
-    if [ -L /etc/localtime ]; then
-        zone="$(readlink -f /etc/localtime 2>/dev/null)"
+    if [ -L "$localtime" ]; then
+        zone="$(readlink -f "$localtime" 2>/dev/null)" || zone=""
         case "$zone" in
-            /usr/share/zoneinfo/?*) SC_TZ="${zone#/usr/share/zoneinfo/}" ;;
+            "$zoneinfo"/?*) SC_TZ="${zone#"$zoneinfo"/}" ;;
         esac
     fi
 }

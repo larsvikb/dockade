@@ -159,12 +159,14 @@ report.
   close it either: any credential at rest on the host is readable by that same process.
   A human-presence gesture the host cannot replay, checked by the control plane on every
   write that can grant or widen standing policy, would narrow forgery of those grants,
-  not close it: a host process with the operator's Docker access writes the stores
-  directly, the audit rows included, so the in-scope "Defeating the audit record" item
-  does not cover that path. The task registry's operator writes stay uncovered whatever
-  the control plane checks, since they go to the registry's own listener. See
-  `DESIGN.md`, "The ceiling on host-local forgery", and "Browser-facing guards on the
-  frontend (and their honest limit)" in `control-plane-ui/DESIGN.md`.
+  not close it: a host process running as the operator defeats it. Through the
+  operator's Docker access it writes the stores directly, the audit rows included;
+  without that access it edits the checkout that the operator's next `make` target (such
+  as `make up`) runs. The in-scope "Defeating the audit record" item covers neither
+  path. The task registry's operator writes stay uncovered whatever the control plane
+  checks, since they go to the registry's own listener. See `DESIGN.md`, "The ceiling on
+  host-local forgery", and "Browser-facing guards on the frontend (and their honest
+  limit)" in `control-plane-ui/DESIGN.md`.
 - **The read-write workspace bind mount as a delayed path to host execution.**
   Anything the agent writes there — a git hook, a build script, `.envrc`, an editor
   task file, Claude Code project config such as a skill or `settings.local.json` —

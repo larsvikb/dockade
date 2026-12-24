@@ -1595,25 +1595,30 @@ that same process, so it adds friction and a secret to manage without changing t
 outcome.
 
 **The ceiling on host-local forgery.** A human-presence gesture (WebAuthn user-presence,
-or an out-of-band confirm) would close forgery of a grant by a process that reaches the
-loopback ports or a network the host is on, but not the Docker daemon — and only if the
-control plane itself checks it, in the backend, on every write that can grant or widen
-standing policy: `resolve`, and the rule and server writes that do so (writing an egress
-or git rule, revoking a block, enabling an MCP server that already has `allow`
+or an out-of-band confirm) would close forgery of a grant by a process that does not run
+as the operator, reaching the loopback ports or a network the host is on — and only if
+the control plane itself checks it, in the backend, on every write that can grant or
+widen standing policy: `resolve`, and the rule and server writes that do so (writing an
+egress or git rule, revoking a block, enabling an MCP server that already has `allow`
 rules). A host process reaches the management listener directly, not only through the UI
 relay, so a check on the relay's routes alone is walked around. On `resolve` alone it
-closes only a forged resolve. Even then, a WebAuthn gesture holds only while the
-operator touches the authenticator when they asked to, since a host process can raise
-the browser's or the platform's prompt itself. It does not close the threat named above.
-Code reaching host execution through the workspace bind mount runs as the operator, and
-dockade's make targets drive `docker` as that user (the docker group, Docker Desktop or
-rootless Docker). That code can `docker exec` into the control plane or the task
-registry and write `control.db` or `tasks.db` directly, approval and audit rows
-included, read anything in either container, or rebuild an image from changed source —
-none of it through an API a presence check could guard. So presence moves forgery off
-the loopback API onto the Docker socket, and no further: while the bind mount exists and
-the approval surface must be reachable by a human who is on the host, no purely
-host-side control survives host code execution.
+closes only a forged resolve. Even then, a WebAuthn gesture holds only while the operator
+touches the authenticator when they asked to, since a host process can raise the
+browser's or the platform's prompt itself. It does not close the threat named above.
+Anyone who can get code run as the operator's user counts as the operator here: for
+example root, a user the Docker daemon answers, or one who can write the operator's
+checkout or home. Code reaching host execution through the workspace bind mount runs as
+the operator, which gives it two ways around a presence check. First, dockade's make
+targets drive `docker` as that user (the docker group, Docker Desktop or rootless
+Docker), so that code can `docker exec` into the control plane or the task registry and
+write `control.db` or `tasks.db` directly, approval and audit rows included, read
+anything in either container, or rebuild an image from changed source — none of it
+through an API a presence check could guard. Second, needing no Docker access of its own,
+it can edit the checkout — the Makefile, compose files, control-plane source — that the
+operator's next `make` target (such as `make up`) runs with the operator's Docker access.
+So presence moves forgery off the loopback API onto the operator's own user, and no
+further: while the bind mount exists and the approval surface must be reachable by a
+human who is on the host, no purely host-side control survives host code execution.
 
 **Approval provenance — detection where prevention is not available.** Given that
 ceiling, the frontend and backend at least make a forged approval through the API
@@ -3099,13 +3104,12 @@ shares with tier 1". What is open here:
   It narrows host-local forgery of an approval rather than closing it: see "The ceiling
   on host-local forgery" (the browser-enforced limit it answers is "Browser-facing
   guards on the frontend (and their honest limit)" in `control-plane-ui/DESIGN.md`).
-  Worth building where that narrowing
-  is the whole threat — a deployment where the operator's user has no Docker access — or
-  when the PRF work (task 385) needs the credential anyway, not because "the UI has no
-  auth"; naive auth does not help, since any credential at rest on the host is readable
-  by the same process. The MCP gateway raises the stakes of this item without
-  changing its reasoning: a forged egress approval lets a socket out, a forged `ask`
-  sends the mail.
+  Worth building where that narrowing is the whole threat — a deployment where untrusted
+  code never runs as the operator's user — or when the PRF work (task 385) needs the
+  credential anyway, not because "the UI has no auth"; naive auth does not help, since
+  any credential at rest on the host is readable by the same process. The MCP gateway
+  raises the stakes of this item without changing its reasoning: a forged egress
+  approval lets a socket out, a forged `ask` sends the mail.
 - **`boundary-check.sh` manufactures the most alarming rows the audit log can hold** —
   control-plane relay attempts, SNI fronting, metadata-IP SSRF — and they are
   indistinguishable from an agent genuinely attempting them. That is arguably correct:

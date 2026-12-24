@@ -155,9 +155,15 @@ report.
 - **A process already running on the host forging an approval or an operator write.**
   The approval API is reachable by anything on the host, and so is the task registry's
   operator listener, since the host holds an address on its network; the frontend's
-  guards are browser-enforced, so they do not constrain it. Authentication would not close it either: any
-  credential at rest on the host is readable by that same process. Closing it needs a
-  human-presence gesture the host cannot replay. See "Browser-facing guards on the
+  guards are browser-enforced, so they do not constrain it. Authentication would not
+  close it either: any credential at rest on the host is readable by that same process.
+  A human-presence gesture the host cannot replay, checked by the control plane on every
+  write that can grant or widen standing policy, would narrow forgery of those grants,
+  not close it: a host process with the operator's Docker access writes the stores
+  directly, the audit rows included, so the in-scope "Defeating the audit record" item
+  does not cover that path. The task registry's operator writes stay uncovered whatever
+  the control plane checks, since they go to the registry's own listener. See
+  `DESIGN.md`, "The ceiling on host-local forgery", and "Browser-facing guards on the
   frontend (and their honest limit)" in `control-plane-ui/DESIGN.md`.
 - **The read-write workspace bind mount as a delayed path to host execution.**
   Anything the agent writes there — a git hook, a build script, `.envrc`, an editor

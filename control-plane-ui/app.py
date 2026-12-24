@@ -41,8 +41,9 @@ they are BROWSER-ENFORCED. A process running on the host sets any header it like
 so it can still reach this API. That matters here specifically because the agent's
 RW workspace bind mount is an acknowledged (delayed) path to host execution — see
 DESIGN.md. Authentication would not fix it either, as any credential at rest on the
-host is readable by that same process; closing it needs a human-presence gesture
-the host cannot replay. What this app does instead is make the attempt VISIBLE: it
+host is readable by that same process; a human-presence gesture the host cannot
+replay would narrow it, not close it (DESIGN.md, "The ceiling on host-local
+forgery"). What this app does instead is make the attempt VISIBLE: it
 strips client-supplied provenance headers and asserts the real peer address, which
 the backend records on the approval row and in the audit reason (`_actor` there).
 """

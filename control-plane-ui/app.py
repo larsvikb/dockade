@@ -89,9 +89,10 @@ UI_INDEX = os.environ.get("CONTROL_UI_INDEX", "/opt/control-plane-ui/index.html"
 # directory and ui-common/, and to what the modules import from each other.
 UI_DIR = os.environ.get("CONTROL_UI_DIR", "/opt/control-plane-ui")
 UI_MODULES = frozenset({"app.js", "audit.js", "dom.js", "egress-rules.js", "escape.js",
-                        "grants.js", "holds.js", "leases.js", "list-status.js",
-                        "mcp.js", "payload.js", "policy-export.js", "provenance.js",
-                        "saturation.js", "status.js", "stream.js", "time.js"})
+                        "git.js", "grants.js", "holds.js", "leases.js",
+                        "list-status.js", "mcp.js", "payload.js", "policy-export.js",
+                        "provenance.js", "saturation.js", "status.js", "stream.js",
+                        "time.js"})
 # The path behind each name, built here from the list and never from a request: the
 # name off the URL only picks an entry, so no string a caller sent reaches the
 # filesystem — which is also what lets a scanner see it, rather than having to trust
@@ -160,6 +161,22 @@ _RELAY_ROUTES = (
     # the id-bounded shape is what keeps a path segment from becoming a traversal
     # primitive, and that reasoning does not depend on which direction the call moves.
     ("POST", re.compile(r"^/api/egress/leases/[0-9]{1,19}/revoke$")),
+    # ── Git surface: standing repo rules and timed repo leases ────────────────
+    # Same class as the egress rules above, except there is no edit route: a change
+    # is a revoke and a create.
+    ("GET", re.compile(r"^/api/git/rules$")),
+    # Grants fetches: a standing allow decides later fetches with no hold.
+    ("POST", re.compile(r"^/api/git/rules$")),
+    # Digit-bounded, like the egress rule ids. Deleting a block rule LOOSENS policy
+    # — unlike revoking an egress rule, this route takes no body (there is no edit
+    # that could change what an id names), so only the Sec-Fetch-Site/Origin guard
+    # stands in front of a cross-site form POST.
+    ("POST", re.compile(r"^/api/git/rules/[0-9]{1,19}/revoke$")),
+    # Timed repo grants: read, and taken back. No collection POST — a lease is only
+    # created by resolving a repo card.
+    ("GET", re.compile(r"^/api/git/leases$")),
+    # Revoking TIGHTENS: ends a live lease early.
+    ("POST", re.compile(r"^/api/git/leases/[0-9]{1,19}/revoke$")),
     # ── MCP servers: which of the running servers policy may be written about ──
     # None of these four grants, which is worth saying because they are writes on the
     # crown jewel's relay and a reader will ask. Registering leaves `enabled=0` with no

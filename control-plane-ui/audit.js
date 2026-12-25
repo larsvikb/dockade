@@ -68,10 +68,10 @@ const AUDIT_STATUS_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/;
 // names it only in its stage: `ingest-egress`, `ingest-tool`, `ingest-loop`. The cell
 // takes what follows the `ingest-`, so the row reads `ingest-egress · egress`.
 //
-// `host` wins where both are present, because a row that has one is an egress decision
-// and the host IS its identity. Nothing sets both today.
+// `repo` wins where both are present, because every git-surface row sets `host` to
+// `policy.REPO_HOST` (github.com) as well, while the repo IS its identity.
 function auditTarget(r) {
-  return (r && r.host) || toolSubject(r) || ingestSubject(r);
+  return (r && r.repo) || (r && r.host) || toolSubject(r) || ingestSubject(r);
 }
 
 const AUDIT_INGEST = "ingest";

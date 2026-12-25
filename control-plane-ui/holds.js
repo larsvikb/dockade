@@ -22,7 +22,7 @@ import { durationWords, fmtStamp, fmtTime } from "./time.js";
 // ~120s — shifted every card below it upwards between the operator's eye and their
 // click, on a row of buttons that GRANT EGRESS. It also discarded the `disabled`
 // state a resolve in flight had just set.
-// Card kinds this page knows how to draw. The queue is ONE list over two builders
+// Card kinds this page knows how to draw. The queue is ONE list over three builders
 // (holds.py, `_pending_payload`), so the payload can carry a kind this version of the
 // script has never seen — a backend one step ahead of the page, which in this repo
 // means a container rebuilt while the browser tab stayed open.
@@ -32,7 +32,52 @@ import { durationWords, fmtStamp, fmtTime } from "./time.js";
 // the same list, so the page can never say "3 waiting" over two visible cards. Showing
 // fewer than exist is a compromise either way — but a wrong NUMBER is the one that
 // makes an operator think they have finished a queue they have not.
-export const RENDERABLE_KINDS = ["egress", "tool"];
+//
+// What differs between the ladder-shaped card kinds (egress and repo): what the card
+// is about, its action ladder, how a persist pattern is a wildcard and its warning,
+// the fallback option when an older payload omits `persist_options`, the noun a once
+// answer reports, and the tooltip when a client cannot be leased or persisted. A repo
+// card has no `allow_once`: one fetch is an advertisement GET followed by one or more
+// upload-pack POSTs, so a one-request allow does not fit.
+export const LADDER_KINDS = {
+  egress: {
+    subject: a => a.host || "an unnamed host",
+    actions: [
+      ["allow_once", "Allow once", "allow"],
+      ["allow_lease", null, "allow"],
+      ["allow_persist", "Allow + persist rule", "allow"],
+      ["deny_once", "Deny once", "deny"],
+      ["deny_persist", "Deny + persist rule", "deny"],
+    ],
+    isWild: pattern => pattern.startsWith("."),
+    wildWarn: pattern =>
+      `⚠ Wildcard: this covers ${pattern.slice(1)} and every subdomain of ` +
+      "it, including hosts nothing has requested yet.",
+    fallbackOption: a => ({ pattern: (a.host || "").toLowerCase(),
+                            scope: "exact host" }),
+    onceNoun: "this request only",
+    unclassifiedHint: "decide this request with a once action",
+  },
+  repo: {
+    subject: a => a.repo || "an unnamed repo",
+    actions: [
+      ["allow_lease", null, "allow"],
+      ["allow_persist", "Allow + persist rule", "allow"],
+      ["deny_once", "Deny once", "deny"],
+      ["deny_persist", "Deny + persist rule", "deny"],
+    ],
+    isWild: pattern => pattern.endsWith("/*"),
+    wildWarn: pattern =>
+      `⚠ Wildcard: this covers every repo under ${pattern.slice(0, -1)}, ` +
+      "including repos nothing has requested yet.",
+    fallbackOption: a => ({ pattern: (a.repo || "").toLowerCase(),
+                            scope: "exact repo" }),
+    onceNoun: "this fetch only",
+    unclassifiedHint: "decide this fetch with deny-once",
+  },
+};
+
+export const RENDERABLE_KINDS = [...Object.keys(LADDER_KINDS), "tool"];
 
 // A card with no `kind` at all is treated as egress, and that is not leniency for its
 // own sake: it is the shape every payload had before the tool surface existed, so a
@@ -386,10 +431,12 @@ export function conflictDeparture(status) {
 }
 
 // What a `+ persist` click is about to write, for the confirm step. The pattern is
-// reported VERBATIM next to its scope rather than described, because exact-host and
-// whole-subtree differ by one leading dot and that dot is the entire grant.
-export function persistPreview(action, option) {
+// reported VERBATIM next to its scope rather than described, because exact and
+// wildcard patterns differ by a single leading dot (egress) or trailing `/*` (repo),
+// and that marker is the entire grant.
+export function persistPreview(action, option, kind = "egress") {
   const pattern = (option && option.pattern) || "";
+  const spec = LADDER_KINDS[kind] || LADDER_KINDS.egress;
   return {
     // Defaults to the SAFER reading if the action is somehow absent: a preview that
     // says "block" where an allow was meant is caught by the operator; the reverse
@@ -397,10 +444,10 @@ export function persistPreview(action, option) {
     verb: (action || "").startsWith("allow") ? "allow" : "block",
     pattern,
     scope: (option && option.scope) || "",
-    // Flagged separately so the UI can shout about it: a wildcard covers hosts that
+    // Flagged separately so the UI can shout about it: a wildcard covers targets that
     // have never been requested, and decides them with nobody asked until the rule is
     // revoked or narrowed.
-    wild: pattern.startsWith("."),
+    wild: spec.isWild(pattern),
     // A standing rule already holding this pattern. `conflict` is the case the backend
     // REFUSES: nothing here replaces a rule, so persisting the opposite action would
     // have written nothing while reporting success. `redundant` is harmless — the
@@ -447,27 +494,28 @@ export function requestsLabel(n) {
 // ARRIVALS only. A departure is either the operator's own click, or an expiry the
 // card already announces in place and keeps on screen long enough to read (DWELL_MS).
 //
-// The host is in the message because the host IS the decision. "One approval
+// The subject is in the message because it IS the decision. "One approval
 // pending" says something is waiting; it does not say whether the agent is asking
 // for the package registry or for an address nobody recognises, which is the whole
 // question the operator is being woken up to answer.
 //
 // KNOWN LIMIT: identical consecutive text is not re-announced by a live region, so
-// two arrivals for the same host with the same total would speak once. The total
+// two arrivals for the same subject with the same total would speak once. The total
 // differs in almost every real case, and the alternative — salting the string to
 // force a change — makes the region announce noise on purpose.
 // What a card is ABOUT, in words, for anyone reading the queue rather than looking at
-// it. Per kind, because the two surfaces name their subject differently and the
+// it. Per kind, because the surfaces name their subject differently and the
 // announcement is the only place a screen-reader user learns which decision arrived:
-// a tool ask read out as "an unnamed host" is worse than no announcement, since it
-// describes the wrong sort of thing entirely.
+// a tool ask or repo hold read out as "an unnamed host" is worse than no announcement,
+// since it describes the wrong sort of thing entirely.
 export function cardSubject(a) {
   if (!a) return "an unnamed host";
   if (a.kind === "tool") {
     const tool = a.tool || "an unnamed tool";
     return a.server ? `${tool} on ${a.server}` : tool;
   }
-  return a.host || "an unnamed host";
+  const spec = LADDER_KINDS[a.kind] || LADDER_KINDS.egress;
+  return spec.subject(a);
 }
 
 export function pendingAnnouncement(added, total) {

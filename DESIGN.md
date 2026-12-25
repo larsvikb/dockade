@@ -3028,7 +3028,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | 3 | skills + quality-gate hooks in the image | planned |
 | 4 | pull-through package cache | planned |
 | — | governed git path — clone/fetch (writes are the gateway's) | planned |
-| — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — no route calls the hold yet, and the page does not draw a repo card |
+| — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — no route calls the hold yet |
 | — | GitHub write set — `GITHUB_READ_ONLY` off behind the gateway, with per-tool repo scoping | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |
 | — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |

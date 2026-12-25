@@ -57,6 +57,7 @@ APP_JS = UI_DIR / "app.js"
 MCP_JS = UI_DIR / "mcp.js"
 AUDIT_JS = UI_DIR / "audit.js"
 LEASES_JS = UI_DIR / "leases.js"
+GIT_JS = UI_DIR / "git.js"
 GRANTS_JS = UI_DIR / "grants.js"
 EGRESS_RULES_JS = UI_DIR / "egress-rules.js"
 HOLDS_JS = UI_DIR / "holds.js"
@@ -317,7 +318,8 @@ const owner = {
   "audit.js": ["auditRow", "repeatCount", "timeWindow", "filterActive", "auditQuery",
                "eventRow", "resultFacts", "historyPager"],
   "egress-rules.js": ["revokePreview", "normalizePattern", "createPreview",
-                      "editPreview"],
+                      "editPreview", "markPolicyUnseen"],
+  "git.js": ["repoRevokePreview", "repoRulePreview", "repoAddedNotice"],
   "mcp.js": ["serverDescriptor", "serverEndpoint", "serverPreset", "serverPreview",
              "serverEditPreview", "serverEditBody", "serverSaveBody",
              "toolChoices", "toolRulePreview", "toolEditPreview", "toolRevokePreview",
@@ -329,7 +331,7 @@ const owner = {
                 "groupLeases"],
   "grants.js": ["liveGrants", "grantStateText", "grantsNote"],
   "status.js": ["auditStatus", "rulesStatus", "toolRulesStatus", "toolPinsStatus",
-                "leasesStatus"],
+                "leasesStatus", "repoRulesStatus", "repoLeasesStatus"],
   "list-status.js": ["pollStatus", "renderListStatus"],
   "escape.js": ["escapeNonAscii", "isHidden"],
   "holds.js": ["renderableHolds", "diffPending", "shouldSweep", "grantedStep",
@@ -676,10 +678,11 @@ console.log(JSON.stringify({
   },
   kinds: {
     known: m.RENDERABLE_KINDS,
-    // The queue is one list over two builders, so a payload can carry a kind this
+    // The queue is one list over three builders, so a payload can carry a kind this
     // script has never seen — a backend one step ahead of a tab left open.
-    both: m.renderableHolds([{ id: "a", kind: "egress" },
-                             { id: "b", kind: "tool" }]).map(a => a.id),
+    all: m.renderableHolds([{ id: "a", kind: "egress" },
+                            { id: "b", kind: "repo" },
+                            { id: "c", kind: "tool" }]).map(a => a.id),
     unknown_dropped: m.renderableHolds([{ id: "a", kind: "egress" },
                                         { id: "b", kind: "seance" }]).map(a => a.id),
     // No kind at all is the shape every payload had before the tool surface existed.
@@ -2351,13 +2354,15 @@ class PageScriptTests(unittest.TestCase):
         self.assertEqual([a["id"] for a in diff["add"]], ["c"])
         self.assertEqual(diff["gone"], ["a"])
 
-    def test_both_card_kinds_are_rendered(self):
-        # The queue is ONE list over two builders, and the page draws both. If this
-        # ever drops a kind the backend can raise, that surface's decisions are held
-        # by governance and invisible to the human — which is the failure the single
-        # merged stream exists to prevent, arriving by the other door.
-        self.assertEqual(self.probe["kinds"]["both"], ["a", "b"])
-        self.assertEqual(sorted(self.probe["kinds"]["known"]), ["egress", "tool"])
+    def test_all_card_kinds_are_rendered(self):
+        # The queue is ONE list over three builders (egress, repo, tool), and the page
+        # draws all three. If this ever drops a kind the backend can raise, that
+        # surface's decisions are held by governance and invisible to the human — which
+        # is the failure the single merged stream exists to prevent, arriving by the
+        # other door.
+        self.assertEqual(self.probe["kinds"]["all"], ["a", "b", "c"])
+        self.assertEqual(sorted(self.probe["kinds"]["known"]),
+                         ["egress", "repo", "tool"])
 
     def test_an_unknown_card_kind_is_dropped_rather_than_drawn(self):
         # A backend one step ahead of the page — in this repo, a container rebuilt
@@ -4628,7 +4633,9 @@ class AuditTableSourceTests(unittest.TestCase):
         html = INDEX_HTML.read_text()
         section = re.search(r'<section id="view-policy".*?</section>', html, re.S)
         self.assertIsNotNone(section, "the policy section was renamed")
-        headers = re.findall(r"<th>(.*?)</th>", section.group(0), re.S)
+        table = re.search(r"<table>.*?</table>", section.group(0), re.S)
+        self.assertIsNotNone(table, "the egress policy table is missing")
+        headers = re.findall(r"<th>(.*?)</th>", table.group(0), re.S)
         self.assertEqual([h.strip() for h in headers],
                          ["action", "pattern", "matches", "for", "source", "added",
                           ""])
@@ -5919,7 +5926,7 @@ class DuplicateBadgeSourceTests(unittest.TestCase):
         # `[hidden]` guard below). Order is part of the claim, not decoration: the
         # badge qualifies what the buttons are about to do, so it has to be adjacent
         # to them rather than up with the metadata.
-        parts = self._appended("buildCard")
+        parts = self._appended("buildLadderCard")
         self.assertIn("dup", parts, "the badge is built but never attached")
         self.assertEqual(parts.index("dup"), parts.index("actions") - 1)
         self.assertLess(parts.index("cd"), parts.index("dup"))
@@ -6282,7 +6289,7 @@ class MarkupTemplateSourceTests(unittest.TestCase):
     `html` keep every markup-looking literal tagged."""
 
     def test_every_template_with_markup_in_the_table_modules_is_tagged(self):
-        for path in (AUDIT_JS, EGRESS_RULES_JS, LEASES_JS, GRANTS_JS):
+        for path in (AUDIT_JS, EGRESS_RULES_JS, LEASES_JS, GIT_JS, GRANTS_JS):
             with self.subTest(module=path.name):
                 found = _templates(path.read_text())
                 self.assertTrue(any(tag == "html" for tag, _ in found),
@@ -8439,6 +8446,259 @@ class GrantsStripTests(unittest.TestCase):
         self.assertEqual(n["inf_cut"], "")
         self.assertEqual(n["neg_cut"], "")
         self.assertEqual(n["frac_cut"], "· 2 live grants not shown")
+
+
+_GIT_SURFACE_PROBE = r"""
+import { pathToFileURL } from "node:url";
+const dir = process.env.DOCKADE_UI_DIR;
+const load = name => import(pathToFileURL(`${dir}/${name}`).href);
+const holds = await load("holds.js");
+const git = await load("git.js");
+const audit = await load("audit.js");
+const status = await load("status.js");
+
+console.log(JSON.stringify({
+  repo_actions: holds.LADDER_KINDS.repo.actions.map(([action]) => action),
+  egress_actions: holds.LADDER_KINDS.egress.actions.map(([action]) => action),
+  repo_subject: holds.cardSubject({ kind: "repo", repo: "github.com/acme/widgets" }),
+  repo_subject_empty: holds.cardSubject({ kind: "repo" }),
+  repo_announce: holds.pendingAnnouncement(
+    [{ kind: "repo", repo: "github.com/acme/widgets" }], 1),
+  repo_wild: holds.persistPreview(
+    "allow_persist",
+    { pattern: "github.com/acme/*", scope: "every repo of the owner" }, "repo"),
+  repo_exact: holds.persistPreview(
+    "allow_persist",
+    { pattern: "github.com/acme/widgets", scope: "exact repo" }, "repo"),
+  repo_dot_not_wild: holds.persistPreview(
+    "allow_persist", { pattern: ".example.com", scope: "x" }, "repo"),
+  egress_slash_not_wild: holds.persistPreview(
+    "allow_persist", { pattern: "github.com/acme/*", scope: "x" }, "egress"),
+  repo_wild_warn: holds.LADDER_KINDS.repo.wildWarn("github.com/acme/*"),
+  repo_fallback: holds.LADDER_KINDS.repo.fallbackOption(
+    { repo: "github.com/Acme/Widgets", host: "wrong.example" }),
+  egress_fallback: holds.LADDER_KINDS.egress.fallbackOption(
+    { host: "Example.COM", repo: "wrong/repo" }),
+  revoke_block: git.repoRevokePreview(
+    { pattern: "github.com/acme/widgets", action: "block" }),
+  revoke_allow: git.repoRevokePreview(
+    { pattern: "github.com/acme/widgets", action: "allow" }),
+  revoke_unknown: git.repoRevokePreview({ pattern: "github.com/acme/widgets" }),
+  revoke_null: git.repoRevokePreview(null),
+  rule_empty: git.repoRulePreview("", "allow", "agent"),
+  rule_whitespace: git.repoRulePreview("   ", "allow", "agent"),
+  rule_padded: git.repoRulePreview("  github.com/acme/widgets  ", "allow", "agent"),
+  rule_no_class: git.repoRulePreview("github.com/acme/widgets", "allow", ""),
+  rule_exact_allow: git.repoRulePreview("github.com/acme/widgets", "allow", "agent"),
+  rule_wild_allow: git.repoRulePreview("github.com/acme/*", "allow", "agent"),
+  rule_wild_block: git.repoRulePreview("github.com/acme/*", "block", "agent"),
+  added_with_landing: git.repoAddedNotice({
+    action: "allow", pattern: "github.com/acme/widgets", client_class: "agent",
+    landing: "for client class agent, github.com/acme/widgets: allow",
+  }),
+  added_bare: git.repoAddedNotice({
+    action: "block", pattern: "github.com/acme/widgets", client_class: "agent",
+  }),
+  audit_repo: audit.auditRow({
+    ts: 1e9, kind: "hold", stage: "git-advertise",
+    host: "github.com", repo: "github.com/acme/widgets",
+    client: "172.28.0.5", client_class: "agent", reason: "unknown repo",
+  }),
+  repo_rules_status: {
+    init: status.repoRulesStatus(0, false, false),
+    empty: status.repoRulesStatus(0, false, true),
+    rows: status.repoRulesStatus(2, false, true),
+    stale: status.repoRulesStatus(2, true, true),
+    cold: status.repoRulesStatus(0, true, false),
+  },
+  repo_leases_status: {
+    init: status.repoLeasesStatus(0, false, false),
+    empty: status.repoLeasesStatus(0, false, true),
+    rows: status.repoLeasesStatus(1, false, true),
+    stale: status.repoLeasesStatus(1, true, true),
+    cold: status.repoLeasesStatus(0, true, false),
+  },
+  egress_rules_status: {
+    empty: status.rulesStatus(0, false, true),
+    stale: status.rulesStatus(2, true, true),
+    cold: status.rulesStatus(0, true, false),
+  },
+  egress_leases_status: {
+    empty: status.leasesStatus(0, false, true),
+    stale: status.leasesStatus(1, true, true),
+    cold: status.leasesStatus(0, true, false),
+  },
+}));
+"""
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping the git surface UI tests")
+class GitSurfaceTests(unittest.TestCase):
+    """Repo cards, repo rules/leases previews and status wording, audit target, and
+    the backend REPO_ACTIONS agreement."""
+
+    probe: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not _NODE:
+            raise AssertionError("node is not installed and DOCKADE_REQUIRE_TOOLS is set")
+        proc = subprocess.run(  # noqa: S603 (absolute path, fixed args)
+            [_NODE, "--input-type=module", "-e", _GIT_SURFACE_PROBE],
+            env={**os.environ, "DOCKADE_UI_DIR": str(_served_dir()),
+                 "TZ": "Europe/Stockholm"},
+            capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"node could not run the git probe:\n{proc.stderr}")
+        cls.probe = json.loads(proc.stdout)
+
+    def test_repo_card_actions_match_backend_repo_actions(self):
+        tree = ast.parse((ROOT / "control-plane" / "api_approvals.py").read_text())
+        node = next(
+            n.value for n in tree.body
+            if isinstance(n, ast.Assign)
+            and [getattr(t, "id", None) for t in n.targets] == ["REPO_ACTIONS"]
+        )
+        backend_actions = [elt.value for elt in node.elts]
+        self.assertEqual(self.probe["repo_actions"], backend_actions)
+        self.assertNotIn("allow_once", self.probe["repo_actions"])
+
+    def test_repo_card_subject_and_announcement(self):
+        self.assertEqual(self.probe["repo_subject"], "github.com/acme/widgets")
+        self.assertEqual(self.probe["repo_subject_empty"], "an unnamed repo")
+        self.assertEqual(self.probe["repo_announce"],
+                         "Approval needed for github.com/acme/widgets.")
+
+    def test_persist_preview_wildcard_is_per_kind(self):
+        self.assertTrue(self.probe["repo_wild"]["wild"])
+        self.assertFalse(self.probe["repo_exact"]["wild"])
+        self.assertFalse(self.probe["repo_dot_not_wild"]["wild"])
+        self.assertFalse(self.probe["egress_slash_not_wild"]["wild"])
+        self.assertIn("github.com/acme/", self.probe["repo_wild_warn"])
+        self.assertEqual(self.probe["repo_fallback"],
+                         {"pattern": "github.com/acme/widgets", "scope": "exact repo"})
+        self.assertEqual(self.probe["egress_fallback"],
+                         {"pattern": "example.com", "scope": "exact host"})
+
+    def test_repo_revoke_preview_marks_block_loosening_and_hedges(self):
+        block = self.probe["revoke_block"]
+        allow = self.probe["revoke_allow"]
+        self.assertTrue(block["allowed"])
+        self.assertTrue(block["danger"])
+        self.assertIn("no longer be blocked", block["text"])
+        self.assertIn("Unless another rule or a live lease decides them", block["text"])
+        self.assertIn("can then be allowed", block["text"])
+        self.assertTrue(allow["allowed"])
+        self.assertFalse(allow["danger"])
+        self.assertIn("no longer be allowed", allow["text"])
+        self.assertIn("Unless another rule or a live lease decides them", allow["text"])
+        self.assertTrue(self.probe["revoke_unknown"]["danger"])
+        self.assertTrue(self.probe["revoke_null"]["danger"])
+
+    def test_repo_rule_preview_and_added_notice(self):
+        self.assertFalse(self.probe["rule_empty"]["ok"])
+        self.assertFalse(self.probe["rule_whitespace"]["ok"])
+        self.assertEqual(self.probe["rule_whitespace"]["pattern"], "")
+        self.assertTrue(self.probe["rule_padded"]["ok"])
+        self.assertEqual(self.probe["rule_padded"]["pattern"], "github.com/acme/widgets")
+        self.assertFalse(self.probe["rule_no_class"]["ok"])
+        exact = self.probe["rule_exact_allow"]
+        self.assertTrue(exact["ok"])
+        self.assertTrue(exact["danger"])
+        self.assertFalse(exact["wild"])
+        wild_allow = self.probe["rule_wild_allow"]
+        self.assertTrue(wild_allow["wild"])
+        self.assertTrue(wild_allow["danger"])
+        self.assertIn("every repo under that owner", wild_allow["text"])
+        wild_block = self.probe["rule_wild_block"]
+        self.assertTrue(wild_block["wild"])
+        self.assertFalse(wild_block["danger"])
+        self.assertIn("Now, for client class agent", self.probe["added_with_landing"]["text"])
+        self.assertNotIn("Now,", self.probe["added_bare"]["text"])
+
+    def test_audit_row_prefers_repo_over_host(self):
+        row = self.probe["audit_repo"]
+        self.assertEqual(row["stagePrefix"], "git-advertise · ")
+        self.assertEqual(row["target"], "github.com/acme/widgets")
+
+    def test_repo_status_sentences_are_distinct(self):
+        rr = self.probe["repo_rules_status"]
+        rl = self.probe["repo_leases_status"]
+        er = self.probe["egress_rules_status"]
+        el = self.probe["egress_leases_status"]
+        self.assertFalse(rr["init"]["show"])
+        self.assertFalse(rr["rows"]["show"])
+        self.assertFalse(rl["init"]["show"])
+        self.assertFalse(rl["rows"]["show"])
+        for state in ("empty", "stale", "cold"):
+            with self.subTest(state=state):
+                self.assertTrue(rr[state]["show"])
+                self.assertTrue(rl[state]["show"])
+                self.assertNotEqual(rr[state]["text"], er[state]["text"])
+                self.assertNotEqual(rl[state]["text"], el[state]["text"])
+                self.assertNotEqual(rr[state]["text"], rl[state]["text"])
+
+    def test_git_polls_report_status_on_failure_and_success(self):
+        src = GIT_JS.read_text()
+        for sig, helper, helper_sig, status_fn in (
+            ("refreshRepoRules()", "renderRepoRulesStatus(",
+             "renderRepoRulesStatus(rowCount)", "repoRulesStatus("),
+            ("refreshRepoLeases()", "renderRepoLeasesStatus(",
+             "renderRepoLeasesStatus(rowCount)", "repoLeasesStatus("),
+        ):
+            with self.subTest(poll=sig):
+                body = _fn_body(src, sig, indent="")
+                failure, success = _poll_paths(body)
+                self.assertIn(helper, failure)
+                self.assertIn(helper, success)
+                try_body = body.split("try {", 1)[1].split("} catch", 1)[0]
+                self.assertIn("setHtml(", try_body)
+                helper_body = _fn_body(src, helper_sig, indent="")
+                self.assertIn("renderListStatus(", helper_body)
+                self.assertIn(status_fn, helper_body)
+
+    def test_repo_rules_and_leases_tables_agree_with_their_headers(self):
+        html = INDEX_HTML.read_text()
+        git_src = GIT_JS.read_text()
+
+        rules_section = re.search(
+            r'<h2 id="repo-rules-heading">.*?<tbody id="repo-rules">', html, re.S)
+        self.assertIsNotNone(rules_section)
+        rule_headers = re.findall(r"<th>(.*?)</th>", rules_section.group(0), re.S)
+        self.assertEqual([h.strip() for h in rule_headers],
+                         ["action", "pattern", "matches", "for", "source", "added", ""])
+        rules_body = re.search(
+            r"setHtml\(repoRulesEl,.*?return html`<tr>(.*?)</tr>`", git_src, re.S)
+        self.assertIsNotNone(rules_body, "the repo rules row template was restructured")
+        rule_cells = rules_body.group(1).split("<td")[1:]
+        self.assertEqual(len(rule_cells), len(rule_headers),
+                         "the repo rules table body and header disagree on cell count")
+        self.assertIn("${r.action}</span>", rule_cells[0])
+        self.assertIn("<code>${r.pattern}</code>", rule_cells[1])
+        self.assertIn("${r.scope}", rule_cells[2])
+        self.assertIn('${r.client_class || ""}', rule_cells[3])
+        self.assertIn("${r.source}", rule_cells[4])
+        self.assertIn("fmtStamp(r.created_at)", rule_cells[5])
+        self.assertIn('data-repo-rule="${String(r.id)}"', rule_cells[6])
+
+        leases_section = re.search(
+            r'<h2 id="repo-leases-heading">.*?<tbody id="repo-leases">', html, re.S)
+        self.assertIsNotNone(leases_section)
+        lease_headers = re.findall(r"<th>(.*?)</th>", leases_section.group(0), re.S)
+        self.assertEqual([h.strip() for h in lease_headers],
+                         ["repo", "client class", "expires in", "granted by", ""])
+        leases_body = re.search(
+            r"setHtml\(repoLeasesEl,.*?return html`<tr>(.*?)</tr>`", git_src, re.S)
+        self.assertIsNotNone(leases_body, "the repo leases row template was restructured")
+        lease_cells = leases_body.group(1).split("<td")[1:]
+        self.assertEqual(len(lease_cells), len(lease_headers),
+                         "the repo leases table body and header disagree on cell count")
+        self.assertIn("<code>${r.repo}</code>", lease_cells[0])
+        self.assertIn('${r.client_class || ""}', lease_cells[1])
+        self.assertIn('data-expires="${String(r.expires_at)}"', lease_cells[2])
+        self.assertIn("shortActor(r.granted_by)", lease_cells[3])
+        self.assertIn('data-repo-lease="${String(r.id)}"', lease_cells[4])
 
 
 if __name__ == "__main__":

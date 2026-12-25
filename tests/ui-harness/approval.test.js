@@ -1219,3 +1219,266 @@ test("a rule set to run first says so, and inert where the server gives no hint"
   assert.deepEqual(sent[1].body, { action: "deny", expected_server: "mcp-github",
                                    expected_tool: "list_commits", expected_action: "ask" });
 });
+
+// ── repo cards, repo rules, and live repo leases (git.js) ───────────────────
+
+async function gitPage(t, { beforeLoad } = {}) {
+  backend.reset();
+  if (beforeLoad) beforeLoad();
+  const sent = [];
+  const run = await openPage(browser, uiDir, {
+    respond: (method, path, body, query) => {
+      if (method === "POST"
+          && (path.startsWith("/approvals/") || path.startsWith("/api/git/"))) {
+        sent.push({ path, body });
+      }
+      return backend.respond(method, path, body, query);
+    },
+    answeredLast: backend.answeredLast,
+  });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  const push = async holds => { await helpers.push(holds); await helpers.settle(); };
+  return { run, page, helpers, sent, push };
+}
+
+test("a repo card shows its client, class, held reason and exactly four actions "
+     + "with no allow-once", TIMEOUT, async t => {
+  const { page, push } = await gitPage(t);
+  await push([backend.REPO_HOLD]);
+  const card = page.locator("#pending .card.repo");
+  assert.equal(await card.count(), 1);
+  assert.equal(await text(card.locator(".host")), "github.com/acme/widgets");
+  const meta = await text(card.locator(".meta"));
+  assert.ok(meta.includes("from 172.28.0.5 (agent)"), meta);
+  assert.ok(meta.includes("no rule or live lease decides this repo for this class"), meta);
+  const actions = await card.locator(".actions button").evaluateAll(
+    bs => bs.map(b => [b.dataset.action, b.textContent]));
+  assert.deepEqual(actions, [
+    ["allow_lease", "Allow for 30 min"],
+    ["allow_persist", "Allow + persist rule"],
+    ["deny_once", "Deny once"],
+    ["deny_persist", "Deny + persist rule"],
+  ]);
+  assert.equal(await card.locator('button[data-action="allow_once"]').count(), 0);
+  assert.equal(await text(page.locator("#pending-live")),
+               "Approval needed for github.com/acme/widgets.");
+});
+
+test("repo card deny_once reaches resolve and reports this fetch only",
+     TIMEOUT, async t => {
+  const { page, helpers, sent, push } = await gitPage(t);
+  await push([backend.REPO_HOLD]);
+  await page.click('#pending .card.repo button[data-action="deny_once"]');
+  await helpers.settle();
+  assert.deepEqual(sent, [{ path: "/approvals/repo-1/resolve",
+                            body: { action: "deny_once" } }]);
+  assert.equal(await text(page.locator("#pending .card.repo .cardmsg")),
+               "✕ denied · this fetch only");
+});
+
+test("repo card allow_lease reaches resolve and refreshes repo leases at once",
+     TIMEOUT, async t => {
+  const { page, helpers, sent, push } = await gitPage(t);
+  await push([backend.REPO_HOLD]);
+  backend.setRepoLeases(backend.REPO_LEASES);
+  await page.click('#pending .card.repo button[data-action="allow_lease"]');
+  await helpers.settle();
+  assert.deepEqual(sent, [{ path: "/approvals/repo-1/resolve",
+                            body: { action: "allow_lease" } }]);
+  const msg = await text(page.locator("#pending .card.repo .cardmsg"));
+  assert.ok(msg.startsWith("✓ allowed · leased until "), msg);
+  assert.equal(await page.locator("#repo-leases tr").count(), 1);
+  assert.equal(await text(page.locator("#repo-leases tr td").first()),
+               "github.com/acme/widgets");
+});
+
+test("repo card allow_persist sends the wildcard pattern github.com/acme/*",
+     TIMEOUT, async t => {
+  const { page, helpers, sent, push } = await gitPage(t);
+  await push([backend.REPO_HOLD]);
+  const card = page.locator("#pending .card.repo");
+  await card.locator('button[data-action="allow_persist"]').click();
+  await card.locator(".confirm select").selectOption("github.com/acme/*");
+  const warn = await text(card.locator(".confirm .cwarn"));
+  assert.ok(warn.includes("every repo under github.com/acme/"), warn);
+  await card.locator(".confirm button.confirmgo").click();
+  await helpers.settle();
+  assert.deepEqual(sent, [{ path: "/approvals/repo-1/resolve",
+                            body: { action: "allow_persist",
+                                    pattern: "github.com/acme/*" } }]);
+  assert.equal(await text(card.locator(".cardmsg")),
+               "✓ allowed · standing rule written: github.com/acme/*");
+});
+
+test("repo card deny_persist sends the exact repo pattern",
+     TIMEOUT, async t => {
+  const { page, helpers, sent, push } = await gitPage(t);
+  await push([backend.REPO_HOLD]);
+  const card = page.locator("#pending .card.repo");
+  await card.locator('button[data-action="deny_persist"]').click();
+  await card.locator(".confirm button.confirmgo").click();
+  await helpers.settle();
+  assert.deepEqual(sent, [{ path: "/approvals/repo-1/resolve",
+                            body: { action: "deny_persist",
+                                    pattern: "github.com/acme/widgets" } }]);
+  assert.equal(await text(card.locator(".cardmsg")),
+               "✕ denied · standing rule written: github.com/acme/widgets");
+});
+
+test("the Policy tab lists, creates, confirms and revokes repo rules, and dismiss "
+     + "sends nothing", TIMEOUT, async t => {
+  const { page, helpers, sent } = await gitPage(t, {
+    beforeLoad: () => backend.setRepoRules(backend.REPO_RULES),
+  });
+  await page.click("#tab-policy");
+  await helpers.settle();
+
+  assert.equal(await text(page.locator("#repo-rulecount")), "· 2 rules");
+  assert.equal(await page.locator("#repo-rules tr").count(), 2);
+  // Policy badge count stays the egress rules' (2), not combined (4).
+  assert.equal(await text(page.locator("#badge-policy")), "2");
+
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+
+  // Dismiss revoking the block rule first (before accept() is enabled for the test):
+  // sends nothing and names the loosening direction, hedged.
+  await page.click('#repo-rules button.revoke[data-repo-rule="2"]');
+  await helpers.settle();
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0].includes("no longer be blocked by this rule"), asked[0]);
+  assert.ok(asked[0].includes("Unless another rule or a live lease decides them"),
+            asked[0]);
+  assert.ok(asked[0].includes("can then be allowed"), asked[0]);
+  assert.deepEqual(sent, []);
+
+  // Wildcard warning in preview, then accept create.
+  asked.length = 0;
+  await page.fill("#repo-rule-pattern", "github.com/acme/*");
+  const preview = await text(page.locator("#repo-rule-preview"));
+  assert.ok(preview.includes("every repo under that owner"), preview);
+  helpers.accept();
+  await page.click("#repo-rule-add");
+  await helpers.settle();
+  assert.equal(asked.length, 1);
+  assert.deepEqual(sent, [{
+    path: "/api/git/rules",
+    body: { pattern: "github.com/acme/*", action: "allow", client_class: "agent" },
+  }]);
+  assert.ok((await text(page.locator("#repo-rule-preview")))
+    .includes("Added the allow repo rule github.com/acme/*"), "created notice");
+
+  // Accept revoking the block rule sends a bodyless POST.
+  asked.length = 0;
+  sent.length = 0;
+  await page.click('#repo-rules button.revoke[data-repo-rule="2"]');
+  await helpers.settle();
+  assert.equal(asked.length, 1);
+  assert.deepEqual(sent, [{ path: "/api/git/rules/2/revoke", body: null }]);
+
+  // Already-present (200 created: false) and conflicting (409) create responses.
+  await page.fill("#repo-rule-pattern", "github.com/acme/already");
+  await page.click("#repo-rule-add");
+  await helpers.settle();
+  assert.equal(await text(page.locator("#repo-rule-preview")),
+               "github.com/acme/already was already a standing allow repo rule for "
+               + "agent; nothing was written.");
+  await page.fill("#repo-rule-pattern", "github.com/acme/refused");
+  await page.click("#repo-rule-add");
+  await helpers.settle();
+  assert.equal(await text(page.locator("#repo-rule-preview")),
+               "Not added: a standing repo rule for 'github.com/acme/refused' already "
+               + "exists for client class 'agent'");
+
+  // A change seen while the Policy tab is visible stays seen (no unseen mark on
+  // Policy, and none after leaving to Approvals).
+  backend.setRepoRules([...backend.REPO_RULES, {
+    id: 3, action: "allow", pattern: "github.com/acme/tools", scope: "exact repo",
+    client_class: "agent", source: "operator", created_at: backend.NOW_MS / 1000,
+  }]);
+  await helpers.clock(4000);
+  await helpers.settle();
+  assert.equal(await page.locator("#badge-policy.unseen").count(), 0);
+  await page.click("#tab-approvals");
+  await helpers.settle();
+  await helpers.clock(4000);
+  await helpers.settle();
+  assert.equal(await page.locator("#badge-policy.unseen").count(), 0);
+});
+
+test("a repo rule change seen from Approvals marks the Policy badge unseen while "
+     + "keeping the egress count", TIMEOUT, async t => {
+  const { page, helpers } = await gitPage(t);
+  assert.equal(await text(page.locator("#badge-policy")), "2");
+  assert.equal(await page.locator("#badge-policy.unseen").count(), 0);
+  backend.setRepoRules(backend.REPO_RULES);
+  await helpers.clock(4000);
+  await helpers.settle();
+  assert.equal(await text(page.locator("#badge-policy")), "2");
+  assert.equal(await page.locator("#badge-policy.unseen").count(), 1);
+  await page.click("#tab-policy");
+  await helpers.settle();
+  assert.equal(await page.locator("#badge-policy.unseen").count(), 0);
+});
+
+test("a live repo lease counts down, revokes with no confirm, and handles a 404",
+     TIMEOUT, async t => {
+  const { page, helpers, sent } = await gitPage(t, {
+    beforeLoad: () => backend.setRepoLeases([
+      ...backend.REPO_LEASES,
+      { id: 2, repo: "github.com/acme/gone", client_class: "agent",
+        expires_at: backend.NOW_MS / 1000 + 300, granted_by: "operator@127.0.0.1" },
+    ]),
+  });
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  assert.equal(await text(page.locator("#repo-leasecount")), "· 2 live");
+  assert.equal(await text(page.locator("#repo-leases td.lease-left").first()), "15m 00s");
+  await helpers.clock(1000);
+  assert.equal(await text(page.locator("#repo-leases td.lease-left").first()), "14m 59s");
+  await page.click('#repo-leases button.revoke[data-repo-lease="1"]');
+  await helpers.settle();
+  assert.deepEqual(asked, []);
+  assert.deepEqual(sent, [{ path: "/api/git/leases/1/revoke", body: null }]);
+  await page.click('#repo-leases button.revoke[data-repo-lease="2"]');
+  await helpers.settle();
+  assert.deepEqual(asked,
+                   ["That lease is already gone — it expired or was revoked elsewhere."]);
+});
+
+test("when /api/config fails the repo rule form disables and says why",
+     TIMEOUT, async t => {
+  const { page, helpers } = await gitPage(t, {
+    beforeLoad: () => backend.abortConfig(),
+  });
+  await page.click("#tab-policy");
+  await helpers.settle();
+  for (const id of ["#repo-rule-pattern", "#repo-rule-action",
+                    "#repo-rule-class", "#repo-rule-add"]) {
+    assert.equal(await page.locator(id).isDisabled(), true, `${id} should be disabled`);
+  }
+  assert.equal(await page.locator("#repo-rule-preview").isVisible(), true);
+  assert.equal(await text(page.locator("#repo-rule-preview")),
+               "Could not reach the control plane, so no repo rule can be scoped to "
+               + "a client class yet.");
+});
+
+test("at 390 px the repo card and repo rule form stay within the viewport width",
+     TIMEOUT, async t => {
+  const { page, helpers, push } = await gitPage(t, {
+    beforeLoad: () => backend.setRepoRules(backend.REPO_RULES),
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await push([backend.REPO_HOLD]);
+  const cardRight = await page.locator("#pending .card.repo")
+    .evaluate(el => el.getBoundingClientRect().right);
+  assert.ok(cardRight <= 390, `repo card right edge ${cardRight} > 390`);
+  await page.click("#tab-policy");
+  await helpers.settle();
+  const formRight = await page.locator("#repo-rule-form")
+    .evaluate(el => el.getBoundingClientRect().right);
+  assert.ok(formRight <= 390, `repo rule form right edge ${formRight} > 390`);
+});

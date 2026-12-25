@@ -600,6 +600,24 @@ const LIVE_LEASES = {
        + "one may have lapsed or been revoked since.",
   cold: "Could not load the live leases — the control plane may be unreachable.",
 };
+const REPO_RULES_LIST = {
+  name: "repo rules", read: "GET /api/git/rules", view: "policy",
+  status: "repo-rules-empty", body: "repo-rules",
+  rows: 2,
+  seed: () => backend.setRepoRules(backend.REPO_RULES),
+  stale: "Could not refresh — these are the last repo rules loaded successfully and "
+       + "may no longer be what is in force.",
+  cold: "Could not load the repo rules — the control plane may be unreachable.",
+};
+const REPO_LEASES_LIST = {
+  name: "live repo leases", read: "GET /api/git/leases", view: "approvals",
+  status: "repo-leases-empty", body: "repo-leases",
+  rows: 1,
+  seed: () => backend.setRepoLeases(backend.REPO_LEASES),
+  stale: "Could not refresh — these are the last live repo leases loaded "
+       + "successfully, and one may have lapsed or been revoked since.",
+  cold: "Could not load the live repo leases — the control plane may be unreachable.",
+};
 const TOOL_RULES = {
   name: "tool rules", read: "GET /api/mcp/rules", view: "tools",
   status: "toolrules-empty", body: "toolrules",
@@ -632,12 +650,16 @@ async function listState(page, list) {
   };
 }
 
-// The three lists start() polls every 4 s while the tab shows, whichever view is up.
-for (const list of [DECISIONS, POLICY, LIVE_LEASES]) {
+// The five lists start() polls every 4 s while the tab shows, whichever view is up.
+for (const list of [DECISIONS, POLICY, LIVE_LEASES, REPO_RULES_LIST,
+                    REPO_LEASES_LIST]) {
   test(`the ${list.name} list whose first read fails reads as not loaded, with no rows, `
        + "until a poll succeeds", TIMEOUT, async t => {
     const { page, tick, show, answers } = await approvalPage(t, {
-      beforeLoad: () => failingReads.add(list.read),
+      beforeLoad: () => {
+        if (list.seed) list.seed();
+        failingReads.add(list.read);
+      },
     });
     await show(list.view);
     assert.deepEqual(answers(list.read), [503]);
@@ -652,7 +674,9 @@ for (const list of [DECISIONS, POLICY, LIVE_LEASES]) {
 
   test(`the ${list.name} list whose poll fails after a success reads stale and keeps `
        + "its rows, until a poll succeeds", TIMEOUT, async t => {
-    const { page, tick, show, answers } = await approvalPage(t);
+    const { page, tick, show, answers } = await approvalPage(t, {
+      beforeLoad: () => { if (list.seed) list.seed(); },
+    });
     await show(list.view);
     assert.deepEqual(await listState(page, list), { status: null, rows: list.rows });
 

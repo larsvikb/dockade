@@ -623,6 +623,8 @@ dockade/
     egress-rules.js         #   what creating, editing or revoking a standing rule is about
                             #   to do, said before the click — and the Policy view itself,
                             #   which start() mounts
+    git.js                  #   standing repo rules and live repo leases for the git surface
+                            #   — Policy tab section and Approvals strip, which start() mounts
     grants.js               #   live tool grants as shown: claimable grants and running calls
                             #   from every push — and the strip itself, which start() mounts
     holds.js                #   the pending queue's decisions: what a push changes, when a

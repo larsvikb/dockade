@@ -7,11 +7,13 @@
 // A PR that moves a surface out of `start()` adds the steps that exercise it here,
 // in the PR that moves it.
 
-import { HOLDS, LOAD, NOW_MS, RULES, SATURATION, STALE_HOLD, abortConfig, answerConfig,
-         answerOrder, answerToolRulesLast, failRules, serveOutcomeWait, setRules }
+import { HOLDS, LOAD, NOW_MS, REPO_HOLD, REPO_LEASES, REPO_RULES, RULES, SATURATION,
+         STALE_HOLD, abortConfig, answerConfig, answerOrder, answerToolRulesLast,
+         failRules, serveOutcomeWait, setRepoLeases, setRepoRules, setRules }
   from "./backend.js";
 
-const egressCard = page => page.locator("#pending .card:not(.tool)");
+const egressCard = page => page.locator("#pending .card:not(.tool):not(.repo)");
+const repoCard = page => page.locator("#pending .card.repo");
 const toolCard = page => page.locator("#pending .card.tool");
 // A push with no holds that says how the tool asks allowed lately stand.
 const grant = (page, granted, granted_cut = 0) =>
@@ -430,5 +432,41 @@ export const STEPS = [
   ["the banner is dismissed", async ({ page }) => { await page.click("#sat-dismiss"); }],
   ["the holds near the cap", async ({ page }) => {
     await page.evaluate(s => window.__harnessPush({ holds: [], saturation: s }), LOAD);
+  }],
+
+  // Repo cards and the git surface's rules/leases (git.js). Last so main's ui-diff
+  // sees every step above before failing on the repo steps it cannot draw.
+  ["a repo hold arrives", async ({ push }) => {
+    setRepoRules(REPO_RULES);
+    setRepoLeases(REPO_LEASES);
+    await push([REPO_HOLD]);
+  }],
+  ["repo persist confirm opens", async ({ page }) => {
+    await repoCard(page).locator('button[data-action="allow_persist"]').click();
+  }],
+  ["repo persist confirm, wildcard picked", async ({ page }) => {
+    await repoCard(page).locator(".confirm select")
+      .selectOption("github.com/acme/*");
+  }],
+  ["repo persist resolved", async ({ page }) => {
+    await repoCard(page).locator(".confirm button.confirmgo").click();
+  }],
+  ["policy tab, repo rules shown", async ({ page }) => {
+    await page.click("#tab-policy");
+  }],
+  ["repo rule created", async ({ page, accept }) => {
+    await page.fill("#repo-rule-pattern", "github.com/acme/tools");
+    accept();
+    await page.click("#repo-rule-add");
+  }],
+  ["repo block rule revoked", async ({ page, accept }) => {
+    accept();
+    await page.click('#repo-rules button.revoke[data-repo-rule="2"]');
+  }],
+  ["approvals tab, repo lease shown", async ({ page }) => {
+    await page.click("#tab-approvals");
+  }],
+  ["repo lease revoked", async ({ page }) => {
+    await page.click('#repo-leases button.revoke[data-repo-lease="1"]');
   }],
 ];

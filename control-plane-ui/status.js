@@ -122,3 +122,25 @@ const LEASES_STATUS_TEXT = {
 export function leasesStatus(rowCount, failed, loaded) {
   return pollStatus(LEASES_STATUS_TEXT, rowCount, failed, loaded);
 }
+
+const REPO_RULES_STATUS_TEXT = {
+  stale: "Could not refresh — these are the last repo rules loaded successfully and " +
+         "may no longer be what is in force.",
+  cold: "Could not load the repo rules — the control plane may be unreachable.",
+  empty: "No standing repo rules, so every fetch is unknown and will be held for " +
+         "approval.",
+};
+export function repoRulesStatus(rowCount, failed, loaded) {
+  return pollStatus(REPO_RULES_STATUS_TEXT, rowCount, failed, loaded);
+}
+
+const REPO_LEASES_STATUS_TEXT = {
+  stale: "Could not refresh — these are the last live repo leases loaded " +
+         "successfully, and one may have lapsed or been revoked since.",
+  cold: "Could not load the live repo leases — the control plane may be unreachable.",
+  empty: "No timed repo grants in force, so every unknown repo is still held for " +
+         "approval.",
+};
+export function repoLeasesStatus(rowCount, failed, loaded) {
+  return pollStatus(REPO_LEASES_STATUS_TEXT, rowCount, failed, loaded);
+}

@@ -271,6 +271,33 @@ export const DEEP_HOLD_33_NOTE = {
   ...DEEP_HOLD_32, id: "tool-deep-33-note", args_json: nest(32, '["café"]'),
 };
 
+// A repo hold card, shaped as `holds._list_repo_holds` serves it. Kept beside `HOLDS`
+// rather than inside it so existing harness steps and tests see the same two holds.
+export const REPO_HOLD = {
+  id: "repo-1", kind: "repo", repo: "github.com/acme/widgets",
+  ts: NOW - 8, client: "172.28.0.5", client_class: "agent", requests: 1,
+  persistable: true, leasable: true,
+  persist_options: [
+    { pattern: "github.com/acme/widgets", scope: "exact repo", existing: null },
+    { pattern: "github.com/acme/*", scope: "every repo of the owner", existing: null },
+  ],
+};
+
+// Fixtures for the repo rules and live repo leases views. Empty by default in GETS so
+// earlier harness steps and tests start with an empty git policy; tests and the last
+// scenario steps install these via setRepoRules / setRepoLeases.
+export const REPO_RULES = [
+  { id: 1, action: "allow", pattern: "github.com/acme/widgets", scope: "exact repo",
+    client_class: "agent", source: "operator", created_at: NOW - 3600 },
+  { id: 2, action: "block", pattern: "github.com/acme/*",
+    scope: "every repo of the owner", client_class: "agent", source: "operator",
+    created_at: NOW - 1800 },
+];
+export const REPO_LEASES = [
+  { id: 1, repo: "github.com/acme/widgets", client_class: "agent",
+    expires_at: NOW + 900, granted_by: "operator@127.0.0.1" },
+];
+
 // The record view, two pages of it: the first says there is an older one, and the
 // second, asked for with that cursor, says there is not. Only the first carries a
 // fail-closed denial, so paging to the second shows the outage line going away: it
@@ -301,6 +328,8 @@ const GETS = {
   "/api/audit/events": EVENTS,
   "/api/egress/rules": RULES,
   "/api/egress/leases": LEASES,
+  "/api/git/rules": [],
+  "/api/git/leases": [],
   "/api/mcp/servers": SERVERS,
   "/api/mcp/rules": TOOL_RULES,
   "/api/mcp/inventory": INVENTORY,
@@ -312,6 +341,9 @@ const GETS = {
 function resolved(id, body) {
   const allow = body.action.startsWith("allow");
   const answer = { ok: true, id, outcome: allow ? "allow" : "deny" };
+  if (id === REPO_HOLD.id) {
+    Object.assign(answer, { kind: "repo", repo: REPO_HOLD.repo });
+  }
   if (body.action.endsWith("_persist")) {
     Object.assign(answer, { persisted: true, pattern: body.pattern });
   }
@@ -359,6 +391,26 @@ const RULE_WRITES = [
   }],
 ];
 
+// Repo rule create and revoke, answered as `control-plane/api_repos.py` does.
+const GIT_WRITES = [
+  [/^\/api\/git\/rules$/, body => (body.pattern === "github.com/acme/refused"
+    ? { status: 409, json: { ok: false, detail: "a standing repo rule for "
+                                                + "'github.com/acme/refused' already "
+                                                + "exists for client class 'agent'" } }
+    : body.pattern === "github.com/acme/already"
+      ? { status: 200, json: { ok: true, created: false, pattern: body.pattern,
+                               action: body.action, client_class: body.client_class } }
+      : { status: 201, json: { ok: true, created: true, pattern: body.pattern,
+                               action: body.action, client_class: body.client_class,
+                               landing: `for client class ${body.client_class}, `
+                                      + `${body.pattern}: `
+                                      + `${body.action === "allow" ? "allow" : "deny"}` } })],
+  [/^\/api\/git\/rules\/[^/]+\/revoke$/, () => ({ ok: true })],
+  [/^\/api\/git\/leases\/([^/]+)\/revoke$/, (_, [, id]) => (id === "2"
+    ? { status: 404, json: { ok: false, detail: "unknown repo lease" } }
+    : { ok: true })],
+];
+
 // What the scenario's last steps change: the rules read answering a new list or
 // failing, the config read dropped by the network, and the tool rules read answered
 // after every other. Each stays in force for the rest of the run once a step sets it,
@@ -367,6 +419,8 @@ let rulesFailing = false;
 let configAborted = false;
 let toolRulesLast = false;
 export function setRules(rows) { GETS["/api/egress/rules"] = rows; }
+export function setRepoRules(rows) { GETS["/api/git/rules"] = rows; }
+export function setRepoLeases(rows) { GETS["/api/git/leases"] = rows; }
 export function failRules() { rulesFailing = true; }
 export function abortConfig() { configAborted = true; }
 export function answerToolRulesLast() { toolRulesLast = true; }
@@ -400,6 +454,8 @@ export function overrideResolve(change) { resolveOverride = change; }
 export function overrideAck(answer) { ackOverride = answer; }
 export function reset() {
   GETS["/api/egress/rules"] = RULES;
+  GETS["/api/git/rules"] = [];
+  GETS["/api/git/leases"] = [];
   rulesFailing = configAborted = toolRulesLast = outcomeWait = false;
   exportAnswer = "ok";
   answered.length = 0;
@@ -472,7 +528,7 @@ export function respond(method, path, body, query) {
                                                  rejections: body.count } };
   }
   const write = method === "POST"
-    && [...MCP_WRITES, ...RULE_WRITES].find(([re]) => re.test(path));
+    && [...MCP_WRITES, ...RULE_WRITES, ...GIT_WRITES].find(([re]) => re.test(path));
   if (write) {
     const answer = write[1](body, path.match(write[0]));
     return "status" in answer ? answer : { status: 200, json: answer };

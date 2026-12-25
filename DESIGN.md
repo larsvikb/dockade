@@ -2521,16 +2521,17 @@ as pushing is until the push path is built. The file-writing tools (`push_files`
 `update_pull_request_branch` (which moves a branch ref through the API) are the
 operator's per-tool policy, default-deny as every tool.
 
-Three consequences, in the order they bite. `GITHUB_READ_ONLY` flips off **with the
-gateway and not before** — until something fronts the server that flag is the only
-thing narrowing it — after which the gateway's `deny` is the whole boundary, which
-is what "a server's own restriction flags are defence in depth" has to survive. It
-has not flipped yet: `mcp-servers.yml` still defaults it on, so the write set is not
-offered, and turning it off is the step that makes the rest of this bullet live
-(see "Status"). Per-tool repo scoping stops being optional, putting the unmeasured
-`x-mcp-header` override question (NOTES.md) on the gateway's critical path. And a
-dispatcher tool means one name decides several operations, so the argument-shaped
-`ask` ladder is needed for the write set rather than deferrable past it.
+Three consequences, in the order they bite. `GITHUB_READ_ONLY` stays on until the
+gateway fronts the server — which it now does. `mcp-servers.yml` still defaults
+`GITHUB_READ_ONLY` on (`${GITHUB_MCP_READ_ONLY:-1}`), while an operator may turn it
+off in `.env` with `GITHUB_MCP_READ_ONLY=0`; whether the catalogue default itself
+should flip is the operator's call. With it off, the write set is offered through the
+gateway, and the gateway's `deny` is the boundary for it — which is what "a server's
+own restriction flags are defence in depth" has to survive (see "Status"). Per-tool
+repo scoping stops being optional, putting the unmeasured `x-mcp-header` override
+question (NOTES.md) on the gateway's critical path. And a dispatcher tool means one
+name decides several operations, so the argument-shaped `ask` ladder is needed for
+the write set rather than deferrable past it.
 
 *Reasoned from the REST surface, not measured.* The write tools are enumerable —
 `make mcp-tools SERVER=github` with `GITHUB_MCP_READ_ONLY=0` prints their schemas —
@@ -3081,7 +3082,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | governed git path — push, phase 1 (blocking card, receive-then-push) | planned |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — no route calls the hold yet, and the page does not draw a repo card |
-| — | GitHub write set — `GITHUB_READ_ONLY` off behind the gateway, with per-tool repo scoping; file-writing rules are the operator's | planned |
+| — | GitHub write set — catalogue defaults `GITHUB_READ_ONLY` on (`.env` override offers it behind the gateway, with `deny` as the boundary); per-tool repo scoping; file-writing rules are the operator's | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |
 | — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |
 | — | pinning from a tool card — `allow_pinned` and the field picker | **done** |

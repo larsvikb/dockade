@@ -197,6 +197,7 @@ REFFILES := $(SCRIPTS) \
             control-plane/provenance.py \
             control-plane/api_authorize.py \
             control-plane/api_tool.py \
+            control-plane/api_git.py \
             control-plane/api_approvals.py \
             control-plane/api_egress.py \
             control-plane/api_repos.py \
@@ -599,21 +600,22 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	  exit 1
 	fi
 	for launcher in $(LAUNCHERS); do
-	  if grep -qE 'control-(ui-)?net|(tool-)?authorize-net|tasks-(operator|ui)-net' "$$launcher"; then
+	  if grep -qE 'control-(ui-)?net|((tool|git)-)?authorize-net|tasks-(operator|ui)-net' "$$launcher"; then
 	    echo "  FAIL: $$launcher references a control-plane network — no sandbox tier"
 	    echo "        may EVER attach to control-net, control-ui-net, authorize-net,"
-	    echo "        tool-authorize-net, tasks-operator-net or tasks-ui-net (the agent"
-	    echo "        must have no route to the control plane, both authorize nets reach"
-	    echo "        it just as directly as the others, and the last two are where the"
-	    echo "        task registry takes the operator's writes with no token, and the"
-	    echo "        page that sends them)"
+	    echo "        tool-authorize-net, git-authorize-net, tasks-operator-net or"
+	    echo "        tasks-ui-net (the agent must have no route to the control plane,"
+	    echo "        the authorize nets reach it just as directly as the others, and"
+	    echo "        the last two are where the task registry takes the operator's"
+	    echo "        writes with no token, and the page that sends them)"
 	    exit 1
 	  fi
 	done
 	# The security-load-bearing nets MUST each be internal: sandbox-net (the
-	# agent's only net), the control paths — control-net (management) and the two
-	# enforcer bridges, authorize-net (the proxy's route to /authorize) and
-	# tool-authorize-net (the MCP gateway's), each of which reaches the control
+	# agent's only net), the control paths — control-net (management) and the
+	# enforcer bridges, authorize-net (the proxy's route to /authorize),
+	# tool-authorize-net (the MCP gateway's) and git-authorize-net (the git
+	# service's), each of which reaches the control
 	# plane just as directly — and mcp-net, whose internal-ness is what leaves the
 	# egress proxy as the only way an MCP server container gets off the machine, from a
 	# container holding a write-capable credential — and tasks-operator-net, where the
@@ -625,8 +627,8 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	# appears inside it. tests/test_topology.py asserts the same property from the
 	# other side, along with who is attached to what; this stays because it is the
 	# one that runs in `make consistency` alongside the launcher check above.
-	for net in sandbox-net control-net authorize-net tool-authorize-net mcp-net \
-	           tasks-operator-net; do
+	for net in sandbox-net control-net authorize-net tool-authorize-net \
+	           git-authorize-net mcp-net tasks-operator-net; do
 	  if ! awk -v net="$$net" '
 	        $$0 ~ "^  " net ":" {inb=1; next}
 	        inb && /^  [A-Za-z]/ {inb=0}
@@ -637,7 +639,7 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	    exit 1
 	  fi
 	done
-	echo "  ok — no launcher attaches the sandbox to a control network; sandbox-net, control-net, authorize-net, tool-authorize-net, mcp-net and tasks-operator-net all internal"
+	echo "  ok — no launcher attaches the sandbox to a control network; sandbox-net, control-net, authorize-net, tool-authorize-net, git-authorize-net, mcp-net and tasks-operator-net all internal"
 
 # No `##` description, so it stays out of `make help`: it exists for the config-home
 # drift guard above, which needs make's own answer under a modified environment.
@@ -1670,9 +1672,9 @@ check-boundary: up ## Stand the infra up and assert containment from inside a th
 	# that beats exec'ing into a long-running one.
 	SANDBOX_NAME="$(BOUNDARY_SANDBOX)" ./run-claude-sandbox.sh "$(WORKSPACE)" --boundary-check
 
-split-check: ## Assert the running proxy reaches /authorize and NOT the management API or the gateway's bridge
+split-check: ## Assert the running proxy reaches /authorize and NOT the management API, the gateway's bridge or the git bridge
 	# The API-surface split, checked where it actually applies. boundary-check.sh
-	# cannot do this: it runs in the SANDBOX, which has no route to either listener
+	# cannot do this: it runs in the SANDBOX, which has no route to any of those listeners
 	# and gets a relay-guard 403 long before reachability is in question. The claim
 	# here is about the PROXY's own routes, so it has to run in the proxy.
 	#
@@ -1798,6 +1800,15 @@ check("172.27.0.2", 8091, "dropped",
 check("172.27.0.2", 8092, "dropped",
       "tool bridge unreachable at its own address - the proxy cannot spend an "
       "approved ask")
+# The git service's bridge, probed the same two ways: a bypassed relay guard must
+# not reach /git/authorize, which raises repo cards and can pin workers under the
+# shared hold caps.
+check("control-plane", 8093, "refused",
+      "git bridge is not served on the authorize-net address")
+check("172.23.0.2", 8091, "dropped",
+      "git-authorize-net subnet is unroutable (probing a port that IS listening)")
+check("172.23.0.2", 8093, "dropped",
+      "git bridge unreachable at its own address - the proxy cannot ask repo policy")
 sys.exit(0 if ok else 1)
 endef
 export SPLIT_CHECK_PY

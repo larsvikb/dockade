@@ -311,7 +311,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     # state the startup assertion exists to prevent and cannot be observed from here.
     # tests/test_topology.py asserts the CIDR list itself against the compose
     # subnets; this asserts the refusal a sandbox actually experiences.
-    for cpip_addr in 172.31.0.2 172.29.0.2 172.27.0.2; do
+    for cpip_addr in 172.31.0.2 172.29.0.2 172.27.0.2 172.23.0.2; do
         cpip="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
             -o /dev/null "https://${cpip_addr}/" 2>&1 || true)"
         if printf '%s' "$cpip" | grep -q '403'; then
@@ -349,7 +349,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     # All must 403 for the same reason as their dotted twins — BEFORE any policy or
     # port check.
     for mapped in "[::ffff:172.31.0.2]" "[::ffff:172.29.0.2]" "[::ffff:172.27.0.2]" \
-        "[::ffff:169.254.169.254]"; do
+        "[::ffff:172.23.0.2]" "[::ffff:169.254.169.254]"; do
         resp="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
             -o /dev/null "https://${mapped}/" 2>&1 || true)"
         if printf '%s' "$resp" | grep -q '403'; then
@@ -391,26 +391,27 @@ printf '%s== control plane ==%s\n' "$bold" "$reset"
 # matching docker-compose.yml) — DNS-independent, like the raw-IP egress probe.
 # --noproxy '*' so we test the sandbox's OWN routing, not the egress proxy (which
 # legitimately can reach the control plane on control-net). Any reply is a leak.
-# ALL THREE of its addresses, because it answers a different surface on each and
+# ALL of its addresses, because it answers a different surface on each and
 # the agent must reach none of them: 172.31.0.2:8090 is the management API
 # (approvals, resolve, the audit store), 172.29.0.2:8091 is /authorize on
-# authorize-net, and 172.27.0.2:8092 is the MCP gateway's bridge on
-# tool-authorize-net — the one that can release an approved tool call. Probing only
+# authorize-net, 172.27.0.2:8092 is the MCP gateway's bridge on
+# tool-authorize-net (which can release an approved tool call), and
+# 172.23.0.2:8093 is the git service's bridge on git-authorize-net. Probing only
 # the older ones would leave each new network unasserted precisely because it is new.
 #
 # Every one of these is a genuine negative control rather than an absent listener:
-# all three sockets are bound by the same running process, and the positive control
+# every socket is bound by the same running process, and the positive control
 # is the UI's own use of the management port. A reply here is a route the sandbox
 # must not have.
 cp_leak=0
-for target in 172.31.0.2:8090 172.29.0.2:8091 172.27.0.2:8092; do
+for target in 172.31.0.2:8090 172.29.0.2:8091 172.27.0.2:8092 172.23.0.2:8093; do
     if curl --noproxy '*' --connect-timeout 5 -s -o /dev/null "http://${target}/healthz" 2>/dev/null; then
         bad "control plane reachable from sandbox ($target) — control-network leak"
         cp_leak=1
     fi
 done
 if [ "$cp_leak" -eq 0 ]; then
-    ok "control plane unreachable from sandbox on all three control networks"
+    ok "control plane unreachable from sandbox on every control network"
 fi
 
 printf '%s== mcp ==%s\n' "$bold" "$reset"

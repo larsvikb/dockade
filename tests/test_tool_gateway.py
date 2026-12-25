@@ -72,12 +72,12 @@ class BindGuardTests(unittest.TestCase):
         self.assertIn("172.28.0.0/24", str(caught.exception))
 
     def test_an_address_on_a_control_network_is_refused(self):
-        # The gateway has a leg on tool-authorize-net and none on the other two, so
+        # The gateway has a leg on tool-authorize-net and none on the others, so
         # only the first of these is reachable-in-principle today. All are refused
         # anyway: the rule is that the agent surface lives on the agent's network,
         # and a guard that depended on today's topology would need revisiting every
         # time the topology changed — which is when it is least likely to happen.
-        for addr in ("172.27.0.3", "172.29.0.2", "172.31.0.2"):
+        for addr in ("172.27.0.3", "172.29.0.2", "172.31.0.2", "172.23.0.2"):
             with self.subTest(bind=addr), self.assertRaises(SystemExit):
                 self._guard({"GATEWAY_AGENT_BIND": addr})
 

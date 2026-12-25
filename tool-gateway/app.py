@@ -80,15 +80,15 @@ _WILDCARDS = ("", "0.0.0.0", "::", "*")  # noqa: S104
 #: tests/test_topology.py, the same arrangement the control plane's
 #: CONTROL_TOOL_BIND_FORBIDDEN uses.
 #:
-#: mcp-net is the one this guard exists for. The three control subnets are listed
+#: mcp-net is the one this guard exists for. The control subnets are listed
 #: beside it because the rule is that the agent-facing surface lives on the agent's
-#: network and nowhere else — the gateway has no leg on control-net or
-#: authorize-net at all, so those entries are redundant against today's compose and
-#: kept because unroutability is a property of the compose file that this process
-#: cannot verify.
+#: network and nowhere else — the gateway has no leg on control-net, authorize-net
+#: or git-authorize-net at all, so those entries are redundant against today's
+#: compose and kept because unroutability is a property of the compose file that
+#: this process cannot verify.
 _BIND_FORBIDDEN = os.environ.get(
     "GATEWAY_BIND_FORBIDDEN",
-    "172.28.0.0/24,172.27.0.0/24,172.29.0.0/24,172.31.0.0/24")
+    "172.28.0.0/24,172.27.0.0/24,172.29.0.0/24,172.31.0.0/24,172.23.0.0/24")
 
 
 def _forbidden_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:

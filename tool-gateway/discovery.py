@@ -106,7 +106,7 @@ _SERVER_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 _TOKEN_RE = re.compile(r"[!-~]+")
 
 #: The control plane's TOOL bridge, by ADDRESS rather than by name — the one place
-#: here that does not dial a name. The control plane has three legs and only its
+#: here that does not dial a name. The control plane has separate legs and only its
 #: tool-authorize-net one may be spoken to. The name would pick that one today, since
 #: embedded DNS answers only with the legs the querier shares and these two share just
 #: it; the address is used because it names the LEG rather than the container, so it

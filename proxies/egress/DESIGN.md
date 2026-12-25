@@ -113,8 +113,8 @@ alone); the resolve branch is **best-effort** — it depends on a DNS lookup, so
 carries a TOCTOU/rebind gap (mitmproxy re-resolves when it dials) and can be
 skipped on resolution failure (logged, returns "not forbidden" — safe, because an
 unresolvable name is also undialable, and reaching the control plane is prevented
-first by topology and by the port gate: the control plane listens on `:8090`, `:8091`
-and `:8092` while CONNECT/HTTP are gated to `:443`/`:80`, so a rebound name is dialed
+first by topology and by the port gate: the control plane listens on `:8090`, `:8091`,
+`:8092` and `:8093` while CONNECT/HTTP are gated to `:443`/`:80`, so a rebound name is dialed
 on a port nothing serves). **That last bound covers the control plane and nothing
 else** — the other destinations this guard exists to refuse (the metadata IP, the
 Docker host, the LAN) answer on the very `:80`/`:443` the port gate permits, so for

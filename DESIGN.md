@@ -180,6 +180,11 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
   rather than a share of `authorize-net`, so a bypassed egress proxy gains no route
   to the gateway's claim endpoint — the one place an approved side effect is
   released. Sandbox not attached.
+- `git-authorize-net` (`internal: true`) — the git service's authorize path, one
+  conversation only: git service → the control plane's `/git/authorize` listener.
+  Its own bridge rather than sharing `authorize-net` or `tool-authorize-net`, so no
+  two enforcers share a bridge. The control plane is its only member until the git
+  service joins. Sandbox not attached.
 - `mcp-net` (`internal: true`) — the MCP data path, two conversations only: the MCP
   gateway dialing the server containers, in the catalogue or not (`make mcp-tools`
   probes a server from the gateway's side), and the task registry's agent listener
@@ -217,8 +222,8 @@ the control path, split by surface — one shared management path and one
 single-conversation bridge per enforcer. The egress proxy is **quadruple-homed**
 (sandbox-net + egress-net + authorize-net + mcp-net) — note `authorize-net`, not
 `control-net`, and note that the `mcp-net` leg exists only to be DIALED. The
-control-plane **backend** is **triple-homed**
-(control-net + authorize-net + tool-authorize-net) and fully
+control-plane **backend** is **quadruple-homed**
+(control-net + authorize-net + tool-authorize-net + git-authorize-net) and fully
 internal (no `sandbox-net`, no `egress-net`, no published port), serving a
 different surface on each; the **control-plane-ui** frontend is **dual-homed**
 (`control-net` + `control-ui-net`): the backend and the host-loopback UI. The task
@@ -1237,10 +1242,12 @@ governance authority is a service the **agent cannot reach**: it is not on
 `sandbox-net`, so the sandbox has no route to it (`boundary-check.sh` probes the
 control plane's fixed control-net address and asserts it is unreachable from the
 sandbox; `make check` asserts the launcher never attaches the sandbox to any
-control network). The backend is **triple-homed** (`control-net` + `authorize-net` +
-`tool-authorize-net`), every leg `internal`, and serves a different surface on each:
-the management API on `control-net`, the egress proxy's `/authorize` alone on
-`authorize-net`, the MCP gateway's bridge alone on `tool-authorize-net` (see below).
+control network). The backend is **quadruple-homed** (`control-net` + `authorize-net` +
+`tool-authorize-net` + `git-authorize-net`), every leg `internal`, and serves a
+different surface on each: the management API on `control-net`, the egress proxy's
+`/authorize` alone on `authorize-net`, the MCP gateway's bridge alone on
+`tool-authorize-net`, and the git service's `/git/authorize` alone on
+`git-authorize-net` (see below).
 The human UI is not the backend's to publish: `control-ui-net` belongs to the UI
 frontend. That bridge is non-internal **by necessity** — Docker cannot publish a
 host port from a container that is on an internal network alone — but has
@@ -1256,7 +1263,7 @@ the tasks UI's, behind the `tasks` profile, is the only other.
 There are two kinds of net here and the distinction is what keeps the count from
 being arbitrary: **one shared management path**, plus **one single-conversation
 bridge per enforcer** (`authorize-net` for the egress proxy, `tool-authorize-net`
-for the MCP gateway). An enforcer never joins the shared path, and no two enforcers
+for the MCP gateway, `git-authorize-net` for the git service). An enforcer never joins the shared path, and no two enforcers
 share a bridge — that second rule is the one that costs a net each time, and it buys
 the property that a bypass of one enforcer reaches a policy query and not another
 enforcer's surface.
@@ -1282,8 +1289,9 @@ on it (the egress proxy calls the backend directly).
 proxy is not on `control-net` at all. It sits on a single-conversation bridge to
 the control plane, and the control plane answers a *different surface* on each of
 its networks: the management API (approvals, `resolve`, the read-only views) on
-`control-net`, `POST /authorize` alone on `authorize-net`, and, on the same
-principle, the gateway's bridge alone on `tool-authorize-net`.
+`control-net`, `POST /authorize` alone on `authorize-net`, the gateway's bridge
+alone on `tool-authorize-net`, and `POST /git/authorize` alone on
+`git-authorize-net`.
 
 The reasoning is about which failure is worth designing around. The dangerous
 endpoint is `resolve`, because it is what grants egress — a caller that reaches it
@@ -1321,16 +1329,20 @@ gateway's claim endpoint, which is where an approved side effect is released. Tw
 enforcers sharing a bridge is the lateral edge the original split bought its way out
 of.
 
-The bind asymmetry between the two bridges is deliberate and worth reading once. The
+The bind asymmetry between the authorize bridge and the single-address bridges is
+deliberate and worth reading once. The
 authorize listener keeps its **wildcard** bind so the container's healthcheck reaches
 it over loopback, and sits behind an `OnlyFrom` ASGI wrapper (`control-plane/app.py`)
 that admits only `authorize-net` (`CONTROL_AUTHORIZE_FROM`, held to compose by
 `tests/test_topology.py`) and loopback, with `proxy_headers=False`. On every other
-leg — `tool-authorize-net`, `control-net`, or a bridge added later — the wildcard
+leg — `tool-authorize-net`, `git-authorize-net`, `control-net`, or a bridge added
+later — the wildcard
 completes the TCP handshake and answers a static 403 before FastAPI runs, raising no
-hold, card or audit row, so the gateway can no longer ask `/authorize` (or raise
-egress cards naming another `client`). The tool listener binds **one address**, like
-the management one, because its claim endpoint has a side effect to release; `app.py`
+hold, card or audit row, so neither the gateway nor the git service can ask
+`/authorize` (or raise egress cards naming another `client`). The tool and git
+listeners bind **one address**, like
+the management one, because the tool listener's claim endpoint has a side effect to
+release and the git listener raises repo holds under the shared caps; `app.py`
 refuses to start on a wildcard there for the same reason it does for management.
 
 Three guards stand where no compiler can: `tests/test_topology.py` reads
@@ -1352,11 +1364,14 @@ listener binds the wildcard, so it genuinely is listening on `172.31.0.2:8091`, 
 only if *that* is unreachable does the `:8090` result mean the subnet is closed
 rather than one port being shut.
 
-The same pair now runs against the gateway's bridge, and the wildcard that supplies
-the positive control there is the same one: `172.27.0.2:8091` is genuinely listening,
-so a drop on it is what makes the drop on `:8092` mean an unroutable subnet. What is
-being measured is sharper than for the management API — not "no self-approval path"
-but "the proxy cannot spend an approved tool ask".
+The same pair now runs against the gateway's and git service's bridges, and the
+wildcard that supplies the positive control there is the same one: `172.27.0.2:8091`
+and `172.23.0.2:8091` are genuinely listening, so a drop on each is what makes the
+drop on `:8092` or `:8093` mean an unroutable subnet. For the gateway's bridge what
+is measured is sharper than for the management API — not "no self-approval path" but
+"the proxy cannot spend an approved tool ask". For the git bridge it proves the proxy
+cannot reach `/git/authorize` (and `control-plane:8093` refused proves the bind
+split on the live stack).
 
 The probe classifies four outcomes rather than two, because "did not connect" hides
 three different meanings. A **dropped** packet is the one that proves a boundary. A
@@ -1695,7 +1710,8 @@ Four constraints follow, each closing a different hole:
   `authorize-net` itself, since sharing that bridge
   would create a lateral edge between two enforcers, which is what the original
   split bought its way out of (see "why the control path is more than one net", which
-  also has the bind asymmetry between the two bridges). Its agent-facing
+  also has the bind asymmetry between the authorize bridge and the single-address
+  bridges). Its agent-facing
   listener binds the `sandbox-net` address only, so it is absent from `mcp-net`:
   otherwise a compromised server container could call the gateway's own tool
   endpoint and drive approved tools laterally.
@@ -3028,7 +3044,8 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | 3 | skills + quality-gate hooks in the image | planned |
 | 4 | pull-through package cache | planned |
 | — | governed git path — clone/fetch (writes are the gateway's) | planned |
-| — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — no route calls the hold yet, and the page does not draw a repo card |
+| — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net`; the page does not draw a repo card yet |
+| — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` | **done** — control plane is its only member until the git service joins |
 | — | GitHub write set — `GITHUB_READ_ONLY` off behind the gateway, with per-tool repo scoping | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |
 | — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |

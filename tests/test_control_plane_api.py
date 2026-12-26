@@ -13815,6 +13815,8 @@ class RepoHoldTests(_RepoHoldCase):
                 answer = self._fetch(service=service)
                 self.assertEqual((answer.decision, answer.refusal), ("deny", "policy"))
                 self.assertIn("is refused", answer.reason)
+                self.assertNotIn("MCP gateway", answer.reason)
+                self.assertIn("a push is not served yet", answer.reason)
         self.assertEqual({r["stage"] for r in self._audit()}, {"git-advertise"})
 
     def test_an_unknown_stage_is_refused_whatever_the_rules_say(self):

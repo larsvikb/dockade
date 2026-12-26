@@ -45,6 +45,7 @@ the repo follows from "containment is by **capability**, not configuration."
   [Governance surfaces](#governance-surfaces)
   (egress proxy · control plane · [client class](#policy-is-scoped-to-a-client-class) ·
   approval UI · [MCP gateway](#mcp-gateway--governed-tool-capability) ·
+  [git service](#git-service--the-governed-git-path) ·
   [task registry](#task-registry--an-mcp-server-with-an-operator-side))
 - [Startup ordering](#startup-ordering--running-is-not-ready) ·
   [Resource limits](#resource-limits--blast-radius-not-boundary) ·
@@ -1016,12 +1017,13 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   ever disabled and replaced by the `websearch` skill. While built-in WebSearch
   stays enabled, no backend is required. Would be a third-party search API via the
   egress proxy with a read-only key.
-- **Git path** — clone/fetch is low-risk and is all the governed git path is scoped
-  to *(not built yet — see "Status")*; **writes are the MCP gateway's**, under its
-  per-tool policy, so no second road to a repo exists (see "the MCP gateway owns repo
-  writes"). Until then the transitional allowlist lets clone and fetch reach GitHub
-  over HTTPS through the egress proxy. A push token is a write-capable credential
-  and never enters the sandbox.
+- **Git path** — owned by the governed git service *(not built yet — see "Status")*:
+  clone/fetch and push, so commits land with their own SHAs, messages and history (see
+  "Git service — the governed git path"). The MCP gateway owns PR objects (create and
+  update), and the GitHub API file-writing tools stay the operator's per-tool policy,
+  default-deny. Until the git service is built, the transitional allowlist lets clone
+  and fetch reach GitHub over HTTPS through the egress proxy. A push token is a
+  write-capable credential and never enters the sandbox.
 - **MCP gateway** *(see "MCP gateway")* — the sole MCP surface offered to
   the sandbox, exposing a curated tool set from configured MCP servers under
   per-tool allow/deny/ask policy. It holds those servers' credentials so the
@@ -1064,8 +1066,8 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   URL-and-code flow, whose token is a file in `antigravity-sandbox-config`, never
   `GEMINI_API_KEY` or application-default credentials. Low-risk read-only tokens
   (e.g. a search API key) are also acceptable here.
-- Governed / not in sandbox: git push token, MCP server credentials (held by the
-  gateway), any write-capable / high-impact key.
+- Governed / not in sandbox: git push token (held by the git service, when built), MCP
+  server credentials (held by the gateway), any write-capable / high-impact key.
 
 **No secret belongs in the repo's `.env`.** It is the natural place to reach for —
 gitignored, read automatically, already holding host-specific overrides — and the
@@ -2494,7 +2496,7 @@ did not design.
 **First server: GitHub — shipped as `mcp-github` in `mcp-servers.yml`, ahead of the
 gateway that now fronts it.** It is the capability actually missing rather than a
 demonstration — `gh` is deliberately absent, no write-capable credential lives in
-the sandbox, and pushing is the human's step, so a fine-grained PAT held beside the
+the sandbox, and pushing is the human's step until the push path is built, so a fine-grained PAT held beside the
 server is what lets the agent finish a unit of work. It is also kind to the parts that are
 hard, in ways the alternatives are not: payloads are human-legible (a PR body, a
 branch name) rather than opaque IDs, authentication is a static token rather than an
@@ -2525,39 +2527,34 @@ GitHub server's `--read-only` was silently inert in `http` mode through v0.32.0 
 in v0.33.0) — write tools stayed in `tools/list` and executed. Set them anyway; rely on
 the gateway's deny state, and verify `tools/list` rather than the flag.
 
-**The MCP gateway owns repo writes.** The governed git path is scoped to
-clone/fetch. Two governed roads to "write to a repo" under different policy
-models is a hole, because an actor — or a confused agent — takes the weaker one,
-which is why this was decided before either path existed rather than after both
-did. The earlier inclination was the opposite one — a branch and force-push policy
-wants to see refs, not JSON — and what overturns it is that **the REST write set
-cannot express the destructive operations that policy exists to catch**: a
-create-or-update-file style tool appends a commit and fails on a stale blob sha,
-and nothing in the set rewrites history or deletes a ref. A wire proxy would be
-enforcing against operations the surviving path cannot perform. Nor could it have
-owned writes alone whatever else was decided, because `merge_pull_request` moves
-the ref **server-side** where nothing watching the wire sees it. The cost, because
-it is real: the API path writes **new** commits from file contents rather than
-pushing ones already made locally, so a branch must never be written both ways.
-Three consequences, in the order they bite. `GITHUB_READ_ONLY` flips off **with the
-gateway and not before** — until something fronts the server that flag is the only
-thing narrowing it — after which the gateway's `deny` is the whole boundary, which
-is what "a server's own restriction flags are defence in depth" has to survive. It
-has not flipped yet: `mcp-servers.yml` still defaults it on, so the write set is not
-offered, and turning it off is the step that makes the rest of this bullet live
-(see "Status"). Per-tool repo scoping stops being optional, putting the unmeasured
-`x-mcp-header` override question (NOTES.md) on the gateway's critical path. And a
-dispatcher tool means one name decides several operations, so the argument-shaped
-`ask` ladder is needed for the write set rather than deferrable past it.
-`merge_pull_request` is denied outright: merging stays the human's step, as pushing
-is today.
+**The MCP gateway owns PR objects and the GitHub API write set.** The split with the
+governed git service is in "Git service — the governed git path": the service owns
+branch refs and commits (fetch and push); the gateway owns PR objects (create and
+update). `merge_pull_request` stays denied outright — merging moves the ref
+server-side where nothing watching the wire sees it, and remains the operator's step,
+as pushing is until the push path is built. The file-writing tools (`push_files`,
+`create_or_update_file`, `delete_file`, `create_branch`) and
+`update_pull_request_branch` (which moves a branch ref through the API) are the
+operator's per-tool policy, default-deny as every tool.
+
+Three consequences, in the order they bite. `GITHUB_READ_ONLY` stays on until the
+gateway fronts the server — which it now does. `mcp-servers.yml` still defaults
+`GITHUB_READ_ONLY` on (`${GITHUB_MCP_READ_ONLY:-1}`), while an operator may turn it
+off in `.env` with `GITHUB_MCP_READ_ONLY=0`; whether the catalogue default itself
+should flip is the operator's call. With it off, the write set is offered through the
+gateway, and the gateway's `deny` is the boundary for it — which is what "a server's
+own restriction flags are defence in depth" has to survive (see "Status"). Per-tool
+repo scoping stops being optional, putting the unmeasured `x-mcp-header` override
+question (NOTES.md) on the gateway's critical path. And a dispatcher tool means one
+name decides several operations, so the argument-shaped `ask` ladder is needed for
+the write set rather than deferrable past it.
 
 *Reasoned from the REST surface, not measured.* The write tools are enumerable —
 `make mcp-tools SERVER=github` with `GITHUB_MCP_READ_ONLY=0` prints their schemas —
 and confirming this before allowing any of them is cheap. `push_files` is the one
-to look at first and the reason this is flagged rather than asserted: it builds a
-commit through the Git Database API, where a ref update *can* carry `force`, so it
-is the single tool in the set that could falsify the paragraph above.
+to look at first: it builds a commit through the Git Database API, where a ref update
+*can* carry `force`, unlike a create-or-update-file tool that appends a commit and
+fails on a stale blob sha.
 
 **Telling the sandbox it exists: `--mcp-config` + `--strict-mcp-config`, from the
 launcher.** Four channels can declare an MCP server, and the choice is not a matter
@@ -2629,6 +2626,60 @@ on each boot, per container and never in the config volume, since it carries the
 boot's sandbox id. The agent can edit it, and a workspace's file adds servers beside
 it: steering, not capability, for the reason above. Its tool surface is reviewable in
 the repo only as far as the image's file goes.
+
+### Git service — the governed git path
+
+Decided on 2026-12-20; not built yet (see "Status"). The service owns branch refs and
+commits — fetch and push — while the MCP gateway owns PR objects (create and update).
+`merge_pull_request` stays denied, and merging stays the operator's step.
+
+**Why split ownership.** The commit is the record: review-before-push,
+`Registry task N.` in the body, multi-commit branches, amends after review, and
+patch-id after merge. The GitHub API route makes one rebuilt commit per call from
+file contents, with an `ask` call's arguments capped at `TOOL_ARGS_MAX` in
+`control-plane/holds.py`, losing commit identity, the commit series and amends.
+
+**Two roads may exist.** The GitHub file-writing tools (`push_files`,
+`create_or_update_file`, `delete_file`, `create_branch`) and
+`update_pull_request_branch` (which moves a branch ref through the API) are the
+operator's per-tool policy, default-deny as every tool. The push/pull path through
+the git service is the paved road, and nothing here forbids the other road: each road
+is default-deny, audited, and opened by the operator's rule, card or task approval.
+The cost is explicit: `--force-with-lease` stops only a race, so a forced push to a
+task branch (amend after review) overwrites any commit the API wrote there — shown as
+force in phase 1, and not shown in phase 2.
+
+**Push invariants.** These bind every push slice:
+
+- *Receive, then push upstream.* The service keeps a bare mirror updated through the
+  egress proxy, receives the push with `receive-pack`, `transfer.fsckObjects` and size
+  limits, decides with every object present, and on allow pushes upstream with
+  `--force-with-lease=<ref>:<old>`, so what was checked is what lands. A
+  pass-through's thin pack cannot show commit subjects or a diffstat.
+- *Hard refusals, whatever any claim says:* `main`, the default branch, tags, and ref
+  deletion. Force-push to a task branch is allowed (amend after review).
+- *Credential custody:* the write credential lives in the git service alone, never in
+  the sandbox.
+- *No widening from fetch:* a fetch rule or lease never grants a push.
+
+**Phase 1.** Every push holds on a blocking card showing the branch, old → new SHA,
+force or fast-forward, commit count, subjects and diffstat. The wait is bounded by the
+hold timeout and the agent's shell timeout, not git's client timeout (to be recorded
+with the fetch slice and confirmed for push). The hook's answer reaches git as
+`remote:` lines, and every decision and upstream result is audited.
+
+**Phase 2 (owned here).** Task 119 keeps the general progressive auto-approval
+mechanism and its never-auto list; this is its first concrete case. A push to a
+`task-<id>-<slug>` branch by the live claim that named it, on an open task, passes
+with no card ("create, then own": a claim's first push creates the branch, and only
+while that claim is live may it update it), audited as an auto-approval. Any other
+push, or one the registry cannot answer, gets the phase-1 card. This makes the task
+registry an input to policy: its link must keep the registry off `sandbox-net` and
+the control networks, and the registry must enforce the prefix wherever a claim names its branch
+(`claims.check_branch`: `claim_work` and `update`) for covered repos only, since the
+registry serves other repos too. PR creation stays under its own gateway rule (which
+the operator may pin on `{owner, repo}`); the operator's gate moves from push to
+merge only once that rule is open.
 
 ### Task registry — an MCP server with an operator side
 
@@ -3043,10 +3094,12 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | 2c-2 | egress rule editing (atomic mutation) | **done** |
 | 3 | skills + quality-gate hooks in the image | planned |
 | 4 | pull-through package cache | planned |
-| — | governed git path — clone/fetch (writes are the gateway's) | planned |
+| — | governed git path — clone/fetch | planned |
+| — | governed git path — push, phase 1 (blocking card, receive-then-push) | planned |
+| — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net`; the page does not draw a repo card yet |
 | — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` | **done** — control plane is its only member until the git service joins |
-| — | GitHub write set — `GITHUB_READ_ONLY` off behind the gateway, with per-tool repo scoping | planned |
+| — | GitHub write set — catalogue defaults `GITHUB_READ_ONLY` on (`.env` override offers it behind the gateway, with `deny` as the boundary); per-tool repo scoping; file-writing rules are the operator's | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |
 | — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |
 | — | pinning from a tool card — `allow_pinned` and the field picker | **done** |
@@ -3110,8 +3163,7 @@ shares with tier 1". What is open here:
 
 ## Future improvements
 - Dedicated git proxy that speaks the git protocol, per-repo, instead of
-  HTTPS-through-egress — scoped to clone/fetch, since writes are the gateway's (see "the
-  MCP gateway owns repo writes").
+  HTTPS-through-egress — fetch and push (see "Git service — the governed git path").
 - Separate test/build runner containers for isolation + parallelism.
 - Selective MITM on credentialed hosts → true brokering so even self-use keys leave the
   sandbox.

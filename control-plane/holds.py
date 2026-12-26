@@ -418,8 +418,8 @@ def _list_pending() -> list[dict]:
 # Their rim is their own: the repo tables, a card with no allow-once, and an upload
 # that is never held. Called by ``api_git.git_authorize``.
 
-#: The one git service the surface allows, a fetch. A push (`git-receive-pack`) is
-#: the MCP gateway's (DESIGN.md, "The MCP gateway owns repo writes").
+#: The one git service the surface allows, a fetch. Push (`git-receive-pack`) is
+#: not served yet (DESIGN.md, "Git service — the governed git path").
 REPO_SERVICE = "git-upload-pack"
 #: The two requests of one fetch: ``advertise``, the `info/refs` GET, which may be
 #: held, and ``upload``, the upload-pack POSTs after it, which never are.
@@ -494,7 +494,7 @@ def _authorize_repo(client: str | None, repo: str, service: str,
     if service != REPO_SERVICE:
         return refused(f"git service {policy._quoted(service)} is refused; the git "
                        f"surface serves {REPO_SERVICE}, a fetch, only, and a push is "
-                       f"the MCP gateway's")
+                       f"not served yet")
     if stage not in REPO_STAGES:
         return refused(f"stage {policy._quoted(stage)} is not one of "
                        f"{', '.join(REPO_STAGES)}")

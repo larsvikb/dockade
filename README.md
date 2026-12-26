@@ -549,7 +549,7 @@ stack runs:
 
 ```bash
 # 1. Initialize once (needs `age` and `age-keygen` on PATH).
-#    Prompts for a passphrase for identity.age and imports any secrets/*.json:
+#    Prompts for a passphrase for identity.age and imports any secrets/*.json and *.expiry:
 make secrets-init
 #    Verify the imported files, then delete plaintext ~/.config/dockade/secrets/*.json.
 
@@ -558,16 +558,25 @@ make secrets-unlock
 make up
 
 # 3. Add or rotate a secret without re-entering the passphrase (updates the
-#    unlocked tmpfs copy too; for server `tasks`, follow with `make tasks-down tasks-up`):
-printf '{"token":"..."}\n' | make secrets-set SERVER=mcp-github
+#    unlocked tmpfs copy too; for server `tasks`, follow with `make tasks-down tasks-up`).
+#    Pass optional EXPIRES= (ISO 8601 or epoch seconds) or IN= (e.g. 55m, 1h) to record
+#    the credential's expiry in <server>.expiry in the same step:
+printf '{"token":"..."}\n' | make secrets-set SERVER=mcp-github IN=55m
+
+# 4. Record or clear a credential expiry without rewriting a secret (also works for
+#    plaintext secrets and `type: none` servers that hold their own token):
+make credential-expiry SERVER=mcp-github EXPIRES=2026-12-26T12:00:00Z
+make credential-expiry SERVER=mcp-github CLEAR=1
 ```
 
 - **Re-unlock:** running `make secrets-unlock` while the stack is already bound to
   the current tmpfs epoch leaves running containers untouched; after a reboot or logout
   (when `$XDG_RUNTIME_DIR` was wiped), the new epoch recreates `tool-gateway` and
-  `tasks` cleanly.
+  `tasks` cleanly (and copies any `<server>.expiry` files into tmpfs).
 - **Remove a secret:** delete `~/.config/dockade/secrets-store/<server>.json.age`
-  and `$XDG_RUNTIME_DIR/dockade/secrets/<server>.json`.
+  and `$XDG_RUNTIME_DIR/dockade/secrets/<server>.json`, and clear any recorded expiry
+  with `make credential-expiry SERVER=<server> CLEAR=1` (unlock does not remove a
+  tmpfs `.expiry` whose store copy was deleted by hand).
 - **Back up `identity.age` and `recipient`:** losing `identity.age` or forgetting
   its passphrase loses every encrypted secret.
 - **Opt back out:** restore plaintext `<server>.json` files into

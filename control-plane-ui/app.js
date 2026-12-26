@@ -20,7 +20,7 @@ import { mountGit, receiveRepoClientClasses, refreshRepoLeases, refreshRepoRules
 import { mountGrants, renderGrants, updateGrantCountdowns } from "./grants.js";
 import { leaseLabel, mountLeases, refreshLeases, updateLeaseCountdowns } from "./leases.js";
 import {
-  pinText,
+  pinText, serverCredentialState, onInventory,
   mountMcp, refreshServers, refreshToolRules, refreshInventory, refreshToolPins,
   updatePinCountdowns,
 } from "./mcp.js";
@@ -84,14 +84,15 @@ function start() {
     }
     // Opening the policy view IS the acknowledgement that its change was seen.
     if (current === "policy") { markRulesSeen(); }
-    // The inventory poll only runs while this view is up, so arriving here would
-    // otherwise show whatever was last fetched — up to a poll interval old, and after
-    // a long absence arbitrarily so. Asking on arrival is the same reasoning as the
-    // refresh on `visibilitychange`: the stale moment to avoid is the one where
-    // attention has just landed on the data.
+    // The inventory poll runs while the Tools or Approvals view is up, so arriving
+    // on either would otherwise show whatever was last fetched — up to a poll
+    // interval old, and after a long absence arbitrarily so. Asking on arrival is the
+    // same reasoning as the refresh on `visibilitychange`: the stale moment to avoid
+    // is the one where attention has just landed on the data.
     // The pins too: nothing polls them, and a card in the pending view is where one
     // will be written.
     if (current === "tools") { refreshInventory(); refreshToolPins(); }
+    else if (current === "approvals") { refreshInventory(); }
     updateIndicators();
   }
 
@@ -227,6 +228,10 @@ function start() {
     bar.append(fill);
     cd.append(cdText, bar);
 
+    const cred = document.createElement("div");
+    cred.className = "dup";
+    cred.hidden = true;
+
     const actions = document.createElement("div");
     actions.className = "actions";
 
@@ -235,8 +240,9 @@ function start() {
     msg.hidden = true;
 
     const entry = {
-      el, actions, msg, cd, cdText, fill,
+      el, actions, msg, cd, cdText, fill, cred,
       kind: "tool",
+      server: a.server || "",
       // Whether the call ran before this card, so the words after a click say what
       // becomes of its held result rather than of a call still to run.
       ranFirst: Boolean(a.result),
@@ -247,6 +253,7 @@ function start() {
       // without the page knowing what the backend's tool timeout is set to.
       window: Number(a.deadline) - Number(a.ts),
     };
+    updateToolCredential(entry, Date.now());
 
     // No `pin_options` means a backend that predates pins, and nothing is offered.
     const pinOptions = a.pin_options || { fields: [], unpinnable: [],
@@ -268,7 +275,7 @@ function start() {
     }
 
     buildPinConfirm(entry, a, pinOptions);
-    el.append(title, meta, details, held, cd, actions, entry.confirm, msg);
+    el.append(title, meta, details, held, cd, cred, actions, entry.confirm, msg);
     return entry;
   }
 
@@ -771,6 +778,7 @@ function start() {
     // confirmation — the message below replaces both.
     entry.confirm.hidden = true;
     entry.cd.hidden = true;
+    if (entry.cred) entry.cred.hidden = true;
     disableActions(entry, true);
     setMessage(entry, d.text, "bad");
   }
@@ -790,6 +798,7 @@ function start() {
     entry.el.classList.add("done-allow");
     entry.confirm.hidden = true;
     entry.cd.hidden = true;
+    if (entry.cred) entry.cred.hidden = true;
     entry.actions.hidden = true;
     applyGranted(entry, Date.now());
   }
@@ -819,6 +828,7 @@ function start() {
     if (!entry || (entry.state !== "pending" && entry.state !== "confirming")) return;
     entry.state = "resolving";
     entry.confirm.hidden = true;
+    if (entry.cred) entry.cred.hidden = true;
     entry.el.classList.remove("confirming");
     entry.el.classList.add("busy");
     disableActions(entry, true);
@@ -910,6 +920,7 @@ function start() {
         entry.state = "pending";
         entry.el.classList.remove("busy");
         disableActions(entry, false);
+        updateToolCredential(entry, Date.now());
         setMessage(entry, d.detail || "that rule already exists", "bad");
       } else if (r.status === 409) {
         // Backend says it is no longer pending, and for a tool ask says why.
@@ -919,6 +930,7 @@ function start() {
         entry.state = "pending";
         entry.el.classList.remove("busy");
         disableActions(entry, false);
+        updateToolCredential(entry, Date.now());
         setMessage(entry, `could not resolve: ${d.detail || "HTTP " + r.status}`, "bad");
       }
     } catch (e) {
@@ -926,6 +938,7 @@ function start() {
       entry.state = "pending";
       entry.el.classList.remove("busy");
       disableActions(entry, false);
+      updateToolCredential(entry, Date.now());
       setMessage(entry, `request failed: ${e}`, "bad");
     }
     refreshAudit();
@@ -1050,6 +1063,29 @@ function start() {
     }
   }
 
+  // A tool card whose call has not run first warns while its server's recorded
+  // credential expiry has passed, so the operator renews before approving.
+  function updateToolCredential(entry, now) {
+    if (entry.kind !== "tool" || entry.ranFirst || !entry.cred) return;
+    if (entry.state !== "pending" && entry.state !== "confirming") {
+      entry.cred.hidden = true;
+      return;
+    }
+    const st = serverCredentialState(entry.server, now);
+    const expired = st.state === "expired";
+    entry.cred.hidden = !expired;
+    entry.cred.textContent = expired
+      ? `Credential for ${entry.server} ${st.text} — renew it before approving.`
+      : "";
+  }
+
+  function updateCredentialNotes() {
+    const now = Date.now();
+    for (const entry of cards.values()) {
+      updateToolCredential(entry, now);
+    }
+  }
+
   // Redrawn once a second for every live card. Cheap, and the only thing that makes a
   // deadline legible: the text for a reading, the bar for a glance.
   function updateCountdowns() {
@@ -1057,6 +1093,7 @@ function start() {
     for (const entry of cards.values()) {
       if (entry.state === "resolved" || entry.state === "stale"
           || entry.state === "granted") continue;
+      updateToolCredential(entry, now);
       // A tool card carries its own absolute deadline, so it counts down whether or
       // not the config fetch ever succeeded. An egress or repo card cannot — its
       // window is configuration — so it stays hidden rather than inventing a deadline.
@@ -1160,6 +1197,7 @@ function start() {
 
   // ── MCP servers, tool policy and pinned allows: mcp.js ────────────────────
   mountMcp();
+  onInventory(updateCredentialNotes);
 
   // ── whole-policy export: policy-export.js ─────────────────────────────────
   mountPolicyExport();
@@ -1234,13 +1272,14 @@ function start() {
   setInterval(() => { if (visible()) refreshRepoLeases(); }, 4000);
   // Gated on the VIEW as well, which the three above deliberately are not. Of those,
   // the rules poll feeds a badge that has to report a hidden view's state; this feeds
-  // a picker and a column nobody can see from anywhere else, so polling it while
-  // another view is up would be work with no reader. Paced to the gateway's own
-  // roster tick (GATEWAY_ROSTER_INTERVAL, 10s) rather than to the four seconds the
-  // others use: pushes cannot arrive faster than that, so a shorter poll could only
-  // re-fetch what it already has.
+  // the Tools view (picker, column, credential expiry) and the Approvals view (the
+  // expired-credential warning on tool cards), so polling it on Audit or Policy would
+  // be work with no reader. Paced to the gateway's own roster tick
+  // (GATEWAY_ROSTER_INTERVAL, 10s) rather than to the four seconds the others use:
+  // pushes cannot arrive faster than that, so a shorter poll could only re-fetch what
+  // it already has.
   setInterval(() => {
-    if (visible() && current === "tools") refreshInventory();
+    if (visible() && (current === "tools" || current === "approvals")) refreshInventory();
   }, 10000);
   // Refresh IMMEDIATELY on return, rather than leaving up to four seconds of
   // stale-but-unlabelled data on screen at the moment attention comes back to it.
@@ -1251,7 +1290,7 @@ function start() {
       refreshLeases();
       refreshRepoRules();
       refreshRepoLeases();
-      if (current === "tools") refreshInventory();
+      if (current === "tools" || current === "approvals") refreshInventory();
     }
   });
 }

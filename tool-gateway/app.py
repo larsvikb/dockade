@@ -373,12 +373,13 @@ def _reconcile_forever(stop: threading.Event) -> None:
     seconds, but it IS announced every slow tick, because a diagnostic that goes silent
     exactly when something is broken is the failure this module exists to avoid."""
     enumerated = None   # digest of the roster the last report was built from
+    credentials = None  # digest of credential expiry records at that report
     reachable = None    # None until the control plane has ever answered
     deadline = 0.0      # monotonic time the slow tick next falls due
     while True:
         try:
-            enumerated, reachable, deadline = _reconcile_once(
-                enumerated, reachable, deadline)
+            enumerated, reachable, deadline, credentials = _reconcile_once(
+                enumerated, reachable, deadline, credentials)
         except Exception as exc:  # noqa: BLE001 — a dead thread is the failure here
             # The thread is the only thing that refreshes the agent-facing listing and
             # the control plane's inventory. Dead, it leaves both frozen at their last
@@ -393,11 +394,12 @@ def _reconcile_forever(stop: threading.Event) -> None:
             return
 
 
-def _reconcile_once(enumerated, reachable, deadline):
+def _reconcile_once(enumerated, reachable, deadline, credentials=None):
     """One iteration of ``_reconcile_forever``: poll, retire any discovery sessions
     whose server left the roster or changed endpoint or auth, and speak if there is
-    news. Returns the three pieces of state the next iteration needs. Split out so
-    the loop's guard wraps the whole body and nothing else."""
+    news (including a changed credential expiry record). Returns the four pieces of
+    state the next iteration needs. Split out so the loop's guard wraps the whole
+    body and nothing else."""
     roster, failure = discovery.poll()
     due = time.monotonic() >= deadline
     if roster is None:
@@ -413,7 +415,8 @@ def _reconcile_once(enumerated, reachable, deadline):
         # nothing and keeps the server's session and mark.
         discovery.sessions.retire(roster)
         digest = discovery.roster_digest(roster)
-        if reachable is not True or digest != enumerated or due:
+        cred_digest = discovery.credential_digest(roster)
+        if reachable is not True or digest != enumerated or cred_digest != credentials or due:
             results = discovery.reconcile_all(roster)
             # Published FIRST, before either reader is told. The agent-facing
             # listing is the one consumer served from this process's own memory,
@@ -444,9 +447,10 @@ def _reconcile_once(enumerated, reachable, deadline):
             if refused:
                 print(refused, flush=True)
             enumerated = digest
+            credentials = cred_digest
             deadline = time.monotonic() + DISCOVERY_INTERVAL
         reachable = True
-    return enumerated, reachable, deadline
+    return enumerated, reachable, deadline, credentials
 
 
 def main() -> None:

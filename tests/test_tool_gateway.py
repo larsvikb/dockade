@@ -159,6 +159,10 @@ class ReconcilePacingTests(unittest.TestCase):
                 return json.dumps(roster, sort_keys=True)
 
             @staticmethod
+            def credential_digest(_roster):
+                return "{}"
+
+            @staticmethod
             def reconcile_all(roster):
                 return list(roster)
 
@@ -269,6 +273,10 @@ class ReconcileSurvivalTests(unittest.TestCase):
                 return json.dumps(roster, sort_keys=True)
 
             @staticmethod
+            def credential_digest(_roster):
+                return "{}"
+
+            @staticmethod
             def reconcile_all(roster):
                 calls.append(1)
                 if len(calls) == 1:
@@ -326,7 +334,7 @@ class OneBadServerTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            enumerated, reachable, _deadline = gateway._reconcile_once(None, None, 0.0)
+            enumerated, reachable, _deadline, _creds = gateway._reconcile_once(None, None, 0.0)
         self.assertEqual(enumerated, discovery.roster_digest(roster))
         self.assertTrue(reachable)
         self.assertEqual(len(pushed), 1)
@@ -353,7 +361,7 @@ class OneBadServerTests(unittest.TestCase):
         gateway.discovery = discovery
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            done, _reachable, _deadline = gateway._reconcile_once(None, None, 0.0)
+            done, _reachable, _deadline, _creds = gateway._reconcile_once(None, None, 0.0)
         return gateway, discovery, pushed, out.getvalue(), done
 
     def test_a_malformed_entry_costs_its_server_and_not_the_round(self):
@@ -421,6 +429,7 @@ class ServerTextInTheReportTests(unittest.TestCase):
             poll = staticmethod(lambda: (roster, ""))
             entry_fault = staticmethod(real.entry_fault)
             roster_digest = staticmethod(real.roster_digest)
+            credential_digest = staticmethod(lambda _roster: "{}")
             reconcile_all = staticmethod(lambda _roster: results)
             format_report = staticmethod(real.format_report)
             sessions = types.SimpleNamespace(
@@ -437,7 +446,7 @@ class ServerTextInTheReportTests(unittest.TestCase):
         raw = io.BytesIO()
         out = io.TextIOWrapper(raw, encoding="utf-8", errors="strict")
         with mock.patch("sys.stdout", out):
-            enumerated, _reachable, _deadline = gateway._reconcile_once(None, None, 0.0)
+            enumerated, _reachable, _deadline, _creds = gateway._reconcile_once(None, None, 0.0)
         out.flush()
         self.assertEqual(pushed, [results])
         self.assertEqual(enumerated, real.roster_digest(roster))
@@ -475,6 +484,10 @@ class WithheldToolReportTests(unittest.TestCase):
             @staticmethod
             def roster_digest(_roster):
                 return "digest"
+
+            @staticmethod
+            def credential_digest(_roster):
+                return "{}"
 
             @staticmethod
             def reconcile_all(_roster):
@@ -1080,6 +1093,50 @@ class SessionWiringTests(unittest.TestCase):
         self.assertEqual(seen_inside_run["during_deleted"], [])
         self.assertTrue(seen_inside_run["after_stop_set"])
         self.assertEqual(seen_inside_run["after_deleted"], [("mcp-acme", "sid-1")])
+
+
+class CredentialExpiryReconcileTests(unittest.TestCase):
+    """Rewriting a server's `.expiry` file pushes even when the roster is unchanged."""
+
+    def test_rewritten_expiry_triggers_push_and_unchanged_does_not(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            secrets = Path(tmp)
+            gateway = load_tool_gateway(GOOD)
+            gateway.surface = load_surface()
+            discovery = load_discovery()
+            discovery.SECRETS_DIR = str(secrets)
+            roster = [{"server": "mcp-acme", "auth": {"type": "none"},
+                       "endpoint": {"port": 8082, "path": "/mcp"}, "tools": []}]
+            discovery.poll = lambda: (roster, "")
+            discovery.reconcile_all = lambda _r: [
+                {"server": "mcp-acme", "status": "ok", "rules": 0, "exposed": 0,
+                 "tools": [], "malformed": {"entries": 0, "dropped": 0},
+                 "ruled_but_absent": [], "exposed_but_unruled": []}]
+            pushed = []
+            discovery.push_inventory = lambda res: pushed.append(res) or ""
+            gateway.discovery = discovery
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                state = gateway._reconcile_once(None, None, 0.0, None)
+                self.assertEqual(len(pushed), 1)
+                # Same roster, same expiry: no push.
+                state = gateway._reconcile_once(*state)
+                self.assertEqual(len(pushed), 1)
+                # Rewrite .expiry: pushes immediately even with roster unchanged.
+                (secrets / "mcp-acme.expiry").write_text(
+                    json.dumps({"expires_at": "2099-01-01T00:00:00Z"}))
+                state = gateway._reconcile_once(*state)
+                self.assertEqual(len(pushed), 2)
+                # Unchanged again: no push.
+                state = gateway._reconcile_once(*state)
+                self.assertEqual(len(pushed), 2)
+                # Renew to a later expiry: pushes again.
+                (secrets / "mcp-acme.expiry").write_text(
+                    json.dumps({"expires_at": "2099-02-01T00:00:00Z"}))
+                gateway._reconcile_once(*state)
+                self.assertEqual(len(pushed), 3)
 
 
 if __name__ == "__main__":

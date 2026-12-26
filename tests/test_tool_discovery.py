@@ -22,10 +22,12 @@ import http.client
 import http.server
 import io
 import json
+import pathlib
 import re
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
 import tracemalloc
@@ -3146,6 +3148,88 @@ class EndSessionTests(unittest.TestCase):
     @staticmethod
     def _hash(sid: str) -> str:
         return hashlib.sha256(sid.encode()).hexdigest()[:12]
+
+
+class CredentialExpiryDiscoveryTests(unittest.TestCase):
+    """``credential_expiry``, enumeration unchanged when expired, and push payload."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.secrets = pathlib.Path(tmp.name)
+        self.discovery = load_discovery()
+        self.discovery.SECRETS_DIR = str(self.secrets)
+
+    def test_credential_expiry_cases_never_raise(self):
+        # Absent -> (None, False).
+        self.assertEqual(self.discovery.credential_expiry("mcp-acme"), (None, False))
+        # Valid UTC -> (epoch, False).
+        (self.secrets / "mcp-acme.expiry").write_text(
+            json.dumps({"expires_at": "2099-01-01T00:00:00Z"}))
+        epoch, unusable = self.discovery.credential_expiry("mcp-acme")
+        self.assertFalse(unusable)
+        self.assertEqual(epoch, 4070908800.0)
+        # Unusable shapes -> (None, True).
+        for bad in (
+            "not json",
+            "[]",
+            "{}",
+            json.dumps({"expires_at": 12345}),
+            json.dumps({"expires_at": "2099-01-01T00:00:00"}),  # naive
+            json.dumps({"expires_at": "2099-01-01 00:00:00+00:00"}),  # space, not T
+            json.dumps({"expires_at": "2099-13-01T00:00:00Z"}),  # bad month
+        ):
+            with self.subTest(bad=bad):
+                (self.secrets / "mcp-acme.expiry").write_text(bad)
+                self.assertEqual(self.discovery.credential_expiry("mcp-acme"),
+                                 (None, True))
+        # Bad server name -> (None, True), never raises.
+        self.assertEqual(self.discovery.credential_expiry("../etc"), (None, True))
+        # Unreadable file (directory) -> (None, True).
+        dir_rec = self.secrets / "mcp-dir.expiry"
+        dir_rec.mkdir()
+        self.assertEqual(self.discovery.credential_expiry("mcp-dir"), (None, True))
+
+    def test_expired_server_still_enumerates_ok(self):
+        (self.secrets / "mcp-acme.expiry").write_text(
+            json.dumps({"expires_at": "2020-01-01T00:00:00Z"}))
+        entry = {"server": "mcp-acme", "auth": {"type": "none"},
+                 "endpoint": {"port": 8082, "path": "/mcp"}, "tools": []}
+        with mock.patch.object(
+                self.discovery, "list_tools",
+                return_value=([{"name": "get_item", "description": "",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"readOnlyHint": True}}],
+                              {"entries": 0, "dropped": 0})):
+            res = self.discovery.reconcile(entry)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["exposed"], 1)
+        lines = self.discovery.format_report([res])
+        self.assertNotIn("NOT ENUMERATED", "\n".join(lines))
+
+    def test_push_inventory_carries_credential_per_case(self):
+        (self.secrets / "mcp-valid.expiry").write_text(
+            json.dumps({"expires_at": "2099-01-01T00:00:00Z"}))
+        (self.secrets / "mcp-bad.expiry").write_text("garbage")
+        sent = {}
+
+        def fake_open(req, timeout=None):
+            sent.update(json.loads(req.data.decode()))
+            return io.BytesIO(b'{"ok": true}')
+
+        with mock.patch.object(self.discovery.urllib.request, "urlopen", fake_open):
+            err = self.discovery.push_inventory([
+                {"server": "mcp-valid", "status": "ok", "tools": []},
+                {"server": "mcp-none", "status": "ok", "tools": []},
+                {"server": "mcp-bad", "status": "unreachable"},
+            ])
+        self.assertEqual(err, "")
+        self.assertEqual(sent["servers"]["mcp-valid"]["credential"],
+                         {"expires_at": 4070908800.0, "unusable": False})
+        self.assertEqual(sent["servers"]["mcp-none"]["credential"],
+                         {"expires_at": None, "unusable": False})
+        self.assertEqual(sent["servers"]["mcp-bad"]["credential"],
+                         {"expires_at": None, "unusable": True})
 
 
 if __name__ == "__main__":

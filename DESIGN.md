@@ -2004,9 +2004,10 @@ about its contents. It removes a whole class of fragility — a bare-token file 
 sensitive to trailing newlines and CRLF, which cost a `tr -d` in the manual probe
 before this was settled — and multi-field secrets are coming: a self-hosted GitLab or
 Jira needs a token *plus* an instance URL, and a bare string would force a second
-mechanism the first time that happens. `note` exists so a token's expiry has a home,
-and is never read by anything; it is worth having because an expired credential
-returns the same 401 that otherwise signals a working path.
+mechanism the first time that happens. A token's expiry lives in `<server>.expiry`
+beside `<server>.json` (`{"expires_at": "<RFC 3339, UTC>"}`), written on the host by
+`make credential-expiry` or `make secrets-set` and read by the gateway on every call
+and roster poll; `note` stays free-form operator prose and is never read.
 
 The boundary that keeps this from drifting: **secret fields only.** Another secret
 (`client_id`, `client_secret`) belongs here; a non-secret like an endpoint or a header
@@ -2018,7 +2019,8 @@ at 0700 with files at 0600 — not in a Docker volume, not
 in the policy store, not in the image, not in git. Plaintext lives under
 `~/.config/dockade/secrets/` by default, or opt-in encrypted at rest under
 `~/.config/dockade/secrets-store/` (`secrets-store.sh`): a public `recipient`, a
-passphrase-encrypted `identity.age`, and one `<server>.json.age` per secret. When
+passphrase-encrypted `identity.age`, one `<server>.json.age` per secret, and
+optional plaintext non-secret `<server>.expiry` files beside them. When
 the encrypted store exists, `make secrets-unlock` decrypts the identity once in memory
 into a tmpfs (`$XDG_RUNTIME_DIR/dockade/secrets` at 0700, files 0600, refusing a
 missing or non-tmpfs `XDG_RUNTIME_DIR`) and `MCP_SECRETS` defaults there, failing
@@ -2050,16 +2052,22 @@ would make it as root, and `make` always makes it first (or refuses when a store
 locked). `make up`, `make mcp-up` and
 `make tasks-up` warn on the mode of anything under `MCP_SECRETS` and the store (`secrets-perm-check`
 in the `Makefile`), each gating on `secrets-dir` first (`secrets/` at 0700 as the
-user, or an unlocked tmpfs when a store is present). Compose never does, and only
-`make tasks-up` writes a file in it: the
-task registry's secret, which no one issues, made once and never overwritten.
+user, or an unlocked tmpfs when a store is present). Compose never does. The only
+host targets that write files in it are `make tasks-up` (the task registry's secret,
+which no one issues, made once and never overwritten), `make secrets-set`, and
+`make credential-expiry` (the non-secret `<server>.expiry` record).
 
 **What the UI can say without ever seeing a value:** whether the secret *resolves*,
-per server. That is what makes a forced-injection server fail legibly — "configured,
+per server, and its recorded expiry (valid, expired, unusable record, none recorded,
+or unknown). That is what makes a forced-injection server fail legibly — "configured,
 secret missing" — instead of surfacing an upstream 401 that reads like a policy
-problem. Rotation is replacing the file (or running `make secrets-set`); the gateway
-reads it on every call, so there is nothing to restart (save `tasks`, whose single-file
-bind pins the inode until `make tasks-down tasks-up`) and nothing to edit in the UI.
+problem, and warns before an approval whose credential has already lapsed. Rotation
+is replacing the file (or running `make secrets-set`, optionally with `EXPIRES=` or
+`IN=` to update `<server>.expiry` in the same step); the gateway reads both on every
+call, so there is nothing to restart (save `tasks`, whose single-file bind pins the
+inode until `make tasks-down tasks-up`) and nothing to edit in the UI. For a server
+with no secret file (`type: none`), `make credential-expiry` records or clears the
+expiry alone.
 
 **The gateway pulls, and what it may cache is not uniform.** Same shape as the
 proxy's `/authorize`, for the same reason: no client-side cache means an operator

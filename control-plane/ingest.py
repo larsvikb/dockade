@@ -376,7 +376,7 @@ def _describe_tool(row: dict) -> str:
 #: not here is dropped silently at the door, which is the fail-safe direction but still
 #: a gap worth a test rather than a habit.
 TOOL_STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large",
-                 "timeout")
+                 "timeout", "credential-needed")
 
 #: What became of the result of a call run before its card, as the gateway's line says
 #: (``outcomes.DISPOSITIONS``, held equal by tests/test_control_plane_ingest.py): held

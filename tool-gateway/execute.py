@@ -7,7 +7,11 @@ shape of the module is the shape of the rule: NOTHING RUNS BEFORE THE CONTROL PL
 HAS ANSWERED. There is exactly one function that runs a tool call against a server
 (`_run`), it is reached from exactly three places, and each of them has an answer in
 hand — an `allow` or a `run_first` from `/tool/authorize`, or a successful claim on an
-ask a human approved.
+ask a human approved. When a server's recorded credential expiry has passed
+(`discovery.credential_expiry`), `allow` (including a pin) and `run_first` return a
+non-error "credential needed" result and record `credential-needed` without reaching
+`_run`, after governance answers; an `ask` that did not run first adds a note to its
+pending text; `resume` dials as today.
 
 NOTHING A CALL RUN FIRST RETURNS REACHES THE AGENT BEFORE A HUMAN APPROVES. A
 `run_first` answer, for a tool the operator set to run before asking, makes the call
@@ -172,6 +176,32 @@ def text_result(text: str, is_error: bool = False) -> dict:
     protocol error is something it records as a failed call and carries no reason it
     can use."""
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _expired_credential(server: str) -> str | None:
+    """The formatted UTC expiry when ``server``'s recorded credential expiry has
+    passed, else None. Absent and unusable records return None: only a passed expiry
+    changes a call."""
+    expires_at, unusable = discovery.credential_expiry(server)
+    if unusable or expires_at is None or expires_at > time.time():
+        return None
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(expires_at))
+    except (OverflowError, OSError, ValueError):
+        return f"epoch {expires_at}"
+
+
+def _credential_needed_result(server: str, tool: str,
+                              expired_at: str) -> tuple[dict, str]:
+    """The non-error result and audit reason when a recorded expiry has passed."""
+    reason = f"the credential for {server} expired at {expired_at}"
+    result = text_result(
+        f"Credential needed for {server}: {reason} (recorded on the host), so "
+        f"{tool} was not called and nothing ran. This is not a refusal and there is "
+        f"nothing to resume — tell the operator to renew the credential for {server} "
+        f"(and update its recorded expiry), then call {tool} again once it is "
+        f"renewed.")
+    return result, reason
 
 
 def _first_text(result: dict) -> str | None:
@@ -551,6 +581,13 @@ def call(name: str, arguments: object, client: str | None,
         call_token = answer.get("call_token")
         if not isinstance(call_token, str) or not _TOKEN_RE.match(call_token):
             call_token = None
+        expired_at = _expired_credential(server)
+        if expired_at is not None:
+            result, reason = _credential_needed_result(server, tool, expired_at)
+            wire = protocol.encode(result)
+            outcomes.record("credential-needed", server, tool, reason=reason,
+                            call_token=call_token, client=client, wire=wire)
+            return protocol.EncodedResult(result, wire)
         return _run(server, tool, arguments, client=client, call_token=call_token)[0]
     if decision in ("ask", "run_first"):
         # The token and nothing else: an answer's ``approval_id`` is never read, so a
@@ -577,7 +614,8 @@ def call(name: str, arguments: object, client: str | None,
              "a human approves. This call made no other."
              if ran else "Nothing has run."),
             ran,
-            joined_note=bool(answer.get("joined")) and not ran)
+            joined_note=bool(answer.get("joined")) and not ran,
+            expired_at=None if ran else _expired_credential(server))
     if decision == "deny" and answer.get("refusal") == "busy":
         return _busy_text(why, answer.get("cap"))
     # Every other answer is a deny, INCLUDING one this code does not recognise. The
@@ -613,10 +651,12 @@ def _busy_text(why: str, cap: object) -> dict:
 
 
 def _pending_text(tool: str, server: str, resume_token: str, answer: dict,
-                  what: str, ran: bool, joined_note: bool = False) -> dict:
+                  what: str, ran: bool, joined_note: bool = False,
+                  expired_at: str | None = None) -> dict:
     """The pending result for an ask: what has happened (``what``), the token, how to
     finish or withdraw it, and the windows. ``ran`` words it for a call made before
-    its card, whose result a resumption collects rather than runs."""
+    its card, whose result a resumption collects rather than runs. ``expired_at`` notes
+    a recorded expiry that has passed, for asks that have not run first."""
     return text_result(
         f"Held for human approval: {tool} on {server}. {what}\n"
         f"resume_token: {resume_token}\n"
@@ -634,11 +674,14 @@ def _pending_text(tool: str, server: str, resume_token: str, answer: dict,
         + _answer_window(answer.get("deadline"), time.time(), ran)
         + _grant_window(answer.get("grant_window"), ran)
         + ("\nAn identical request was already waiting, and this joined it."
-           if joined_note else ""))
+           if joined_note else "")
+        + (f"\nNote: the credential for {server} expired at {expired_at} (recorded on "
+           f"the host); it must be renewed before this call can run once approved."
+           if expired_at else ""))
 
 
 def _run_first(server: str, tool: str, arguments: object, client: str | None,
-               resume_token: str, answer: dict) -> dict:
+               resume_token: str, answer: dict) -> dict | protocol.EncodedResult:
     """Make a call the operator set to run before its card, hold its result, and tell
     governance what is held, so the card can show it. The agent gets a pending answer
     and NONE OF THE RESULT, whatever happens here.
@@ -658,6 +701,16 @@ def _run_first(server: str, tool: str, arguments: object, client: str | None,
     that still does not fit ``held``'s bounds is not held, and is reported as such,
     which retires the ask: the call was made, and there is nothing to show for it."""
     _drop_due()
+    expired_at = _expired_credential(server)
+    if expired_at is not None:
+        result, why = _credential_needed_result(server, tool, expired_at)
+        wire = protocol.encode(result)
+        outcomes.record("credential-needed", server, tool, resume_token=resume_token,
+                        client=client, wire=wire, disposition="discarded", reason=why)
+        with contextlib.suppress(discovery.DiscoveryError):
+            _ask_control(f"/tool/asks/{resume_token}/result",
+                         {"client": client, "held": False, "reason": why})
+        return protocol.EncodedResult(result, wire)
     if not held.room():
         # Reported, so the ask retires rather than waits out its bound, and a line
         # written, since the decision owed one.

@@ -578,6 +578,35 @@ export function pinState(pin) {
   return { live: false, text: `${server} is disabled, so this decides nothing` };
 }
 
+// Whether a server's recorded credential expiry is valid, expired, unusable, absent, or
+// unknown (no inventory entry or no credential object). Pure, for the servers table
+// and tool ask cards.
+export function credentialState(entry, nowMs) {
+  if (!entry || typeof entry !== "object" || !entry.credential
+      || typeof entry.credential !== "object" || Array.isArray(entry.credential)) {
+    return { state: "unknown", text: "unknown", expiresAt: null };
+  }
+  const cred = entry.credential;
+  if (cred.unusable === true) {
+    return { state: "unusable", text: "unusable record", expiresAt: null };
+  }
+  if (cred.expires_at === null || cred.expires_at === undefined) {
+    return { state: "none", text: "none recorded", expiresAt: null };
+  }
+  const ts = typeof cred.expires_at === "number" ? tsSeconds(cred.expires_at) : null;
+  if (ts === null) {
+    return { state: "unusable", text: "unusable record", expiresAt: null };
+  }
+  const stamp = fmtStamp(ts);
+  if (!stamp) {
+    return { state: "unusable", text: "unusable record", expiresAt: null };
+  }
+  if (ts * 1000 <= nowMs) {
+    return { state: "expired", text: `expired ${stamp}`, expiresAt: ts };
+  }
+  return { state: "valid", text: `expires ${stamp}`, expiresAt: ts };
+}
+
 // ── the Tools tab ────────────────────────────────────────────────────────────
 // The DOM half of this surface, wired by `mountMcp`, which `start()` calls. The
 // elements are looked up there rather than at import, so the node tests can still
@@ -674,6 +703,10 @@ function renderServers(rows) {
     cell(row.endpoint ? `:${row.endpoint.port}${row.endpoint.path}` : "");
     cell(row.auth && row.auth.type === "header"
            ? `${row.auth.header}: ${row.auth.template}` : "none");
+    const cred = credentialState(inventory[row.server], Date.now());
+    const credTd = cell(cred.text);
+    credTd.dataset.credServer = row.server;
+    credTd.className = `cred-${cred.state}`;
     cell(String(row.tool_rules));
     const actions = document.createElement("td");
     for (const [cls, label] of [["edit", "edit"],
@@ -898,6 +931,25 @@ let toolRulesFailed = false;
 let toolRulesLoaded = false;
 let inventory = {};
 let inventoryFailed = false;
+const inventoryListeners = new Set();
+
+export function serverCredentialState(server, nowMs) {
+  return credentialState(inventory[server] || null, nowMs);
+}
+
+export function onInventory(listener) {
+  inventoryListeners.add(listener);
+}
+
+function renderServerCredentials() {
+  if (!serversBody) return;
+  const now = Date.now();
+  for (const td of serversBody.querySelectorAll("td[data-cred-server]")) {
+    const cred = credentialState(inventory[td.dataset.credServer], now);
+    td.textContent = cred.text;
+    td.className = `cred-${cred.state}`;
+  }
+}
 // What the last submit came back with, while it stands — the split the egress form
 // draws between "what this click would do" and "what the last one did", including the
 // refusals this page deliberately does not mirror. Shown beside the preview rather
@@ -1120,6 +1172,8 @@ export async function refreshInventory() {
     // would be a distinction nobody could act on differently from "unknown".
     inventoryFailed = true;
   }
+  renderServerCredentials();
+  for (const listener of inventoryListeners) listener(inventory);
   renderToolPolicy();
 }
 

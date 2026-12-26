@@ -1135,7 +1135,8 @@ def _init_db() -> None:
                 port          INTEGER NOT NULL DEFAULT 8082,
                 path          TEXT NOT NULL DEFAULT '/mcp'
                 -- NOTE what is absent: any reference to the secret. The gateway reads
-                -- exactly `/run/dockade/secrets/<server>.json`, DERIVED from the
+                -- `/run/dockade/secrets/<server>.json` (and optional non-secret
+                -- `<server>.expiry`), DERIVED from the
                 -- name above, because a stored file reference would let a forged
                 -- config write point one server at another server's credential. Making
                 -- that impossible beats validating against it — the move

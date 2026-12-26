@@ -46,7 +46,8 @@ COMPOSE := docker compose -f docker-compose.yml -f mcp-servers.yml
 #            $(MCP_SECRETS)/mcp-github.json)
 #
 # Opt-in encryption at rest (`make secrets-init`): when $(SECRETS_STORE) exists,
-# credentials rest encrypted as <server>.json.age there and MCP_SECRETS defaults to
+# credentials rest encrypted as <server>.json.age there (with optional plaintext
+# non-secret <server>.expiry files beside them) and MCP_SECRETS defaults to
 # the unlocked tmpfs ($XDG_RUNTIME_DIR/dockade/secrets) — or an absolute nonexistent
 # placeholder when XDG_RUNTIME_DIR is unset so compose never falls back to ./secrets.
 SECRETS_STORE = $(DOCKADE_CONFIG_HOME)/secrets-store
@@ -266,7 +267,7 @@ REFFILES := $(SCRIPTS) \
 .PHONY: help check check-strict lint consistency test verify-build \
         up down destroy audit-prune control-tool-preflight backup restore \
         tasks-tool-preflight restore-tasks secrets-dir secrets-perm-check \
-        secrets-init secrets-set secrets-unlock \
+        secrets-init secrets-set secrets-unlock credential-expiry \
         rebuild logs-ep logs-cp logs-tg tool-outcomes tool-content \
         print-config-home \
         mcp-up mcp-down mcp-ps mcp-tools gateway-tools tasks-up tasks-down \
@@ -945,12 +946,16 @@ secrets-dir:
 	  advise "$(MCP_SECRETS)"
 	fi
 
-secrets-init: ## Initialize age-encrypted MCP secrets store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (imports secrets/*.json)
+secrets-init: ## Initialize age-encrypted MCP secrets store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (imports secrets/*.json and *.expiry)
 	@DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" ./secrets-store.sh init
 
-secrets-set: ## Store or rotate one MCP server secret (JSON on stdin): make secrets-set SERVER=mcp-github
-	@if [ -z "$(SERVER)" ]; then echo "usage: make secrets-set SERVER=mcp-github < secret.json"; exit 2; fi
-	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh set "$(SERVER)"
+secrets-set: ## Store or rotate one MCP server secret (JSON on stdin), optional EXPIRES= or IN=: make secrets-set SERVER=mcp-github
+	@if [ -z "$(SERVER)" ]; then echo "usage: make secrets-set SERVER=mcp-github [EXPIRES=...|IN=...] < secret.json"; exit 2; fi
+	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" EXPIRES="$(EXPIRES)" IN="$(IN)" ./secrets-store.sh set "$(SERVER)"
+
+credential-expiry: ## Record or clear an MCP server credential's expiry: make credential-expiry SERVER=mcp-github EXPIRES=...|IN=...|CLEAR=1
+	@if [ -z "$(SERVER)" ]; then echo "usage: make credential-expiry SERVER=mcp-github {EXPIRES=...|IN=...|CLEAR=1}"; exit 2; fi
+	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" EXPIRES="$(EXPIRES)" IN="$(IN)" CLEAR="$(CLEAR)" ./secrets-store.sh expiry "$(SERVER)"
 
 secrets-unlock: ## Decrypt the secrets store into tmpfs ($XDG_RUNTIME_DIR/dockade/secrets) and reconcile bound containers
 	@DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" DOCKADE_COMPOSE="$(COMPOSE)" ./secrets-store.sh unlock

@@ -42,6 +42,7 @@ hand"; `make mcp-tools` is the sessionless request by hand):
 from __future__ import annotations
 
 import contextlib
+import datetime
 import functools
 import hashlib
 import heapq
@@ -51,6 +52,7 @@ import io
 import ipaddress
 import itertools
 import json
+import math
 import os
 import re
 import socket
@@ -325,6 +327,74 @@ def secret_path(server: str) -> str:
     """Where a server's token lives. One definition, because it is quoted in errors as
     well as opened, and an error naming a path nobody reads is worse than none."""
     return os.path.join(SECRETS_DIR, f"{check_name(server)}.json")
+
+
+def expiry_path(server: str) -> str:
+    """Where a server's recorded credential expiry lives, derived from the server name
+    beside ``secret_path``."""
+    return os.path.join(SECRETS_DIR, f"{check_name(server)}.expiry")
+
+
+#: An RFC 3339 timestamp with an explicit offset (``Z`` or ``+HH:MM`` / ``-HH:MM``).
+#: Naive stamps are refused here because the host-side recorder always emits UTC.
+_RFC3339_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})"
+)
+
+
+def credential_expiry(server: str) -> tuple[float | None, bool]:
+    """The server's recorded credential expiry as ``(epoch_or_none, unusable)``.
+
+    Never raises. Three outcomes:
+    - ``(None, False)``: no ``<server>.expiry`` record exists (today's behaviour).
+    - ``(epoch, False)``: valid JSON object with an RFC 3339 ``expires_at`` string.
+    - ``(None, True)``: invalid server name, unreadable file, bad JSON, or wrong shape.
+    """
+    try:
+        path = expiry_path(server)
+    except DiscoveryError:
+        return None, True
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError, RecursionError):
+        return None, True
+    if not isinstance(data, dict):
+        return None, True
+    raw = data.get("expires_at")
+    if not isinstance(raw, str) or not _RFC3339_RE.fullmatch(raw):
+        return None, True
+    iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            return None, True
+        epoch = dt.astimezone(datetime.timezone.utc).timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None, True
+    if not math.isfinite(epoch):
+        return None, True
+    return epoch, False
+
+
+def credential_digest(roster: list[dict]) -> str:
+    """Serialization of each roster server's recorded credential expiry, compared
+    beside ``roster_digest`` so a renewal or clear pushes within one roster poll."""
+    records = {}
+    for entry in roster:
+        server = entry.get("server") if isinstance(entry, dict) else None
+        if isinstance(server, str):
+            expires_at, unusable = credential_expiry(server)
+            records[server] = [expires_at, unusable]
+    return json.dumps(records, sort_keys=True, separators=(",", ":"))
+
+
+def _credential_claim(server: str) -> dict:
+    """What the inventory push carries for ``server``'s recorded credential expiry."""
+    expires_at, unusable = credential_expiry(server)
+    return {"expires_at": expires_at, "unusable": unusable}
 
 
 def read_secret(server: str) -> str | None:
@@ -1530,10 +1600,16 @@ def push_inventory(results: list[dict]) -> str:
     tool list. That is the difference between "this server exposes nothing" and "we
     could not ask", and an operator needs the second one said out loud — it is the
     state that otherwise surfaces as a 401 reading like a policy problem."""
-    payload = {"servers": {r["server"]: ({"status": r["status"],
-                                          "tools": _as_claim(r["tools"])}
-                                         if "tools" in r else {"status": r["status"]})
-                           for r in results}}
+    payload = {"servers": {
+        r["server"]: (
+            {"status": r["status"], "tools": _as_claim(r["tools"]),
+             "credential": _credential_claim(r["server"])}
+            if "tools" in r
+            else {"status": r["status"],
+                  "credential": _credential_claim(r["server"])}
+        )
+        for r in results
+    }}
     request = urllib.request.Request(  # noqa: S310 - fixed http:// scheme, not user input
         f"{CONTROL_URL}/tool/inventory",
         data=json.dumps(payload).encode(),

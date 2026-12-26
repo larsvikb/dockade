@@ -27,6 +27,7 @@ holds what a SERVER said and need only be bounded.
 """
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -60,8 +61,30 @@ class InventoryError(ValueError):
 _LOCK = threading.Lock()
 #: server -> {"tools": [name, ...], "read_only": [name, ...], "unnameable": int,
 #:            "digests": {name: hex}, "changed": {name: float},
-#:            "enumerated": bool, "status": str, "seen_at": float}
+#:            "enumerated": bool, "status": str, "seen_at": float,
+#:            "credential": {"expires_at": float | None, "unusable": bool} (optional)}
 _SEEN: dict[str, dict] = {}
+
+
+def _clean_credential(raw: object) -> dict | None:
+    """A server's recorded credential expiry claim, or None if malformed (dropped so
+    the UI shows ``unknown`` rather than ``none recorded``)."""
+    if not isinstance(raw, dict):
+        return None
+    expires_at = raw.get("expires_at")
+    if expires_at is not None:
+        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+            return None
+        try:
+            expires_at = float(expires_at)
+        except OverflowError:
+            return None
+        if not math.isfinite(expires_at):
+            return None
+    unusable = raw.get("unusable")
+    if not isinstance(unusable, bool):
+        return None
+    return {"expires_at": expires_at, "unusable": unusable}
 
 
 def _clean_tools(raw: list) -> tuple[list[str], list[str], int, dict[str, str]]:
@@ -268,6 +291,9 @@ def record(payload: dict) -> tuple[dict, list[tuple[str, str]]]:
                 "status": store._escaped(str(body.get("status") or ""))[:200],
                 "seen_at": now,
             }
+            credential = _clean_credential(body.get("credential"))
+            if credential is not None:
+                fresh[name]["credential"] = credential
         moved = changes(previous, fresh)
         _SEEN.clear()
         _SEEN.update(fresh)

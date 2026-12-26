@@ -71,7 +71,13 @@ against a server, it takes no policy argument, and it is reached from exactly th
 places — an `allow` or a `run_first` from `/tool/authorize`, and a successful claim on
 an ask a human approved.
 A `run_first` call's result is held rather than returned, and the claim that follows
-releases it instead of dialling again. A function that
+releases it instead of dialling again. When a server's recorded credential expiry
+(`<server>.expiry`, `discovery.credential_expiry`) has passed, governance is still
+asked first so a deny wins and an allow is audited; then `allow` (including a pin)
+and `run_first` dial nothing, record `credential-needed` (`discarded` plus a
+`held: false` report on `run_first`), and answer a non-error "credential needed"
+result. An `ask` not run first adds a note to its pending text; `resume` and
+`withdraw` stay unchanged, and an unusable record is only shown. A function that
 both decided and ran would have two reasons to be called and one of them would
 eventually be wrong. The failure direction is the one that matters: an unreachable
 control plane refuses the call rather than running it, so an outage cannot become a

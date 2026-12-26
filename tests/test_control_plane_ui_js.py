@@ -4804,18 +4804,22 @@ class PollGatingSourceTests(unittest.TestCase):
         # them up. Derived from the source rather than listed, so a fourth one cannot
         # be added to the intervals and forgotten here.
         #
-        # The condition is matched as `visible()` plus ANYTHING, because a poll may be
-        # gated on more than visibility — the inventory is also gated on its view being
-        # the one on screen. A pattern insisting on `visible()` alone would have
-        # stopped covering exactly the newest poll, silently, which is the failure this
-        # guard exists to catch in the first place.
-        gated = set(re.findall(r"if \(visible\(\)[^)]*\) (\w+)\(\);\s*\}, \d+\);",
+        # The condition is matched as `visible()` plus ANYTHING on the line, because a
+        # poll may be gated on more than visibility — the inventory is also gated on
+        # its view being Tools or Approvals. A pattern insisting on `visible()` alone
+        # (or stopping at the first `)`) would have stopped covering it silently.
+        gated = set(re.findall(r"if \(visible\(\)[^\n]*\) (\w+)\(\);\s*\}, \d+\);",
                                self.src))
         self.assertTrue(gated, "no visibility-gated polls found — did they change?")
+        self.assertIn("refreshInventory", gated)
         for fn in sorted(gated):
             self.assertIn(f"{fn}()", handler.group(0),
                           f"{fn} is skipped while the tab is hidden but not caught up "
                           f"when it comes back")
+        # Not gated on tools alone on tab return (Approvals shows expired warnings).
+        self.assertNotRegex(handler.group(0),
+                            r'if \(current === "tools"\) refreshInventory\(\);')
+        self.assertIn('"approvals"', handler.group(0))
 
     def test_an_unknown_visibility_state_keeps_polling(self):
         # Fail toward the OLD behaviour: a host without the API must not silently stop
@@ -8699,6 +8703,73 @@ class GitSurfaceTests(unittest.TestCase):
         self.assertIn('data-expires="${String(r.expires_at)}"', lease_cells[2])
         self.assertIn("shortActor(r.granted_by)", lease_cells[3])
         self.assertIn('data-repo-lease="${String(r.id)}"', lease_cells[4])
+
+
+_CREDENTIAL_STATE_PROBE = r"""
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/mcp.js`).href);
+const nowMs = Date.UTC(2026, 8, 15, 10, 0, 0);
+const past = nowMs / 1000 - 60;
+const exact = nowMs / 1000;
+const future = nowMs / 1000 + 60;
+console.log(JSON.stringify({
+  no_entry: m.credentialState(null, nowMs),
+  no_key: m.credentialState({ tools: [] }, nowMs),
+  bad_obj: m.credentialState({ credential: "bad" }, nowMs),
+  array_obj: m.credentialState({ credential: [] }, nowMs),
+  none: m.credentialState({ credential: { expires_at: null, unusable: false } }, nowMs),
+  missing_expires: m.credentialState({ credential: { unusable: false } }, nowMs),
+  unusable: m.credentialState({ credential: { expires_at: null, unusable: true } }, nowMs),
+  str_unusable: m.credentialState({ credential: { expires_at: null, unusable: "true" } }, nowMs),
+  bad_epoch: m.credentialState({ credential: { expires_at: "2099", unusable: false } }, nowMs),
+  bool_epoch: m.credentialState({ credential: { expires_at: true, unusable: false } }, nowMs),
+  huge_pos: m.credentialState({ credential: { expires_at: 1e20, unusable: false } }, nowMs),
+  huge_neg: m.credentialState({ credential: { expires_at: -1e20, unusable: false } }, nowMs),
+  expired: m.credentialState({ credential: { expires_at: past, unusable: false } }, nowMs),
+  exact: m.credentialState({ credential: { expires_at: exact, unusable: false } }, nowMs),
+  valid: m.credentialState({ credential: { expires_at: future, unusable: false } }, nowMs),
+}));
+"""
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping the credentialState tests")
+class CredentialStateTests(unittest.TestCase):
+    """Pure ``credentialState`` helper across all five states and edge cases."""
+
+    def test_every_credential_state(self):
+        if not _NODE:
+            raise AssertionError("node is not installed and DOCKADE_REQUIRE_TOOLS is set")
+        proc = subprocess.run(  # noqa: S603 (absolute path, fixed args)
+            [_NODE, "--input-type=module", "-e", _CREDENTIAL_STATE_PROBE],
+            env={**os.environ, "DOCKADE_UI_DIR": str(_served_dir())},
+            capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"node probe failed:\n{proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["no_entry"]["state"], "unknown")
+        self.assertEqual(out["no_key"]["state"], "unknown")
+        self.assertEqual(out["bad_obj"]["state"], "unknown")
+        self.assertEqual(out["array_obj"]["state"], "unknown")
+        self.assertEqual(out["none"], {"state": "none", "text": "none recorded",
+                                       "expiresAt": None})
+        self.assertEqual(out["missing_expires"], {"state": "none", "text": "none recorded",
+                                                  "expiresAt": None})
+        self.assertEqual(out["unusable"], {"state": "unusable", "text": "unusable record",
+                                           "expiresAt": None})
+        self.assertEqual(out["str_unusable"], {"state": "none", "text": "none recorded",
+                                               "expiresAt": None})
+        self.assertEqual(out["bad_epoch"]["state"], "unusable")
+        self.assertEqual(out["bool_epoch"]["state"], "unusable")
+        self.assertEqual(out["huge_pos"], {"state": "unusable", "text": "unusable record",
+                                           "expiresAt": None})
+        self.assertEqual(out["huge_neg"], {"state": "unusable", "text": "unusable record",
+                                           "expiresAt": None})
+        self.assertEqual(out["expired"]["state"], "expired")
+        self.assertTrue(out["expired"]["text"].startswith("expired "))
+        self.assertEqual(out["exact"]["state"], "expired")
+        self.assertEqual(out["valid"]["state"], "valid")
+        self.assertTrue(out["valid"]["text"].startswith("expires "))
 
 
 if __name__ == "__main__":

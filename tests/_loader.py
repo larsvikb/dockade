@@ -417,10 +417,12 @@ def load_execute(env: dict[str, str] | None = None) -> types.ModuleType:
 def load_outcomes(env: dict[str, str] | None = None) -> types.ModuleType:
     """The gateway's outcome stream, fresh per call.
 
-    Fresh because the sink is module state: ``setup`` attaches a handler to a
-    module-level logger, so a cached instance would keep writing to the previous
-    test's file. ``env`` is applied at import because ``AUDIT_PATH`` and the caps
-    resolve at module scope, exactly as they do in the container.
+    Fresh because module state resets per import (``AUDIT_PATH``, the caps and the
+    ``_to_file`` / ``_content_to_file`` flags). The ``tool-gateway.audit`` and
+    ``tool-gateway.content`` loggers are process-wide, so each test removes the
+    handlers it attaches, as ``tests/test_tool_outcomes.py`` does. ``env`` is applied
+    at import because ``AUDIT_PATH`` and the caps resolve at module scope, exactly as
+    they do in the container.
 
     The content file is OFF unless ``env`` names one: its default is the container's
     path, which a test process cannot create."""

@@ -461,6 +461,62 @@ class AuditFileRotationTests(unittest.TestCase):
         self.assertTrue(log.warning.called)
 
 
+class StartupAuditFieldTests(unittest.TestCase):
+    """``load()``'s ``startup`` row names ``AUDIT_PATH`` only when the file sink
+    attached; when ``_setup_audit_file`` fails, it says so with the error."""
+
+    def test_startup_reports_unavailable_with_error_when_audit_file_fails(self):
+        audit = mock.Mock()
+        with mock.patch.object(addon, "_assert_guard_configured"), \
+                mock.patch.object(addon, "_probe_metadata_reachable"), \
+                mock.patch.object(addon, "METADATA_CHECK", False), \
+                mock.patch.object(addon, "logger", mock.Mock()), \
+                mock.patch.object(addon, "_audit", audit), \
+                mock.patch.object(addon.os, "makedirs",
+                                  side_effect=OSError("read-only fs")):
+            addon.load(None)
+        audit.assert_called_once()
+        args, kwargs = audit.call_args
+        self.assertEqual(args, ("startup",))
+        self.assertEqual(kwargs["audit"], "unavailable (read-only fs)")
+
+    def test_startup_reports_error_type_when_oserror_has_no_message(self):
+        audit = mock.Mock()
+        with mock.patch.object(addon, "_assert_guard_configured"), \
+                mock.patch.object(addon, "_probe_metadata_reachable"), \
+                mock.patch.object(addon, "METADATA_CHECK", False), \
+                mock.patch.object(addon, "logger", mock.Mock()), \
+                mock.patch.object(addon, "_audit", audit), \
+                mock.patch.object(addon.os, "makedirs", side_effect=OSError()):
+            addon.load(None)
+        audit.assert_called_once()
+        args, kwargs = audit.call_args
+        self.assertEqual(args, ("startup",))
+        self.assertEqual(kwargs["audit"], "unavailable (OSError)")
+
+    def test_startup_reports_path_when_audit_file_attaches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audit_path = str(Path(tmpdir) / "audit.jsonl")
+            audit = mock.Mock()
+            before = set(addon.audit_logger.handlers)
+            try:
+                with mock.patch.object(addon, "_assert_guard_configured"), \
+                        mock.patch.object(addon, "_probe_metadata_reachable"), \
+                        mock.patch.object(addon, "METADATA_CHECK", False), \
+                        mock.patch.object(addon, "AUDIT_PATH", audit_path), \
+                        mock.patch.object(addon, "_audit", audit):
+                    addon.load(None)
+            finally:
+                for handler in list(addon.audit_logger.handlers):
+                    if handler not in before:
+                        addon.audit_logger.removeHandler(handler)
+                        handler.close()
+        audit.assert_called_once()
+        args, kwargs = audit.call_args
+        self.assertEqual(args, ("startup",))
+        self.assertEqual(kwargs["audit"], audit_path)
+
+
 class AuditFileHoldsOnlyJsonTests(unittest.TestCase):
     """``audit.jsonl`` receives only ``_audit``'s JSON lines; plain-text warnings and
     info stay on ``egress`` (stdout only), while ``egress.audit`` still propagates to

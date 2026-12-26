@@ -1184,10 +1184,9 @@ a crafted name can no longer reach a recursive resolver; sibling names like
 drops the upstream forward, but the resolver the firewall still permits declines to
 recurse on its own — the **engine's** behaviour for a container whose only network
 is `internal`, not this repo's. `boundary-check.sh` therefore asserts it rather than
-inheriting it, in every tier that sits on such a network. Also dropped: the
-**gateway `/32`** (host-local
-surface). Without a proxy the firewall keeps the fuller **standalone** allowlist
-(ipset + upstreams + gateway). Net effect: with the proxy up, the sandbox's only
+inheriting it, in every tier that sits on such a network. Also dropped: Docker's
+host **gateway `/32`** (host-local surface). Without a proxy the firewall keeps the fuller **standalone** allowlist
+(ipset + upstreams + host gateway). Net effect: with the proxy up, the sandbox's only
 paths off-box are the proxy (HTTP/S, domain-governed + audited) and — narrowly —
 the embedded resolver for sibling names. This is effectively step 1's egress
 posture, reached early. Consequence to remember: a tool that does its own
@@ -1645,13 +1644,15 @@ browser does. A write to the store directly leaves no row provenance can be trus
 on. The relay strips client-supplied provenance headers (`X-Dockade-Actor`,
 `X-Forwarded-*`, `Forwarded`, `X-Real-IP`) and re-adds `X-Dockade-Actor` with the
 peer address it actually observed; the backend's `_actor` records that on the
-approvals row (`resolved_by`) and on the audit row (`actor`), so the log
-answers "who granted this egress" rather than merely "a human did". The labels keep
-trust levels apart: `peer=` is observed by the backend (but is the *relay* for
-anything via the UI), `via-ui=` is asserted by the relay, and `origin=` / `ua=` are
-self-reported and forgeable — recorded anyway because they are usually what betrays
-a non-browser caller. None of this was recorded before: an operator's click and a
-scripted POST were indistinguishable after the fact. The tasks UI's relay asserts the
+approvals row (`resolved_by`) and on the audit row (`actor`), in labelled fields
+(`control-plane/provenance.py`). The labels keep trust levels apart: `peer=` is
+observed by the backend, so it tells a request through the relay from one that called
+the API directly; `via-ui=` is asserted by the relay, and for a browser on the host it
+is Docker's bridge gateway, so it names no host user. Neither tells a human's click
+from a host process using the relay (`SECURITY.md`, "Out of scope"). `origin=` and
+`ua=` are self-reported and forgeable — recorded anyway because they are usually what
+betrays a non-browser caller. None of this was recorded before: an operator's click
+and a scripted POST were indistinguishable after the fact. The tasks UI's relay asserts the
 same header to the task registry, which records it, in the same fields, on every
 operator write's history row (`tasks-ui/DESIGN.md`, "Where an operator write came
 from").
@@ -2557,7 +2558,7 @@ to look at first: it builds a commit through the Git Database API, where a ref u
 fails on a stale blob sha.
 
 **Telling the sandbox it exists: `--mcp-config` + `--strict-mcp-config`, from the
-launcher.** Four channels can declare an MCP server, and the choice is not a matter
+wrapper (`claude-sandbox/claude-wrapper.sh`).** Four channels can declare an MCP server, and the choice is not a matter
 of taste — a settings block, which would have been the obvious fit for this repo's
 materialize-each-boot config, **does not work at all**: `mcpServers` in a settings
 file is silently ignored (measured; see NOTES.md). What remains is a project
@@ -2568,7 +2569,7 @@ file is silently ignored (measured; see NOTES.md). What remains is a project
 inline JSON string or a file path, so the gateway entry can be a **baked,
 root-owned file** the agent cannot edit — the same shape as `statusline.sh`, and one
 step past materialize-each-boot, since nothing is written into the config volume to
-drift in the first place. And `--strict-mcp-config` makes the launcher's set
+drift in the first place. And `--strict-mcp-config` makes the wrapper's set
 **exclusive for the session** — a `claude mcp add` by the agent does not join it,
 where `--mcp-config` alone is merely additive (both measured).
 

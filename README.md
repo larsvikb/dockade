@@ -33,7 +33,7 @@ socket, and (by design) no route to a control plane.
 inside the sandbox.
 
 ```bash
-# 1. Bring up the shared infrastructure once (egress proxy + control plane + UI).
+# 1. Bring up the shared infrastructure once (every compose service without a profile).
 #    Sandboxes route their traffic through it and it audits every connection.
 cd /path/to/dockade && make up   # or by hand, making the secrets directory first,
                                  # as compose will not (with an encrypted store, use
@@ -570,7 +570,7 @@ dockade/
   Makefile                  # task entry points (a launch target per tier, make check)
   ruff.toml, .yamllint, .hadolint.yaml, .shellcheckrc   # pinned linter configs (make check)
   .github/workflows/        # CI: lint + consistency + tests + image builds (make check)
-  docker-compose.yml        # shared infra: egress proxy + control plane + UI + local LLM
+  docker-compose.yml        # shared infra, and optional services behind profiles
   mcp-servers.yml           # MCP server catalogue (one container + profile per server)
   mcp-local.example.yml     # an MCP server outside the catalogue, as a project of its own
   run-claude-sandbox.sh     # tier 1: build + launch a Claude sandbox (one or many)
@@ -682,7 +682,7 @@ dockade/
     app.py                  #   the bind guard, liveness, and the agent's MCP endpoint
     protocol.py             #   the MCP wire: JSON-RPC in, JSON-RPC out, no I/O
     surface.py              #   which tools the agent is shown, and under what name
-    execute.py              #   authorize, then run: the only thing here that calls a server
+    execute.py              #   authorize, then run tool calls
     held.py                 #   results of calls run before their card, held until a human answers
     discovery.py            #   dials each server, reconciles against policy, pushes the inventory
     sessions.py             #   which servers need an MCP session, and discovery's session with each

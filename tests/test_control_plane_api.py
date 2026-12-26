@@ -1091,9 +1091,10 @@ class HealthProbeTests(unittest.TestCase):
 
     `authorize` is a plain `def` that blocks on a hold for up to `HOLD_TIMEOUT`, and
     Starlette runs it in a bounded threadpool. A sync `/healthz` shares that pool, so
-    enough blocked authorizes queue the probe and compose restarts the control plane
-    in the middle of the holds that made it look unhealthy — fail-closed egress for
-    every sandbox, caused by the healthcheck. `MAX_WAITERS` is under the pool's
+    enough blocked authorizes queue the probe. Nothing restarts an unhealthy container
+    (`docker-compose.yml`), but it reads unhealthy in `docker ps` and holds up
+    `make up` (which waits on health — and the egress proxy and UI wait on the control
+    plane's `service_healthy` gate during `up`). `MAX_WAITERS` is under the pool's
     default size today, which is what keeps it theoretical; this stops it depending
     on two numbers in different files agreeing."""
 

@@ -367,9 +367,11 @@ async def healthz() -> dict:
     """``async`` so the probe is answered on the event loop and never queues behind
     a worker thread. ``authorize`` BLOCKS on a hold in Starlette's bounded
     threadpool, which a sync probe would share. ``MAX_WAITERS`` is below the pool's
-    size today, but only by coincidence of two numbers in different files, and a
-    probe queued behind holds would have compose restart the control plane in the
-    middle of them."""
+    size today, but only by coincidence of two numbers in different files. Nothing
+    restarts an unhealthy container (``docker-compose.yml``), but a probe queued
+    behind holds reads unhealthy in ``docker ps`` and holds up ``make up`` (which
+    waits on health — and the egress proxy and UI wait on the control plane's
+    ``service_healthy`` gate during ``up``)."""
     return {"status": "ok"}
 
 

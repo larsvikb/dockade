@@ -1,7 +1,8 @@
-# Egress allow policy SEED (default-deny; anything not listed is blocked and
-# audited). One host per line. A leading dot matches subdomains (".github.com"
-# => api.github.com, codeload.github.com, ...); a bare line is an exact host
-# match. Blank lines and #-comments are ignored.
+# Egress allow policy SEED (default-deny; an unlisted host is held for the
+# operator and denied when the hold expires). One host per line. A leading dot
+# matches the apex and subdomains (".example.com" => example.com,
+# api.example.com, ...); a bare line is an exact host match (policy._match).
+# Blank lines and #-comments are ignored.
 #
 # The control plane loads this file into its SQLite policy store on first boot
 # (idempotent: only when the rules table is empty). After that the store is the

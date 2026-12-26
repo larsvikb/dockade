@@ -198,10 +198,12 @@ async def healthz() -> dict:
     thread. Starlette runs a plain ``def`` endpoint in the same bounded threadpool
     the MCP endpoint hands its blocking work to, and that pool is exactly what a
     slow tool call occupies: enough concurrent calls, each holding a worker for up
-    to ``execute.CALL_TIMEOUT``, and the healthcheck queues behind them. Compose
-    restarts the container for it — killing the in-flight calls to report that
-    in-flight calls were slow. There is nothing to await here, which is what makes
-    the fix free: the body is a literal.
+    to ``execute.CALL_TIMEOUT``, and the healthcheck queues behind them. Nothing
+    restarts an unhealthy container (``docker-compose.yml``), but it reads unhealthy
+    in ``docker ps``, ``make up`` (which waits on health), and every sandbox launch
+    while it is on the network, which waits on it (``sc_wait_healthy``,
+    ``sandbox-lib.sh``). There is nothing to await here, which is what makes the fix
+    free: the body is a literal.
 
     This listener is the agent's by design, so there is no surface here it should
     not see. It reports nothing about policy, nothing about which servers are

@@ -955,12 +955,13 @@ secrets-set: ## Store or rotate one MCP server secret (JSON on stdin): make secr
 secrets-unlock: ## Decrypt the secrets store into tmpfs ($XDG_RUNTIME_DIR/dockade/secrets) and reconcile bound containers
 	@DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" DOCKADE_COMPOSE="$(COMPOSE)" ./secrets-store.sh unlock
 
-up: secrets-perm-check ## Bring up the shared infra (egress proxy + control plane + UI), building if needed
+up: secrets-perm-check ## Bring up the shared infra (every compose service without a profile), building if needed
 	# --wait: return when the services are HEALTHY, not merely created, so this
-	# target's success means the infra can actually serve. Only the three infra
-	# services are STARTED — the LLM is profile-gated and is brought up by its own
-	# `docker compose --profile ... up`, so its multi-minute model load never
-	# counts against the timeout here. A timeout is therefore a real failure.
+	# target's success means the infra can actually serve. Only services without a
+	# profile are STARTED — optional services (the LLM, the task registry) are
+	# profile-gated and brought up by their own targets or
+	# `docker compose --profile ... up`, so a multi-minute model load never counts
+	# against the timeout here. A timeout is therefore a real failure.
 	#
 	# Profile-gating keeps the llm-* services from RUNNING, but NOT from being
 	# interpolated: compose expands variables across the whole file before it selects

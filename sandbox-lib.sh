@@ -533,7 +533,8 @@ _sc_ro_workspace_reason() {
 }
 
 # ---------------------------------------------------------------------------
-# Plugin marketplaces  ->  sets SC_MARKETPLACE_ARGS (array), SC_MARKETPLACE_DESC
+# Plugin marketplaces  ->  sets SC_MARKETPLACE_ARGS (array), SC_MARKETPLACE_DESC,
+#                             SC_MARKETPLACE_LINES (array)
 # ---------------------------------------------------------------------------
 # Claude Code can take a marketplace from a local DIRECTORY, and a directory
 # source is referenced in place — no clone, no copy, no egress, no credential
@@ -566,10 +567,226 @@ _sc_ro_workspace_reason() {
 # sibling's cannot hold the default directory, since sc_guard_workspace refuses
 # what holds the config home, but the cases that guard cannot see stay open
 # (DESIGN.md, "Plugin marketplaces").
+#
+# When git is on PATH, _sc_marketplace_freshness reads each checkout's HEAD,
+# commit date, last successful fetch (FETCH_HEAD heuristic; see NOTES.md), and
+# commits behind @{u}, treating every checkout as hostile input. Results go into
+# SC_MARKETPLACE_LINES (for the launcher banner), a stderr NOTE when stale,
+# failed, or behind (suggesting a host `git pull`), and -e
+# SANDBOX_MARKETPLACE_STATUS=... appended to SC_MARKETPLACE_ARGS.
+# SANDBOX_MARKETPLACE_STALE_DAYS (default 14, 0 turns off the age NOTE) is
+# validated whenever sc_marketplaces runs; a malformed value refuses the launch.
+_sc_marketplace_freshness() {
+    local real="$1" stale_days="$2"
+    local num_re='^(0|[1-9][0-9]{0,11})$'
+    local name_re='^[A-Za-z0-9._-]+$'
+    local now
+    now="$(date +%s 2>/dev/null || true)"
+    [[ "$now" =~ $num_re ]] || now=""
+
+    local -a _sc_git_unset=()
+    local _v
+    while IFS= read -r _v; do
+        [[ -n "$_v" ]] && _sc_git_unset+=(-u "$_v")
+    done < <(git rev-parse --local-env-vars 2>/dev/null || true)
+
+    _sc_git_ro() {
+        local _co="$1" _par="$2"
+        shift 2
+        env ${_sc_git_unset[@]+"${_sc_git_unset[@]}"} \
+            GIT_CEILING_DIRECTORIES="$_par" \
+            GIT_ALLOW_PROTOCOL=none \
+            GIT_NO_LAZY_FETCH=1 \
+            GIT_TERMINAL_PROMPT=0 \
+            LC_ALL=C \
+            git --no-optional-locks -C "$_co" "$@" </dev/null 2>/dev/null
+    }
+
+    local -a targets=() labels=() status_entries=()
+    local d base
+    if [[ -f "$real/.claude-plugin/marketplace.json" ]]; then
+        targets+=("$real")
+        labels+=(".")
+    else
+        for d in "$real"/*; do
+            [[ -f "$d/.claude-plugin/marketplace.json" ]] || continue
+            base="${d##*/}"
+            if [[ "$base" == "." || "$base" == ".." || ! "$base" =~ $name_re ]]; then
+                SC_MARKETPLACE_LINES+=("  (skipped: directory name is outside [A-Za-z0-9._-])")
+                continue
+            fi
+            targets+=("$d")
+            labels+=("$base")
+        done
+    fi
+
+    local i checkout label real_checkout parent top git_dir
+    local revline commit_ts full_sha extra short_sha commit_date
+    local fetch_head logs_head fetch_state fetch_ts fetch_display
+    local reflog_line meta candidate reflog_date
+    local behind behind_status behind_display warn
+    local -a reasons=()
+    local reasons_str r
+
+    for (( i = 0; i < ${#targets[@]}; i++ )); do
+        checkout="${targets[$i]}"
+        label="${labels[$i]}"
+
+        if [[ ! -e "$checkout/.git" ]]; then
+            SC_MARKETPLACE_LINES+=("  $label: not a git checkout")
+            continue
+        fi
+
+        real_checkout="$(CDPATH='' cd -P "$checkout" 2>/dev/null && pwd -P)" || {
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        }
+        parent="${real_checkout%/*}"
+        [[ -n "$parent" ]] || parent="/"
+
+        top="$(_sc_git_ro "$real_checkout" "$parent" rev-parse --show-toplevel)" || {
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        }
+        if [[ "$top" != "$real_checkout" ]]; then
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        fi
+
+        git_dir="$(_sc_git_ro "$real_checkout" "$parent" rev-parse --absolute-git-dir)" || {
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        }
+        if [[ -z "$git_dir" || ! -d "$git_dir" ]]; then
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        fi
+
+        revline="$(_sc_git_ro "$real_checkout" "$parent" rev-list -1 --timestamp HEAD)" || {
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        }
+        extra=""
+        IFS=' ' read -r commit_ts full_sha extra <<<"$revline"
+        if [[ -n "$extra" || ! "$commit_ts" =~ $num_re || ! "$full_sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        fi
+        short_sha="${full_sha:0:7}"
+        commit_date="$(LC_ALL=C date -u -d "@$commit_ts" +%Y-%m-%d 2>/dev/null)" || {
+            SC_MARKETPLACE_LINES+=("  $label: unreadable")
+            continue
+        }
+
+        fetch_head="$git_dir/FETCH_HEAD"
+        logs_head="$git_dir/logs/HEAD"
+        fetch_ts=""
+        if [[ ! -L "$fetch_head" && -f "$fetch_head" ]]; then
+            if [[ -s "$fetch_head" ]]; then
+                fetch_ts="$(stat -c %Y -- "$fetch_head" 2>/dev/null || true)"
+                if [[ "$fetch_ts" =~ $num_re ]] && fetch_state="$(LC_ALL=C date -u -d "@$fetch_ts" +%Y-%m-%d 2>/dev/null)"; then
+                    fetch_display="last fetch $fetch_state"
+                else
+                    fetch_ts=""
+                    fetch_state="never"
+                    fetch_display="never fetched"
+                fi
+            else
+                fetch_state="failed"
+                fetch_display="last fetch failed"
+            fi
+        else
+            fetch_state="never"
+            fetch_display="never fetched"
+            if [[ ! -L "$logs_head" && -f "$logs_head" ]]; then
+                reflog_line=""
+                { IFS= read -r -n 4096 reflog_line < "$logs_head"; } 2>/dev/null || true
+                if [[ "$reflog_line" == *$'\t'* ]]; then
+                    meta="${reflog_line%%$'\t'*}"
+                    if [[ "$meta" =~ [[:space:]]([^[:space:]]+)[[:space:]]+[^[:space:]]+$ ]]; then
+                        candidate="${BASH_REMATCH[1]}"
+                        if [[ "$candidate" =~ $num_re ]]; then
+                            fetch_ts="$candidate"
+                            if reflog_date="$(LC_ALL=C date -u -d "@$fetch_ts" +%Y-%m-%d 2>/dev/null)"; then
+                                fetch_display="never fetched (cloned $reflog_date)"
+                            else
+                                fetch_ts=""
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+        fi
+
+        # rev-parse --verify --quiet @{u} exits 1 for no upstream configured, a
+        # configured upstream whose tracking ref is missing, and detached HEAD.
+        if _sc_git_ro "$real_checkout" "$parent" rev-parse --verify --quiet '@{u}' >/dev/null; then
+            behind="$(_sc_git_ro "$real_checkout" "$parent" rev-list --count 'HEAD..@{u}')" || {
+                SC_MARKETPLACE_LINES+=("  $label: unreadable")
+                continue
+            }
+            if [[ ! "$behind" =~ $num_re ]]; then
+                SC_MARKETPLACE_LINES+=("  $label: unreadable")
+                continue
+            fi
+            behind_status="$behind"
+            behind_display="$behind behind"
+        else
+            behind=""
+            behind_status="-"
+            behind_display="no upstream"
+        fi
+
+        reasons=()
+        if [[ "$fetch_state" == "failed" ]]; then
+            reasons+=("last fetch looks failed")
+        elif (( stale_days > 0 )); then
+            if [[ -z "$fetch_ts" || -z "$now" ]]; then
+                reasons+=("never fetched (date unknown)")
+            elif (( now - fetch_ts > stale_days * 86400 )); then
+                if [[ "$fetch_state" == "never" ]]; then
+                    reasons+=("never fetched and clone is older than ${stale_days}d")
+                else
+                    reasons+=("last fetch is older than ${stale_days}d")
+                fi
+            fi
+        fi
+        if [[ -n "$behind" ]] && (( behind > 0 )); then
+            reasons+=("$behind commit(s) behind upstream")
+        fi
+
+        warn=0
+        if (( ${#reasons[@]} > 0 )); then
+            warn=1
+            reasons_str="${reasons[0]}"
+            for r in "${reasons[@]:1}"; do
+                reasons_str+=", $r"
+            done
+            echo "NOTE: marketplace '$label' ($reasons_str) — run \`git pull\` in $real_checkout on the host." >&2
+        fi
+
+        SC_MARKETPLACE_LINES+=("  $label: $short_sha ($commit_date), $fetch_display, $behind_display")
+        status_entries+=("$label/$short_sha/$commit_date/$fetch_state/$behind_status/$warn")
+    done
+
+    if (( ${#status_entries[@]} > 0 )); then
+        SC_MARKETPLACE_ARGS+=(-e "SANDBOX_MARKETPLACE_STATUS=$(IFS=';'; printf '%s' "${status_entries[*]}")")
+    fi
+}
+
 sc_marketplaces() {
     local workspace="${1:?sc_marketplaces needs the canonical workspace}"
     SC_MARKETPLACE_ARGS=()
     SC_MARKETPLACE_DESC="none"
+    # shellcheck disable=SC2034  # consumed by the sourcing launcher
+    SC_MARKETPLACE_LINES=()
+
+    local stale_days="${SANDBOX_MARKETPLACE_STALE_DAYS:-14}"
+    if [[ ! "$stale_days" =~ ^(0|[1-9][0-9]{0,11})$ ]]; then
+        echo "ERROR: SANDBOX_MARKETPLACE_STALE_DAYS is set to '$stale_days', which is" >&2
+        echo "       not a non-negative integer (0 disables the age warning, default 14)." >&2
+        exit 1
+    fi
 
     local dir explicit=false
     if [[ -n "${SANDBOX_MARKETPLACES_DIR:-}" ]]; then
@@ -621,13 +838,15 @@ sc_marketplaces() {
         done
     fi
 
-    # shellcheck disable=SC2034  # both are consumed by the sourcing launcher, not here
+    # shellcheck disable=SC2034  # all three are consumed by the sourcing launcher, not here
     SC_MARKETPLACE_ARGS=(-v "$real":/marketplaces:ro)
     # shellcheck disable=SC2034
     SC_MARKETPLACE_DESC="$real -> /marketplaces:ro ($found marketplace(s))"
     if (( found == 0 )); then
         echo "NOTE: $real holds no .claude-plugin/marketplace.json — mounting it" >&2
         echo "      anyway, but no marketplace will be registered." >&2
+    elif command -v git >/dev/null 2>&1; then
+        _sc_marketplace_freshness "$real" "$stale_days"
     fi
 }
 

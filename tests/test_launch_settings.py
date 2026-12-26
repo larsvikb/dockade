@@ -50,6 +50,13 @@ def _shape() -> str:
     return match.group(0)
 
 
+def _status_entry() -> str:
+    match = re.search(r"^MARKETPLACE_STATUS_ENTRY='.*?'\n", TIER_SETUP, re.MULTILINE | re.DOTALL)
+    if match is None:
+        raise AssertionError("tier-setup.sh no longer defines MARKETPLACE_STATUS_ENTRY")
+    return match.group(0)
+
+
 def _assignment(src: str, name: str) -> str:
     match = re.search(rf'^\s*{name}="?([^"\n]+)"?$', src, re.MULTILINE)
     if match is None:
@@ -256,10 +263,13 @@ class ShapeTests(unittest.TestCase):
 
 @unittest.skipUnless(_TOOLS or _STRICT, "bash or jq is not installed")
 class NoteTests(unittest.TestCase):
-    """``launch_note``: the managed-note bullet, read from the settings."""
+    """``launch_note``: the managed-note bullet, read from the settings and optional host status."""
 
-    def note(self, doc: str) -> str:
-        proc = _bash(_function("launch_note") + 'launch_note "$1"', doc)
+    def note(self, doc: str, status: str = "") -> str:
+        proc = _bash(
+            'MARKETPLACES_ROOT="/marketplaces"\n'
+            + _function("launch_note") + 'launch_note "$1" "$2"',
+            doc, status)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
 
@@ -295,6 +305,58 @@ class NoteTests(unittest.TestCase):
         for doc in ("{}", '{"extraKnownMarketplaces":{}}'):
             with self.subTest(doc=doc):
                 self.assertEqual(self.note(doc), "")
+
+    def test_status_adds_four_values_and_warns_only_where_note_fired(self):
+        doc = json.dumps({"extraKnownMarketplaces": {
+            "alpha": {"source": {"path": "/marketplaces/dir-a"}},
+            "beta": {"source": {"path": "/marketplaces/dir-b"}},
+            "gamma": {"source": {"path": "/marketplaces/dir-c"}},
+            "plain": {"source": {"path": "/marketplaces/dir-d"}},
+        }})
+        status = ";".join([
+            "dir-a/abcdef0/2026-12-01/2026-12-10/0/0",
+            "dir-b/1234567/2026-08-01/failed/3/1",
+            "dir-c/7654321/2026-11-01/never/-/0",
+            "unmatched/deadbee/2026-01-01/failed/9/1",
+        ])
+        out = self.note(doc, status)
+        lines = out.splitlines()
+        self.assertIn(
+            "`alpha` (`/marketplaces/dir-a`, commit `abcdef0`, 2026-12-01, last fetch 2026-12-10, 0 behind)",
+            lines[0])
+        self.assertIn(
+            "`beta` (`/marketplaces/dir-b`, commit `1234567`, 2026-08-01, last fetch failed, 3 behind)",
+            lines[0])
+        self.assertIn(
+            "`gamma` (`/marketplaces/dir-c`, commit `7654321`, 2026-11-01, never fetched, no upstream)",
+            lines[0])
+        self.assertIn("`plain` (`/marketplaces/dir-d`)", lines[0])
+        self.assertNotIn("unmatched", out)
+        self.assertNotIn("deadbee", out)
+        self.assertIn("Checkouts needing attention: `beta`.", out)
+        self.assertNotIn("Checkouts needing attention: `alpha`", out)
+        self.assertIn("Tell the human it looks stale, its", out)
+        self.assertIn("last fetch failed, or it is behind upstream", out)
+
+    def test_status_matches_dot_for_single_layout(self):
+        doc = json.dumps({"extraKnownMarketplaces": {
+            "solo": {"source": {"path": "/marketplaces"}},
+        }})
+        out = self.note(doc, "./abcdef0/2026-12-01/2026-12-10/0/0")
+        self.assertIn(
+            "`solo` (`/marketplaces`, commit `abcdef0`, 2026-12-01, last fetch 2026-12-10, 0 behind)",
+            out.splitlines()[0])
+        self.assertNotIn("Checkouts needing attention", out)
+
+    def test_unmatched_status_lists_marketplaces_as_today(self):
+        doc = json.dumps({"extraKnownMarketplaces": {
+            "solo": {"source": {"path": "/marketplaces/dir-a"}},
+        }})
+        out = self.note(doc, "other/abcdef0/2026-12-01/failed/3/1")
+        self.assertEqual(
+            out.splitlines()[0],
+            "- **Plugin marketplaces are mounted read-only**: `solo` (`/marketplaces/dir-a`).")
+        self.assertNotIn("Checkouts needing attention", out)
 
 
 @unittest.skipUnless(_TOOLS or _STRICT, "bash or jq is not installed")
@@ -366,12 +428,13 @@ class RootInstallTests(unittest.TestCase):
                       .replace("/etc/claude-code/", f"{self.etc}/")
                       .replace("refs_note /refs", f"refs_note {self.refs}"))
 
-    def run_block(self, render: str = "{}", fail: bool = False):
-        script = (_function("refs_note") + _shape() + _function("launch_note")
-                  + _function("jdk_note")
+    def run_block(self, render: str = "{}", fail: bool = False, status: str = ""):
+        script = (_function("refs_note") + _shape() + _status_entry()
+                  + _function("launch_note") + _function("jdk_note")
                   + f'USERNAME=sandbox\nMARKETPLACES_ROOT="{self.root}"\n' + self.block)
         proc = _bash(script, env={"PATH": self.path, "STUB_RENDER": render,
-                                  "STUB_FAIL": "1" if fail else ""})
+                                  "STUB_FAIL": "1" if fail else "",
+                                  "SANDBOX_MARKETPLACE_STATUS": status})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stderr
 
@@ -453,6 +516,94 @@ class RootInstallTests(unittest.TestCase):
         with_plugins = self.note.read_text()
         self.assertNotIn("JDK", with_plugins)
         self.assertTrue(with_plugins.rstrip().endswith("these plugins load in that session."))
+
+    def test_root_drops_malformed_status_entries_and_keeps_valid_ones(self):
+        render = json.dumps({"extraKnownMarketplaces": {
+            "good": {"source": {"path": f"{self.root}/good"}},
+            "ambig": {"source": {"path": f"{self.root}/ambig"}},
+            "bad": {"source": {"path": f"{self.root}/bad"}},
+        }})
+        status = ";".join([
+            "../abcdef0/2026-12-01/failed/1/1",
+            "bad`k/abcdef0/2026-12-01/failed/1/1",
+            "bad/abc123/2026-12-01/failed/1/1",
+            "bad/ABCDEF0/2026-12-01/failed/1/1",
+            "bad/abcdef0/2026-1-1/failed/1/1",
+            "bad/abcdef0/2026-12-01/bogus/1/1",
+            "bad/abcdef0/2026-12-01/failed/09/1",
+            "bad/abcdef0/2026-12-01/failed/1/2",
+            "bad/abcdef0/2026-12-01/failed/1/1/extra",
+            "bad/abcdef0/2026-12-01/failed/1",
+            "bad/abcdef0/2026-12-01/failed/1/1\n",
+            "good/abcdef0/2026-12-01/2026-12-10/0/0",
+            "ambig/abcdef0123/2026-12-02/failed/2/1",
+        ])
+        self.assertEqual(self.run_block(render, status=status), "")
+        note = self.note.read_text()
+        self.assertIn(
+            f"`good` (`{self.root}/good`, commit `abcdef0`, 2026-12-01, last fetch 2026-12-10, 0 behind)",
+            note)
+        self.assertIn(
+            f"`ambig` (`{self.root}/ambig`, commit `abcdef0123`, 2026-12-02, last fetch failed, 2 behind)",
+            note)
+        self.assertIn(f"`bad` (`{self.root}/bad`)", note)
+        self.assertIn("Checkouts needing attention: `ambig`.", note)
+        self.assertNotIn("bad`k", note)
+        self.assertNotIn("ABCDEF0", note)
+
+        # Also spy on the exact filtered status string handed to launch_note so
+        # dropping ^ or $ anchors (or != "..") cannot slip past unmatched keys.
+        script = (_function("refs_note") + _shape() + _status_entry()
+                  + 'launch_note() { printf "FILTERED=%s\\n" "$2" >&2; }\n'
+                  + _function("jdk_note")
+                  + f'USERNAME=sandbox\nMARKETPLACES_ROOT="{self.root}"\n' + self.block)
+        proc = _bash(script, env={"PATH": self.path, "STUB_RENDER": render,
+                                  "STUB_FAIL": "",
+                                  "SANDBOX_MARKETPLACE_STATUS": status})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(
+            "FILTERED=good/abcdef0/2026-12-01/2026-12-10/0/0;"
+            "ambig/abcdef0123/2026-12-02/failed/2/1\n",
+            proc.stderr)
+
+    def test_root_keeps_valid_entry_after_newline_in_earlier_entry(self):
+        render = json.dumps({"extraKnownMarketplaces": {
+            "bad": {"source": {"path": f"{self.root}/bad"}},
+            "good": {"source": {"path": f"{self.root}/good"}},
+        }})
+        status = "bad/abcdef0/2026-12-01/failed/1/1\nx;good/1234567/2026-12-01/2026-12-10/0/0"
+        self.assertEqual(self.run_block(render, status=status), "")
+        note = self.note.read_text()
+        self.assertIn(f"`bad` (`{self.root}/bad`)", note)
+        self.assertIn("`good` (`" + f"{self.root}/good" + "`, commit `1234567`", note)
+
+    def test_root_passes_single_layout_status_entry(self):
+        render = json.dumps({"extraKnownMarketplaces": {
+            "solo": {"source": {"path": self.root}},
+        }})
+        self.assertEqual(
+            self.run_block(render, status="./abcdef0/2026-12-01/never/-/1"), "")
+        note = self.note.read_text()
+        self.assertIn(
+            f"`solo` (`{self.root}`, commit `abcdef0`, 2026-12-01, never fetched, no upstream)",
+            note)
+        self.assertIn("Checkouts needing attention: `solo`.", note)
+
+    def test_root_filter_drops_dotdot_key_before_launch_note(self):
+        render = json.dumps({"extraKnownMarketplaces": {
+            "good": {"source": {"path": f"{self.root}/good"}},
+        }})
+        status = "../abcdef0/2026-12-01/failed/1/1;good/abcdef0/2026-12-01/2026-12-10/0/0"
+        script = (_function("refs_note") + _shape() + _status_entry()
+                  + 'launch_note() { printf "FILTERED=%s\\n" "$2" >&2; }\n'
+                  + _function("jdk_note")
+                  + f'USERNAME=sandbox\nMARKETPLACES_ROOT="{self.root}"\n' + self.block)
+        proc = _bash(script, env={"PATH": self.path, "STUB_RENDER": render,
+                                  "STUB_FAIL": "",
+                                  "SANDBOX_MARKETPLACE_STATUS": status})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("FILTERED=good/abcdef0/2026-12-01/2026-12-10/0/0\n", proc.stderr)
+        self.assertNotIn("../", proc.stderr)
 
 
 class MarketplacesRootTests(unittest.TestCase):

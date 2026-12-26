@@ -473,7 +473,7 @@ credential (measured; `NOTES.md`). That makes it the right shape for a container
 with no governed git path: the human clones on the host, the sandbox reads. It
 needs no new capability, so it is enablement, not a widening of the boundary.
 
-Five decisions worth keeping:
+Six decisions worth keeping:
 
 - **Read-only, and outside `/workspace`.** A writable plugin tree is a
   cross-session channel rather than a convenience: the agent edits a skill or a
@@ -512,9 +512,10 @@ Five decisions worth keeping:
   allowlist. A caller's own `--settings` replaces the file outright, since Claude
   Code keeps only the last one given; the wrapper says so in one stderr line
   instead of merging the two. The marketplace note moves with the file into the one
-  managed `CLAUDE.md`, derived from the file's own keys and each marketplace's
-  `source.path`, so each entry carries its mounted path and the note cannot
-  describe plugins the file does not enable.
+  managed `CLAUDE.md`, derived from the file's own keys, each marketplace's
+  `source.path`, and the validated `SANDBOX_MARKETPLACE_STATUS`, so each entry
+  carries its mounted path and freshness summary and the note cannot describe
+  plugins the file does not enable.
 - **Rendered by the user, installed by root.** Root opens no marketplace file:
   `:ro` here does not stop a sibling in one of the open cases above from writing
   the checkout. The sandbox user renders the JSON (skipping a checkout whose
@@ -522,6 +523,8 @@ Five decisions worth keeping:
   shape (two keys, marketplace names in `[A-Za-z0-9._-]`, and each `source.path`
   equal to `/marketplaces` or one `[A-Za-z0-9._-]+` segment under it other than
   `.` or `..`, since both become managed-note text) and installs it root-owned.
+  Root likewise validates each entry of `SANDBOX_MARKETPLACE_STATUS` (dropping any
+  malformed entry) before handing the rest to `launch_note`.
   A render that fails costs the launch its plugins, never its boot.
 - **Generated, not `claude plugin marketplace add`.** The CLI's only effect is
   writing the same two settings keys, and none of the scopes it writes is
@@ -534,6 +537,27 @@ Five decisions worth keeping:
   allowlist and the mounted checkouts are their one source. The second file stays
   root-installed and holds two narrow keys, `extraKnownMarketplaces` and
   `enabledPlugins`, derived only from what is mounted and allowlisted.
+- **Freshness read host-side as hostile input.** A checkout can be writable by a
+  sibling in the open cases above, so `_sc_marketplace_freshness` in
+  `sandbox-lib.sh` runs only `rev-parse` and `rev-list` (never `log`/`show` or an
+  index read), clears every variable from `git rev-parse --local-env-vars`, sets
+  `GIT_CEILING_DIRECTORIES` to the checkout's parent, `GIT_ALLOW_PROTOCOL=none`
+  (overriding repo `protocol.*.allow` against partial-clone lazy fetch),
+  `GIT_NO_LAZY_FETCH=1`, `GIT_TERMINAL_PROMPT=0`, `--no-optional-locks`, and stdin
+  `/dev/null`, and checks `rev-parse --show-toplevel` equals the checkout's
+  physical path (catching `core.worktree` pointing elsewhere even under the
+  ceiling). A `.git` gitfile pointing outside the marketplace checkout still
+  passes `--show-toplevel` (and a child symlink pointing outside resolves via
+  `cd -P`), accepted so linked worktrees keep working; only commit hash, date,
+  fetch date, and behind count are read. Reads of `FETCH_HEAD` and `logs/HEAD` accept regular, non-symlink
+  files only, and every number read or configured must match
+  `0|[1-9][0-9]{0,11}` before arithmetic or `date`. Git's own reads under `.git`
+  remain unbounded (a FIFO there hangs visibly without running code). Empty
+  `FETCH_HEAD` is a heuristic for a failed fetch (`NOTES.md`), and stale checks
+  advise a host `git pull` rather than pulling automatically.
+  `SANDBOX_MARKETPLACE_STALE_DAYS` defaults to 14 (`0` disables only the age
+  NOTE; a malformed value refuses the launch), and `SANDBOX_MARKETPLACE_STATUS`
+  carries into the container only what the managed note displays.
 
 Enabling is a **separate** decision from availability: a registered marketplace
 only makes plugins installable, and a plugin loads only if it is in

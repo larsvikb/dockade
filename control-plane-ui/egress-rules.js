@@ -190,8 +190,8 @@ export function editPreview(rule, pattern, action, rules) {
   const base = { ok: false, pattern: p, verb, wild, was, wasVerb, clientClass,
                  danger: false, conflict: false, unchanged: false, text: "" };
   if (!rule) {
-    // The row went away under the form — revoked in another tab, or edited to something
-    // else. Said out loud rather than left as a silently dead button.
+    // The row went away under the form — revoked elsewhere. Said out loud rather than
+    // left as a silently dead button. (An edit keeps the row's id.)
     return { ...base,
              text: "That rule is no longer in the table. It may have been revoked "
                  + "elsewhere; cancel and start again." };

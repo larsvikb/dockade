@@ -12,7 +12,7 @@ host is what closes the shared-CDN / domain-fronting gap. That holds only
 because a handshake that names no host is refused unless it was dialled by IP
 (see ``tls_clienthello``).
 
-Step 2a — this proxy is now a CONTROL-PLANE CLIENT. Instead of reading a static
+This proxy is a CONTROL-PLANE CLIENT. Instead of reading a static
 allowlist file, it asks the control plane per connection:
 
     POST {EGRESS_CONTROL_PLANE_URL}/authorize {host, ...} -> {decision, reason}
@@ -76,7 +76,7 @@ folds the IPv6 forms that carry an embedded IPv4 address down to the address the
 actually dial — otherwise ``[::ffff:169.254.169.254]`` is the same destination
 under a spelling no v4 blocklist recognizes (see ``_embedded_ipv4``).
 
-An unknown host is HELD (2b): the control plane blocks the /authorize response
+An unknown host is HELD: the control plane blocks the /authorize response
 until a human approves/rejects it or its hold window elapses. To the proxy this
 is just a slow allow/deny — the connection waits, then proceeds or is refused.
 That is why CONTROL_TIMEOUT is long (see below); it does not weaken fail-closed.
@@ -156,7 +156,7 @@ AUDIT_BACKUPS = _number("EGRESS_AUDIT_BACKUPS", "5", int, "an integer")
 CONTROL_PLANE_URL = os.environ.get(
     "EGRESS_CONTROL_PLANE_URL", "http://control-plane:8091").rstrip("/")
 AUTHORIZE_URL = CONTROL_PLANE_URL + "/authorize"
-# The control plane may HOLD an unknown host while a human decides (2b), so a
+# The control plane may HOLD an unknown host while a human decides, so a
 # single /authorize call can legitimately block for up to the control plane's
 # hold window. This timeout must therefore EXCEED that window (default there is
 # 120s). It is a read timeout, so the fail-closed cases are unaffected: an
@@ -621,7 +621,7 @@ class _LoudFileHandler(logging.handlers.RotatingFileHandler):
               flush=True)
 
 
-def _setup_audit_file() -> None:
+def _setup_audit_file() -> str | None:
     """Attach the durable local audit sink, which the control plane ingests. Stdout
     (``docker compose logs egress-proxy``) carries every line too, but only this file
     carries the locally-made decisions into the central record. Attached to
@@ -629,8 +629,9 @@ def _setup_audit_file() -> None:
     text goes to stdout alone.
 
     Not fatal when it cannot be opened, unlike the gateway's: a proxy that will not
-    start cuts the lifeline too, and stdout still carries every line. The warning says
-    what is lost."""
+    start cuts the lifeline too, and stdout still carries every line. Returns the
+    ``OSError`` text (or its type name if empty) on failure, or ``None`` when the
+    sink attached, so ``load()``'s startup row reports what happened."""
     try:
         os.makedirs(os.path.dirname(AUDIT_PATH), exist_ok=True)
         # Size-rotating so the file cannot grow without bound (see AUDIT_MAX_BYTES).
@@ -640,10 +641,12 @@ def _setup_audit_file() -> None:
             AUDIT_PATH, maxBytes=AUDIT_MAX_BYTES, backupCount=AUDIT_BACKUPS)
         handler.setFormatter(logging.Formatter("%(message)s"))
         audit_logger.addHandler(handler)
+        return None
     except OSError as e:
         logger.warning("audit file unavailable (%s); logging to stdout only — the "
                        "decisions this proxy makes itself will not reach the "
                        "control plane's audit store", e)
+        return str(e) or type(e).__name__
 
 
 def _match(host: str, pattern: str) -> bool:
@@ -900,11 +903,13 @@ def load(loader) -> None:  # mitmproxy lifecycle hook
     # before announcing readiness. mitmproxy has already bound the listener by
     # now; this exits before any of the addon's hooks is registered.
     _assert_guard_configured()
-    _setup_audit_file()
+    audit_error = _setup_audit_file()
     # The first line after the file opens, and one ingest skips (no ``central``): if
     # an earlier run left a torn record, this is what merges into it. Write a decision
     # first and that decision is lost instead — see ``outcomes._end_torn_record``.
-    _audit("startup", control_plane=AUTHORIZE_URL, audit=AUDIT_PATH,
+    audit_field = (AUDIT_PATH if audit_error is None
+                   else f"unavailable ({audit_error})")
+    _audit("startup", control_plane=AUTHORIZE_URL, audit=audit_field,
            permanent=list(PERMANENT_HOSTS),
            lifeline_cidrs=[str(n) for n in LIFELINE_CIDRS],
            forbidden_hosts=list(FORBIDDEN_HOSTS),

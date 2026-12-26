@@ -173,8 +173,11 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
     finally:
         holds._release_hold(approval_id)
 
-    # The resolver's provenance, so the log says who granted this egress and not
-    # merely that a human did. NULL when nobody resolved it: the hold expired.
+    # The resolver's provenance (`control-plane/provenance.py`): `peer=` tells a
+    # request through the relay from a direct API call, and `via-ui=` is the relay's
+    # assertion (for a host browser, Docker's bridge gateway rather than a host user);
+    # neither tells a human's click from a host process using the relay. NULL when
+    # nobody resolved it: the hold expired.
     resolved_by = status_row["resolved_by"] if status_row else None
     scope = _decision_scope(status_row)
     # The STATUS, not "did I win the expiry UPDATE": grouped waiters wake together and

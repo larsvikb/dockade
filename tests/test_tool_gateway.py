@@ -530,10 +530,12 @@ class HealthProbeTests(unittest.TestCase):
     Starlette runs a plain `def` endpoint in a bounded worker pool, and that pool is
     where this process puts its BLOCKING work — a tool call holds a worker for up to
     `execute.CALL_TIMEOUT`, and a held approval would hold one for longer still.
-    Sharing it with `/healthz` means enough slow calls queue the probe behind them and
-    compose restarts the container, killing the in-flight calls in order to report
-    that calls were slow. Asserted on the function rather than through a client,
-    because `async def` IS the fix: there is nothing else to observe."""
+    Sharing it with `/healthz` means enough slow calls queue the probe behind them;
+    nothing restarts an unhealthy container (`docker-compose.yml`), but it reads
+    unhealthy in `docker ps`, `make up` (which waits on health), and every sandbox
+    launch while it is on the network, which waits on it (`sc_wait_healthy`,
+    `sandbox-lib.sh`). Asserted on the function rather than through a client, because
+    `async def` IS the fix: there is nothing else to observe."""
 
     def test_healthz_is_answered_on_the_event_loop(self):
         gateway = load_tool_gateway(GOOD)

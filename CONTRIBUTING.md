@@ -40,7 +40,7 @@ while the tests that look one up skip like the tools above.
 ```bash
 make help          # every target, with a one-line description
 make check         # the gate: linters + consistency guards + unit tests + image builds
-make up            # bring up the shared infra (egress proxy, control plane, UI)
+make up            # bring up the shared infra (every compose service without a profile)
 make claude        # launch a tier-1 sandbox in the current directory
 ```
 

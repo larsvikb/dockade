@@ -81,12 +81,13 @@ Known limitation, stated rather than hidden: with no public-suffix list the two-
 suffix of `example.co.uk` is `.co.uk`, which grants far more than it appears to. That
 is exactly why the operator picks and why the pattern is shown verbatim in a step where
 it is still reversible. The audit trail also learned to say whether policy changed at
-all — the reason now reads `human approval (standing rule written) [peer=…]` vs
-`(this request only)`, from the durable `mode` column. Naming the *pattern* there would
-need a new column on `approvals`, which is a migration step and not a DDL edit (see the
-NOTE above `_seed_if_empty`); the rule itself is recorded with its pattern and
-`source='operator'`
-in the rules table, and every later use of it is audited as `allowed by rule (…)`.
+all — the reason now reads `human approval (standing rule written: <pattern>)` vs
+`human approval (this request only)` (with older rows predating `approvals.pattern`
+saying `standing rule written`), from the durable `mode` and `pattern` columns; the
+resolver sits in the `actor` column with no `[peer=…]` suffix (`_decision_scope`,
+`control-plane/api_authorize.py`). The rule itself is recorded with its pattern and
+`source='operator'` in the rules table, and every later use of it is audited as
+`allowed by rule (…)`.
 
 **A lease is the third grant duration.** The resolve vocabulary had two rungs — this
 request, or a standing rule forever — and nothing between them, so the answer for a
@@ -162,8 +163,9 @@ retrying one host is already one card (see "Duplicate holds share one card — a
 changes what a click grants"), so the uncollapsed shapes are the rarer two-port and
 two-client-one-class ones.
 
-**A persist cannot overwrite, so one that would is refused.** `rules.pattern` is
-`UNIQUE`, and the insert was `INSERT OR IGNORE` — so persisting a pattern that already
+**A persist cannot overwrite, so one that would is refused.** `rules` carries
+`UNIQUE(pattern, client_class)`, and the insert was `INSERT OR IGNORE` — so persisting
+a pattern that already
 carried the **opposite** action wrote nothing, while the endpoint returned
 `persisted: true` and the card confirmed a standing rule. Deny-over-allow was the
 dangerous direction: the operator believed a subtree was permanently blocked, and every
@@ -608,7 +610,8 @@ recording, because none of them is the obvious one:
   stored `rules.pattern` string, inheriting every normalization subtlety (case, a
   leading wildcard dot) and possibly missing the row the operator is looking at; an
   integer `id` is unambiguous about the row, and the request names the rule it expects
-  for the rest (see "Changing a rule is one operation, not two"). The relay bounds that segment to digits, and the bound is
+  for the rest (see "Changing a rule is one operation, not two"). The relay bounds
+  that segment to digits, and the bound is
   load-bearing rather than tidy: it lands in a URL path, so a looser class admits
   dot-segments that httpx resolves upstream into a different path than the allowlist
   approved.

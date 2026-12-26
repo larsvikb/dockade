@@ -99,7 +99,11 @@ ENV EDITOR=vim \
 #   2. Set AI_SDK_OPENAI_COMPAT_VERSION to the exact X.Y.Z version that
 #      release's packages/opencode/package.json names.
 #   3. Keep tests/test_opencode_pin.py passing.
-#   4. Rebuild on the host and run the checks that catch a config key gone inert:
+#   4. Re-read `resolve` in packages/opencode/src/session/instruction.ts at the
+#      incoming tag, and correct opencode-sandbox/NOTES.md's "Instruction files"
+#      bullet if its read-time loading changed: AGENTS.md's row on a component's
+#      CLAUDE.md rests on it. A source read, not a host check.
+#   5. Rebuild on the host and run the checks that catch a config key gone inert:
 #      - read a file under /refs and confirm it asks nothing
 #        (the allow rule in opencode.json; opencode-sandbox/NOTES.md);
 #      - measure the first-turn prompt tokens on the outgoing and incoming pin

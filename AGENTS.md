@@ -140,7 +140,7 @@ wrong.** Getting this wrong is how `DESIGN.md` grew a 616-line section called
 | **`AGENTS.md`** | an invariant or convention to follow *while working* | rots fastest — keep it lean |
 | **`CLAUDE.md`** | `@AGENTS.md` plus rules specific to Claude Code's harness (must not duplicate `AGENTS.md`) | as `AGENTS.md`; Claude-only |
 | **a component's `DESIGN.md`, `NOTES.md`** (every component with a `DESIGN.md` beside its code) | as the root pair, when every *why* is that component's code; reasoning across components stays in the root | as the root pair |
-| **a component's `CLAUDE.md`** (`control-plane/CLAUDE.md`) | how to work in *that* component: its checklists, as pointers | as `AGENTS.md`; loads only once a file beside it is read |
+| **a component's `CLAUDE.md`** (`control-plane/CLAUDE.md`) | how to work in *that* component: its checklists, as pointers; `CLAUDE.md` only, no `AGENTS.md` beside it, since agy, the one CLI an `AGENTS.md` could add, is not known to load one on a read | as `AGENTS.md`; loads once a file beside it is read, in Claude Code and in opencode (whose read tool falls back to `CLAUDE.md`); rots if a CLI's read-time loading changes (`opencode-sandbox/NOTES.md`, "Instruction files") |
 
 Consequences worth stating, because each was learned by violating it:
 

@@ -17,6 +17,21 @@
 # runs — host, CI, or inside the sandbox image, which bakes them; missing ones
 # are skipped with a note so the intrinsic consistency guards still run.
 
+# GNU make 3.82 added .ONESHELL and .SHELLFLAGS below; 3.81 (still macOS's stock
+# make) ignores both, so multi-line recipes fail with shell syntax errors.
+# Check `undefine` in .FEATURES rather than `oneshell`: .FEATURES dates from 3.81,
+# and 3.82 added `undefine` but not `oneshell`, which a later release first lists
+# (as in the Linux kernel's "kbuild: ensure Make >= 3.82 is used", LKML
+# 2212.1/04408), so checking `oneshell` would refuse 3.82 too. Only the one-line
+# launcher goals below have no prerequisite and need no .ONESHELL; the header's
+# `make help` mentions (lines 2 and 14) hold on 3.82 and later only.
+MAKE_381_GOALS := claude opencode agy
+ifeq ($(filter undefine,$(.FEATURES)),)
+ifneq ($(if $(MAKECMDGOALS),$(filter-out $(MAKE_381_GOALS),$(MAKECMDGOALS)),default),)
+$(error GNU make 3.82 or later is required (found $(MAKE_VERSION)); see CONTRIBUTING.md, "Setting up" (the launchers ./run-claude-sandbox.sh and siblings need no make, or use make claude|opencode|agy))
+endif
+endif
+
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 # One shell per recipe, so a recipe's lines share variables and `set -e`. The cost:

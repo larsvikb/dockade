@@ -15,6 +15,8 @@
 import { mountAudit, refreshAudit } from "./audit.js";
 import { markRulesSeen, mountRules, receiveClientClasses, refreshRules }
   from "./egress-rules.js";
+import { mountGit, receiveRepoClientClasses, refreshRepoLeases, refreshRepoRules,
+         updateRepoLeaseCountdowns } from "./git.js";
 import { mountGrants, renderGrants, updateGrantCountdowns } from "./grants.js";
 import { leaseLabel, mountLeases, refreshLeases, updateLeaseCountdowns } from "./leases.js";
 import {
@@ -23,7 +25,7 @@ import {
   updatePinCountdowns,
 } from "./mcp.js";
 import {
-  renderableHolds, diffPending, shouldSweep, DWELL_MS,
+  LADDER_KINDS, renderableHolds, diffPending, shouldSweep, DWELL_MS,
   toolRemaining, toolOutcomeMessage, grantedStep, holdRemaining, countdownState,
   departure, conflictDeparture,
   COUNTDOWN_URGENT_S, persistPreview, pinPreview, requestsLabel,
@@ -132,21 +134,15 @@ function start() {
   // The resolve ladder, in increasing order of how far the click reaches. `allow_lease`
   // carries a `null` label because its wording depends on the configured duration —
   // `leaseLabel` derives it, and `relabelLeaseButtons` fills it in again when
-  // /api/config answers after a card was already drawn.
-  const ACTIONS = [
-    ["allow_once", "Allow once", "allow"],
-    ["allow_lease", null, "allow"],
-    ["allow_persist", "Allow + persist rule", "allow"],
-    ["deny_once", "Deny once", "deny"],
-    ["deny_persist", "Deny + persist rule", "deny"],
-  ];
+  // /api/config answers after a card was already drawn. The per-kind ladders live in
+  // `LADDER_KINDS` in holds.js (a repo card omits `allow_once`).
 
-  // Built with createElement/textContent rather than an HTML string: the host, url
-  // and client on an approval are AGENT-CONTROLLED, and a text node needs no
+  // Built with createElement/textContent rather than an HTML string: the host, repo,
+  // url and client on an approval are AGENT-CONTROLLED, and a text node needs no
   // escaping to be safe, so the question of whether esc() covers every context
   // does not arise for this list at all. The persist patterns are derived from that
-  // same host by the backend, so they get the same treatment.
-  //: A tool ask's answers. Deliberately not ACTIONS above: the backend keeps
+  // same host or repo by the backend, so they get the same treatment.
+  //: A tool ask's answers. Deliberately not LADDER_KINDS above: the backend keeps
   //: per-surface action sets and refuses the egress vocabulary here, so a shared list
   //: would render buttons that 400. `allow_pinned` is the one that writes standing
   //: policy, so it opens a confirm panel, whose buttons send it or its timed twin
@@ -460,15 +456,30 @@ function start() {
     entry.pinBoxes[0].focus();
   }
 
+  // One builder per card kind; a push card adds one entry here without touching the
+  // egress or repo paths.
+  const CARD_BUILDERS = {
+    tool: buildToolCard,
+    egress: buildLadderCard,
+    repo: buildLadderCard,
+  };
+
   function buildCard(a) {
-    if (a.kind === "tool") return buildToolCard(a);
+    return (CARD_BUILDERS[a.kind] || buildLadderCard)(a);
+  }
+
+  function buildLadderCard(a) {
+    const kind = a.kind in LADDER_KINDS ? a.kind : "egress";
+    const spec = LADDER_KINDS[kind];
     const el = document.createElement("div");
-    el.className = "card";
+    el.className = kind === "egress" ? "card" : `card ${kind}`;
     el.dataset.id = a.id;
 
-    const host = document.createElement("div");
-    host.className = "host";
-    host.textContent = a.host + (a.port ? ":" + a.port : "");
+    const title = document.createElement("div");
+    title.className = "host";
+    title.textContent = kind === "repo"
+      ? (a.repo || "(unnamed repo)")
+      : a.host + (a.port ? ":" + a.port : "");
 
     const meta = document.createElement("div");
     meta.className = "meta";
@@ -476,12 +487,13 @@ function start() {
     // is what was observed and the class is what a persisted rule would be scoped to,
     // and an operator deciding a card needs both — "from 172.28.0.3 (mcp)" answers
     // both "who asked" and "who would this grant cover".
-    meta.textContent = [a.proto || null, `requested ${fmtTime(a.ts)}`,
-                        a.client
-                          ? `from ${a.client}`
-                            + (a.client_class ? ` (${a.client_class})` : "")
-                          : null,
-                        a.url || null]
+    const who = a.client
+      ? `from ${a.client}` + (a.client_class ? ` (${a.client_class})` : "")
+      : (kind === "repo" && a.client_class ? `class ${a.client_class}` : null);
+    meta.textContent = (kind === "repo"
+      ? [`requested ${fmtTime(a.ts)}`, who,
+         "no rule or live lease decides this repo for this class"]
+      : [a.proto || null, `requested ${fmtTime(a.ts)}`, who, a.url || null])
       .filter(Boolean).join(" · ");
 
     // The hold countdown, hidden until /api/config has told us the window — the page
@@ -512,14 +524,15 @@ function start() {
 
     const entry = {
       el, actions, msg, cd, cdText, fill, dup,
+      kind,
       state: "pending", staleAt: null, dwell: 0,
       ts: a.ts,
       // What a persist may write, as the BACKEND will accept it. A backend that has
       // not been restarted into this change sends no options; fall back to the exact
-      // host, which is also what resolve() defaults to when no pattern is sent.
+      // host or repo, which is also what resolve() defaults to when no pattern is sent.
       options: (a.persist_options && a.persist_options.length)
         ? a.persist_options
-        : [{ pattern: (a.host || "").toLowerCase(), scope: "exact host" }],
+        : [spec.fallbackOption(a)],
       action: null,            // which *_persist action the confirm panel is for
     };
 
@@ -538,9 +551,9 @@ function start() {
     // two preconditions staying identical. `!== false` so a backend that predates the
     // field behaves as it did: absent means allowed.
     const leasable = a.leasable !== false;
-    for (const [action, label, kind] of ACTIONS) {
+    for (const [action, label, tone] of spec.actions) {
       const b = document.createElement("button");
-      b.className = kind;
+      b.className = tone;
       // On the button so `relabelLeaseButtons` can find it later. Every action carries
       // one rather than only the lease, because a marker present on one button and
       // absent on its neighbours is the kind of asymmetry a future reader has to test
@@ -551,8 +564,8 @@ function start() {
       if (grants && !(action.endsWith("lease") ? leasable : persistable)) {
         b.disabled = true;
         b.title = `No ${action.endsWith("lease") ? "lease" : "standing rule"} can be `
-                + "written for an unclassified client — decide this request with a "
-                + "once action, or map its network in CONTROL_CLIENT_CLASSES. Deny "
+                + `written for an unclassified client — ${spec.unclassifiedHint}, `
+                + "or map its network in CONTROL_CLIENT_CLASSES. Deny "
                 + "requests from infra (the tool gateway, the llm) rather than mapping "
                 + "its network; a sandbox outside sandbox-net's pool means that "
                 + "network kept its old IPAM.";
@@ -560,7 +573,8 @@ function start() {
         continue;
       }
       // The two `*_persist` actions write standing policy, so they open the confirm
-      // panel; the `*_once` actions decide this request only and stay a single click.
+      // panel; the `*_once` actions decide this request or fetch only and stay a
+      // single click.
       //
       // `allow_lease` is a single click too, and that is a judgement rather than an
       // oversight. The confirm panel exists to name the PATTERN a persist would write,
@@ -576,7 +590,7 @@ function start() {
 
     buildConfirm(entry, a);
     setRequests(entry, a.requests);
-    el.append(host, meta, cd, dup, actions, entry.confirm, msg);
+    el.append(title, meta, cd, dup, actions, entry.confirm, msg);
     return entry;
   }
 
@@ -670,9 +684,10 @@ function start() {
   function renderPreview(entry) {
     const opt = entry.options.find(o => o.pattern === entry.select.value)
       || entry.options[0];
-    const p = persistPreview(entry.action, opt);
-    // Rebuilt as nodes so the pattern (derived from an agent-chosen host) is text,
-    // never markup — same reason as the card body above.
+    const spec = LADDER_KINDS[entry.kind] || LADDER_KINDS.egress;
+    const p = persistPreview(entry.action, opt, entry.kind);
+    // Rebuilt as nodes so the pattern (derived from an agent-chosen host or repo) is
+    // text, never markup — same reason as the card body above.
     entry.cwhat.replaceChildren();
     entry.cwhat.append(document.createTextNode(`Writes a standing rule to ${p.verb} `));
     const code = document.createElement("code");
@@ -689,8 +704,7 @@ function start() {
         ? `Already a standing ${p.existing.toUpperCase()} rule — confirming decides ` +
           "this request and leaves policy unchanged."
         : p.wild
-          ? `⚠ Wildcard: this covers ${p.pattern.slice(1)} and every subdomain of ` +
-            "it, including hosts nothing has requested yet."
+          ? spec.wildWarn(p.pattern)
           : "";
     entry.cwarn.hidden = !warn;
     entry.cwarn.textContent = warn;
@@ -877,14 +891,16 @@ function start() {
         // time the grant actually ends. `fmtTime` for the instant and not a duration:
         // the countdown in the table below is where "how long left" belongs, and this
         // sentence is a record of what was granted.
+        const spec = LADDER_KINDS[entry.kind] || LADDER_KINDS.egress;
+        const fallback = spec.fallbackOption(a).pattern;
         setMessage(entry,
           (d.outcome === "allow" ? "✓ allowed" : "✕ denied") +
-          (d.persisted ? ` · standing rule written: ${d.pattern || a.host.toLowerCase()}`
+          (d.persisted ? ` · standing rule written: ${d.pattern || fallback}`
             : d.already_present
-              ? ` · standing rule already in place: ${d.pattern || a.host.toLowerCase()}`
+              ? ` · standing rule already in place: ${d.pattern || fallback}`
               : d.leased
                 ? ` · leased until ${fmtTime(d.lease_expires_at)}`
-                : " · this request only"),
+                : ` · ${spec.onceNoun}`),
           d.outcome === "allow" ? "ok" : "bad");
       } else if (r.status === 409 && (d.conflict || d.pin_refused)) {
         // A persist that would contradict an existing rule, or a pin whose tool is no
@@ -913,14 +929,20 @@ function start() {
       setMessage(entry, `request failed: ${e}`, "bad");
     }
     refreshAudit();
-    // A "+ persist" action just changed standing policy. Refresh it at once so the
-    // Policy badge marks the change while you are still on the approvals view.
-    refreshRules();
-    // And a lease just changed what is in force RIGHT NOW, in a table on the view the
-    // operator is looking at — so it appears with the click rather than up to a poll
-    // interval later, which for a grant with a countdown on it would read as the table
-    // having missed it.
-    refreshLeases();
+    if (entry.kind === "repo") {
+      // A repo persist or lease updates the repo rules and live repo leases tables.
+      refreshRepoRules();
+      refreshRepoLeases();
+    } else {
+      // A "+ persist" action just changed standing policy. Refresh it at once so the
+      // Policy badge marks the change while you are still on the approvals view.
+      refreshRules();
+      // And a lease just changed what is in force RIGHT NOW, in a table on the view the
+      // operator is looking at — so it appears with the click rather than up to a poll
+      // interval later, which for a grant with a countdown on it would read as the table
+      // having missed it.
+      refreshLeases();
+    }
   }
 
   function listBusy() {
@@ -1036,11 +1058,11 @@ function start() {
       if (entry.state === "resolved" || entry.state === "stale"
           || entry.state === "granted") continue;
       // A tool card carries its own absolute deadline, so it counts down whether or
-      // not the config fetch ever succeeded. An egress card cannot — its window is
-      // configuration — so it stays hidden rather than inventing a deadline.
+      // not the config fetch ever succeeded. An egress or repo card cannot — its
+      // window is configuration — so it stays hidden rather than inventing a deadline.
       const tool = entry.kind === "tool";
       const remaining = tool ? toolRemaining(entry.deadline, now) : null;
-      // Same rule on both surfaces: no countdown is shown for a deadline the page
+      // Same rule across every card kind: no countdown is shown for a deadline the page
       // cannot know. `countdownState` reads a null remaining as "expiring now" and
       // flags it urgent, so a card with a malformed deadline would sit there crying
       // wolf — the one thing an urgency signal must never do.
@@ -1067,7 +1089,8 @@ function start() {
   // push a redraw at the moment one is needed.
   setInterval(() => {
     updateCountdowns(); updateGranted(); sweep(); renderSaturation();
-    updateLeaseCountdowns(); updateGrantCountdowns(streamUp); updatePinCountdowns();
+    updateLeaseCountdowns(); updateRepoLeaseCountdowns();
+    updateGrantCountdowns(streamUp); updatePinCountdowns();
   }, 1000);
 
   // ── config (the hold window behind the countdown) ─────────────────────────
@@ -1093,9 +1116,11 @@ function start() {
       const ow = Number(c.tool_outcome_wait);
       toolOutcomeWait = Number.isFinite(ow) && ow > 0 ? ow : null;
       receiveClientClasses(true, c.client_classes);
+      receiveRepoClientClasses(true, c.client_classes);
     } catch (e) {
       // No countdown, and no rule form; the cards are otherwise unaffected.
       receiveClientClasses(false);
+      receiveRepoClientClasses(false);
     }
   }
 
@@ -1107,6 +1132,9 @@ function start() {
 
   // ── the live leases: leases.js ────────────────────────────────────────────
   mountLeases();
+
+  // ── the git surface: repo rules and live repo leases: git.js ─────────────
+  mountGit();
 
   // ── the live tool grants: grants.js ───────────────────────────────────────
   mountGrants();
@@ -1164,6 +1192,8 @@ function start() {
   refreshAudit();
   refreshRules();
   refreshLeases();
+  refreshRepoRules();
+  refreshRepoLeases();
   // Also here, not only on stream open: the rule form needs the client classes, and it
   // has to work while the SSE feed is down — which is exactly when an operator is most
   // likely to be writing policy by hand rather than clicking cards.
@@ -1200,6 +1230,8 @@ function start() {
   // seconds bounds is only how long a lease that was revoked elsewhere, or that has
   // just lapsed, stays listed.
   setInterval(() => { if (visible()) refreshLeases(); }, 4000);
+  setInterval(() => { if (visible()) refreshRepoRules(); }, 4000);
+  setInterval(() => { if (visible()) refreshRepoLeases(); }, 4000);
   // Gated on the VIEW as well, which the three above deliberately are not. Of those,
   // the rules poll feeds a badge that has to report a hidden view's state; this feeds
   // a picker and a column nobody can see from anywhere else, so polling it while
@@ -1217,6 +1249,8 @@ function start() {
       refreshAudit();
       refreshRules();
       refreshLeases();
+      refreshRepoRules();
+      refreshRepoLeases();
       if (current === "tools") refreshInventory();
     }
   });

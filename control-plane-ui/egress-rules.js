@@ -382,6 +382,15 @@ export function markRulesSeen() {
   renderPolicyBadge();
 }
 
+// What `git.js` calls when the standing repo rules change, so a repo persist from
+// Approvals marks the shared Policy badge unseen without exposing badge state.
+export function markPolicyUnseen() {
+  if (policyHidden()) {
+    policyUnseen = true;
+    renderPolicyBadge();
+  }
+}
+
 // ── writing a rule with no held request behind it ────────────────────────────
 // The config-first half of policy. Every other rule in the store is downstream of
 // something the agent already did — a seed entry, or a `+ persist` on a card — so

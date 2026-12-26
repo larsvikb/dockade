@@ -83,6 +83,12 @@ class RelayAllowlistTests(unittest.TestCase):
                              # the collection POST that is deliberately absent.
                              ("api/egress/leases", "GET"),
                              ("api/egress/leases/12/revoke", "POST"),
+                             # The git surface: repo rules (no edit) and repo leases.
+                             ("api/git/rules", "GET"),
+                             ("api/git/rules", "POST"),
+                             ("api/git/rules/12/revoke", "POST"),
+                             ("api/git/leases", "GET"),
+                             ("api/git/leases/12/revoke", "POST"),
                              # MCP servers. None of these grants — a registration lands
                              # disabled and an enabled server with no rules denies every
                              # call — which is what separates them from the egress
@@ -161,6 +167,24 @@ class RelayAllowlistTests(unittest.TestCase):
                              ("api/egress/leases/abc/revoke", "POST"),
                              ("api/egress/leases//revoke", "POST"),
                              ("api/egress/leases/12/revoke", "GET"),
+                             # The git surface: anchored, digit-bounded ids, no edit
+                             # route on rules, and no collection POST on leases.
+                             ("api/git/rules/", "POST"),
+                             ("api/git/rules/12", "POST"),
+                             ("api/git/rules/12/edit", "POST"),
+                             ("api/git/rules/../revoke", "POST"),
+                             ("api/git/rules/1.2/revoke", "POST"),
+                             ("api/git/rules/abc/revoke", "POST"),
+                             ("api/git/rules//revoke", "POST"),
+                             ("api/git/rules/12/revoke", "GET"),
+                             ("api/git/leases", "POST"),
+                             ("api/git/leases/", "POST"),
+                             ("api/git/leases/12", "POST"),
+                             ("api/git/leases/../revoke", "POST"),
+                             ("api/git/leases/1.2/revoke", "POST"),
+                             ("api/git/leases/abc/revoke", "POST"),
+                             ("api/git/leases//revoke", "POST"),
+                             ("api/git/leases/12/revoke", "GET"),
                              # The audit views are reads, and each is its OWN entry:
                              # anchoring `^/api/audit` without the `$` would relay
                              # every future path under that prefix sight unseen,

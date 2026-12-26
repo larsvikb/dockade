@@ -71,9 +71,7 @@ KINDS = ("allow", "deny", "hold", "revoke", "create", "edit", "observe",
 # the whole hash (``resultFacts`` in control-plane-ui/audit.js): an operator holding
 # the key to a tool call's content file finds the row it came from.
 #
-# ``repo`` is in both, as both views serve it, and is the one exception while the page
-# does not yet draw it: a search can then match a repo row on a cell left off screen.
-# No repo row exists until the git service asks, which is built after the page.
+# ``repo`` is in both, as both views serve it, and the page draws it as the target.
 GROUPED_SEARCH = ("host", "client", "client_class", "actor", "reason",
                   "server", "tool", "status", "repo")
 EVENT_SEARCH = ("host", "client", "client_class", "actor", "reason", "method",

@@ -24,10 +24,14 @@ declines to read that untyped body as JSON, so a route with a body model (`resol
 among them, and every route that grants) answers 422 to it. The guard does not rest on
 that: it is a framework default nothing here sets or tests, and some relayed
 state-changing routes take no body at all, so there is nothing to type. Those are
-`api_egress.revoke_lease`, and `api_mcp`'s `revoke_mcp_rule` and `revoke_mcp_pin`,
-keyed by a sequential id, and `revoke_mcp_server`, keyed by the server's name: none has
-a `uuid4` to guess, and a cross-site form POST reaches each without a preflight. Today
-they only revoke. The `resolve` id is blind for a tool ask too: the agent is handed a
+`api_egress.revoke_lease`, `api_repos`'s `revoke_repo_rule` and `revoke_repo_lease`,
+and `api_mcp`'s `revoke_mcp_rule` and `revoke_mcp_pin`, keyed by a sequential id, and
+`revoke_mcp_server`, keyed by the server's name: none has a `uuid4` to guess, and a
+cross-site form POST reaches each without a preflight. Today they only revoke — though
+revoking a repo block rule loosens policy with no body, where revoking an egress rule
+(api_egress.revoke_rule) takes a body model that FastAPI rejects with a 422 when the
+body is untyped or form-encoded, so only the `Sec-Fetch-Site`/`Origin` guard stands in
+front of `revoke_repo_rule`. The `resolve` id is blind for a tool ask too: the agent is handed a
 resume token, never the id (DESIGN.md, "Resumption is a tool, keyed on a resume token").
 Four structural guards sit in front: three that every UI installs from
 `ui-common/guards.py`, and the relay's own table in
@@ -306,7 +310,7 @@ going silent and the reconnect after each, the favicon lamp and conn text that f
 it, the title and tab badges, the saturation banner: its levels, its decay by the
 clock, and what Dismiss sends and shows when the acknowledgement is recorded, recorded
 short or refused; and each list's stale vs failed views, for the decisions, policy,
-live leases, tool rules and pins: a failed first read, a failed refresh that keeps its
+repo rules, live leases, live repo leases, tool rules and pins: a failed first read, a failed refresh that keeps its
 rows, and the good read that clears the warning; and the decisions' outage line and
 rows: the fail-closed denial's row marked in the folded view and in the record, and the
 line counting its requests, gone on a record page that has none. For tool rules the

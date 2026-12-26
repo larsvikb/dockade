@@ -312,7 +312,7 @@
   /* The live tool grants strip sits below Live leases; keep a gap above its heading
      and a readable floor on the state column so narrow windows scroll sideways inside
      `.table-scroll` instead of wrapping the wording one word per line. */
-  #grants-heading { margin-top: 18px; }
+  #grants-heading, #repo-leases-heading, #repo-rules-heading { margin-top: 18px; }
   #grants-table td:last-child { min-width: 220px; }
   /* Quiet, like button.revoke: this one reveals rows and decides nothing, so it must
      not compete with the button beside it that ends a grant. */
@@ -490,6 +490,18 @@
       </table>
     </div>
     <div class="empty" id="grants-empty" hidden>none</div>
+
+    <!-- Live repo leases: timed grants for git fetches, below Live tool grants on the
+         Approvals view so every active grant is visible while deciding cards. -->
+    <h2 id="repo-leases-heading">Live repo leases <span class="note" id="repo-leasecount"></span></h2>
+    <div class="table-scroll">
+      <table id="repo-leases-table" hidden>
+        <thead><tr><th>repo</th><th>client class</th><th>expires in</th>
+          <th>granted by</th><th></th></tr></thead>
+        <tbody id="repo-leases"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="repo-leases-empty" hidden></div>
   </section>
 
   <section id="view-audit" role="tabpanel" aria-labelledby="tab-audit" hidden>
@@ -579,12 +591,12 @@
   <section id="view-policy" role="tabpanel" aria-labelledby="tab-policy" hidden>
     <h2>Standing policy <span class="note" id="rulecount"></span></h2>
     <div class="empty">
-      Every request is decided by these rules before anything is held. Each rule
-      decides for ONE client class &mdash; the &ldquo;for&rdquo; column &mdash; so a
-      host allowed for the agent is still unknown to an MCP server, and is held the
-      first time one asks. Rules are written by &ldquo;+ persist&rdquo; approvals, by
-      the seed file, and by the form below; operator rules can be revoked here, seed
-      rules only by editing <code>policies/egress-allowlist.txt</code>.
+      Every egress request is decided by these rules before anything is held. Each
+      rule decides for ONE client class &mdash; the &ldquo;for&rdquo; column &mdash;
+      so a host allowed for the agent is still unknown to an MCP server, and is held
+      the first time one asks. Rules are written by &ldquo;+ persist&rdquo; approvals,
+      by the seed file, and by the form below; operator rules can be revoked here,
+      seed rules only by editing <code>policies/egress-allowlist.txt</code>.
     </div>
     <!-- Every server registration, tool rule, permanent pin, and standing egress and
          repo rule as a JSON file (control-plane/DESIGN.md, "The policy export").
@@ -641,6 +653,38 @@
          next to the rows it is casting doubt on rather than above the explanation of
          what the view is. -->
     <div class="empty" id="rules-empty" hidden></div>
+
+    <!-- Standing repo rules for the git surface. No seed file and no edit route:
+         rules come only from repo card approvals and the form below. -->
+    <h2 id="repo-rules-heading">Repo rules <span class="note" id="repo-rulecount"></span></h2>
+    <div class="empty">
+      Every git fetch is decided by these rules before anything is held. Each rule
+      decides for ONE client class &mdash; the &ldquo;for&rdquo; column &mdash; and
+      matches an exact repo (<code>github.com/owner/repo</code>) or every repo of an
+      owner (<code>github.com/owner/*</code>). There is no seed file: rules come only
+      from approvals and the form below, and can be revoked here but not edited.
+    </div>
+    <form class="ruleform" id="repo-rule-form" autocomplete="off">
+      <input type="text" id="repo-rule-pattern" spellcheck="false" autocapitalize="off"
+             placeholder="github.com/owner/repo, or github.com/owner/*"
+             aria-label="Repo rule pattern">
+      <select id="repo-rule-action" aria-label="Repo rule action">
+        <option value="allow">allow</option>
+        <option value="block">block</option>
+      </select>
+      <select id="repo-rule-class"
+              aria-label="Client class this repo rule decides for"></select>
+      <button type="submit" id="repo-rule-add">add repo rule</button>
+    </form>
+    <div class="empty" id="repo-rule-preview" aria-live="polite" hidden></div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>action</th><th>pattern</th><th>matches</th><th>for</th>
+          <th>source</th><th>added</th><th></th></tr></thead>
+        <tbody id="repo-rules"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="repo-rules-empty" hidden></div>
   </section>
 
   <section id="view-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>

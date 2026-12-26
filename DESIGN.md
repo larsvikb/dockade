@@ -3097,7 +3097,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | governed git path — clone/fetch | planned |
 | — | governed git path — push, phase 1 (blocking card, receive-then-push) | planned |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
-| — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net`; the page does not draw a repo card yet |
+| — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net` |
 | — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` | **done** — control plane is its only member until the git service joins |
 | — | GitHub write set — catalogue defaults `GITHUB_READ_ONLY` on (`.env` override offers it behind the gateway, with `deny` as the boundary); per-tool repo scoping; file-writing rules are the operator's | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |

@@ -31,6 +31,7 @@ COPY control-plane-ui/audit.js ./audit.js
 COPY control-plane-ui/dom.js ./dom.js
 COPY control-plane-ui/egress-rules.js ./egress-rules.js
 COPY ui-common/escape.js ./escape.js
+COPY control-plane-ui/git.js ./git.js
 COPY control-plane-ui/grants.js ./grants.js
 COPY control-plane-ui/holds.js ./holds.js
 COPY control-plane-ui/leases.js ./leases.js

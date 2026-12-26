@@ -1811,6 +1811,36 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual(response["result"], {})
         self.assertEqual(self.handed, [])
 
+    def test_a_reply_read_whole_is_sse_after_any_line_end_or_at_its_start(self):
+        data = b'data:{"jsonrpc":"2.0","id":1,"result":{"ok":true}}'
+        bodies = {end: b": comment" + end + b"event: message" + end + data + end + end
+                  for end in (b"\n", b"\r", b"\r\n")}
+        bodies["start"] = data + b"\n\n"
+        for content_type in ("application/json", None):
+            for name, body in bodies.items():
+                with self.subTest(content_type=content_type, line_end=name):
+                    response = self.discovery.read_reply(io.BytesIO(body), content_type,
+                                                         1, self.handed.append)
+                    self.assertEqual(response["result"], {"ok": True})
+        # A bare CR is JSON whitespace: one before a string that starts `data:` does
+        # not make a JSON body SSE.
+        body = b'{"jsonrpc":"2.0",\r"id":1,"result":{"note":\r"data: x"}}'
+        response = self.discovery.read_reply(io.BytesIO(body), "application/json", 1,
+                                             self.handed.append)
+        self.assertEqual(response["result"], {"note": "data: x"})
+        # Nor does a line that starts `data` with no colon make prose SSE.
+        with self.assertRaises(self.discovery.DiscoveryError) as caught:
+            self.discovery.read_reply(io.BytesIO(b"upstream failed\rdatabase is down"),
+                                      "text/plain", 1, self.handed.append)
+        self.assertEqual(str(caught.exception), "not an MCP reply — the server said: "
+                         "'upstream failed\\rdatabase is down'")
+        # Nor does `data:` after whitespace that follows the line end.
+        with self.assertRaises(self.discovery.DiscoveryError) as caught:
+            self.discovery.read_reply(io.BytesIO(b"upstream failed\n  data: none"),
+                                      "text/plain", 1, self.handed.append)
+        self.assertEqual(str(caught.exception), "not an MCP reply — the server said: "
+                         "'upstream failed\\n  data: none'")
+
     def test_an_event_with_no_data_is_passed_over(self):
         with self.assertRaises(self.discovery.DiscoveryError) as caught:
             self.read(b"data:\n\ndata: \n\n")

@@ -1046,6 +1046,49 @@ class StatusLineAddressAssumptionTests(unittest.TestCase):
             "assumes one last octet uniquely identifies a sandbox")
 
 
+def _boundary_loop_source(var: str) -> str:
+    """The text of the one ``for <var> in ...`` line of boundary-check.sh, with its
+    backslash continuations. Only a line whose first word is ``for`` counts, so a
+    comment naming the same addresses never does. Reads BOUNDARY at each call, so a
+    patched BOUNDARY reaches it."""
+    found = re.findall(rf"^[ \t]*for {re.escape(var)} in [^\n]*?(?:\\\n[^\n]*?)*; do$",
+                       BOUNDARY, re.MULTILINE)
+    if len(found) != 1:
+        raise AssertionError(f"boundary-check.sh has {len(found)} `for {var} in` loops, "
+                             f"not one")
+    return found[0]
+
+
+def _boundary_loop(var: str) -> list[str]:
+    """The words the one ``for <var> in ...; do`` loop of boundary-check.sh runs over,
+    unquoted."""
+    line = _boundary_loop_source(var).replace("\\\n", " ")
+    words = line.split(" in ", 1)[1].removesuffix("; do")
+    return shlex.split(words)
+
+
+class BoundaryLoopReaderTests(unittest.TestCase):
+    """``_boundary_loop`` reads a loop's own words, or raises: a loop it cannot find
+    would otherwise leave every guard over it vacuous."""
+
+    def test_the_mapped_loop_parses_across_its_continuation_to_bare_words(self):
+        words = _boundary_loop("mapped")
+        self.assertIn("[::ffff:169.254.169.254]", words)
+        self.assertTrue(all(w.startswith("[::ffff:") and w.endswith("]") for w in words),
+                        words)
+
+    def test_a_missing_loop_raises_naming_the_variable(self):
+        with mock.patch.dict(globals(), {"BOUNDARY": "# for target in 1.2.3.4:80; do\n"}), \
+                self.assertRaisesRegex(AssertionError, "0 `for target in` loops"):
+            _boundary_loop("target")
+
+    def test_a_duplicated_loop_raises_naming_the_variable(self):
+        loop = "for target in 1.2.3.4:80; do\n"
+        with mock.patch.dict(globals(), {"BOUNDARY": loop + loop}), \
+                self.assertRaisesRegex(AssertionError, "2 `for target in` loops"):
+            _boundary_loop("target")
+
+
 class ControlPlaneBindTests(unittest.TestCase):
     """The management listener is out of the proxy's reach because of WHERE it
     binds, not merely which port it uses. Both halves are asserted here because
@@ -1110,7 +1153,8 @@ class ControlPlaneBindTests(unittest.TestCase):
         # changes, leaves the probe passing against nothing — the same drift
         # ``test_the_probed_mcp_address_is_the_one_compose_pins`` exists for, and the
         # two files still cannot see each other. Every control network, because the
-        # newest is the one a reader is most likely to leave unasserted.
+        # newest is the one a reader is most likely to leave unasserted. Read from the
+        # loop's own words, since the comment above it names the same addresses.
         self.assertEqual(set(CONTROL_NETWORK_PORTS), _control_networks(),
                          "CONTROL_NETWORK_PORTS does not name each control network's "
                          "listener port")
@@ -1119,7 +1163,7 @@ class ControlPlaneBindTests(unittest.TestCase):
                 pinned = _pin("control-plane", net)
                 self.assertIsNotNone(
                     pinned, f"the control plane's {net} leg has no fixed address")
-                self.assertIn(f"{pinned}:{port}", BOUNDARY,
+                self.assertIn(f"{pinned}:{port}", _boundary_loop("target"),
                               f"boundary-check.sh does not probe {net} at the "
                               f"address and port compose deploys")
 
@@ -1129,13 +1173,24 @@ class ControlPlaneBindTests(unittest.TestCase):
         # and the dotted-quad probes passed throughout. So the mapped list is the only
         # one that can catch a regression of it, and a new control subnet added to
         # the dotted list alone leaves the bypass unprobed for exactly that subnet.
+        # The dotted list has its own guard below; both read their loop's words.
         for net in sorted(_control_networks()):
             with self.subTest(network=net):
                 pinned = _pin("control-plane", net)
-                self.assertIn(f"[::ffff:{pinned}]", BOUNDARY,
+                self.assertIn(f"[::ffff:{pinned}]", _boundary_loop("mapped"),
                               f"boundary-check.sh probes {net} at {pinned} as a "
                               f"dotted quad but not as IPv4-mapped IPv6, which is the only "
                               f"spelling that catches an address-family bypass")
+
+    def test_every_control_network_is_relay_probed_as_a_dotted_quad(self):
+        # The relay guard's plain probe of each control-plane pin, through the proxy.
+        # The mapped twin above is the bypass check; this is the guard's own.
+        for net in sorted(_control_networks()):
+            with self.subTest(network=net):
+                pinned = _pin("control-plane", net)
+                self.assertIn(pinned, _boundary_loop("cpip_addr"),
+                              f"boundary-check.sh does not relay-probe {net} at "
+                              f"{pinned} as a dotted quad")
 
     def test_nothing_else_joins_the_tool_bridge(self):
         # Both members now, and exactly these two ever: the control plane and the MCP
@@ -2184,6 +2239,18 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
         (ControlPlaneBindTests,
          "test_every_probed_control_plane_address_is_one_compose_pins", None),
         (ControlPlaneBindTests, "test_every_relay_probe_has_an_ipv4_mapped_twin", None),
+        (ControlPlaneBindTests,
+         "test_every_control_network_is_relay_probed_as_a_dotted_quad", None),
+    )
+    #: The boundary-check.sh loops those guards read, each by its variable, with its
+    #: guard and the word it probes a network's pin with, as written in the source.
+    PROBE_LOOPS: ClassVar[tuple[tuple[str, str, Callable[[str, str], str]], ...]] = (
+        ("target", "test_every_probed_control_plane_address_is_one_compose_pins",
+         lambda net, pin: f"{pin}:{CONTROL_NETWORK_PORTS[net]}"),
+        ("mapped", "test_every_relay_probe_has_an_ipv4_mapped_twin",
+         lambda _net, pin: f'"[::ffff:{pin}]"'),
+        ("cpip_addr", "test_every_control_network_is_relay_probed_as_a_dotted_quad",
+         lambda _net, pin: pin),
     )
     #: Where ``renumbered`` moves a control network: a range no network uses, inside
     #: the lifeline's client range (sandbox-net's pool), so the lifeline-range test
@@ -2340,6 +2407,26 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
         text = _swap(old, new)(globals()[source])
         with mock.patch.dict(globals(), {source: text}):
             return _failure(cls, method)
+
+    def test_a_probe_dropped_from_its_loop_fails_its_guard(self):
+        # The loop alone loses the word; a comment line above it names the same
+        # literal, so a guard reading the whole file would pass the mutant.
+        for var, method, word_of in self.PROBE_LOOPS:
+            loop = _boundary_loop_source(var)
+            indent = loop[:len(loop) - len(loop.lstrip())]
+            for net in sorted(_control_networks()):
+                with self.subTest(loop=var, network=net):
+                    word = word_of(net, _pin("control-plane", net))
+                    dropped, count = re.subn(rf" {re.escape(word)}(?=[ ;\\])", "", loop)
+                    if count != 1:
+                        raise AssertionError(f"the mutant no longer applies: {word} is "
+                                             f"in the {var} loop {count} times")
+                    failure = self.failure_in_source(
+                        "BOUNDARY", loop, f"{indent}# probes {word}\n{dropped}",
+                        ControlPlaneBindTests, method)
+                    self.assertIsNotNone(failure, f"{method} passes {net} dropped from "
+                                                  f"the {var} loop")
+                    self.assertIn(net, failure)
 
     def test_mcp_net_stays_beside_the_control_networks(self):
         # The two tests that check mcp-net with the derived set: dropping it from

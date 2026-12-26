@@ -41,10 +41,12 @@ why they go through the egress proxy and why that hop is governed. Giving the
 gateway its own route out would put an unaudited path next to the credentials it
 brokers.
 
-Concurrency model: a single uvicorn server on one event loop. Nothing here holds
-a request open — an `ask` is registered with the control plane and answered
-immediately (see DESIGN.md, "An `ask` answers immediately"), so the gateway never
-pins a worker waiting for a human.
+Concurrency model: a single uvicorn server on one event loop. An `ask` is
+registered with the control plane and answered immediately (see DESIGN.md,
+"An `ask` answers immediately"). A ``resume_tool_call`` holds a threadpool worker
+only when the agent asks it to wait (``wait_seconds``, up to
+``execute.MAX_RESUME_WAIT``), and a stopping gateway ends that wait via
+``execute.stopping`` so shutdown does not stall behind it.
 """
 from __future__ import annotations
 
@@ -53,6 +55,7 @@ import ipaddress
 import json
 import os
 import re
+import sys
 import threading
 import time
 
@@ -175,9 +178,11 @@ async def _lifespan(_app: FastAPI):
     # Reached through `discovery.sessions` so a test that swaps `discovery` keeps one
     # session table. Uvicorn runs lifespan shutdown after closing the listener and
     # waiting for in-flight requests, and re-raises SIGTERM once `serve` returns —
-    # ending a non-PID-1 process before `uvicorn.run` returns — which is why this
-    # lives here rather than in `main`'s `finally`. Re-check uvicorn's
-    # `Server.shutdown` order whenever the uvicorn pin in requirements.txt moves.
+    # ending a non-PID-1 process before the server's `run` returns — which is why this
+    # lives here rather than in `main`'s `finally`. The `shutdown` hook in `main` sets
+    # `execute.stopping` first so waiting `resume_tool_call` calls drain in time.
+    # Re-check uvicorn's `Server.shutdown` order whenever the uvicorn pin in
+    # requirements.txt moves.
     await run_in_threadpool(
         discovery.sessions.end_all,
         min(discovery.TIMEOUT, discovery.sessions.END_ALL_CAP))
@@ -473,6 +478,7 @@ def main() -> None:
     # the test suite without pulling in the server. Same reason control-plane/app.py
     # defers its uvicorn import.
     import uvicorn
+    import uvicorn.config
 
     print(f"tool-gateway: serving the agent-facing MCP endpoint on "
           f"{AGENT_BIND}:{AGENT_PORT} (this address only); {outcomes.describe()}",
@@ -482,12 +488,34 @@ def main() -> None:
     # FastAPI startup hook: the work is blocking stdlib HTTP, so on the event loop it
     # would stall the listener for as long as a server takes to answer.
     _reconcile_stop.clear()
+    execute.stopping.clear()
     threading.Thread(target=_reconcile_forever, args=(_reconcile_stop,),
                      name="reconcile", daemon=True).start()
+
+    # Build the Config and Server directly instead of calling `uvicorn.run` so
+    # `shutdown` can set `execute.stopping` before uvicorn waits on in-flight
+    # requests (the lifespan runs only after that wait). A waiting resume wakes
+    # immediately on the event, then `_lifespan` runs `sessions.end_all` under
+    # `END_ALL_CAP`; see `tool-gateway/DESIGN.md` for the in-flight claim
+    # (`execute.DECIDE_TIMEOUT`) and running-tool-call tradeoff.
+    class _GatewayServer(uvicorn.Server):
+        async def shutdown(self, *args, **kwargs) -> None:
+            execute.stopping.set()
+            await super().shutdown(*args, **kwargs)
+
+    server = _GatewayServer(
+        uvicorn.Config(app, host=AGENT_BIND, port=AGENT_PORT, log_level="info"))
     try:
-        uvicorn.run(app, host=AGENT_BIND, port=AGENT_PORT, log_level="info")
+        server.run()
+    except KeyboardInterrupt:
+        # Mirrors `uvicorn.run`: uvicorn re-raises SIGINT after shutdown completes.
+        pass
     finally:
         _reconcile_stop.set()
+    # Mirrors `uvicorn.run`'s single-worker startup-failure exit; top-level `uvicorn`
+    # does not export `STARTUP_FAILURE`.
+    if not server.started:
+        sys.exit(uvicorn.config.STARTUP_FAILURE)
 
 
 if __name__ == "__main__":

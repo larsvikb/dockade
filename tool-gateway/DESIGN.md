@@ -96,10 +96,11 @@ When and how a session ends is `sessions.py`'s (its module docstring); what span
 files is this. `app.py`'s `_reconcile_once` hands every roster read that arrives to
 `sessions.retire`, never a failed poll, so an outage ends nothing. A DELETE leaves
 through `discovery.end_session`, which shares every POST's placement, redirect and
-proxy checks. At shutdown, `app.py`'s lifespan stops the reconcile loop and then calls
-`sessions.end_all`, under `END_ALL_CAP`; uvicorn runs it only after in-flight requests
-finish, so a request outlasting Docker's stop grace (an agent's resume wait among
-them, task 618) means no DELETE is sent, and the server's expiry ends the session.
+proxy checks. At shutdown, `app.py`'s `main` sets `execute.stopping` before uvicorn waits on
+in-flight requests, so a waiting `resume_tool_call` ends early and `_lifespan` stops
+the reconcile loop and calls `sessions.end_all` under `END_ALL_CAP`; a tool call (or a
+hung control-plane claim) still running past Docker's stop grace still means no DELETE
+is sent, and the server's expiry ends the session.
 
 **Every decision reaches the agent as a RESULT, not a protocol error**, generalising what
 `DESIGN.md` already required of the pending answer. Only a malformed request — no tool

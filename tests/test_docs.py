@@ -748,7 +748,7 @@ class AgentNameTests(_NeedsGit):
     Read as a backticked name then "agent" or "subagent", either plural; a name in
     plain prose is out of reach."""
 
-    BUILT_IN: ClassVar[set] = {"Plan", "general-purpose", "Explore"}
+    BUILT_IN: ClassVar[set] = {"Plan", "general-purpose", "Explore", "fork"}
     NAMED = re.compile(r"`([^`\s]+)`\s+(?:sub)?agents?\b", re.I)
 
     def test_every_agent_named_exists(self):

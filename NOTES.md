@@ -2364,6 +2364,33 @@ holds. With that `.deb` extracted onto `PATH`, the strict
 strict `make test` passed with no failure, so 1.2.1 also reads an identity on `-i -`
 while prompting on `/dev/tty`.
 
+## Git 2.47.3 behaviour for marketplace freshness checks
+
+Probed in-container on git 2.47.3 against throwaway local repos:
+
+- **`FETCH_HEAD`:** absent immediately after `git clone`, non-empty after a
+  successful `git fetch`, and 0 bytes (truncated) after a failed `git fetch` to a
+  missing `file://` URL. (Behaviour, not contract; `--no-write-fetch-head` and
+  `--dry-run` leave it untouched.)
+- **Config-named programs:** on a commit with a `gpgsig` header and
+  `log.showSignature=true`, `gpg.program`, `core.fsmonitor`, and `core.abbrev=40`
+  configured, `git log -1 --format=%h` ran `gpg.program`;
+  `git rev-list -1 --timestamp HEAD` printed `<unix_ts> <full_sha>` without
+  running `gpg.program` or `core.fsmonitor` and ignored `core.abbrev`.
+- **Partial-clone lazy fetch:** on a `--filter=blob:none` clone with the `HEAD`
+  commit object deleted and `protocol.ssh.allow=always` /
+  `protocol.ext.allow=always`, unguarded `git rev-list -1 --timestamp HEAD`
+  ran both `core.sshCommand` and an `ext::` remote helper.
+  `GIT_NO_LAZY_FETCH=1` alone blocked both, and `GIT_ALLOW_PROTOCOL=none` alone
+  blocked both.
+- **Upstream resolution:** `git rev-parse --verify --quiet @{u}` exits 1 for no
+  upstream configured, a configured upstream whose tracking ref is missing, and
+  detached `HEAD`.
+- **`core.worktree` vs `GIT_CEILING_DIRECTORIES`:** with `core.worktree` set to
+  another directory, `git rev-parse --show-toplevel` prints that other path even
+  with `GIT_CEILING_DIRECTORIES` set to the checkout's parent. Comparing the
+  output against the checkout's physical path is what catches it.
+
 ## Local inference and the accelerator survey: in `opencode-sandbox/NOTES.md`
 
 Tier 2 is the only consumer of the local model, so its evidence sits beside it: the

@@ -164,8 +164,10 @@ the measured throughput behind those decisions.
   share them. A folder name that starts with `-` or `.`, or holds anything but
   ASCII letters, digits, `.`, `_` and `-`, is refused; rename or clone it.
 - **Mounts your plugin marketplaces** at `/marketplaces` (**read-only**) when
-  `~/.config/dockade/claude/marketplaces` exists, and registers them at boot — see
-  *Plugins and marketplaces* below.
+  `~/.config/dockade/claude/marketplaces` exists, prints each checkout's commit,
+  date, last successful fetch and commits behind upstream (noting stale or
+  failed-fetch checkouts), and registers them at boot — see *Plugins and
+  marketplaces* below.
 - **Mounts reference material** at `/refs/<name>` (**read-only**, every tier)
   for each directory in `SANDBOX_REFS` — see *Reference material* below.
 - **Adds your own instructions** from `~/.config/dockade/claude/CLAUDE.md`,
@@ -473,7 +475,21 @@ the same reason a marketplaces directory that is your workspace, lies inside it
 or holds it is refused: the workspace is mounted read-write. So is a workspace
 that is, holds or lies inside `~/.config/dockade` itself, which every later launch
 reads, unless `ALLOW_UNSAFE_WORKSPACE=1`.
-Updating a marketplace is a `git pull` on the host.
+Updating a marketplace is a `git pull` on the host. When `git` is installed on
+the host, each launch prints one indented line under `Markets:` per marketplace
+checkout (the mounted directory when it holds a top-level manifest, else each
+child holding one): short HEAD commit, commit date, last successful fetch, and
+commits behind its upstream tracking ref (no network). A non-git directory reads
+`not a git checkout`; a failed git read reads `unreadable`. If `FETCH_HEAD` is
+empty (last fetch looks failed), if the last successful fetch — or the earliest
+`logs/HEAD` entry when never fetched, or unknown date — is older than
+`SANDBOX_MARKETPLACE_STALE_DAYS` (default `14`; `0` turns off the age note while
+failed and behind still fire), or if HEAD is behind upstream, the launcher prints
+a `NOTE` on stderr suggesting a host `git pull`. A malformed
+`SANDBOX_MARKETPLACE_STALE_DAYS` refuses the launch. The same summary travels
+into the container in `SANDBOX_MARKETPLACE_STATUS` so the managed note tells the
+agent when a checkout needs attention. (Uses GNU `date -d` and `stat -c`,
+matching the repo's other shell scripts.)
 
 Registration is **re-derived on every boot** from what is mounted, so deleting a
 checkout removes it with no stale state. Each `plugin@marketplace` id names the
@@ -519,7 +535,9 @@ pointed at dockade as its workspace bind-mounts this tree read-write, so anythin
 configured from inside it is agent-writable — and what decides which code loads
 into the agent must not be. `XDG_CONFIG_HOME` is honoured; `DOCKADE_CONFIG_HOME`
 overrides the lot. Per-launch overrides: `SANDBOX_MARKETPLACES_DIR` (host path;
-when set explicitly, a missing directory is a launch failure rather than a shrug)
+when set explicitly, a missing directory is a launch failure rather than a shrug),
+`SANDBOX_MARKETPLACE_STALE_DAYS` (days before an unfetched or old-fetch NOTE fires;
+default `14`, `0` turns off the age check; malformed refuses launch),
 and `SANDBOX_PLUGINS` (the id list, comma- or space-separated).
 
 ## Encrypted MCP secrets (opt-in)

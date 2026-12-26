@@ -164,6 +164,9 @@ echo "Workspace: $WORKSPACE -> $SC_WORKSPACE_MOUNT"
 echo "Refs:      $SC_REFS_DESC"
 [[ -z "$SC_CUSTOM_DESC" ]] || echo "Custom:    $SC_CUSTOM_DESC"
 echo "Markets:   $SC_MARKETPLACE_DESC"
+for _mkt_line in ${SC_MARKETPLACE_LINES[@]+"${SC_MARKETPLACE_LINES[@]}"}; do
+    printf '%s\n' "$_mkt_line"
+done
 echo "Plugins:   $SC_PLUGINS_DESC"
 echo "Git ident: ${SC_GIT_NAME:-<none>} <${SC_GIT_EMAIL:-none}>"
 echo "DNS upstreams: $SC_UPSTREAM_DNS (pinned via --dns; whitelisted on :53 in standalone mode only)"

@@ -633,7 +633,7 @@ class JdkVariantWiringTests(unittest.TestCase):
         self.assertEqual(root_phase.count(call), 1)
         self.assertNotIn("jdk_note", user_phase)
         joined = root_phase.index(call)
-        self.assertLess(root_phase.index('plugin_note="$(launch_note "$launch")"'), joined)
+        self.assertLess(root_phase.index('plugin_note="$(launch_note "$launch" "$marketplace_status")"'), joined)
         self.assertLess(joined, root_phase.index('"$MANAGED_NOTE" <<<"$note"'))
 
     def test_the_launcher_uses_the_variant_tag_for_every_build_and_the_run(self):

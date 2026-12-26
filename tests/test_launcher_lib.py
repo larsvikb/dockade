@@ -49,13 +49,16 @@ after a ``docker`` call, would show as a failure rather than as a launch.
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import ClassVar, NamedTuple
@@ -67,6 +70,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "sandbox-lib.sh"
 
 _BASH = shutil.which("bash")
+_GIT = shutil.which("git")
 # Missing bash SKIPS on a dev machine and FAILS under DOCKADE_REQUIRE_TOOLS, which CI
 # sets — the same bargain tests/test_control_plane_ui_js.py strikes for node.
 _STRICT = bool(os.environ.get("DOCKADE_REQUIRE_TOOLS"))
@@ -1797,6 +1801,592 @@ class MarketplaceWorkspaceOverlapTests(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("sc_marketplaces needs the canonical workspace", proc.stderr)
+
+
+_FRESHNESS_HARNESS = (
+    'set -euo pipefail; source "$1"; sc_marketplaces "$2"; '
+    'printf "ARG=%s\\n" "${SC_MARKETPLACE_ARGS[@]}"; '
+    'printf "DESC=%s\\n" "$SC_MARKETPLACE_DESC"; '
+    'for _l in ${SC_MARKETPLACE_LINES[@]+"${SC_MARKETPLACE_LINES[@]}"}; do '
+    'printf "LINE=%s\\n" "$_l"; done'
+)
+
+
+@unittest.skipUnless((_BASH and _GIT) or _STRICT, "bash or git is not installed")
+class MarketplaceFreshnessTests(unittest.TestCase):
+    """``_sc_marketplace_freshness`` via ``sc_marketplaces`` on fixture git checkouts."""
+
+    NOW = int(time.time())
+    RECENT_TS = NOW - 2 * 86400
+    OLD_TS = NOW - 30 * 86400
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.workspace = self.root / "work" / "app"
+        self.workspace.mkdir(parents=True)
+        self.markets = self.root / "markets"
+        self.markets.mkdir()
+
+    def _git_env(self, ts: int | None = None) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(
+            GIT_AUTHOR_NAME="Acme Bot",
+            GIT_AUTHOR_EMAIL="bot@acme.invalid",
+            GIT_COMMITTER_NAME="Acme Bot",
+            GIT_COMMITTER_EMAIL="bot@acme.invalid",
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL="/dev/null",
+        )
+        if ts is not None:
+            env["GIT_AUTHOR_DATE"] = f"{ts} +0000"
+            env["GIT_COMMITTER_DATE"] = f"{ts} +0000"
+        return env
+
+    def _git(self, cwd: Path, *args: str, ts: int | None = None) -> str:
+        proc = subprocess.run(  # noqa: S603
+            [_GIT, "-C", str(cwd), *args],
+            capture_output=True, text=True, check=True, timeout=30,
+            env=self._git_env(ts))
+        return proc.stdout.strip()
+
+    def _manifest(self, where: Path, name: str = "widgets") -> None:
+        (where / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+        (where / ".claude-plugin" / "marketplace.json").write_text(
+            json.dumps({"name": name, "plugins": []}))
+
+    def _make_remote_and_clone(self, name: str = "widgets", *, clone_dest: Path | None = None,
+                               commit_ts: int | None = None) -> tuple[Path, Path, str]:
+        remote = self.root / f"remote-{name}.git"
+        remote.mkdir()
+        self._git(remote, "init", "--bare", "-q")
+        src = self.root / f"src-{name}"
+        src.mkdir()
+        self._git(src, "init", "-q", "-b", "main")
+        self._manifest(src, name)
+        self._git(src, "add", ".")
+        self._git(src, "commit", "-q", "-m", "init", ts=commit_ts or self.RECENT_TS)
+        self._git(src, "remote", "add", "origin", f"file://{remote}")
+        self._git(src, "push", "-q", "-u", "origin", "main")
+        self._git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+        head = self._git(src, "rev-parse", "HEAD")
+
+        dest = clone_dest or (self.markets / name)
+        subprocess.run(  # noqa: S603
+            [_GIT, "clone", "-q", f"file://{remote}", str(dest)],
+            capture_output=True, text=True, check=True, timeout=30,
+            env=self._git_env())
+        return remote, dest, head
+
+    def _advance_remote(self, name: str, count: int = 1) -> None:
+        src = self.root / f"src-{name}"
+        for i in range(count):
+            (src / f"extra-{i}.txt").write_text(f"change {i}\n")
+            self._git(src, "add", ".")
+            self._git(src, "commit", "-q", "-m", f"c{i}", ts=self.RECENT_TS + i + 1)
+        self._git(src, "push", "-q", "origin", "main")
+
+    def _set_reflog_ts(self, repo: Path, ts: int | str) -> None:
+        logs_head = repo / ".git" / "logs" / "HEAD"
+        logs_head.parent.mkdir(parents=True, exist_ok=True)
+        sha = "1" * 40
+        logs_head.write_text(
+            f"{'0' * 40} {sha} Acme <a@acme.invalid> {ts} +0000\tclone: from local\n")
+
+    def _run(self, markets: Path | None = None, *, extra_env: dict[str, str] | None = None,
+             timeout: int = 30) -> tuple[subprocess.CompletedProcess, list[str], list[str], str]:
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("SANDBOX_MARKETPLACES_DIR", "SANDBOX_MARKETPLACE_STALE_DAYS",
+                            "SANDBOX_MARKETPLACE_STATUS", "XDG_RUNTIME_DIR", "CDPATH")
+               and not k.startswith("GIT_")}
+        env["HOME"] = "/nonexistent-home"
+        if markets is not None:
+            env["SANDBOX_MARKETPLACES_DIR"] = str(markets)
+        else:
+            env["SANDBOX_MARKETPLACES_DIR"] = str(self.markets)
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(  # noqa: S603
+            [_BASH, "-c", _FRESHNESS_HARNESS, "sc_marketplaces", str(LIB), str(self.workspace)],
+            capture_output=True, text=True, env=env, timeout=timeout)
+        args = [line[4:] for line in proc.stdout.splitlines() if line.startswith("ARG=")]
+        lines = [line[5:] for line in proc.stdout.splitlines() if line.startswith("LINE=")]
+        status = ""
+        for i, arg in enumerate(args):
+            if arg == "-e" and i + 1 < len(args) and args[i + 1].startswith("SANDBOX_MARKETPLACE_STATUS="):
+                status = args[i + 1].split("=", 1)[1]
+        return proc, args, lines, status
+
+    def _no_git_path(self) -> str:
+        bin_dir = self.root / "nogit-bin"
+        bin_dir.mkdir(exist_ok=True)
+        for tool in os.listdir("/usr/bin"):
+            if tool == "git":
+                continue
+            target = Path("/usr/bin") / tool
+            link = bin_dir / tool
+            if not link.exists():
+                link.symlink_to(target)
+        for p in ("/bin",):
+            if Path(p).is_dir():
+                for tool in os.listdir(p):
+                    if tool == "git":
+                        continue
+                    link = bin_dir / tool
+                    if not link.exists():
+                        link.symlink_to(Path(p) / tool)
+        return str(bin_dir)
+
+    def _git_shim(self, name: str, unset_var: str) -> str:
+        shim_dir = self.root / f"shim-{name}"
+        shim_dir.mkdir(exist_ok=True)
+        shim = shim_dir / "git"
+        shim.write_text(f'#!/bin/sh\nunset {unset_var}\nexec "{_GIT}" "$@"\n')
+        shim.chmod(0o755)
+        return f"{shim_dir}:{os.environ['PATH']}"
+
+    def test_fetch_head_non_empty_fresh_and_stale(self):
+        _, repo, head = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        self._git(repo, "fetch", "-q")
+        fh = repo / ".git" / "FETCH_HEAD"
+        self.assertGreater(fh.stat().st_size, 0)
+        os.utime(fh, (self.RECENT_TS, self.RECENT_TS))
+
+        proc, args, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(args[:2], ["-v", f"{self.markets}:/marketplaces:ro"])
+        self.assertEqual(len(lines), 1)
+        self.assertIn(head[:7], lines[0])
+        self.assertIn("last fetch ", lines[0])
+        self.assertIn("0 behind", lines[0])
+        self.assertTrue(status.startswith(f"acme/{head[:7]}/"), status)
+        self.assertTrue(status.endswith("/0/0"), status)
+
+        os.utime(fh, (self.OLD_TS, self.OLD_TS))
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("NOTE: marketplace 'acme'", proc.stderr)
+        self.assertIn("older than 14d", proc.stderr)
+        self.assertIn("git pull", proc.stderr)
+        self.assertTrue(status.endswith("/0/1"), status)
+
+    def test_fetch_head_empty_reports_failed_and_notes_even_at_threshold_zero(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        (repo / ".git" / "FETCH_HEAD").write_text("")
+        proc, _, lines, status = self._run(extra_env={"SANDBOX_MARKETPLACE_STALE_DAYS": "0"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("last fetch failed", lines[0])
+        self.assertIn("last fetch looks failed", proc.stderr)
+        self.assertIn("/failed/0/1", status)
+
+    def test_fetch_head_absent_uses_reflog_date_or_warns_when_missing(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        fh = repo / ".git" / "FETCH_HEAD"
+        if fh.exists():
+            fh.unlink()
+
+        self._set_reflog_ts(repo, self.RECENT_TS)
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertIn("never fetched (cloned ", lines[0])
+        self.assertIn("/never/0/0", status)
+
+        self._set_reflog_ts(repo, self.OLD_TS)
+        proc, _, _, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("never fetched and clone is older than 14d", proc.stderr)
+        self.assertIn("/never/0/1", status)
+
+        (repo / ".git" / "logs" / "HEAD").unlink()
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("never fetched", lines[0])
+        self.assertIn("date unknown", proc.stderr)
+        self.assertIn("/never/0/1", status)
+
+    def test_fifo_on_logs_head_is_not_opened_and_treated_as_absent(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        fh = repo / ".git" / "FETCH_HEAD"
+        if fh.exists():
+            fh.unlink()
+        logs_head = repo / ".git" / "logs" / "HEAD"
+        logs_head.unlink()
+        os.mkfifo(logs_head)
+        self.assertTrue(stat.S_ISFIFO(logs_head.lstat().st_mode))
+
+        proc, _, lines, status = self._run(timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("never fetched", lines[0])
+        self.assertNotIn("(cloned ", lines[0])
+        self.assertIn("date unknown", proc.stderr)
+        self.assertIn("/never/0/1", status)
+
+    def test_symlinks_on_fetch_head_and_logs_head_are_ignored(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        target = self.root / "decoy-file"
+        target.write_text("non-empty decoy\n")
+        os.utime(target, (self.RECENT_TS, self.RECENT_TS))
+        fh = repo / ".git" / "FETCH_HEAD"
+        if fh.exists():
+            fh.unlink()
+        fh.symlink_to(target)
+
+        logs_head = repo / ".git" / "logs" / "HEAD"
+        logs_head.unlink()
+        logs_decoy = self.root / "logs-decoy"
+        logs_decoy.write_text(
+            f"{'0' * 40} {'1' * 40} Acme <a@acme.invalid> {self.RECENT_TS} +0000\tclone: from local\n")
+        logs_head.symlink_to(logs_decoy)
+
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("never fetched", lines[0])
+        self.assertNotIn("(cloned ", lines[0])
+        self.assertIn("/never/0/1", status)
+
+    def test_behind_upstream_and_no_upstream_and_missing_upstream_ref(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        self._advance_remote("acme", 2)
+        self._git(repo, "fetch", "-q")
+        os.utime(repo / ".git" / "FETCH_HEAD", (self.RECENT_TS, self.RECENT_TS))
+
+        proc, _, lines, status = self._run(extra_env={"SANDBOX_MARKETPLACE_STALE_DAYS": "0"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("2 behind", lines[0])
+        self.assertIn("2 commit(s) behind upstream", proc.stderr)
+        self.assertTrue(status.endswith("/2/1"), status)
+
+        # Configured upstream whose tracking ref is missing -> no upstream.
+        ref = self._git(repo, "rev-parse", "--symbolic-full-name", "@{u}")
+        self._git(repo, "update-ref", "-d", ref)
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertIn("no upstream", lines[0])
+        self.assertTrue(status.endswith("/-/0"), status)
+
+        # Unset upstream -> no upstream.
+        self._git(repo, "branch", "--unset-upstream")
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertIn("no upstream", lines[0])
+        self.assertTrue(status.endswith("/-/0"), status)
+
+    def test_single_layout_uses_dot_key(self):
+        _, repo, head = self._make_remote_and_clone(
+            "solo", clone_dest=self.root / "single-mkt", commit_ts=self.RECENT_TS)
+        self._git(repo, "fetch", "-q")
+        os.utime(repo / ".git" / "FETCH_HEAD", (self.RECENT_TS, self.RECENT_TS))
+        proc, _, lines, status = self._run(markets=repo)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertTrue(lines[0].startswith(f"  .: {head[:7]} "), lines[0])
+        self.assertTrue(status.startswith(f"./{head[:7]}/"), status)
+
+    def test_non_git_child_stray_dir_enclosing_repo_empty_git_and_unborn_head(self):
+        # Enclosing repo above self.markets.
+        self._git(self.root, "init", "-q")
+        # Non-git marketplace child (has manifest, no .git).
+        self._manifest(self.markets / "plain", "plain")
+        # Stray dir without manifest -> ignored completely.
+        (self.markets / "stray").mkdir()
+        # Child with empty .git dir -> unreadable (stopped by ceiling).
+        empty_git = self.markets / "empty-git"
+        self._manifest(empty_git, "empty-git")
+        (empty_git / ".git").mkdir()
+        # Unborn HEAD -> unreadable.
+        unborn = self.markets / "unborn"
+        unborn.mkdir()
+        self._git(unborn, "init", "-q")
+        self._manifest(unborn, "unborn")
+
+        proc, args, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(args, ["-v", f"{self.markets}:/marketplaces:ro"])
+        self.assertEqual(status, "")
+        self.assertIn("  plain: not a git checkout", lines)
+        self.assertIn("  empty-git: unreadable", lines)
+        self.assertIn("  unborn: unreadable", lines)
+        self.assertFalse(any("stray" in line for line in lines), lines)
+
+        # Single layout inside an enclosing repo without its own .git -> not a git checkout.
+        single = self.root / "single-nogit"
+        self._manifest(single, "single-nogit")
+        proc, args, lines, status = self._run(markets=single)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(args, ["-v", f"{single}:/marketplaces:ro"])
+        self.assertEqual(status, "")
+        self.assertEqual(lines, ["  .: not a git checkout"])
+
+    def test_core_worktree_elsewhere_is_unreadable(self):
+        _, repo, _ = self._make_remote_and_clone("moved", commit_ts=self.RECENT_TS)
+        other = self.root / "elsewhere"
+        other.mkdir()
+        self._git(repo, "config", "core.worktree", str(other))
+        proc, args, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(args, ["-v", f"{self.markets}:/marketplaces:ro"])
+        self.assertEqual(status, "")
+        self.assertEqual(lines, ["  moved: unreadable"])
+
+    def test_bad_child_names_are_not_printed_and_good_sibling_stays_intact(self):
+        _, repo, head = self._make_remote_and_clone("good", commit_ts=self.RECENT_TS)
+        self._git(repo, "fetch", "-q")
+        os.utime(repo / ".git" / "FETCH_HEAD", (self.RECENT_TS, self.RECENT_TS))
+        for bad in ("a`b", "a b", "a;b", "a\nb", "abc\n"):
+            self._manifest(self.markets / bad, "bad")
+
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(lines.count("  (skipped: directory name is outside [A-Za-z0-9._-])"), 5)
+        for bad in ("a`b", "a b", "a;b", "a\nb", "abc\n"):
+            self.assertNotIn(bad, proc.stdout)
+            self.assertNotIn(bad, proc.stderr)
+        self.assertTrue(status.startswith(f"good/{head[:7]}/"), status)
+        self.assertNotIn(";", status)
+
+    def test_threshold_zero_disables_age_notes_only(self):
+        _, repo, _ = self._make_remote_and_clone("aged", commit_ts=self.OLD_TS)
+        self._git(repo, "fetch", "-q")
+        os.utime(repo / ".git" / "FETCH_HEAD", (self.OLD_TS, self.OLD_TS))
+        proc, _, _, status = self._run(extra_env={"SANDBOX_MARKETPLACE_STALE_DAYS": "0"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertTrue(status.endswith("/0/0"), status)
+
+        # Absent FETCH_HEAD and no reflog at threshold 0 -> no age NOTE.
+        (repo / ".git" / "FETCH_HEAD").unlink()
+        (repo / ".git" / "logs" / "HEAD").unlink()
+        proc, _, _, status = self._run(extra_env={"SANDBOX_MARKETPLACE_STALE_DAYS": "0"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertIn("/never/0/0", status)
+
+    def test_malformed_threshold_refuses_even_without_git_or_dir(self):
+        nogit = self._no_git_path()
+        absent = self.root / "does-not-exist"
+        for bad in ("08", "00", "-1", "1.5", "abc", "1000000000000", " 14"):
+            with self.subTest(value=bad):
+                proc, _, _, _ = self._run(
+                    markets=absent,
+                    extra_env={"SANDBOX_MARKETPLACE_STALE_DAYS": bad, "PATH": nogit})
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("SANDBOX_MARKETPLACE_STALE_DAYS", proc.stderr)
+                self.assertNotIn("command not found", proc.stderr)
+
+    def test_no_git_on_path_emits_no_lines_notes_or_status(self):
+        self._make_remote_and_clone("acme", commit_ts=self.OLD_TS)
+        nogit = self._no_git_path()
+        proc, args, lines, status = self._run(extra_env={"PATH": nogit})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(args, ["-v", f"{self.markets}:/marketplaces:ro"])
+        self.assertEqual(lines, [])
+        self.assertEqual(status, "")
+
+    def test_config_markers_never_run_and_abbrev_is_fixed(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        marker = self.root / "marker"
+        hook = self.root / "hook.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
+        hook.chmod(0o755)
+        raw = self._git(repo, "cat-file", "commit", "HEAD")
+        header, body = raw.split("\n\n", 1)
+        signed = (f"{header}\n"
+                  "gpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\n\n"
+                  f"{body}\n")
+        sig_sha = subprocess.run(  # noqa: S603
+            [_GIT, "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=signed, capture_output=True, text=True, check=True, timeout=30,
+            env=self._git_env()).stdout.strip()
+        self._git(repo, "update-ref", "HEAD", sig_sha)
+        self._git(repo, "fetch", "-q")
+        os.utime(repo / ".git" / "FETCH_HEAD", (self.RECENT_TS, self.RECENT_TS))
+        # Set the hostile config keys after fetch so test setup does not trigger fsmonitor.
+        self._git(repo, "config", "gpg.program", str(hook))
+        self._git(repo, "config", "log.showSignature", "true")
+        self._git(repo, "config", "core.fsmonitor", str(hook))
+        self._git(repo, "config", "core.abbrev", "40")
+        self.assertFalse(marker.exists())
+
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(marker.exists(), "gpg.program or core.fsmonitor ran")
+        self.assertIn(f"acme: {sig_sha[:7]} ", lines[0])
+        self.assertTrue(status.startswith(f"acme/{sig_sha[:7]}/"), status)
+
+    def test_partial_clone_lazy_fetch_blocked_independently_by_both_guards(self):
+        remote, _, head = self._make_remote_and_clone(
+            "seed", clone_dest=self.root / "seed-clone", commit_ts=self.RECENT_TS)
+        pclone = self.markets / "partial"
+        subprocess.run(  # noqa: S603
+            [_GIT, "clone", "-q", "--filter=blob:none", f"file://{remote}", str(pclone)],
+            capture_output=True, text=True, check=True, timeout=30,
+            env=self._git_env())
+        self._manifest(pclone, "partial")
+        # Remove HEAD commit object whether stored loose or in a packfile.
+        obj = pclone / ".git" / "objects" / head[:2] / head[2:]
+        if obj.exists():
+            obj.chmod(0o644)
+            obj.unlink()
+        pack_dir = pclone / ".git" / "objects" / "pack"
+        if pack_dir.is_dir():
+            for entry in pack_dir.iterdir():
+                entry.chmod(0o644)
+                entry.unlink()
+
+        marker = self.root / "lazy-marker"
+        hook = self.root / "lazy-hook.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
+        hook.chmod(0o755)
+        self._git(pclone, "config", "core.sshCommand", str(hook))
+        self._git(pclone, "config", "protocol.ssh.allow", "always")
+        self._git(pclone, "config", "protocol.ext.allow", "always")
+
+        paths = [
+            ("default", os.environ["PATH"]),
+            ("drop_no_lazy_fetch", self._git_shim("no-lazy", "GIT_NO_LAZY_FETCH")),
+            ("drop_allow_protocol", self._git_shim("no-proto", "GIT_ALLOW_PROTOCOL")),
+        ]
+        for url in ("ssh://example.invalid/repo.git", f"ext::{hook}"):
+            self._git(pclone, "config", "remote.origin.url", url)
+            for label, path in paths:
+                with self.subTest(url=url.split(":", 1)[0], guard=label):
+                    if marker.exists():
+                        marker.unlink()
+                    proc, _, lines, status = self._run(extra_env={"PATH": path})
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertFalse(marker.exists(), f"{label} allowed lazy fetch for {url}")
+                    self.assertEqual(lines, ["  partial: unreadable"])
+                    self.assertEqual(status, "")
+
+    def test_reflog_injection_and_octal_timestamps_are_rejected(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        fh = repo / ".git" / "FETCH_HEAD"
+        if fh.exists():
+            fh.unlink()
+        marker = self.root / "reflog-marker"
+        self._set_reflog_ts(repo, f"a[$(touch '{marker}')]")
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(marker.exists())
+        self.assertIn("never fetched", lines[0])
+        self.assertNotIn("(cloned ", lines[0])
+        self.assertIn("date unknown", proc.stderr)
+        self.assertIn("/never/0/1", status)
+
+        self._set_reflog_ts(repo, "09")
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("value too great for base", proc.stderr)
+        self.assertIn("date unknown", proc.stderr)
+        self.assertIn("/never/0/1", status)
+
+    def test_inherited_local_env_vars_are_cleared(self):
+        _, repo, head = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        self._git(repo, "fetch", "-q")
+        os.utime(repo / ".git" / "FETCH_HEAD", (self.RECENT_TS, self.RECENT_TS))
+        _, other, other_head = self._make_remote_and_clone(
+            "other", clone_dest=self.root / "other-repo", commit_ts=self.OLD_TS)
+        self.assertNotEqual(head, other_head)
+
+        proc, _, lines, status = self._run(extra_env={
+            "GIT_DIR": str(other / ".git"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.worktree",
+            "GIT_CONFIG_VALUE_0": str(self.root / "nowhere"),
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"acme: {head[:7]} ", lines[0])
+        self.assertNotIn(other_head[:7], lines[0])
+        self.assertTrue(status.startswith(f"acme/{head[:7]}/"), status)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read mode-000 files")
+    def test_unreadable_logs_head_suppresses_stderr_and_warns_date_unknown(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        fh = repo / ".git" / "FETCH_HEAD"
+        if fh.exists():
+            fh.unlink()
+        logs_head = repo / ".git" / "logs" / "HEAD"
+        logs_head.chmod(0)
+        self.addCleanup(lambda: logs_head.exists() and logs_head.chmod(0o644))
+
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("Permission denied", proc.stderr)
+        self.assertIn("never fetched", lines[0])
+        self.assertNotIn("(cloned ", lines[0])
+        self.assertIn("date unknown", proc.stderr)
+        self.assertIn("/never/0/1", status)
+
+    def test_stale_threshold_boundary_is_strictly_greater(self):
+        fixed_now = 1768478400
+        real_date = shutil.which("date")
+        shim_dir = self.root / "date-shim"
+        shim_dir.mkdir()
+        shim = shim_dir / "date"
+        shim.write_text(
+            f'#!/bin/sh\nif [ "$1" = "+%s" ] && [ "$#" -eq 1 ]; then\n'
+            f'  echo {fixed_now}\n  exit 0\nfi\nexec "{real_date}" "$@"\n')
+        shim.chmod(0o755)
+        path = f"{shim_dir}:{os.environ['PATH']}"
+
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=fixed_now - 86400)
+        self._git(repo, "fetch", "-q")
+        fh = repo / ".git" / "FETCH_HEAD"
+
+        # Exactly 14 days old: NOT stale.
+        at_limit = fixed_now - 14 * 86400
+        os.utime(fh, (at_limit, at_limit))
+        proc, _, _, status = self._run(extra_env={"PATH": path})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertTrue(status.endswith("/0/0"), status)
+
+        # 14 days + 1 second old: stale.
+        past_limit = at_limit - 1
+        os.utime(fh, (past_limit, past_limit))
+        proc, _, _, status = self._run(extra_env={"PATH": path})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("older than 14d", proc.stderr)
+        self.assertTrue(status.endswith("/0/1"), status)
+
+    def test_reflog_without_tab_or_over_4096_bytes_is_ignored(self):
+        _, repo, _ = self._make_remote_and_clone("acme", commit_ts=self.RECENT_TS)
+        fh = repo / ".git" / "FETCH_HEAD"
+        if fh.exists():
+            fh.unlink()
+        logs_head = repo / ".git" / "logs" / "HEAD"
+
+        # Space instead of tab, followed by a valid-looking <ts> <tz> pair.
+        logs_head.write_text(
+            f"{'0' * 40} {'1' * 40} Acme <a@acme.invalid> {self.OLD_TS} +0000 "
+            f"clone {self.RECENT_TS} +0000\n")
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("never fetched", lines[0])
+        self.assertNotIn("(cloned ", lines[0])
+        self.assertIn("date unknown", proc.stderr)
+        self.assertIn("/never/0/1", status)
+
+        # Valid recent line whose prefix pushes the timestamp and tab past byte 4096.
+        logs_head.write_text(
+            f"{'0' * 40} {'1' * 40} Acme <{'a' * 4100}@acme.invalid> "
+            f"{self.RECENT_TS} +0000\tclone: from local\n")
+        proc, _, lines, status = self._run(timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("never fetched", lines[0])
+        self.assertNotIn("(cloned ", lines[0])
+        self.assertIn("date unknown", proc.stderr)
+        self.assertIn("/never/0/1", status)
 
 
 _ALLOWLIST_HARNESS = (

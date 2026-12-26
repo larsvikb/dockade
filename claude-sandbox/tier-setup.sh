@@ -92,13 +92,57 @@ LAUNCH_SHAPE='type == "object"
         ))))
     and ((.enabledPlugins // {}) | all(.[]; . == true))'
 
+# One entry of SANDBOX_MARKETPLACE_STATUS (sc_marketplaces in sandbox-lib.sh):
+# key/hash/commit_date/last_fetch/behind/warn, where key is '.' (single layout)
+# or a marketplace checkout basename in [A-Za-z0-9._-] (never '..').
+MARKETPLACE_STATUS_ENTRY='^[A-Za-z0-9._-]+/[0-9a-f]{7,64}/[0-9]{4}-[0-9]{2}-[0-9]{2}/([0-9]{4}-[0-9]{2}-[0-9]{2}|failed|never)/(0|[1-9][0-9]{0,11}|-)/[01]$'
+
 # The note for launch settings <json> that passed LAUNCH_SHAPE, as one instruction
-# bullet; nothing when they are empty. Read from the settings themselves, so it
-# cannot describe a marketplace they do not register.
+# bullet; nothing when they are empty. Read from the settings themselves and the
+# optional validated host status ($2), so it cannot describe a marketplace they do
+# not register.
 # shellcheck disable=SC2016  # the backticks are markdown, not command substitution
 launch_note() {
-    local entries=() plugins list
-    mapfile -t entries < <(jq -r '.extraKnownMarketplaces // {} | to_entries[] | "`\(.key)` (`\(.value.source.path)`)"' <<<"$1")
+    local status_str="${2:-}" entries=() stale_names=() plugins list
+    local st_raw=() st_entry key hash cdate fetch behind warn name path seg details stale_list
+    local -A st_hash=() st_date=() st_fetch=() st_behind=() st_warn=()
+    if [[ -n "$status_str" ]]; then
+        IFS=';' read -r -d '' -a st_raw < <(printf '%s' "$status_str") || true
+        for st_entry in ${st_raw[@]+"${st_raw[@]}"}; do
+            IFS='/' read -r key hash cdate fetch behind warn <<<"$st_entry"
+            st_hash["$key"]="$hash"
+            st_date["$key"]="$cdate"
+            st_fetch["$key"]="$fetch"
+            st_behind["$key"]="$behind"
+            st_warn["$key"]="$warn"
+        done
+    fi
+    while IFS=$'\t' read -r name path; do
+        [[ -n "$name" ]] || continue
+        if [[ "$path" == "$MARKETPLACES_ROOT" ]]; then
+            seg="."
+        else
+            seg="${path##*/}"
+        fi
+        if [[ -n "${st_hash[$seg]+x}" ]]; then
+            details="commit \`${st_hash[$seg]}\`, ${st_date[$seg]}"
+            case "${st_fetch[$seg]}" in
+                never) details+=", never fetched" ;;
+                *)     details+=", last fetch ${st_fetch[$seg]}" ;;
+            esac
+            if [[ "${st_behind[$seg]}" == "-" ]]; then
+                details+=", no upstream"
+            else
+                details+=", ${st_behind[$seg]} behind"
+            fi
+            entries+=("\`$name\` (\`$path\`, $details)")
+            if [[ "${st_warn[$seg]}" == "1" ]]; then
+                stale_names+=("\`$name\`")
+            fi
+        else
+            entries+=("\`$name\` (\`$path\`)")
+        fi
+    done < <(jq -r '.extraKnownMarketplaces // {} | to_entries[] | "\(.key)\t\(.value.source.path)"' <<<"$1")
     plugins="$(jq '.enabledPlugins // {} | length' <<<"$1")"
     if (( ${#entries[@]} > 0 )); then
         list="$(printf '%s, ' "${entries[@]}")"
@@ -107,6 +151,11 @@ launch_note() {
   They are the human's host-side checkouts, so you cannot edit them, and
   updating them is their step rather than yours.
 MARKETPLACE_NOTE
+        if (( ${#stale_names[@]} > 0 )); then
+            stale_list="$(printf '%s, ' "${stale_names[@]}")"
+            printf '  Checkouts needing attention: %s. Tell the human it looks stale, its\n' "${stale_list%, }"
+            printf '  last fetch failed, or it is behind upstream, and updating is a `git pull` on the host.\n'
+        fi
     elif (( plugins > 0 )); then
         printf -- '- **Plugins are enabled host-side for this sandbox.**\n'
     else
@@ -230,7 +279,21 @@ EOF
     MANAGED_NOTE=/etc/claude-code/CLAUDE.md
     rm -f "$MANAGED_NOTE"
     note="$(refs_note /refs)"
-    plugin_note="$(launch_note "$launch")"
+    marketplace_status=""
+    if [[ -n "${SANDBOX_MARKETPLACE_STATUS:-}" ]]; then
+        st_all=()
+        st_kept=()
+        IFS=';' read -r -d '' -a st_all < <(printf '%s' "$SANDBOX_MARKETPLACE_STATUS") || true
+        for st_entry in ${st_all[@]+"${st_all[@]}"}; do
+            if [[ "${st_entry%%/*}" != ".." && "$st_entry" =~ $MARKETPLACE_STATUS_ENTRY ]]; then
+                st_kept+=("$st_entry")
+            fi
+        done
+        if (( ${#st_kept[@]} > 0 )); then
+            marketplace_status="$(IFS=';'; printf '%s' "${st_kept[*]}")"
+        fi
+    fi
+    plugin_note="$(launch_note "$launch" "$marketplace_status")"
     if [[ -n "$plugin_note" ]]; then
         note="${note:+$note$'\n'}$plugin_note"
     fi

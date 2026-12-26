@@ -28,9 +28,11 @@ socket, and (by design) no route to a control plane.
 
 ## Quickstart
 
-**Prerequisites:** Docker, and a git identity on the host
-(`git config --global user.name` / `user.email`) if you want to commit from
-inside the sandbox.
+**Prerequisites:** Docker and `bash`, plus GNU make for the `make` targets such as
+step 1's `make up` ([`CONTRIBUTING.md` → "Setting up"](CONTRIBUTING.md#setting-up)
+gives the make and bash versions, and what an operator image layer adds), and a git
+identity on the host (`git config --global user.name` / `user.email`) if you want to
+commit from inside the sandbox.
 
 ```bash
 # 1. Bring up the shared infrastructure once (every compose service without a profile).

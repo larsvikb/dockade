@@ -22,11 +22,14 @@ Every launch needs **Docker** and `bash`: the launchers (`./run-claude-sandbox.s
 its siblings) are bash scripts and need no make. Running the project through make
 (`make up`, `make check`) also needs **GNU make 3.82 or later**: the Makefile sets
 `.ONESHELL` and `.SHELLFLAGS`, which make 3.81, still macOS's stock make, ignores without
-a word, so multi-line recipes such as `make up`'s secrets checks break. A launch with an
-operator image layer (`~/.config/dockade/<tier>/Dockerfile`; README.md, "Your own tools
-in the image") also needs `bash` 4 or later and the GNU userland the gate paragraph
-below names: the layer's manifest is built with GNU `find`'s `-printf`, which BSD `find`
-lacks, and refuses to build without `sha256sum`.
+a word, so the Makefile refuses up front every target except `claude`, `opencode` and
+`agy`. Without make 3.82, bring up the shared stack using the by-hand `mkdir` and
+`docker compose` commands in README.md, "Quickstart" step 1 (which do not replace
+`make secrets-unlock up` for an encrypted store), or run a tier-1 sandbox standalone. A
+launch with an operator image layer (`~/.config/dockade/<tier>/Dockerfile`; README.md,
+"Your own tools in the image") also needs `bash` 4 or later and the GNU userland the gate
+paragraph below names: the layer's manifest is built with GNU `find`'s `-printf`, which
+BSD `find` lacks, and refuses to build without `sha256sum`.
 
 For the full gate you also want `shellcheck`, `hadolint`, `ruff`, `yamllint`, `node`,
 `git`, `python3`, `jq` and `age` (which provides `age-keygen` too). You do not have to
@@ -38,6 +41,7 @@ without a lookup, so a missing or older one can fail the gate even outside stric
 while the tests that look one up skip like the tools above.
 
 ```bash
+# These need GNU make 3.82 or later except `make claude` (see above).
 make help          # every target, with a one-line description
 make check         # the gate: linters + consistency guards + unit tests + image builds
 make up            # bring up the shared infra (every compose service without a profile)

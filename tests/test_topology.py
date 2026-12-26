@@ -3907,11 +3907,8 @@ _RECURSIVE_MAKE = re.compile(r"\$(?:\(MAKE\)|\{MAKE\})")
 _DATABASE_RULE = re.compile(r"([^\s:#=]+):([^=]*)")
 
 
-class MakeDryRunTests(_MakeRun):
-    """``make -n`` is a dry run for every target: it calls no docker and writes
-    nothing. The Makefile's .ONESHELL makes that a rule about recipes (its comment
-    there): MAKE named in a recipe only as the recipe's one command, and an order
-    between targets in the graph."""
+class _MakeDatabase(_MakeRun):
+    """Reads the Makefile's own rule database via ``make -r -p -n``."""
 
     #: The targets whose recipes named MAKE, or reach one that did; a database that
     #: lacks them is being read wrong.
@@ -3947,6 +3944,13 @@ class MakeDryRunTests(_MakeRun):
         for target in self.EXPECTED:
             self.assertIn(target, rules)
         return rules
+
+
+class MakeDryRunTests(_MakeDatabase):
+    """``make -n`` is a dry run for every target: it calls no docker and writes
+    nothing. The Makefile's .ONESHELL makes that a rule about recipes (its comment
+    there): MAKE named in a recipe only as the recipe's one command, and an order
+    between targets in the graph."""
 
     def test_no_target_runs_anything_under_a_dry_run(self):
         # Each target under conditions that let its write path run: SERVER set past
@@ -4001,6 +4005,103 @@ class MakeDryRunTests(_MakeRun):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn(f"  ok — both resolve to {xdg}/dockade (and honour XDG_CONFIG_HOME)",
                       run.stdout)
+
+
+def _logical_recipe_lines(recipe: list[str]) -> list[str]:
+    """Join GNU make backslash-continued recipe lines into logical lines."""
+    logical: list[str] = []
+    buf: str | None = None
+    for line in recipe:
+        buf = line if buf is None else f"{buf}\n{line}"
+        trailing = len(line) - len(line.rstrip("\\"))
+        if trailing % 2 == 0:
+            logical.append(buf)
+            buf = None
+    if buf is not None:
+        logical.append(buf)
+    return logical
+
+
+class MakeVersionGuardTests(_MakeDatabase):
+    """The Makefile refuses GNU make older than 3.82 up front, except for the
+    one-line launcher goals in ``MAKE_381_GOALS``.
+
+    No GNU make 3.81 is available here, so this simulates one by overriding
+    ``.FEATURES`` on the make command line with only ``undefine`` removed from the
+    running make's own list (GNU make 3.82 added ``undefine``, not ``oneshell``;
+    see the comment beside the guard in ``Makefile``)."""
+
+    def _var(self, name: str) -> list[str]:
+        run = self.make("--no-print-directory", "--eval",
+                        f"{self.PROBE_GOAL}: ; @echo $({name})", self.PROBE_GOAL)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return run.stdout.split()
+
+    def _features_without_undefine(self) -> str:
+        features = self._var(".FEATURES")
+        self.assertIn("undefine", features,
+                      "running make lacks undefine in .FEATURES; cannot simulate 3.81")
+        return " ".join(f for f in features if f != "undefine")
+
+    def test_refuses_non_launcher_and_bare_make_without_undefine(self):
+        features = self._features_without_undefine()
+        allowed = self._var("MAKE_381_GOALS")
+        self.assertTrue(allowed, "MAKE_381_GOALS is empty or undefined")
+        versions = self._var("MAKE_VERSION")
+        self.assertEqual(len(versions), 1, f"unexpected MAKE_VERSION: {versions}")
+        needles = (
+            "3.82",
+            f"found {versions[0]}",
+            "CONTRIBUTING.md",
+            '"Setting up"',
+            "./run-claude-sandbox.sh",
+            f"make {'|'.join(allowed)}",
+        )
+        for goals in (("up",), ("check",), ("claude", "up"), ("help",), ()):
+            with self.subTest(goals=goals or ("<bare>",)):
+                run = self.make("-n", f".FEATURES={features}", *goals)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                lines = run.stderr.splitlines()
+                self.assertEqual(len(lines), 1, run.stderr)
+                for needle in needles:
+                    self.assertIn(needle, lines[0])
+
+    def test_allows_launcher_goals_without_undefine(self):
+        features = self._features_without_undefine()
+        expected = {
+            "claude": "./run-claude-sandbox.sh",
+            "opencode": "./run-opencode-sandbox.sh",
+            "agy": "./run-antigravity-sandbox.sh",
+        }
+        self.assertEqual(set(expected), set(self._var("MAKE_381_GOALS")))
+        for goal, launcher in expected.items():
+            with self.subTest(goal=goal):
+                run = self.make("-n", f".FEATURES={features}", goal)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(run.stderr, "")
+                self.assertIn(launcher, run.stdout)
+
+    def test_every_allowed_goal_has_no_prerequisites_and_one_logical_recipe_line(self):
+        goals = self._var("MAKE_381_GOALS")
+        self.assertTrue(goals, "MAKE_381_GOALS is empty or undefined")
+        rules = self.rules()
+        for goal in goals:
+            with self.subTest(goal=goal):
+                self.assertIn(goal, rules)
+                prereqs, recipe = rules[goal]
+                self.assertEqual(prereqs, [], f"{goal} has prerequisites: {prereqs}")
+                logical = _logical_recipe_lines(recipe)
+                self.assertEqual(len(logical), 1,
+                                 f"{goal} has {len(logical)} logical recipe lines: {logical}")
+
+    def test_logical_recipe_line_joiner_handles_continuations_and_escaped_backslashes(self):
+        self.assertEqual(_logical_recipe_lines(["a \\", "  b \\", "  c"]),
+                         ["a \\\n  b \\\n  c"])
+        self.assertEqual(_logical_recipe_lines(["a \\\\", "b"]), ["a \\\\", "b"])
+        self.assertEqual(_logical_recipe_lines(["a \\\\\\", "b"]), ["a \\\\\\\nb"])
+        self.assertEqual(_logical_recipe_lines(["a \\\\\\\\", "b"]), ["a \\\\\\\\", "b"])
+        self.assertEqual(_logical_recipe_lines(["a", "b"]), ["a", "b"])
+        self.assertEqual(_logical_recipe_lines(["a \\"]), ["a \\"])
 
 
 #: Any Makefile line that gives COMPOSE a value: every assignment operator, with

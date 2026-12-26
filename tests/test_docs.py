@@ -32,6 +32,8 @@ from pathlib import Path
 from typing import ClassVar
 from unittest import mock
 
+from test_suite_layout import _make_variable
+
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_FILES = ("docker-compose.yml", "mcp-servers.yml")
 
@@ -1373,6 +1375,41 @@ class TierFolderListTests(unittest.TestCase):
         for where, spot in self.spots():
             with self.subTest(where=where):
                 self.assertEqual(self._names(spot), tiers, spot)
+
+
+class Make381GoalsDocTests(unittest.TestCase):
+    """CONTRIBUTING.md, "Setting up"'s refusal sentence names exactly ``MAKE_381_GOALS``
+    from the Makefile.
+
+    Scoped to the refusal sentence itself rather than the whole section: the code block
+    below it and its qualifier name only ``make claude``."""
+
+    PHRASE = re.compile(r"refuses up front every target except ([^.]+)\.")
+
+    @staticmethod
+    def _setting_up_section() -> str:
+        text = (ROOT / "CONTRIBUTING.md").read_text()
+        _, sep, after = text.partition("\n## Setting up\n")
+        if not sep:
+            return ""
+        return after.split("\n## ", 1)[0]
+
+    def _refusal_goals(self) -> list[str]:
+        section = self._setting_up_section()
+        self.assertTrue(section, 'CONTRIBUTING.md has no "## Setting up" section')
+        flat = re.sub(r"\s+", " ", section)
+        found = self.PHRASE.findall(flat)
+        self.assertEqual(len(found), 1, f"expected one refusal sentence, got: {found}")
+        return re.findall(r"`([^`]+)`", found[0])
+
+    def test_contributing_refusal_sentence_matches_make_381_goals(self):
+        goals = _make_variable(self, "MAKE_381_GOALS", ROOT)
+        self.assertTrue(goals, "MAKE_381_GOALS is empty or undefined")
+        documented = self._refusal_goals()
+        self.assertEqual(len(documented), len(set(documented)),
+                         f"duplicate goal in CONTRIBUTING.md refusal sentence: {documented}")
+        self.assertEqual(set(documented), set(goals),
+                         f"CONTRIBUTING.md names {documented}, MAKE_381_GOALS is {goals}")
 
 
 #: README.md's tree: two spaces a nesting level, as every line of it is written.

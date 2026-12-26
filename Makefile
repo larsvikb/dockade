@@ -1086,11 +1086,23 @@ MCP_PROBE_TOKEN ?= ghp_000000000000000000000000000000000000
 # it is registered with: `make mcp-tools SERVER=x MCP_PORT=3000 MCP_PATH=/v1/mcp`.
 MCP_PORT ?= 8082
 MCP_PATH ?= /mcp
-# Unpinned on purpose, and the contrast with mcp-servers.yml is the reason: that file
-# pins because the container holds a write-capable credential and `latest` would be an
-# auto-updating supply chain into it. This one is thrown away after a single request
-# and is handed a dummy token, so a floating tag costs nothing it could spend.
-CURL_IMAGE ?= curlimages/curl:latest
+# Pinned by tag and multi-arch index digest, for mcp-servers.yml's reason (a credential
+# within reach) and in proxies/egress/Dockerfile's form: the tag is kept for reading,
+# the @sha256 digest is what Docker enforces. `mcp-tools` runs this container on mcp-net
+# beside the catalogue's servers and any server run outside the catalogue as a compose
+# project of its own, which hold credentials; `gateway-tools` runs it on sandbox-net,
+# the agent's own position, facing the gateway; and MCP_PROBE_TOKEN can be overridden
+# with a real token, which then sits in the container's arguments.
+#
+# To bump: move tag and digest together. Run
+#   docker buildx imagetools inspect curlimages/curl:<tag>
+# on the tag alone and take the top-level `Digest:` of an index listing at least amd64
+# and arm64 (not one platform's manifest, so the pin resolves on any host architecture).
+# That comparison is the check: Docker pulls a tag-plus-digest reference by digest and
+# ignores the tag, so a digest that belongs to another release or platform still pulls.
+# Keep tests/test_curl_image_pin.py passing, then run `make gateway-tools` against a
+# running stack.
+CURL_IMAGE ?= curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
 
 # Reads the SSE reply on stdin. Exists mostly to make the failure modes legible: the
 # server answers a bad bearer with a bare line of prose and no JSON at all, which

@@ -1053,8 +1053,27 @@ class SessionWiringTests(unittest.TestCase):
         self.assertTrue(discovery.sessions.marked("mcp-acme"))
         self.assertIn("mcp-acme", discovery.sessions._SESSIONS)
 
+    def _fake_uvicorn(self, server_cls, *, startup_failure: int = 3):
+        configs = []
+
+        class FakeConfig:
+            def __init__(self, app, **kwargs):
+                self.app = app
+                self.kwargs = kwargs
+                configs.append((app, kwargs))
+
+        fake_uvicorn = types.ModuleType("uvicorn")
+        fake_uvicorn.__path__ = []
+        fake_uvicorn.Config = FakeConfig
+        fake_uvicorn.Server = server_cls
+        fake_config = types.ModuleType("uvicorn.config")
+        fake_config.STARTUP_FAILURE = startup_failure
+        fake_uvicorn.config = fake_config
+        return {"uvicorn": fake_uvicorn, "uvicorn.config": fake_config}, configs
+
     def test_main_lifespan_shutdown_ends_sessions_and_sets_reconcile_stop(self):
         gateway = load_tool_gateway(GOOD)
+        self.addCleanup(gateway.execute.stopping.clear)
         discovery = load_discovery()
         deleted = []
         entry = {"server": "mcp-acme", "auth": {},
@@ -1071,18 +1090,30 @@ class SessionWiringTests(unittest.TestCase):
 
         seen_inside_run = {}
 
-        def fake_run(app, **_kwargs):
-            async def drive():
-                async with app.lifespan(app):
-                    seen_inside_run["during_stop_set"] = gateway._reconcile_stop.is_set()
-                    seen_inside_run["during_deleted"] = list(deleted)
-                seen_inside_run["after_stop_set"] = gateway._reconcile_stop.is_set()
-                seen_inside_run["after_deleted"] = list(deleted)
-            asyncio.run(drive())
+        class FakeServer:
+            def __init__(self, config):
+                self.config = config
+                self.started = False
 
-        fake_uvicorn = types.SimpleNamespace(run=fake_run)
+            def run(self):
+                self.started = True
+
+                async def drive():
+                    async with self.config.app.lifespan(self.config.app):
+                        seen_inside_run["during_stop_set"] = gateway._reconcile_stop.is_set()
+                        seen_inside_run["during_deleted"] = list(deleted)
+                        await self.shutdown()
+                    seen_inside_run["after_stop_set"] = gateway._reconcile_stop.is_set()
+                    seen_inside_run["after_deleted"] = list(deleted)
+
+                asyncio.run(drive())
+
+            async def shutdown(self, sockets=None):
+                seen_inside_run["shutdown_stopping_set"] = gateway.execute.stopping.is_set()
+
+        mods, _ = self._fake_uvicorn(FakeServer)
         out = io.StringIO()
-        with mock.patch.dict(sys.modules, {"uvicorn": fake_uvicorn}), \
+        with mock.patch.dict(sys.modules, mods), \
                 mock.patch.object(gateway.outcomes, "setup"), \
                 mock.patch.object(gateway, "_reconcile_forever",
                                   lambda stop: stop.wait(5)), \
@@ -1091,8 +1122,94 @@ class SessionWiringTests(unittest.TestCase):
 
         self.assertFalse(seen_inside_run["during_stop_set"])
         self.assertEqual(seen_inside_run["during_deleted"], [])
+        self.assertTrue(seen_inside_run["shutdown_stopping_set"])
         self.assertTrue(seen_inside_run["after_stop_set"])
         self.assertEqual(seen_inside_run["after_deleted"], [("mcp-acme", "sid-1")])
+
+    def test_main_config_and_shutdown_hook(self):
+        gateway = load_tool_gateway(GOOD)
+        self.addCleanup(gateway.execute.stopping.clear)
+        gateway.execute.stopping.set()
+        seen = {}
+
+        class FakeServer:
+            def __init__(self, config):
+                self.config = config
+                self.started = False
+
+            def run(self):
+                seen["at_run_start"] = gateway.execute.stopping.is_set()
+                self.started = True
+                asyncio.run(self.shutdown(sockets=["s1"]))
+
+            async def shutdown(self, sockets=None):
+                seen["at_base_shutdown"] = gateway.execute.stopping.is_set()
+                seen["sockets"] = sockets
+
+        mods, configs = self._fake_uvicorn(FakeServer)
+        with mock.patch.dict(sys.modules, mods), \
+                mock.patch.object(gateway.outcomes, "setup"), \
+                mock.patch.object(gateway, "_reconcile_forever",
+                                  lambda stop: stop.wait(5)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            gateway.main()
+
+        self.assertEqual(
+            configs,
+            [(gateway.app,
+              {"host": gateway.AGENT_BIND, "port": gateway.AGENT_PORT,
+               "log_level": "info"})])
+        self.assertFalse(seen["at_run_start"])
+        self.assertTrue(seen["at_base_shutdown"])
+        self.assertEqual(seen["sockets"], ["s1"])
+        self.assertTrue(gateway._reconcile_stop.is_set())
+
+    def test_main_exits_with_startup_failure_when_server_never_started(self):
+        gateway = load_tool_gateway(GOOD)
+        self.addCleanup(gateway.execute.stopping.clear)
+
+        class FakeServer:
+            def __init__(self, config):
+                self.config = config
+                self.started = False
+
+            def run(self):
+                pass
+
+        mods, _ = self._fake_uvicorn(FakeServer, startup_failure=77)
+        with mock.patch.dict(sys.modules, mods), \
+                mock.patch.object(gateway.outcomes, "setup"), \
+                mock.patch.object(gateway, "_reconcile_forever",
+                                  lambda stop: stop.wait(5)), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as caught:
+            gateway.main()
+
+        self.assertEqual(caught.exception.code, 77)
+        self.assertTrue(gateway._reconcile_stop.is_set())
+
+    def test_main_swallows_keyboard_interrupt_and_stops_reconcile(self):
+        gateway = load_tool_gateway(GOOD)
+        self.addCleanup(gateway.execute.stopping.clear)
+
+        class FakeServer:
+            def __init__(self, config):
+                self.config = config
+                self.started = False
+
+            def run(self):
+                self.started = True
+                raise KeyboardInterrupt
+
+        mods, _ = self._fake_uvicorn(FakeServer)
+        with mock.patch.dict(sys.modules, mods), \
+                mock.patch.object(gateway.outcomes, "setup"), \
+                mock.patch.object(gateway, "_reconcile_forever",
+                                  lambda stop: stop.wait(5)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            gateway.main()
+
+        self.assertTrue(gateway._reconcile_stop.is_set())
 
 
 class CredentialExpiryReconcileTests(unittest.TestCase):

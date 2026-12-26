@@ -2790,6 +2790,171 @@ class ResumeWaitTests(ExecutionTestCase):
         self.assertEqual(self.execute._resume_wait({}), 0.0)
         self.assertEqual(self.execute._resume_wait("not a dict"), 0.0)
 
+    def _stop_after_first_claim(self) -> threading.Thread:
+        asked = threading.Event()
+        self.seen = []
+
+        def ask_control(path, payload):
+            self.seen.append(path)
+            asked.set()
+            return {"ok": False, "status": "pending"}
+
+        self.execute._ask_control = ask_control
+
+        def setter():
+            if asked.wait(2.0):
+                time.sleep(0.02)
+                self.execute.stopping.set()
+
+        thread = threading.Thread(target=setter, daemon=True)
+        thread.start()
+        return thread
+
+    def test_stopping_mid_wait_ends_early_with_stopping_text(self):
+        self.addCleanup(self.execute.stopping.clear)
+        self.execute.MAX_RESUME_WAIT = 10.0
+        self.execute.RESUME_POLL_INTERVAL = 5.0
+        thread = self._stop_after_first_claim()
+        started = time.monotonic()
+        result = self.execute.resume(
+            {"resume_token": self.ID, "wait_seconds": 10}, "172.30.0.2")
+        elapsed = time.monotonic() - started
+        thread.join(timeout=2.0)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse(result["isError"])
+        self.assertEqual(
+            self.text(result),
+            f"Still waiting on a human for {self.ID}. Nothing has run. "
+            f"The gateway is stopping, so the wait ended early; nothing about "
+            f"the token changed. Come back with the same token once the "
+            f"gateway is back — do not call the tool again, which cannot finish "
+            f"this one and, with any change in the arguments, raises a second "
+            f"question for the same person. Pass wait_seconds to have this call "
+            f"block until the answer arrives, up to 10s, if you have nothing else "
+            f"to do meanwhile. If you no longer want the call, withdraw_tool_call "
+            f"takes the question back.")
+
+    def test_stopping_mid_wait_notes_held_result_does_not_survive_restart(self):
+        self.addCleanup(self.execute.stopping.clear)
+        self.addCleanup(self.execute.held.take, self.ID, "172.30.0.2")
+        self.execute.MAX_RESUME_WAIT = 10.0
+        self.execute.RESUME_POLL_INTERVAL = 5.0
+        self.execute.held.put(
+            self.ID,
+            self.execute.held.Held(
+                b'{"content":[]}', "s", "ok", None,
+                "mcp-github", "create_pr", "172.30.0.2", time.time() + 60))
+        thread = self._stop_after_first_claim()
+        started = time.monotonic()
+        result = self.execute.resume(
+            {"resume_token": self.ID, "wait_seconds": 10}, "172.30.0.2")
+        elapsed = time.monotonic() - started
+        thread.join(timeout=2.0)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse(result["isError"])
+        self.assertEqual(
+            self.text(result),
+            f"Still waiting on a human for {self.ID}. The call was made when it "
+            f"was raised, and its result is held; none of it has reached you. "
+            f"The gateway is stopping, so the wait ended early; nothing about "
+            f"the token changed. That held result is in memory only and will not "
+            f"survive the restart. Come back with the same token once the "
+            f"gateway is back — do not call the tool again, which cannot finish "
+            f"this one and, with any change in the arguments, raises a second "
+            f"question for the same person. Pass wait_seconds to have this call "
+            f"block until the answer arrives, up to 10s, if you have nothing else "
+            f"to do meanwhile. If you no longer want the call, withdraw_tool_call "
+            f"takes the question back.")
+
+    def test_stopping_mid_wait_run_first_without_held_omits_restart_warning(self):
+        self.addCleanup(self.execute.stopping.clear)
+        self.execute.MAX_RESUME_WAIT = 10.0
+        self.execute.RESUME_POLL_INTERVAL = 5.0
+        self.execute.stopping.set()
+        self._answers({"ok": False, "status": "pending", "run_first": True})
+        result = self.execute.resume(
+            {"resume_token": self.ID, "wait_seconds": 10}, "172.30.0.2")
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse(result["isError"])
+        self.assertEqual(
+            self.text(result),
+            f"Still waiting on a human for {self.ID}. "
+            f"{self.execute.MADE_OR_REFUSED}; none of it has reached you. "
+            f"The gateway is stopping, so the wait ended early; nothing about "
+            f"the token changed. Come back with the same token once the "
+            f"gateway is back — do not call the tool again, which cannot finish "
+            f"this one and, with any change in the arguments, raises a second "
+            f"question for the same person. Pass wait_seconds to have this call "
+            f"block until the answer arrives, up to 10s, if you have nothing else "
+            f"to do meanwhile. If you no longer want the call, withdraw_tool_call "
+            f"takes the question back.")
+
+    def test_stopping_already_set_asks_once_and_returns_stopping_text(self):
+        self.addCleanup(self.execute.stopping.clear)
+        self.execute.MAX_RESUME_WAIT = 10.0
+        self.execute.RESUME_POLL_INTERVAL = 5.0
+        self.execute.stopping.set()
+        self._answers({"ok": False, "status": "pending"})
+        result = self.execute.resume(
+            {"resume_token": self.ID, "wait_seconds": 5}, "172.30.0.2")
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse(result["isError"])
+        self.assertEqual(
+            self.text(result),
+            f"Still waiting on a human for {self.ID}. Nothing has run. "
+            f"The gateway is stopping, so the wait ended early; nothing about "
+            f"the token changed. Come back with the same token once the "
+            f"gateway is back — do not call the tool again, which cannot finish "
+            f"this one and, with any change in the arguments, raises a second "
+            f"question for the same person. Pass wait_seconds to have this call "
+            f"block until the answer arrives, up to 10s, if you have nothing else "
+            f"to do meanwhile. If you no longer want the call, withdraw_tool_call "
+            f"takes the question back.")
+
+        self._answers({"ok": False, "status": "pending"})
+        zero = self.execute.resume(
+            {"resume_token": self.ID, "wait_seconds": 0}, "172.30.0.2")
+        self.assertEqual(len(self.seen), 1)
+        self.assertFalse(zero["isError"])
+        self.assertEqual(
+            self.text(zero),
+            f"Still waiting on a human for {self.ID}. Nothing has run. "
+            f"Come back with the same token later — do not call the tool again, "
+            f"which cannot finish this one and, with any change in the arguments, "
+            f"raises a second question for the same person. Pass wait_seconds to "
+            f"have this call block until the answer arrives, up to 10s, if you "
+            f"have nothing else to do meanwhile. If you no longer want the call, "
+            f"withdraw_tool_call takes the question back.")
+
+    def test_invalid_poll_interval_raises_value_error(self):
+        for bad in (float("nan"), -0.1, float("-inf")):
+            with self.subTest(bad=bad):
+                self.execute.RESUME_POLL_INTERVAL = bad
+                self._answers({"ok": False, "status": "pending"})
+                with self.assertRaises(ValueError):
+                    self.execute.resume(
+                        {"resume_token": self.ID, "wait_seconds": 0.1}, "172.30.0.2")
+                self.assertEqual(len(self.seen), 1)
+
+    def test_stopping_during_in_flight_claim_still_runs_approved_call(self):
+        self.addCleanup(self.execute.stopping.clear)
+        self.seen = []
+
+        def ask_control(path, payload):
+            self.seen.append(path)
+            self.execute.stopping.set()
+            return {"ok": True, "server": "mcp-github", "tool": "get_issue",
+                    "args_json": '{"owner":"o"}'}
+
+        self.execute._ask_control = ask_control
+        result = self.execute.resume(
+            {"resume_token": self.ID, "wait_seconds": 5}, "172.30.0.2")
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(len(self.called), 1)
+        self.assertEqual(self.text(result), "the issue")
+
 
 class NonCanonicalNameTests(unittest.TestCase):
     """A name the control plane would normalise never reaches it."""

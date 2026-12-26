@@ -29,9 +29,11 @@ is about to cross the internet.
 FOUR ANSWERS, not two, and the third is what makes this different from the egress
 proxy. `allow` runs; `deny` refuses; `ask` registers a question with the control plane
 and answers the AGENT immediately with a resume token; `run_first` is an ask whose call
-is made first, its result held (below). Nothing is held open — not the
-agent's call, not a control-plane worker — so the human's window is free to be an hour
-and there is no caller to strand (DESIGN.md, "An `ask` answers immediately").
+is made first, its result held (below). Neither the agent's original call nor a
+control-plane worker is held open — a `resume_tool_call` with `wait_seconds` holds
+only a gateway threadpool worker, bounded by `MAX_RESUME_WAIT` and cut short when the
+gateway stops — so the human's window is free to be an hour and there is no caller to
+strand (DESIGN.md, "An `ask` answers immediately").
 
 HOW IT ENDED IS RECORDED HERE, and only here. The control plane audits the decision,
 and structurally cannot audit the outcome: its claim row is written before the call, so
@@ -56,6 +58,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -148,6 +151,11 @@ MAX_RESUME_WAIT = float(os.environ.get("GATEWAY_MAX_RESUME_WAIT", "45"))
 #: is a cheap indexed select against a sibling — a second is far below what a human's
 #: click latency makes worth optimising.
 RESUME_POLL_INTERVAL = float(os.environ.get("GATEWAY_RESUME_POLL_INTERVAL", "1"))
+#: Set by ``app.main`` when uvicorn begins its shutdown, before it waits on in-flight
+#: requests. ``resume`` waits on this instead of ``time.sleep`` so an idle agent's
+#: ``wait_seconds`` call returns early and uvicorn reaches lifespan shutdown
+#: (``sessions.end_all``) inside Docker's stop grace.
+stopping = threading.Event()
 
 #: The most of a held result's text the gateway reports for its card, in characters.
 #: The control plane cuts again at its own limit; the hash and size it is sent are
@@ -1071,6 +1079,7 @@ def resume(arguments: object, client: str | None) -> dict | protocol.EncodedResu
 
     wait = _resume_wait(arguments)
     deadline = time.monotonic() + wait
+    stopped = False
     while True:
         try:
             answer = _ask_control(f"/tool/asks/{resume_token}/claim", {"client": client})
@@ -1084,9 +1093,19 @@ def resume(arguments: object, client: str | None) -> dict | protocol.EncodedResu
         # Only PENDING is worth asking again. Re-asking it is the same free question the
         # agent would ask by calling again, which is what lets this loop exist without a
         # second endpoint and without the control plane learning anything about waiting.
-        if not _pending(answer) or time.monotonic() >= deadline:
+        if not _pending(answer):
             break
-        time.sleep(min(RESUME_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        # `Event.wait` returns immediately on NaN or a negative interval where
+        # `time.sleep` raises, which would send claims back to back until `deadline`.
+        pause = min(RESUME_POLL_INTERVAL, remaining)
+        if math.isnan(pause) or pause < 0:
+            raise ValueError("sleep length must be non-negative")
+        if stopping.wait(pause):
+            stopped = True
+            break
 
     if not answer.get("ok"):
         # The control plane's `detail` is machine-shaped for the states it has no prose
@@ -1127,19 +1146,27 @@ def resume(arguments: object, client: str | None) -> dict | protocol.EncodedResu
             return _unsettled(resume_token, client, "a reply with no verdict in it")
         # STILL PENDING, and therefore not an error. Nobody has answered yet, nothing
         # has run, and the token is still good. A call run first has run, and says so.
-        waited = (f" Waited {wait:g}s for it." if wait else "")
+        holds = held.holds(resume_token, client)
         state = ("The call was made when it was raised, and its result is held; none "
                  "of it has reached you."
-                 if held.holds(resume_token, client)
+                 if holds
                  else f"{MADE_OR_REFUSED}; none of it has reached you."
                  if answer.get("run_first") is True
                  else "Nothing has run.")
+        if stopped:
+            lost = (" That held result is in memory only and will not survive the "
+                    "restart." if holds else "")
+            after = (f" The gateway is stopping, so the wait ended early; nothing about "
+                     f"the token changed.{lost} Come back with the same token once the "
+                     f"gateway is back — ")
+        else:
+            waited = f" Waited {wait:g}s for it." if wait else ""
+            after = f"{waited} Come back with the same token later — "
         return text_result(
-            f"Still waiting on a human for {resume_token}. {state}{waited} "
-            f"Come back with the same token later — do not call the tool again, which "
-            f"cannot finish this one and, with any change in the arguments, raises a "
-            f"second question for the same person. Pass "
-            f"wait_seconds to have this call block until the answer arrives, up to "
+            f"Still waiting on a human for {resume_token}. {state}{after}"
+            f"do not call the tool again, which cannot finish this one and, with any "
+            f"change in the arguments, raises a second question for the same person. "
+            f"Pass wait_seconds to have this call block until the answer arrives, up to "
             f"{MAX_RESUME_WAIT:g}s, if you have nothing else to do meanwhile. If you "
             f"no longer want the call, {surface.WITHDRAW_TOOL} takes the question "
             f"back.")

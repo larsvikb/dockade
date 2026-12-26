@@ -290,7 +290,8 @@ services:
     #
     # The llm-* variants below deliberately keep `unless-stopped`: stopping the model
     # server to reclaim the shared memory pool is an ordinary operator action and it
-    # should survive a reboot. These three are substrate and have no such use.
+    # should survive a reboot. The `always` services are substrate and have no such
+    # use.
     restart: always
     networks:
       # Serve the sandbox on the internal net at a stable address the sandbox
@@ -361,13 +362,13 @@ services:
       # KNOWN LIMIT, and `restart: always` above makes it matter more: depends_on
       # governs `docker compose up` ONLY. Restart-policy restarts are per-container
       # and the daemon honours no ordering between them, so after a host reboot
-      # these three come back in whatever order they come back in, and this proxy
-      # can be serving before the control plane is healthy. The gate is real for the
-      # path a human drives and absent for the path a power cycle drives — which is
-      # now the more common one. The resulting denials are correct (fail-closed) and
-      # carry `control-plane unreachable, fail-closed` as their reason, so they are
-      # at least distinguishable from policy decisions in the audit view; that
-      # distinguishability is what stands in for ordering here.
+      # the `always` services come back in whatever order they come back in, and
+      # this proxy can be serving before the control plane is healthy. The gate is
+      # real for the path a human drives and absent for the path a power cycle
+      # drives — which is now the more common one. The resulting denials are
+      # correct (fail-closed) and carry `control-plane unreachable, fail-closed` as
+      # their reason, so they are at least distinguishable from policy decisions in
+      # the audit view; that distinguishability is what stands in for ordering here.
       control-plane:
         condition: service_healthy
     # The proxy resolves the (public) allowlisted targets itself, via egress-net.
@@ -463,7 +464,7 @@ services:
     image: dockade-control-plane
     container_name: control-plane
     hostname: control-plane
-    # See egress-proxy for why these three are `always`.
+    # See egress-proxy for why this service is `always`.
     restart: always
     networks:
       control-net:
@@ -550,8 +551,8 @@ services:
       start_period: 10s
     # See egress-proxy for the rationale. uvicorn + SQLite is a small, flat
     # footprint (well under 100 MB in practice) — this is headroom, not a target.
-    # Of the three it is the one that most needs to stay clear of its cap: this is
-    # the governance authority, and an OOM here denies real agent traffic.
+    # Of the infra services it is the one that most needs to stay clear of its cap:
+    # this is the governance authority, and an OOM here denies real agent traffic.
     mem_limit: 512m
     memswap_limit: 512m
     pids_limit: 128
@@ -579,7 +580,7 @@ services:
     image: dockade-control-plane-ui
     container_name: control-plane-ui
     hostname: control-plane-ui
-    # See egress-proxy for why these three are `always`.
+    # See egress-proxy for why this service is `always`.
     restart: always
     networks:
       # Reach the backend (internal, no egress). Fixed only to stay out of
@@ -647,9 +648,10 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    # See egress-proxy for the rationale. A stateless relay — the smallest
-    # footprint of the three, and the only one whose loss costs nothing but the
-    # human's view (no governance decision depends on it).
+    # See egress-proxy for the rationale. A stateless relay with a small, flat
+    # footprint. Its loss leaves held approvals unanswered until it is back (each
+    # is refused when its hold times out), but never makes a governance decision
+    # wrong, since none depends on it.
     mem_limit: 256m
     memswap_limit: 256m
     pids_limit: 128
@@ -679,7 +681,7 @@ services:
     image: dockade-tool-gateway
     container_name: tool-gateway
     hostname: tool-gateway
-    # See egress-proxy for why the infra services are `always`.
+    # See egress-proxy for why this service is `always`.
     restart: always
     # Not `service_healthy` on the control plane: the gateway must come up and stay
     # up whether or not the authority is reachable, because a gateway that is absent
@@ -829,8 +831,8 @@ services:
     image: dockade-git-service
     container_name: git-service
     hostname: git-service
-    # See egress-proxy for why the infra services are `always`. Not service_healthy
-    # on anything, for the gateway's reason: present and failing each request closed
+    # See egress-proxy for why this service is `always`. Not service_healthy on
+    # anything, for the gateway's reason: present and failing each request closed
     # beats absent.
     restart: always
     networks:

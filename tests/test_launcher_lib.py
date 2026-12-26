@@ -2457,15 +2457,18 @@ class OldClaudePluginPathsTests(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir()
 
-    def run_check(self, *, cwd: Path | None = None, **env_over: str) -> subprocess.CompletedProcess:
+    def _env(self, **env_over: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items()
                if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME",
                             "SANDBOX_PLUGINS", "SANDBOX_MARKETPLACES_DIR")}
         env.update(HOME=str(self.home))
         env.update(env_over)
+        return env
+
+    def run_check(self, *, cwd: Path | None = None, **env_over: str) -> subprocess.CompletedProcess:
         return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
             [_BASH, "-c", _OLD_PLUGINS_HARNESS, "sc_refuse_old_claude_plugin_paths", str(LIB)],
-            capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
+            capture_output=True, text=True, env=self._env(**env_over), cwd=cwd, timeout=60)
 
     @staticmethod
     def extract_commands(stderr: str) -> list[str]:
@@ -2509,7 +2512,7 @@ class OldClaudePluginPathsTests(unittest.TestCase):
         allow = subprocess.run(  # noqa: S603
             [_BASH, "-c", _ALLOWLIST_HARNESS, "sc_plugin_allowlist", str(LIB)],
             capture_output=True, text=True,
-            env={**os.environ, "HOME": str(self.home), "DOCKADE_CONFIG_HOME": str(cfg)},
+            env=self._env(DOCKADE_CONFIG_HOME=str(cfg)),
             timeout=60)
         self.assertEqual(allow.returncode, 0, allow.stderr)
         self.assertIn("ARG=SANDBOX_PLUGINS=a@m\n", allow.stdout)
@@ -2534,7 +2537,7 @@ class OldClaudePluginPathsTests(unittest.TestCase):
         mounted = subprocess.run(  # noqa: S603
             [_BASH, "-c", _MARKETPLACE_HARNESS, "sc_marketplaces", str(LIB), str(ws)],
             capture_output=True, text=True,
-            env={**os.environ, "HOME": str(self.home), "DOCKADE_CONFIG_HOME": str(cfg)},
+            env=self._env(DOCKADE_CONFIG_HOME=str(cfg)),
             timeout=60)
         self.assertEqual(mounted.returncode, 0, mounted.stderr)
         self.assertEqual(mounted.stdout.splitlines(),

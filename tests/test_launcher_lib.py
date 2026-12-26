@@ -1246,7 +1246,8 @@ class WorkspaceGuardTests(unittest.TestCase):
     def test_an_entry_linked_out_of_the_config_home_is_refused_where_it_lands(self):
         home = self.home / ".config" / "dockade"
         home.mkdir(parents=True)
-        for entry in ("plugins", "marketplaces", "secrets", "secrets-store", "backups", "mcp-local"):
+        for entry in ("plugins", "marketplaces", "secrets", "secrets-store", "git-secrets",
+                      "backups", "mcp-local"):
             with self.subTest(entry=entry):
                 lands = self.root / "cfgs" / f"{entry}-dir"
                 lands.mkdir(parents=True)
@@ -1289,6 +1290,7 @@ class WorkspaceGuardTests(unittest.TestCase):
         (home / "claude" / "marketplaces" / "x").mkdir(parents=True)
         (home / "secrets").mkdir()
         (home / "secrets-store").mkdir()
+        (home / "git-secrets").mkdir()
         dotfiles = cfgs / "dotfiles"
         dotfiles.mkdir(parents=True)
         for workspace, env in ((home, {}), (home / "claude" / "marketplaces" / "x", {}),
@@ -1300,6 +1302,7 @@ class WorkspaceGuardTests(unittest.TestCase):
         proc = self.guard(home, ALLOW_UNSAFE_WORKSPACE="1")
         self.assertIn("WARNING: workspace contains 'secrets'", proc.stderr)
         self.assertIn("WARNING: workspace contains 'secrets-store'", proc.stderr)
+        self.assertIn("WARNING: workspace contains 'git-secrets'", proc.stderr)
 
     def test_a_sibling_or_a_name_prefix_of_the_config_home_is_allowed(self):
         config = self.home / ".config"
@@ -2790,6 +2793,20 @@ class RefsTests(unittest.TestCase):
         plain_store = self.src / "tools" / "secrets-store"
         plain_store.mkdir(parents=True)
         self.assertRefused(str(plain_store), "is credential material ('secrets-store')")
+
+    def test_git_secrets_linked_or_held_is_refused_and_matches_makefile(self):
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertRegex(makefile, r"GIT_SECRETS \?= \$\(DOCKADE_CONFIG_HOME\)/git-secrets")
+        lands = self.root / "vault" / "git-tokens"
+        (lands / "sub").mkdir(parents=True)
+        (self.config / "git-secrets").symlink_to(lands)
+        self.assertRefused(str(lands.parent),
+                           f"the git service's token directory ({lands}) is inside it")
+        self.assertRefused(str(lands / "sub"),
+                           f"it lies inside the git service's token directory ({lands})")
+        plain = self.src / "tools" / "git-secrets"
+        plain.mkdir(parents=True)
+        self.assertRefused(str(plain), "is credential material ('git-secrets')")
 
     def test_the_read_only_mount_rules_hold(self):
         profile = self.root / "mnt" / "c" / "Users" / "Alice"

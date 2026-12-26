@@ -2391,6 +2391,35 @@ Probed in-container on git 2.47.3 against throwaway local repos:
   with `GIT_CEILING_DIRECTORIES` set to the checkout's parent. Comparing the
   output against the checkout's physical path is what catches it.
 
+## How git reads the git service's refusals
+
+Measured in the sandbox on 2026-12-26 with git 2.47.3, against the git service
+(`proxies/git/app.py`) on loopback with a stub `/git/authorize` and `git http-backend`
+as github.com, and against a bare loopback stub where the service sends no such shape.
+`tests/test_git_service.py` holds the first two against the service.
+
+- **An `ERR` pkt-line in the ref advertisement**, a 200 in the service's advertisement
+  content type: `fatal: remote error: <text>`, exit 128, in protocol v0 and v2, for
+  `ls-remote`, `clone` and `push` alike (a push's advertisement is the receive-pack one).
+- **An `ERR` pkt-line in a 200 `application/x-git-upload-pack-result`**, the answer to
+  the POST after an allowed advertisement: the same `fatal: remote error: <text>`, in
+  v0 and v2. A 403 on that POST prints no body, only `RPC failed; HTTP 403` and `the
+  remote end hung up` (measured while planning, 2026-12-20).
+- **A 403 with a `text/plain` body on `info/refs`:** `remote: <text>`, then
+  `fatal: unable to access '…': The requested URL returned error: 403`.
+- **A 401:** with `GIT_TERMINAL_PROMPT=0` and no credential helper, `fatal: could not
+  read Username for '<origin>': terminal prompts disabled`. With a terminal it prompts.
+  The service never answers one: an upstream 401 reaches git as a `remote error`.
+- **A held advertisement:** git sets no timeout of its own. On 2026-11-16 a stub that
+  slept 300 s before a 403 kept `git ls-remote` waiting the whole time (exit after
+  321 s, `http.lowSpeedTime` unset). Through the service, with a stub control plane
+  that never answered, `git ls-remote` waited until the service's own
+  `GIT_CONTROL_TIMEOUT` (130 s) gave up, then printed `fatal: remote error: … the
+  control plane did not answer within 130 s` after 130.1 s. So what bounds a held fetch is
+  the control plane's `CONTROL_HOLD_TIMEOUT` (120 s), behind it this timeout, and the
+  agent's shell (Claude Code's Bash, 2 minutes by default, 10 at most), which is about
+  as long as one hold.
+
 ## Local inference and the accelerator survey: in `opencode-sandbox/NOTES.md`
 
 Tier 2 is the only consumer of the local model, so its evidence sits beside it: the

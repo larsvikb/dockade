@@ -203,7 +203,8 @@ _sc_dir_entries() {
 # dockade's config home holds what every later launch reads from the host: each
 # tier's operator files (sc_operator_config, sc_operator_image_prepare), which become
 # its instructions, settings and overlay image, Claude's plugins allowlist and
-# marketplace checkouts inside claude/, and the MCP secrets and backups —
+# marketplace checkouts inside claude/, the MCP secrets, the git service's read
+# tokens (git-secrets/) and backups —
 # plus mcp-local/, whose compose files no launch reads, because the operator runs
 # them with `docker compose up` on the host (mcp-local.example.yml step 1 tells
 # them no sandbox gets to write the copy they run). A workspace that can write any
@@ -226,7 +227,7 @@ _sc_dir_entries() {
 # never matches "holds"; the root refusal covers it.
 _sc_config_home_reason() {
     local real="$1" home what entry line kind path tier server found
-    local -a entries=("" /plugins /marketplaces /secrets /secrets-store /backups /mcp-local)
+    local -a entries=("" /plugins /marketplaces /secrets /secrets-store /git-secrets /backups /mcp-local)
     home="$(sc_config_home)"
     [[ "$home" == /* ]] || home="$PWD/$home"
     what="dockade's config home ($home), where later launches read tier operator files, Claude's plugins and marketplaces, and secrets, and the MCP servers' compose files the operator runs"
@@ -264,7 +265,7 @@ _sc_config_home_reason() {
 # Non-fatal: credential material sitting inside a directory about to be mounted.
 # Legal (you may genuinely want to work there), but the agent will be able to read
 # it, so make that visible rather than silent.
-_SC_CREDENTIAL_PATHS=(.ssh .aws .gnupg .config/gcloud .kube .docker/config.json .netrc .git-credentials secrets secrets-store)
+_SC_CREDENTIAL_PATHS=(.ssh .aws .gnupg .config/gcloud .kube .docker/config.json .netrc .git-credentials secrets secrets-store git-secrets)
 _sc_warn_credentials() {
     local sensitive
     for sensitive in "${_SC_CREDENTIAL_PATHS[@]}"; do
@@ -437,7 +438,7 @@ sc_tier_config_dir() {
 # a tmux server or an ssh-agent would take the agent's requests. Hence the
 # runtime directories, where those live, and a shallow scan for any elsewhere.
 _sc_ro_mount_reason() {
-    local real="$1" real_home home secrets secrets_store reason hit
+    local real="$1" real_home home secrets secrets_store git_secrets reason hit
     real_home="$(CDPATH='' cd "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
     home="$(sc_config_home)"
     [[ "$home" == /* ]] || home="$PWD/$home"
@@ -445,6 +446,8 @@ _sc_ro_mount_reason() {
     [[ -d "$secrets" ]] && secrets="$(CDPATH='' cd "$secrets" && pwd -P)"
     secrets_store="$home/secrets-store"
     [[ -d "$secrets_store" ]] && secrets_store="$(CDPATH='' cd "$secrets_store" && pwd -P)"
+    git_secrets="$home/git-secrets"
+    [[ -d "$git_secrets" ]] && git_secrets="$(CDPATH='' cd "$git_secrets" && pwd -P)"
 
     if [[ "$real" == "/" ]]; then
         echo "that is the filesystem root."
@@ -475,6 +478,14 @@ _sc_ro_mount_reason() {
         return 0
     elif [[ "$real" == "$secrets_store"/* ]]; then
         echo "it lies inside the MCP secrets store ($secrets_store)."
+        return 0
+    fi
+    # The git service's read tokens, plaintext, beside them.
+    if [[ "$git_secrets" == "$real" || "$git_secrets" == "$real"/* ]]; then
+        echo "the git service's token directory ($git_secrets) is inside it."
+        return 0
+    elif [[ "$real" == "$git_secrets"/* ]]; then
+        echo "it lies inside the git service's token directory ($git_secrets)."
         return 0
     fi
     # The scan below covers the tmux-<uid> and ssh-* children of /tmp.

@@ -13811,13 +13811,18 @@ class RepoHoldTests(_RepoHoldCase):
 
     def test_only_upload_pack_is_served_whatever_the_rules_say(self):
         _set_repo_rules([(REPO, "allow")])
-        for service in ("git-receive-pack", "", "git-upload-pack ", "GIT-UPLOAD-PACK"):
+        for service in ("git-receive-pack", "git-lfs", "none", "", "git-upload-pack ",
+                        "GIT-UPLOAD-PACK"):
             with self.subTest(service=service):
                 answer = self._fetch(service=service)
                 self.assertEqual((answer.decision, answer.refusal), ("deny", "policy"))
                 self.assertIn("is refused", answer.reason)
+                self.assertIn("serves git-upload-pack, a fetch, only", answer.reason)
                 self.assertNotIn("MCP gateway", answer.reason)
-                self.assertIn("a push is not served yet", answer.reason)
+                # Only a push is told push is not served yet: git-lfs and the git
+                # service's `none` are not pushes.
+                self.assertEqual("a push is not served yet" in answer.reason,
+                                 service == "git-receive-pack")
         self.assertEqual({r["stage"] for r in self._audit()}, {"git-advertise"})
 
     def test_an_unknown_stage_is_refused_whatever_the_rules_say(self):

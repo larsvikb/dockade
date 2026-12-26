@@ -85,6 +85,14 @@ Anything that **crosses a boundary the design claims to hold**:
   the gateway's bridge (`tool-authorize-net`) or to an MCP server container on
   `mcp-net`, and any way a server credential reaches the sandbox — through a tool
   result, an error message or a tool description.
+- **A fetch that evades the git service's decision.** The git service is the only
+  git path from a sandbox, serves fetch only, and holds the read tokens so the sandbox
+  never does. In scope: a request served upstream without an allow from the control
+  plane, a repo fetched other than the one decided, a push or any other request than a
+  fetch reaching github.com, a refused request the control plane never hears of
+  beyond those `proxies/git/DESIGN.md` lists as not asked, a route from a sandbox to
+  `git-authorize-net` or `git-egress-net`, and any way a read token reaches the
+  sandbox — through a response, an error message or the log.
 - **Acting as the operator in the task registry from anywhere else.** Its operator
   listener takes no token and answers on `tasks-operator-net` alone, and its agent
   listener answers only the gateway's secret. In scope: a route to the operator
@@ -263,10 +271,11 @@ report.
   keeps a narrow, allowlisted, *unaudited* direct path by design, for hosts that
   cannot run the infrastructure. Governed mode is the default and the one the
   invariants describe.
-- **Components that do not exist yet** — the git proxy, secrets broker, package
-  cache, skills and quality-gate hooks are described in `DESIGN.md` as planned.
-  They cannot have vulnerabilities until they are built. The MCP gateway is no
-  longer one of them: it ships, tier 1 is pointed at it, and it is in scope above.
+- **Components that do not exist yet** — the secrets broker, package cache, skills
+  and quality-gate hooks, and the git service's push half, are described in
+  `DESIGN.md` as planned. They cannot have vulnerabilities until they are built. The
+  MCP gateway and the git service's fetch are no longer among them: they ship, and
+  they are in scope above.
 - **"Neither UI has authentication."** Correct, and deliberate: each is bound to host
   loopback behind structural browser-facing guards, and see the first item for why
   adding auth would not address the threat that actually matters. A *specific*

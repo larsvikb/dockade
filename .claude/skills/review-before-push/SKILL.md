@@ -87,9 +87,9 @@ them to the maintainer after triage, since a fix can change what the host must c
     directory, and removes it with `git worktree remove --force` in a `trap` set
     first — never `git worktree prune`;
   - writes the commit it checked (`git rev-parse HEAD`) at the top of the log;
-  - for anything compose, goes through `make`, which supplies `MCP_SECRETS`, and
-    symlinks the main checkout's `.env` and `models/` into the worktree, since the
-    Makefile passes no `--env-file`;
+  - for anything compose, goes through `make`, which supplies `MCP_SECRETS` and
+    `GIT_SECRETS`, and symlinks the main checkout's `.env` and `models/` into the
+    worktree, since the Makefile passes no `--env-file`;
   - before it starts the control plane, runs `make backup`, because the store's volume
     is the live one; and ends by saying the live stack may now be the branch's, and
     what puts it back from the main checkout:

@@ -22,20 +22,25 @@ WORKFLOW = ROOT / ".github" / "workflows" / "check.yml"
 
 # The images that ship. Each must be found among the python-based Dockerfiles, so a FROM
 # that changes form (an ARG, a digest) fails rather than dropping out of the comparison.
+# SERVICES install a requirements.txt, which test_service_pins.py holds; the git service
+# is stdlib only, so it installs none and is held here alone.
 SERVICES = ("control-plane", "control-plane-ui", "task-registry", "tasks-ui",
             "tool-gateway")
+IMAGES = (*SERVICES, "proxies/git")
 
 _FROM = re.compile(r"^\s*FROM\s+(.*)$", re.MULTILINE)
 _PYTHON_BASE = re.compile(r"^python:(\d+\.\d+)-slim$")
 
 
 def dockerfile_minors(root: Path) -> dict[str, str]:
-    """Each ``*/Dockerfile`` under ``root`` whose base is Python, by directory, to the
-    ``X.Y`` of its ``python:X.Y-slim`` base. A FROM that names python in any other form
-    fails, as does a file whose FROM lines disagree."""
+    """Each ``*/Dockerfile`` and ``*/*/Dockerfile`` under ``root`` whose base is Python,
+    by directory relative to ``root``, to the ``X.Y`` of its ``python:X.Y-slim`` base. A
+    FROM that names python in any other form fails, as does a file whose FROM lines
+    disagree. No deeper, which would walk into worktrees."""
     minors: dict[str, str] = {}
-    for path in sorted(root.glob("*/Dockerfile")):
-        label = f"{path.parent.name}/Dockerfile"
+    for path in sorted([*root.glob("*/Dockerfile"), *root.glob("*/*/Dockerfile")]):
+        directory = path.parent.relative_to(root).as_posix()
+        label = f"{directory}/Dockerfile"
         found = set()
         for line in _FROM.findall(path.read_text()):
             words = line.split()
@@ -51,11 +56,11 @@ def dockerfile_minors(root: Path) -> dict[str, str]:
         if len(found) > 1:
             raise AssertionError(f"{label}: FROM names several Pythons: {sorted(found)}")
         if found:
-            minors[path.parent.name] = found.pop()
+            minors[directory] = found.pop()
     return minors
 
 
-def image_minor(root: Path, services: tuple[str, ...] = SERVICES) -> str:
+def image_minor(root: Path, services: tuple[str, ...] = IMAGES) -> str:
     """The one Python minor every python-based Dockerfile under ``root`` is built on."""
     minors = dockerfile_minors(root)
     missing = [s for s in services if s not in minors]
@@ -212,6 +217,11 @@ class RepoTests(unittest.TestCase):
                          image_minor(ROOT),
                          "check.yml's PYTHON_VERSION is not the minor the service "
                          "Dockerfiles are built FROM; a bump moves both")
+
+    def test_every_python_image_is_listed(self):
+        # The list is what keeps an image whose FROM changes form from dropping out
+        # of the comparison, so an image missing from it is held by nothing.
+        self.assertEqual(sorted(dockerfile_minors(ROOT)), sorted(IMAGES))
 
 
 # A minimal checks job in the workflow's shape, edited per fixture below.
@@ -424,7 +434,7 @@ class DockerfileFixtureTests(unittest.TestCase):
     def build(self, tags: dict[str, str]) -> Path:
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for service, base in tags.items():
-            (tmp / service).mkdir()
+            (tmp / service).mkdir(parents=True)
             (tmp / service / "Dockerfile").write_text(
                 f"# a comment\nFROM {base}\nRUN true\n")
         return tmp
@@ -471,6 +481,12 @@ class DockerfileFixtureTests(unittest.TestCase):
     def test_a_service_off_python_entirely(self):
         self.fails({"acme": "python:3.14-slim", "widgets": "$BASE"},
                    "no FROM python:<X.Y>-slim in widgets/Dockerfile")
+
+    def test_a_nested_dockerfile_is_held_and_named_by_its_path(self):
+        root = self.build({"acme": "python:3.14-slim", "proxies/widgets": "python:3.14-slim"})
+        self.assertEqual(image_minor(root, ("acme", "proxies/widgets")), "3.14")
+        self.fails({"acme": "python:3.14-slim", "widgets": "python:3.14-slim",
+                    "proxies/gadgets": "python:3.13-slim"}, "disagree")
 
     def test_a_platform_flag_is_read_past(self):
         root = self.build({"acme": "--platform=linux/amd64 python:3.14-slim",

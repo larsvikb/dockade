@@ -50,9 +50,11 @@ Fail-closed, with one deliberate exception:
     crashed would be dialled ungoverned and unaudited. So the hooks are their own
     last line — any error refuses the flow and writes a local audit row.
 
-Control-plane isolation: this proxy is the only component on BOTH sandbox-net and
-a control network, so it — not network segmentation — is what keeps the agent off
-the control plane. It hard-refuses any destination that names a control-plane host
+Control-plane isolation: this proxy is the one component on sandbox-net that dials
+destinations the agent names, and it sits on a control bridge too, so it — not
+network segmentation — is what keeps the agent off the control plane. (The MCP
+gateway and the git service also sit on a bridge each, but dial no destination the
+agent names.) It hard-refuses any destination that names a control-plane host
 or resolves into any control subnet (``_forbidden_reason``), a guard that no rule,
 approval, or port change can widen. The name check runs before anything else; the
 resolve runs only once policy has allowed the name, so the agent cannot use a held or
@@ -289,18 +291,19 @@ _BLOCKED_CIDRS = FORBIDDEN_CIDRS + PRIVATE_CIDRS
 #
 # It exists for exactly one reason, and the reason names its own scope: a
 # control-plane outage must never sever THE AGENT's own API/auth. Only sandbox-net
-# runs the agent, and on it only the dynamic pool: the tool gateway and the llm
-# share the network and are not the agent. Since mcp-net was added, this proxy also
-# serves MCP server containers — third-party images that hold or are handed a
-# credential and never talk to Anthropic at all. Granting them an unheld,
+# runs the agent, and on it only the dynamic pool: the tool gateway, the git service
+# and the llm share the network and are not the agent. Since mcp-net was added, this
+# proxy also serves MCP server containers — third-party images that hold or are
+# handed a credential and never talk to Anthropic at all — and since git-egress-net,
+# the git service's upstream, class `git`. Granting either an unheld,
 # centrally-unaudited tunnel to api.anthropic.com would hand the one component whose
 # compromise this topology plans for the one egress path the policy authority never
 # sees.
 #
 # Default mirrors sandbox-net's dynamic pool in docker-compose.yml, not its subnet:
-# the tool gateway and the llm are pinned below the pool, so a process in either is
-# not the agent and does not get its lifeline (tests/test_topology.py holds the two
-# together). Unlike EGRESS_FORBIDDEN_CIDRS there is no startup assertion,
+# the tool gateway, the git service and the llm are pinned below the pool, so a
+# process in any of them is not the agent and does not get its lifeline
+# (tests/test_topology.py holds the two together). Unlike EGRESS_FORBIDDEN_CIDRS there is no startup assertion,
 # because emptying this one fails the SAFE way: no client qualifies, the lifeline
 # is off, and every host — Anthropic's included — goes to the control plane and is
 # centrally audited. The cost of that is outage resilience, not containment, which

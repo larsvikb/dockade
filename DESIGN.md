@@ -20,10 +20,12 @@ audited.**
   authorize each connection. An unknown host is **held** for a human, who approves or
   rejects it in a small loopback **UI**; no decision → default-deny after a timeout.
 - The agent **cannot reach the control plane**: it's on separate internal networks the
-  sandbox isn't attached to. Two components touch both sides — the egress proxy and the
-  MCP gateway — and neither relays: the proxy hard-refuses a control subnet as a
-  destination, and the gateway serves the agent on one address and dials the control
-  plane only to ask about a tool call, so there is no relay in it to turn.
+  sandbox isn't attached to. Three components touch both sides — the egress proxy, the
+  MCP gateway and the git service — and none relays: the proxy hard-refuses a control
+  subnet as a destination, the gateway serves the agent on one address and dials the
+  control plane only to ask about a tool call, and the git service dials the control
+  plane only to ask about a repo and fetches from one fixed origin through the proxy,
+  so neither of those two has a relay in it to turn.
 
 Two agent **tiers**: **tier 1** is a cloud agent with governed egress through the proxy,
 one launcher per vendor's CLI (Claude's and Antigravity's are built); **tier 2** is a local-LLM agent
@@ -141,9 +143,12 @@ puts one back.
 
 ### Data plane — governed proxies/tools
 Single-purpose services that **enforce** policy pulled from the control plane
-and **escalate unknowns** to it. Dual-homed on sandbox-net (serve agent) and a
-control net (talk to control plane — the egress proxy uses `authorize-net`, a
-narrowed one; see Governance surfaces); outbound ones also on egress-net. Examples:
+and **escalate unknowns** to it. Each is on sandbox-net (serve agent) and on a
+narrowed control bridge of its own (ask the control plane — `authorize-net` for the
+egress proxy, `tool-authorize-net` for the MCP gateway, `git-authorize-net` for the
+git service; see Governance surfaces). Only the egress proxy is on egress-net; a
+service that needs the outside goes through the proxy, over an internal net of its
+own (`git-egress-net` for the git service). Examples:
 - HTTP egress proxy (domain/URL allow-block, hold-for-approval, logging)
 - git / repo access
 - secrets broker (scoped credentials never exposed to the sandbox)
@@ -167,7 +172,7 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
 - `sandbox-net` (`internal: true`) — sandbox ↔ all data-plane services (governed
   + ungoverned). The agent lives only here.
 - `control-net` (`internal: true`) — the MANAGEMENT path: control plane ↔
-  control-plane-ui, and later the git/secrets brokers. Sandbox not attached, and
+  control-plane-ui, and later the secrets broker. Sandbox not attached, and
   neither is the egress proxy.
 - `authorize-net` (`internal: true`) — the AUTHORIZE path, one conversation only:
   egress proxy → the control plane's `/authorize` listener. Exists so the proxy
@@ -184,8 +189,15 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
 - `git-authorize-net` (`internal: true`) — the git service's authorize path, one
   conversation only: git service → the control plane's `/git/authorize` listener.
   Its own bridge rather than sharing `authorize-net` or `tool-authorize-net`, so no
-  two enforcers share a bridge. The control plane is its only member until the git
-  service joins. Sandbox not attached.
+  two enforcers share a bridge. Two members: the control plane and the git service.
+  Sandbox not attached.
+- `git-egress-net` (`internal: true`) — the git service's upstream path, one
+  conversation only: git service → the egress proxy, to reach github.com. Its own
+  network because the proxy's ingress network is what names a client: this subnet is
+  client class `git` (see "Policy is scoped to a client class"), so github.com is
+  allowed for the git service by a rule no other client shares. Inside the private
+  range the relay guard refuses, so the proxy's leg here is only ever dialled.
+  Sandbox not attached.
 - `mcp-net` (`internal: true`) — the MCP data path, two conversations only: the MCP
   gateway dialing the server containers, in the catalogue or not (`make mcp-tools`
   probes a server from the gateway's side), and the task registry's agent listener
@@ -220,9 +232,11 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
 **Status:** every network above is implemented. `sandbox-net` (internal) and
 `egress-net` carry the agent and the sole egress; the internal control nets carry
 the control path, split by surface — one shared management path and one
-single-conversation bridge per enforcer. The egress proxy is **quadruple-homed**
-(sandbox-net + egress-net + authorize-net + mcp-net) — note `authorize-net`, not
-`control-net`, and note that the `mcp-net` leg exists only to be DIALED. The
+single-conversation bridge per enforcer. The egress proxy is **quintuple-homed**
+(sandbox-net + egress-net + authorize-net + mcp-net + git-egress-net) — note
+`authorize-net`, not `control-net`, and note that the `mcp-net` and `git-egress-net`
+legs exist only to be DIALED. The git service is **triple-homed** (`sandbox-net` +
+`git-authorize-net` + `git-egress-net`), served on the first alone. The
 control-plane **backend** is **quadruple-homed**
 (control-net + authorize-net + tool-authorize-net + git-authorize-net) and fully
 internal (no `sandbox-net`, no `egress-net`, no published port), serving a
@@ -1041,13 +1055,15 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   ever disabled and replaced by the `websearch` skill. While built-in WebSearch
   stays enabled, no backend is required. Would be a third-party search API via the
   egress proxy with a read-only key.
-- **Git path** — owned by the governed git service *(not built yet — see "Status")*:
-  clone/fetch and push, so commits land with their own SHAs, messages and history (see
-  "Git service — the governed git path"). The MCP gateway owns PR objects (create and
-  update), and the GitHub API file-writing tools stay the operator's per-tool policy,
-  default-deny. Until the git service is built, the transitional allowlist lets clone
-  and fetch reach GitHub over HTTPS through the egress proxy. A push token is a
-  write-capable credential and never enters the sandbox.
+- **Git path** — owned by the governed git service: clone/fetch *(built; the sandbox
+  is not pointed at it yet — see "Status")* and push *(not built yet)*, so commits land
+  with their own SHAs, messages and history (see "Git service — the governed git
+  path"). The MCP gateway owns PR objects (create and update), and the GitHub API
+  file-writing tools stay the operator's per-tool policy, default-deny. Until the
+  sandbox fetches through the git service, the transitional allowlist lets clone and
+  fetch reach GitHub over HTTPS through the egress proxy. A push token is a
+  write-capable credential and never enters the sandbox; a read token for a private
+  repo lives in the git service alone.
 - **MCP gateway** *(see "MCP gateway")* — the sole MCP surface offered to
   the sandbox, exposing a curated tool set from configured MCP servers under
   per-tool allow/deny/ask policy. It holds those servers' credentials so the
@@ -1090,7 +1106,8 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   URL-and-code flow, whose token is a file in `antigravity-sandbox-config`, never
   `GEMINI_API_KEY` or application-default credentials. Low-risk read-only tokens
   (e.g. a search API key) are also acceptable here.
-- Governed / not in sandbox: git push token (held by the git service, when built), MCP
+- Governed / not in sandbox: git read tokens (held by the git service, under
+  `GIT_SECRETS`), the git push token (held by the git service, when push is built), MCP
   server credentials (held by the gateway), any write-capable / high-impact key.
 
 **No secret belongs in the repo's `.env`.** It is the natural place to reach for —
@@ -1227,8 +1244,8 @@ the proxy. Do not "fix" an ipset error by adding capabilities: `ipset`/xtables n
 **The proxy is the sole egress at the network layer.**
 `sandbox-net` is now `internal: true` (no route off-box for anything on it) and a
 separate `egress-net` carries the only internet path, with the egress proxy
-attached to both, among its four legs (default route via egress-net; a stable
-sandbox-net IP the firewall allowlists; the two control legs are in "Networks").
+attached to both, among its five legs (default route via egress-net; a stable
+sandbox-net IP the firewall allowlists; the other three are in "Networks").
 The in-container firewall is now **defense-in-depth**
 rather than the sole boundary: even if it failed, the sandbox has no route out.
 The launcher refuses to start a sandbox on an internal `sandbox-net` when no
@@ -1294,7 +1311,7 @@ the property that a bypass of one enforcer reaches a policy query and not anothe
 enforcer's surface.
 
 `control-net` stays hard-`internal` because it is the **shared** control path for
-the whole governed data plane (the UI today; git/secrets proxies later), and egress
+the whole governed data plane (the UI today; a secrets broker later), and egress
 is granted **only** by `egress-net` membership — a non-internal `control-net` would
 silently hand ungoverned egress to every service on it (see "Networks"). Publishing
 a host port, though, forces *some* non-internal surface, so `control-ui-net`
@@ -1437,11 +1454,14 @@ compose declares, non-overlapping, and equal to the lifeline's range for the age
 class.
 
 On sandbox-net the agent's class is the network's dynamic pool (`ip_range`), not its
-subnet, because infra shares that network: the tool gateway and the llm are pinned
-below the pool, so their traffic through the proxy is unclassified (held, never a
-standing grant, attributed to its own address) and never takes the lifeline. The pool
-is still a topology fact compose declares, and it also keeps Docker from handing a
-sandbox an infra address while that service is down.
+subnet, because infra shares that network: the tool gateway, the git service and the
+llm are pinned below the pool, so their traffic through the proxy is unclassified
+(held, never a standing grant, attributed to its own address) and never takes the
+lifeline. The pool is still a topology fact compose declares, and it also keeps Docker
+from handing a sandbox an infra address while that service is down. The git service
+fetches through the proxy over a network of its own instead, `git-egress-net`, which
+is class `git`: its upstream is a third population, so github.com allowed for it is
+allowed for nothing else.
 
 **Every cloud agent tier shares the agent class.** A Codex or Antigravity sandbox on
 sandbox-net lands in the same pool as Claude's, and that is the decision, not an
@@ -2662,9 +2682,40 @@ the repo only as far as the image's file goes.
 
 ### Git service — the governed git path
 
-Decided on 2026-12-20; not built yet (see "Status"). The service owns branch refs and
-commits — fetch and push — while the MCP gateway owns PR objects (create and update).
-`merge_pull_request` stays denied, and merging stays the operator's step.
+Decided on 2026-12-20; fetch is built, push is not (see "Status"). The service owns
+branch refs and commits — fetch and push — while the MCP gateway owns PR objects
+(create and update). `merge_pull_request` stays denied, and merging stays the
+operator's step.
+
+**Why a new enforcer, and not the egress proxy.** The proxy tunnels TLS and sees a
+host, so the most it can decide is "github.com", which is all of GitHub. A repo is in
+the URL path, inside the tunnel. So the git service terminates git's smart HTTP
+itself, on `sandbox-net`, and asks per repo; nothing in it parses git's wire protocol,
+which is why fetch can be a pass-through (`proxies/git/DESIGN.md` has its routes,
+refusal shapes and caps).
+
+**Two bridges and a class.** It asks the control plane on `git-authorize-net`, a
+bridge of its own, for the reason every enforcer has one: no two enforcers share a
+bridge. It fetches through the egress proxy, never with an `egress-net` leg of its
+own, over `git-egress-net`, so the proxy still sees, decides and audits every upstream
+connection, and the ingress network makes the git service a client class of its own,
+`git`. Its `sandbox-net` address is below the pool and in no class, and it never dials
+the proxy there. So two decisions stand between a sandbox and a fetched repo: the
+repo, per class `sandbox`, on the control plane's repo surface, and `github.com`, per
+class `git`, on the egress surface. The second comes from an ordinary egress hold the
+first time, or a rule the operator writes ahead: repo rules have no seed, and the host
+seed fills only an empty store, so writing it any other way would be policy nobody
+approved.
+
+**A held fetch is bounded by the hold, not by git.** git sets no timeout of its own on
+a slow `info/refs` (`NOTES.md` has the measurement), so a held advertisement waits for
+the control plane's `CONTROL_HOLD_TIMEOUT`, which the service's `GIT_CONTROL_TIMEOUT`
+outlasts, as its upstream timeout outlasts the proxy's `EGRESS_CONTROL_TIMEOUT`
+(`tests/test_topology.py` holds both orders). On a fresh store the first fetch can
+wait on two holds in turn, the repo card and then the class `git` egress card, which is
+past the agent's default shell timeout; and an egress card answered allow-once releases
+one connection, so each later request of the fetch raises another. Hence the README's
+advice to write the class `git` rule for github.com ahead.
 
 **Why split ownership.** The commit is the record: review-before-push,
 `Registry task N.` in the body, multi-commit branches, amends after review, and
@@ -2697,8 +2748,8 @@ force in phase 1, and not shown in phase 2.
 
 **Phase 1.** Every push holds on a blocking card showing the branch, old → new SHA,
 force or fast-forward, commit count, subjects and diffstat. The wait is bounded by the
-hold timeout and the agent's shell timeout, not git's client timeout (to be recorded
-with the fetch slice and confirmed for push). The hook's answer reaches git as
+hold timeout and the agent's shell timeout, not git's client timeout (measured for
+fetch in `NOTES.md`; to be confirmed for push). The hook's answer reaches git as
 `remote:` lines, and every decision and upstream result is audited.
 
 **Phase 2 (owned here).** Task 119 keeps the general progressive auto-approval
@@ -3127,11 +3178,11 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | 2c-2 | egress rule editing (atomic mutation) | **done** |
 | 3 | skills + quality-gate hooks in the image | planned |
 | 4 | pull-through package cache | planned |
-| — | governed git path — clone/fetch | planned |
+| — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — the sandbox is not pointed at it yet; GitHub stays open to the agent's class |
 | — | governed git path — push, phase 1 (blocking card, receive-then-push) | planned |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net` |
-| — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` | **done** — control plane is its only member until the git service joins |
+| — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` | **done** |
 | — | GitHub write set — catalogue defaults `GITHUB_READ_ONLY` on (`.env` override offers it behind the gateway, with `deny` as the boundary); per-tool repo scoping; file-writing rules are the operator's | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |
 | — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |
@@ -3195,8 +3246,8 @@ shares with tier 1". What is open here:
   skill (Brave / SerpAPI / Google CSE).
 
 ## Future improvements
-- Dedicated git proxy that speaks the git protocol, per-repo, instead of
-  HTTPS-through-egress — fetch and push (see "Git service — the governed git path").
+- Push through the git service, beside its fetch (see "Git service — the governed git
+  path").
 - Separate test/build runner containers for isolation + parallelism.
 - Selective MITM on credentialed hosts → true brokering so even self-use keys leave the
   sandbox.
@@ -3231,7 +3282,7 @@ which file takes what). A component whose reasoning is its own keeps it beside i
 tier 2 in `opencode-sandbox/DESIGN.md` and `opencode-sandbox/NOTES.md`, the control
 plane in `control-plane/DESIGN.md`, its frontend in `control-plane-ui/DESIGN.md`, the
 egress proxy's relay guard and its side of `/authorize` in `proxies/egress/DESIGN.md`,
-what the MCP gateway shows and runs in `tool-gateway/DESIGN.md`, and who writes what in
+the git service's routes and refusal shapes in `proxies/git/DESIGN.md`, what the MCP gateway shows and runs in `tool-gateway/DESIGN.md`, and who writes what in
 the task registry in `task-registry/DESIGN.md`. Still-planned
 additions to the tree:
 

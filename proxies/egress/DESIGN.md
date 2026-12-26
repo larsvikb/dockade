@@ -19,10 +19,11 @@ root, and this file does not repeat it:
 ## The relay guard — refused whatever policy says
 
 **Control-plane relay guard (the proxy is the bridge, so the proxy must refuse
-it).** The egress proxy is one of two components attached to both `sandbox-net` and
+it).** The egress proxy is one of three components attached to both `sandbox-net` and
 a control network (`authorize-net` — see "The third net" in `DESIGN.md`; it is
-deliberately **not** on `control-net`). The other, the MCP gateway, carries no relay
-to turn (`tool-gateway/app.py`); this one does, so segmentation alone does **not**
+deliberately **not** on `control-net`). The others, the MCP gateway and the git
+service, carry no relay to turn (`tool-gateway/app.py`; `proxies/git/app.py` dials
+one fixed origin, through this proxy); this one does, so segmentation alone does **not**
 isolate the agent from the control plane — the proxy could in principle relay a
 connection onto that network. It therefore hard-refuses any destination that names
 a control-plane host (`control-plane`, `control-plane-ui`) or resolves into **any**
@@ -187,13 +188,15 @@ Everywhere else this proxy is deliberately client-agnostic: it asks the policy
 authority and the authority decides on the host. The lifeline is the one allow that
 skips that call, so who is asking has to be part of it — its justification names its
 own scope, *the agent class*, and only sandbox-net's sandbox pool runs agents — the
-tool gateway and the llm share the network, pinned below the pool. That class is every
+tool gateway, the git service and the llm share the network, pinned below the pool.
+That class is every
 cloud agent tier, so the lifeline is wider than the one tier whose model it serves:
 another tier reaches Anthropic's hosts unheld too, a consequence `DESIGN.md` → "Every
 cloud agent tier shares the agent class" accepts. Since
 `mcp-net`, this proxy also serves MCP server containers, which hold credentials and
-never talk to Anthropic; a host-only check would hand them the sole egress path
-nothing holds and the control plane never records. Enforced by `_is_lifeline` in
+never talk to Anthropic, and since `git-egress-net` the git service, class `git`; a
+host-only check would hand them the sole egress path nothing holds and the control
+plane never records. Enforced by `_is_lifeline` in
 `proxies/egress/addon.py` against `EGRESS_LIFELINE_CIDRS`, whose default
 `tests/test_topology.py` holds equal to that pool (sandbox-net's `ip_range`).
 Emptying it fails the safe way — no client qualifies and every host becomes the

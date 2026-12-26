@@ -226,15 +226,30 @@ the measured result is at the end of this section.
   rather than a map (checked 2026-11-06). Its `external_directory` takes an action
   or a pattern→action map, which is the form `opencode.json` uses to allow reads
   under `/refs`, and opencode 1.19.5 loads it and asks nothing there (measured on the
-  host, 2026-11-06; reading a file under a ref loaded no `AGENTS.md` beside it). When
-  the deprecated key stops loading, that allow is what goes.
-- **Instruction files: first match wins at each level, and they do not stack.** Global is
-  `$XDG_CONFIG/opencode/AGENTS.md`, else `~/.claude/CLAUDE.md`. Project is `AGENTS.md`,
-  else `CLAUDE.md`, else `CONTEXT.md`, walking up from the working directory. A global
-  file and a project file both load; two candidates at the same level do not. The
-  top-level `instructions` array adds more, resolving absolute paths, `~/`, globs, and
-  http(s) URLs — the last fetched with a 5s timeout, so a URL entry in a no-egress tier
-  is a guaranteed 5s stall.
+  host, 2026-11-06; reading a file under a ref loaded no `AGENTS.md` beside it, because
+  `/refs` lies outside the session's directory, where the read-time walk in the next
+  bullet stops: that reason is read from the 1.19.6 source, the measurement was on
+  1.19.5). When the deprecated key stops loading, that allow is what goes.
+- **Instruction files: first match wins at each level, and names within one directory do
+  not stack.** Global is `$XDG_CONFIG/opencode/AGENTS.md`, else `~/.claude/CLAUDE.md`.
+  Project is `AGENTS.md`, else `CLAUDE.md`, else `CONTEXT.md`, walking up from the
+  working directory. A global file and a project file both load; two candidates at the
+  same level do not. The top-level `instructions` array adds more, resolving absolute
+  paths, `~/`, globs, and http(s) URLs — the last fetched with a 5s timeout, so a URL
+  entry in a no-egress tier is a guaranteed 5s stall.
+  At read time too (read from source at tag v1.19.6, not measured, 2026-12-26): `resolve`
+  in `packages/opencode/src/session/instruction.ts`, called from
+  `packages/opencode/src/tool/read.ts`, walks up from the file read to the session's
+  directory, exclusive, and on a text read attaches the first of `AGENTS.md`, `CLAUDE.md`,
+  `CONTEXT.md` in each directory as a system-reminder after the file's contents. These do
+  stack across directories. A file is attached once per conversation: one already loaded
+  at launch, or by an earlier read whose output has not been compacted, is skipped. An
+  image or PDF read runs the same walk and records what it found as loaded but shows none
+  of it, so an image or PDF read beside a component's file marks that file loaded without
+  showing it, and a later text read there skips it until compaction. `CLAUDE.md` drops
+  out only under opencode's disable-Claude-Code-prompt flag, which nothing here sets. So
+  a session started at the repo root reads a component's `CLAUDE.md` once it reads a
+  file beside it.
 - **opencode parses the file as JSONC**, so comments would load fine — but this repo's
   `make consistency` reads it with Python's `json.load`, which would not.
 

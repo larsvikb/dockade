@@ -416,7 +416,7 @@ def _list_pending() -> list[dict]:
 # surface"). Its holds BLOCK, as egress holds do, so they reuse the registry above
 # whole: the caps, the deadline, the grouping (tagged `repo`), the saturation account.
 # Their rim is their own: the repo tables, a card with no allow-once, and an upload
-# that is never held. No route calls this yet; the git service's bridge will.
+# that is never held. Called by ``api_git.git_authorize``.
 
 #: The one git service the surface allows, a fetch. Push (`git-receive-pack`) is
 #: not served yet (DESIGN.md, "Git service — the governed git path").

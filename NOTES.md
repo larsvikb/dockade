@@ -1752,6 +1752,13 @@ every run with no errors or warnings, and timings in the same band (561 to 604 m
 362 to 394 ms for the registry). `capture_signals` is byte-identical between 0.54.0
 and 0.58.0, and the opt-in `timeout_lame_duck` defaults to `0`.
 
+Re-measured on uvicorn **0.58.0** (2026-12-25) with the control plane's four
+listeners (`authorize`, `tool`, `git`, `management`) on ephemeral loopback ports in
+a venv with `control-plane/requirements.txt`: five runs of `kill -TERM` gave four
+`Finished server process` lines every run, return code `-15`, no tracebacks, errors
+or warnings, and elapsed times of 776, 794, 787, 796 and 790 ms (~200 ms above three
+listeners, one more nested `capture_signals` step).
+
 The corollary is the part worth writing down: hand-rolled handlers added "to be
 safe" do nothing here. `loop.add_signal_handler` installs through asyncio's own
 `signal.signal` hook, which `capture_signals` then displaces, so a handler

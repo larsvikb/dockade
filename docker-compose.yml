@@ -102,6 +102,28 @@ networks:
     ipam:
       config:
         - subnet: 172.27.0.0/24
+  # The git service's AUTHORIZE path. internal:true. Carries exactly one
+  # conversation: the git service asking the control plane whether a fetch of a repo
+  # may proceed.
+  #
+  # A separate bridge rather than sharing authorize-net or tool-authorize-net,
+  # because no two enforcers share a bridge: a bypassed egress proxy must not reach
+  # repo holds under the shared caps, and a compromised git service must not reach
+  # the gateway's claim endpoint. The control plane binds this network's address
+  # alone — app.py refuses to start on a wildcard here, as for the management and
+  # tool listeners.
+  #
+  # The control plane is the only member until the git service joins. The sandbox
+  # is never attached — `make consistency` fails on a launcher that names any
+  # control network, and boundary-check.sh probes this network's address from
+  # inside a running sandbox.
+  git-authorize-net:
+    name: git-authorize-net
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.23.0.0/24
   # MCP data path. internal:true. Carries two conversations and no others: the MCP
   # gateway dialing the MCP server containers, in the catalogue or not, and, while its
   # profile runs, the task registry's agent listener (an operator's `make mcp-tools`
@@ -401,10 +423,10 @@ services:
   # DIFFERENT surface on each: the human reaches the management API over
   # control-net (via the control-plane-ui frontend below, the only other member),
   # the egress proxy reaches /authorize over authorize-net and can reach nothing
-  # else, and the tool gateway reaches its bridge over tool-authorize-net on the
-  # same terms. One port and one bind address per surface, one process — see
-  # app.py's module docstring for why the process cannot be split even though the
-  # sockets must be.
+  # else, the tool gateway reaches its bridge over tool-authorize-net, and the git
+  # service reaches /git/authorize over git-authorize-net on the same terms. One port
+  # and one bind address per surface, one process — see app.py's module docstring
+  # for why the process cannot be split even though the sockets must be.
   control-plane:
     build:
       # Repo root so the Dockerfile can COPY the top-level policies/ seed.
@@ -425,6 +447,10 @@ services:
       # dynamic leg would be a listener that refuses to bind after a reallocation.
       tool-authorize-net:
         ipv4_address: 172.27.0.2
+      # The git service's bridge. Pinned like the others on this service, and
+      # required to be: CONTROL_GIT_BIND below names this exact address.
+      git-authorize-net:
+        ipv4_address: 172.23.0.2
     environment:
       # The management listener binds THIS ADDRESS ALONE, which is the mechanism
       # that keeps it off authorize-net — a wildcard bind would serve `resolve` to
@@ -439,6 +465,11 @@ services:
       # wildcard would put it within the egress proxy's reach. app.py refuses to
       # start on a wildcard here too.
       CONTROL_TOOL_BIND: 172.27.0.2
+      # The git service's bridge binds ONE address for the same reason: repo holds
+      # share the hold registry's caps and raise cards, so serving it on the
+      # wildcard would expose it on the other control networks. app.py refuses to
+      # start on a wildcard here too.
+      CONTROL_GIT_BIND: 172.23.0.2
     volumes:
       - control-state:/var/lib/control-plane
       # The egress proxy's own audit file, READ-ONLY. Not all egress decisions are
@@ -456,16 +487,17 @@ services:
     # /healthz on the AUTHORIZE listener (8091), which is the one the proxy's
     # service_healthy gate is actually about. Probed over loopback, which reaches it
     # because that listener binds the wildcard and OnlyFrom admits loopback. It is
-    # the ONLY one of the three that
+    # the ONLY listener that
     # is probeable from here, and by construction: the management listener binds
-    # 172.31.0.2 alone and the gateway's bridge binds 172.27.0.2 alone, which is the
-    # same single-address rule that keeps each off the others' networks. The tool
-    # bridge therefore has no health probe at all — worth stating, because that is a
-    # consequence of the bind rule rather than an omission, and the probe that would
-    # fix it would have to come from the gateway's side of the bridge.
+    # 172.31.0.2 alone, the gateway's bridge binds 172.27.0.2 alone, and the git
+    # service's bridge binds 172.23.0.2 alone, which is the same single-address rule
+    # that keeps each off the others' networks. The tool and git bridges therefore
+    # have no health probe from here — worth stating, because that is a consequence
+    # of the bind rule rather than an omission, and any probe for them would have to
+    # come from their own side of the bridge.
     #
     # `main` seeds the policy rules and expires stale approvals BEFORE any of the
-    # three sockets bind, so "answers /healthz" is strictly later, and more
+    # sockets bind, so "answers /healthz" is strictly later, and more
     # meaningful, than "container started". This is the health gate the other two
     # services wait on.
     #
@@ -500,7 +532,8 @@ services:
     security_opt:
       - no-new-privileges:true
     # Not a router between its legs: with forwarding on, a neighbour that could add a
-    # route would cross between control-net, authorize-net and tool-authorize-net.
+    # route would cross between control-net, authorize-net, tool-authorize-net and
+    # git-authorize-net.
     sysctls:
       net.ipv4.ip_forward: "0"
 
@@ -546,7 +579,7 @@ services:
     #
     # This is the ONLY port `make up` publishes; the tasks UI's, behind the `tasks`
     # profile, is the one other — everything else (the proxy's 8080, the control
-    # plane's 8090/8091, the model server's 8080) is container-internal on a network
+    # plane's listeners, the model server's 8080) is container-internal on a network
     # the host does not join. So these are also the only things here that can collide
     # with whatever else the operator is running, which is why each is a variable: a
     # collision should cost an env var, not an edit. DOCKADE_UI_PORT overrides this one.

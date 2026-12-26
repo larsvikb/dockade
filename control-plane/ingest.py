@@ -554,7 +554,7 @@ def _report(about: str, reason: str) -> None:
     ``store._audit`` mirrors it to stdout. ``about`` is a stream's name, or "loop".
 
     Blocking, so never called on the event loop: a locked store holds a write for up to
-    its busy timeout, and the loop serves all three listeners. Never raises: the store
+    its busy timeout, and the loop serves every listener. Never raises: the store
     this reports on may be the thing failing, and then the plain line on stdout is all
     that is left (the recovery row's "since" marks the gap afterwards)."""
     try:

@@ -1920,22 +1920,16 @@ class MarketplaceFreshnessTests(unittest.TestCase):
 
     def _no_git_path(self) -> str:
         bin_dir = self.root / "nogit-bin"
-        bin_dir.mkdir(exist_ok=True)
-        for tool in os.listdir("/usr/bin"):
-            if tool == "git":
-                continue
-            target = Path("/usr/bin") / tool
-            link = bin_dir / tool
-            if not link.exists():
-                link.symlink_to(target)
-        for p in ("/bin",):
-            if Path(p).is_dir():
-                for tool in os.listdir(p):
-                    if tool == "git":
-                        continue
-                    link = bin_dir / tool
-                    if not link.exists():
-                        link.symlink_to(Path(p) / tool)
+        bin_dir.mkdir()
+        for tool in (
+            "bash", "cat", "chmod", "cut", "date", "dirname", "basename",
+            "env", "find", "grep", "head", "ls", "mkdir", "mktemp", "pwd",
+            "readlink", "realpath", "rm", "sed", "sort", "stat", "tail",
+            "tr", "wc",
+        ):
+            found = shutil.which(tool)
+            if found:
+                (bin_dir / tool).symlink_to(found)
         return str(bin_dir)
 
     def _git_shim(self, name: str, unset_var: str) -> str:
@@ -2187,6 +2181,7 @@ class MarketplaceFreshnessTests(unittest.TestCase):
         nogit = self._no_git_path()
         proc, args, lines, status = self._run(extra_env={"PATH": nogit})
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("command not found", proc.stderr)
         self.assertEqual(proc.stderr, "")
         self.assertEqual(args, ["-v", f"{self.markets}:/marketplaces:ro"])
         self.assertEqual(lines, [])

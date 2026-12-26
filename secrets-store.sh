@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Per-secret age store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (0700),
 # unlocked on demand to $XDG_RUNTIME_DIR/dockade/secrets (tmpfs, 0700).
+# Optional non-secret <server>.expiry files sit beside the secrets in plaintext.
 set -euo pipefail
 
 CONFIG_HOME="${DOCKADE_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/dockade}"
@@ -129,6 +130,17 @@ cmd_init() {
             chmod 0600 "$tmp/${base}.json.age"
             echo "imported $base -> $STORE/${base}.json.age"
         done
+        for f in "$PLAIN"/*.expiry; do
+            [[ -e "$f" ]] || continue
+            base="$(basename "$f" .expiry)"
+            if ! valid_server_name "$base"; then
+                echo "ERROR: $f: '$base' is not a valid server name." >&2
+                exit 1
+            fi
+            cp "$f" "$tmp/${base}.expiry"
+            chmod 0600 "$tmp/${base}.expiry"
+            echo "imported $base expiry -> $STORE/${base}.expiry"
+        done
     fi
 
     mv "$tmp" "$STORE"
@@ -137,8 +149,181 @@ cmd_init() {
     echo "Initialized secrets store at $STORE. Delete plaintext files under $PLAIN once verified."
 }
 
+# Parse EXPIRES (ISO 8601 stamp, naive read in host local time, or epoch seconds)
+# or IN (duration such as 55m, 1h, 1h30m, 90s, 2d). Outputs "<RFC3339 UTC>\t<left>"
+# or exits non-zero with an error message on stderr.
+parse_expiry() {
+    python3 - "${EXPIRES:-}" "${IN:-}" <<'PY'
+import datetime
+import math
+import re
+import sys
+import time
+
+expires_raw, in_raw = sys.argv[1], sys.argv[2]
+if expires_raw and in_raw:
+    sys.exit("ERROR: give only one of EXPIRES or IN.")
+if not expires_raw and not in_raw:
+    sys.exit("ERROR: give EXPIRES or IN.")
+
+now = time.time()
+if in_raw:
+    m = re.fullmatch(
+        r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?",
+        in_raw.strip().replace(" ", ""),
+    )
+    if not m or not any(m.groups()):
+        sys.exit(f"ERROR: invalid IN duration {in_raw!r} (expected e.g. 55m, 1h, 1h30m, 90s, 2d).")
+    days, hours, minutes, seconds = (int(g or 0) for g in m.groups())
+    total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+    if total <= 0:
+        sys.exit(f"ERROR: IN duration {in_raw!r} must be positive.")
+    epoch = math.floor(now) + total
+else:
+    raw = expires_raw.strip()
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw):
+        try:
+            epoch = float(raw)
+        except ValueError:
+            sys.exit(f"ERROR: invalid EXPIRES epoch {raw!r}.")
+        if not math.isfinite(epoch):
+            sys.exit(f"ERROR: invalid EXPIRES epoch {raw!r}.")
+    else:
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            dt = datetime.datetime.fromisoformat(iso)
+        except ValueError as exc:
+            sys.exit(f"ERROR: invalid EXPIRES timestamp {raw!r}: {exc}")
+        if dt.tzinfo is None:
+            # Calling astimezone() on a naive datetime uses the local zone's offset
+            # for THAT date (honouring DST), rather than today's fixed offset.
+            dt = dt.astimezone(datetime.timezone.utc)
+        else:
+            dt = dt.astimezone(datetime.timezone.utc)
+        epoch = dt.timestamp()
+        if not math.isfinite(epoch):
+            sys.exit(f"ERROR: invalid EXPIRES timestamp {raw!r}.")
+
+try:
+    stamp = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+except (OverflowError, OSError, ValueError):
+    sys.exit(f"ERROR: EXPIRES timestamp {expires_raw or in_raw!r} is out of range.")
+if math.floor(epoch) <= math.floor(now):
+    sys.exit(f"ERROR: expiry {stamp} is in the past.")
+rem = max(0, int(epoch - now))
+days, rem = divmod(rem, 86400)
+hours, rem = divmod(rem, 3600)
+minutes, secs = divmod(rem, 60)
+parts = []
+if days:
+    parts.append(f"{days}d")
+if hours:
+    parts.append(f"{hours}h")
+if minutes:
+    parts.append(f"{minutes}m")
+if secs and not parts:
+    parts.append(f"{secs}s")
+left = " ".join(parts) or "<1s"
+print(f"{stamp}\t{left}")
+PY
+}
+
+write_expiry_file() {
+    local dir="$1" server="$2" stamp="$3" tmp
+    umask 077
+    tmp="$(mktemp "$dir/.${server}.expiry.XXXXXX")"
+    if ! printf '{"expires_at":"%s"}\n' "$stamp" > "$tmp"; then
+        rm -f "$tmp"
+        exit 1
+    fi
+    chmod 0600 "$tmp"
+    mv "$tmp" "$dir/${server}.expiry"
+}
+
+is_unlocked_tmpfs() {
+    local dir="$1"
+    [[ -n "$dir" && ! -L "$dir" ]] && is_tmpfs "$dir" && [[ -s "$dir/$EPOCH_FILE" ]]
+}
+
+cmd_expiry() {
+    local server="${1:-}" parsed stamp left unlocked target_dir removed=0
+    local n=0
+    if ! valid_server_name "$server"; then
+        echo "ERROR: '$server' is not a valid server name (lowercase letters, digits and '-', 1-63 chars)." >&2
+        exit 1
+    fi
+    [[ -n "${EXPIRES:-}" ]] && (( n += 1 ))
+    [[ -n "${IN:-}" ]] && (( n += 1 ))
+    [[ -n "${CLEAR:-}" ]] && (( n += 1 ))
+    if (( n == 0 )); then
+        echo "ERROR: give one of EXPIRES, IN, or CLEAR=1." >&2
+        exit 1
+    fi
+    if (( n > 1 )); then
+        echo "ERROR: give only one of EXPIRES, IN, or CLEAR=1." >&2
+        exit 1
+    fi
+    if [[ -n "${CLEAR:-}" ]]; then
+        if [[ "$CLEAR" != "1" ]]; then
+            echo "ERROR: CLEAR must be 1." >&2
+            exit 1
+        fi
+        if [[ -d "$STORE" ]]; then
+            if [[ -e "$STORE/${server}.expiry" || -L "$STORE/${server}.expiry" ]]; then
+                rm -f "$STORE/${server}.expiry"
+                echo "removed $STORE/${server}.expiry"
+                removed=1
+            fi
+            unlocked="${MCP_SECRETS:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/dockade/secrets}}"
+            if is_unlocked_tmpfs "$unlocked"; then
+                if [[ -e "$unlocked/${server}.expiry" || -L "$unlocked/${server}.expiry" ]]; then
+                    rm -f "$unlocked/${server}.expiry"
+                    echo "removed $unlocked/${server}.expiry"
+                    removed=1
+                fi
+            fi
+            if [[ -e "$PLAIN/${server}.expiry" || -L "$PLAIN/${server}.expiry" ]]; then
+                rm -f "$PLAIN/${server}.expiry"
+                echo "removed $PLAIN/${server}.expiry"
+                removed=1
+            fi
+        else
+            target_dir="${MCP_SECRETS:-$PLAIN}"
+            if [[ -e "$target_dir/${server}.expiry" || -L "$target_dir/${server}.expiry" ]]; then
+                rm -f "$target_dir/${server}.expiry"
+                echo "removed $target_dir/${server}.expiry"
+                removed=1
+            fi
+        fi
+        if (( ! removed )); then
+            echo "no expiry record for '$server' to clear"
+        fi
+        return 0
+    fi
+
+    parsed="$(parse_expiry)"
+    stamp="${parsed%%$'\t'*}"
+    left="${parsed#*$'\t'}"
+    if [[ -d "$STORE" ]]; then
+        write_expiry_file "$STORE" "$server" "$stamp"
+        unlocked="${MCP_SECRETS:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/dockade/secrets}}"
+        if is_unlocked_tmpfs "$unlocked"; then
+            write_expiry_file "$unlocked" "$server" "$stamp"
+        fi
+    else
+        target_dir="${MCP_SECRETS:-$PLAIN}"
+        if [[ ! -d "$target_dir" ]]; then
+            echo "ERROR: secrets directory $target_dir does not exist — run 'make secrets-dir' first." >&2
+            exit 1
+        fi
+        write_expiry_file "$target_dir" "$server" "$stamp"
+    fi
+    echo "recorded $server expiry: $stamp (in $left)"
+}
+
 cmd_set() {
     local server="${1:-}" payload recipient unlocked tmp_age="" tmp_plain=""
+    local expiry_parsed="" expiry_stamp="" expiry_left=""
     if ! valid_server_name "$server"; then
         echo "ERROR: '$server' is not a valid server name (lowercase letters, digits and '-', 1-63 chars)." >&2
         exit 1
@@ -146,6 +331,11 @@ cmd_set() {
     if [[ ! -d "$STORE" || ! -r "$STORE/recipient" ]]; then
         echo "ERROR: no secrets store at $STORE — run 'make secrets-init' first." >&2
         exit 1
+    fi
+    if [[ -n "${EXPIRES:-}" || -n "${IN:-}" ]]; then
+        expiry_parsed="$(parse_expiry)"
+        expiry_stamp="${expiry_parsed%%$'\t'*}"
+        expiry_left="${expiry_parsed#*$'\t'}"
     fi
     require_age
     payload="$(cat)"
@@ -171,7 +361,7 @@ cmd_set() {
     _SET_TMP_AGE=""
 
     unlocked="${MCP_SECRETS:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/dockade/secrets}}"
-    if [[ -n "$unlocked" && ! -L "$unlocked" ]] && is_tmpfs "$unlocked" && [[ -s "$unlocked/$EPOCH_FILE" ]]; then
+    if is_unlocked_tmpfs "$unlocked"; then
         tmp_plain="$(mktemp "$unlocked/.${server}.json.XXXXXX")"
         _SET_TMP_PLAIN="$tmp_plain"
         printf '%s\n' "$payload" > "$tmp_plain"
@@ -181,6 +371,13 @@ cmd_set() {
     fi
     payload=""
     trap - EXIT
+    if [[ -n "$expiry_stamp" ]]; then
+        write_expiry_file "$STORE" "$server" "$expiry_stamp"
+        if is_unlocked_tmpfs "$unlocked"; then
+            write_expiry_file "$unlocked" "$server" "$expiry_stamp"
+        fi
+        echo "recorded $server expiry: $expiry_stamp (in $expiry_left)"
+    fi
 }
 
 cmd_unlock() {
@@ -249,6 +446,20 @@ cmd_unlock() {
         fi
     done
     identity=""
+
+    for f in "$STORE"/*.expiry; do
+        [[ -e "$f" ]] || continue
+        name="$(basename "$f")"
+        tmp_out="$(mktemp "$unlocked/.${name}.XXXXXX")"
+        if cp "$f" "$tmp_out"; then
+            chmod 0600 "$tmp_out"
+            mv "$tmp_out" "$unlocked/$name"
+        else
+            rm -f "$tmp_out"
+            echo "ERROR: failed to copy $f to $unlocked/$name." >&2
+            decrypt_failed=1
+        fi
+    done
 
     for f in "$unlocked"/*.json; do
         [[ -e "$f" ]] || continue
@@ -327,11 +538,12 @@ cmd_perm_check() {
 case "${1:-}" in
     init) shift; cmd_init "$@" ;;
     set) shift; cmd_set "$@" ;;
+    expiry) shift; cmd_expiry "$@" ;;
     unlock) shift; cmd_unlock "$@" ;;
     check-unlocked) shift; cmd_check_unlocked "$@" ;;
     perm-check) shift; cmd_perm_check "$@" ;;
     *)
-        echo "usage: secrets-store.sh {init|set <server>|unlock|check-unlocked|perm-check}" >&2
+        echo "usage: secrets-store.sh {init|set <server>|expiry <server>|unlock|check-unlocked|perm-check}" >&2
         exit 2
         ;;
 esac

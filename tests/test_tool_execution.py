@@ -2939,5 +2939,129 @@ class UnencodableRequestTests(unittest.TestCase):
         self.assertIn("will fail the same way", str(caught.exception))
 
 
+class CredentialExpiryExecutionTests(ExecutionTestCase):
+    """Per-path behaviour when a server's recorded credential expiry has passed."""
+
+    EXPIRED = (1700000000.0, False)   # 2023-11-14 22:13 UTC
+    EXPIRED_TEXT = "2023-11-14 22:13 UTC"
+    FUTURE = (4070908800.0, False)    # 2099-01-01 00:00 UTC
+    NONE = (None, False)
+    UNUSABLE = (None, True)
+
+    def _with_expiry(self, value):
+        return mock.patch.object(self.execute.discovery, "credential_expiry",
+                                 return_value=value)
+
+    def test_allow_and_pin_expired_ask_governance_dial_nothing_and_record(self):
+        for label, answer, want_token in (
+            ("allow", {"decision": "allow", "reason": "rule allow"}, None),
+            ("pin", {"decision": "allow", "reason": "pin", "call_token": CALL_TOKEN},
+             CALL_TOKEN),
+        ):
+            with self.subTest(label):
+                self.asked.clear()
+                self.called.clear()
+                self.answer = answer
+                with self._with_expiry(self.EXPIRED), \
+                        mock.patch.object(self.execute.outcomes, "record") as rec:
+                    res = self.execute.call("mcp-github__get_issue", {"id": 1},
+                                            "172.30.0.5")
+                self.assertEqual([p for p, _ in self.asked], ["/tool/authorize"])
+                self.assertEqual(self.called, [])
+                body = self.unwrap(res)
+                self.assertIs(body["isError"], False)
+                self.assertEqual(
+                    self.text(res),
+                    f"Credential needed for mcp-github: the credential for mcp-github "
+                    f"expired at {self.EXPIRED_TEXT} (recorded on the host), so "
+                    f"get_issue was not called and nothing ran. This is not a refusal "
+                    f"and there is nothing to resume — tell the operator to renew the "
+                    f"credential for mcp-github (and update its recorded expiry), then "
+                    f"call get_issue again once it is renewed.")
+                rec.assert_called_once()
+                self.assertEqual(rec.call_args.args[:3],
+                                 ("credential-needed", "mcp-github", "get_issue"))
+                self.assertEqual(rec.call_args.kwargs["call_token"], want_token)
+                self.assertEqual(rec.call_args.kwargs["wire"], res.wire)
+
+    def test_deny_still_wins_when_credential_expired(self):
+        self.answer = {"decision": "deny", "reason": "blocked by policy"}
+        with self._with_expiry(self.EXPIRED), \
+                mock.patch.object(self.execute.outcomes, "record") as rec:
+            res = self.execute.call("mcp-github__delete_repo", {}, "172.30.0.5")
+        self.assertEqual(self.called, [])
+        self.assertIs(self.unwrap(res)["isError"], True)
+        self.assertIn("Denied:", self.text(res))
+        rec.assert_not_called()
+
+    def test_future_none_and_unusable_records_dial_normally(self):
+        self.answer = {"decision": "allow", "reason": "rule allow"}
+        for label, value in (("future", self.FUTURE), ("none", self.NONE),
+                             ("unusable", self.UNUSABLE),
+                             ("unusable-with-past-epoch", (1700000000.0, True))):
+            with self.subTest(label):
+                self.called.clear()
+                with self._with_expiry(value):
+                    res = self.execute.call("mcp-github__get_issue", {"id": 1},
+                                            "172.30.0.5")
+                self.assertEqual(len(self.called), 1)
+                self.assertEqual(self.text(res), "the issue")
+
+    def test_expiry_at_exact_now_is_expired(self):
+        self.answer = {"decision": "allow", "reason": "rule allow"}
+        with self._with_expiry(self.EXPIRED), \
+                mock.patch.object(self.execute.time, "time",
+                                  return_value=self.EXPIRED[0]), \
+                mock.patch.object(self.execute.outcomes, "record") as rec:
+            res = self.execute.call("mcp-github__get_issue", {"id": 1}, "172.30.0.5")
+        self.assertEqual(self.called, [])
+        self.assertIs(self.unwrap(res)["isError"], False)
+        self.assertIn("Credential needed for mcp-github:", self.text(res))
+        rec.assert_called_once()
+
+    def test_run_first_expired_dials_nothing_discards_and_retires_ask(self):
+        self.answer = {"decision": "run_first", "resume_token": TOKEN,
+                       "deadline": time.time() + 60, "grant_window": 300}
+        with self._with_expiry(self.EXPIRED), \
+                mock.patch.object(self.execute.held, "room",
+                                  side_effect=AssertionError("checked held.room")), \
+                mock.patch.object(self.execute.outcomes, "record") as rec:
+            res = self.execute.call("mcp-github__get_issue", {"id": 1}, "172.30.0.5")
+        self.assertEqual(self.called, [])
+        self.assertIs(self.unwrap(res)["isError"], False)
+        self.assertIn("Credential needed for mcp-github:", self.text(res))
+        self.assertEqual(self.asked[-1][0], f"/tool/asks/{TOKEN}/result")
+        self.assertIs(self.asked[-1][1]["held"], False)
+        self.assertEqual(self.asked[-1][1]["client"], "172.30.0.5")
+        rec.assert_called_once()
+        self.assertEqual(rec.call_args.args[0], "credential-needed")
+        self.assertEqual(rec.call_args.kwargs["disposition"], "discarded")
+        self.assertEqual(rec.call_args.kwargs["resume_token"], TOKEN)
+
+    def test_ask_expired_notes_credential_unless_joined_run_first(self):
+        self.answer = {"decision": "ask", "resume_token": TOKEN,
+                       "deadline": time.time() + 60, "grant_window": 300}
+        with self._with_expiry(self.EXPIRED):
+            plain_ask = self.execute.call("mcp-github__create_pr", {}, "172.30.0.5")
+        self.assertIs(self.unwrap(plain_ask)["isError"], False)
+        self.assertIn(self.EXPIRED_TEXT, self.text(plain_ask))
+        self.assertIn("renewed before this call can run", self.text(plain_ask))
+        # Joined ask that already ran first releases a held result, so no note.
+        self.answer = {"decision": "ask", "resume_token": TOKEN, "run_first": True,
+                       "deadline": time.time() + 60, "grant_window": 300}
+        with self._with_expiry(self.EXPIRED):
+            joined_rf = self.execute.call("mcp-github__create_pr", {}, "172.30.0.5")
+        self.assertNotIn("expired at", self.text(joined_rf))
+        self.assertNotIn("renewed before this call can run", self.text(joined_rf))
+
+    def test_resume_dials_as_today_even_when_expired(self):
+        self.answer = {"ok": True, "server": "mcp-github", "tool": "create_pr",
+                       "args_json": "{}"}
+        with self._with_expiry(self.EXPIRED):
+            res = self.execute.resume({"resume_token": TOKEN}, "172.30.0.5")
+        self.assertEqual(len(self.called), 1)
+        self.assertEqual(self.text(res), "the issue")
+
+
 if __name__ == "__main__":
     unittest.main()

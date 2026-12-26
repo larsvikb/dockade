@@ -1482,3 +1482,106 @@ test("at 390 px the repo card and repo rule form stay within the viewport width"
     .evaluate(el => el.getBoundingClientRect().right);
   assert.ok(formRight <= 390, `repo rule form right edge ${formRight} > 390`);
 });
+
+// ── credential expiry: servers table and tool ask cards ─────────────────────
+
+test("servers table credential column updates on an inventory refresh alone",
+     TIMEOUT, async t => {
+  backend.reset();
+  const base = backend.NOW_MS / 1000;
+  backend.setInventory({
+    "mcp-github": {
+      enumerated: true, status: "ok", seen_at: base - 20,
+      tools: ["get_me", "create_pull_request", "list_commits"],
+      read_only: ["get_me", "list_commits"], unnameable: 0,
+      credential: { expires_at: base + 120, unusable: false },
+    },
+  });
+  const run = await openPage(browser, uiDir, {
+    respond: backend.respond,
+    answeredLast: backend.answeredLast,
+  });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  await page.click("#tab-tools");
+  await helpers.settle();
+  const credCell = page.locator('#servers td[data-cred-server="mcp-github"]');
+  assert.match(await text(credCell), /^expires /);
+  const notesCell = page.locator('#servers td[data-cred-server="mcp-notes"]');
+  assert.equal(await text(notesCell), "unknown");
+  // Renew to unusable / expired / none via an inventory refresh alone (10 s poll).
+  backend.setInventory({
+    "mcp-github": {
+      enumerated: true, status: "ok", seen_at: base - 10,
+      tools: ["get_me", "create_pull_request", "list_commits"],
+      read_only: ["get_me", "list_commits"], unnameable: 0,
+      credential: { expires_at: base - 60, unusable: false },
+    },
+  });
+  await helpers.clock(10000);
+  await helpers.settle();
+  assert.match(await text(credCell), /^expired /);
+  assert.equal(await credCell.getAttribute("class"), "cred-expired");
+});
+
+test("tool ask card warns once the clock passes expiry, clears after renewal, "
+     + "and skips run-first cards", TIMEOUT, async t => {
+  backend.reset();
+  const base = backend.NOW_MS / 1000;
+  backend.setInventory({
+    "mcp-github": {
+      enumerated: true, status: "ok", seen_at: base - 20,
+      tools: ["get_me", "create_pull_request", "list_commits"],
+      read_only: ["get_me", "list_commits"], unnameable: 0,
+      credential: { expires_at: base + 5, unusable: false },
+    },
+  });
+  let inventoryFetches = 0;
+  const run = await openPage(browser, uiDir, {
+    respond: (method, path, body, query) => {
+      if (method === "GET" && path === "/api/mcp/inventory") inventoryFetches += 1;
+      return backend.respond(method, path, body, query);
+    },
+    answeredLast: backend.answeredLast,
+  });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  await helpers.push([backend.HOLDS[1], { ...backend.RUN_FIRST_HOLD, server: "mcp-github" }]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="tool-1"]');
+  const rfCard = page.locator('#pending .card[data-id="tool-3"]');
+  // Not expired yet.
+  assert.equal(await card.locator(".dup").isVisible(), false);
+  assert.equal(await rfCard.locator(".dup").isVisible(), false);
+  // Advance past expiry: warning appears on the non-run-first card only.
+  await helpers.clock(6000);
+  await helpers.settle();
+  assert.equal(await card.locator(".dup").isVisible(), true);
+  assert.match(await text(card.locator(".dup")),
+               /Credential for mcp-github expired .* renew it before approving\./);
+  assert.equal(await rfCard.locator(".dup").isVisible(), false);
+  // Switch away to Audit and back to Approvals: arriving fetches inventory.
+  await page.click("#tab-audit");
+  await helpers.settle();
+  const beforeReturn = inventoryFetches;
+  await page.click("#tab-approvals");
+  await helpers.settle();
+  assert.ok(inventoryFetches > beforeReturn,
+            "arriving on Approvals should fetch inventory");
+  // Renew on the backend and advance 10 s: poll clears the warning.
+  backend.setInventory({
+    "mcp-github": {
+      enumerated: true, status: "ok", seen_at: base + 10,
+      tools: ["get_me", "create_pull_request", "list_commits"],
+      read_only: ["get_me", "list_commits"], unnameable: 0,
+      credential: { expires_at: base + 3600, unusable: false },
+    },
+  });
+  await helpers.clock(10000);
+  await helpers.settle();
+  assert.equal(await card.locator(".dup").isVisible(), false);
+});

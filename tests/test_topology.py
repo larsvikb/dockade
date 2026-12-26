@@ -3824,6 +3824,80 @@ class SecretsDirTests(_MakeRun):
         self.assertTrue(age_file.exists())
         self.assertEqual(json.loads(plain_file.read_text())["token"], "existing-token")
 
+    def test_make_credential_expiry_plaintext_and_locked_store(self):
+        stub, logs = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        env = {"XDG_RUNTIME_DIR": str(runtime), "STUB_LOG": str(logs)}
+        # Plaintext directory must exist first.
+        res = self.make("credential-expiry", "SERVER=mcp-acme", "IN=1h", path=path, env=env)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("make secrets-dir", res.stderr)
+        self.secrets.mkdir(parents=True, mode=0o700)
+        res = self.make("credential-expiry", "SERVER=mcp-acme",
+                        "EXPIRES=2099-01-01T00:00:00Z", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads((self.secrets / "mcp-acme.expiry").read_text()),
+                         {"expires_at": "2099-01-01T00:00:00Z"})
+        res = self.make("credential-expiry", "SERVER=mcp-acme", "IN=30m", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((self.secrets / "mcp-acme.expiry").exists())
+        res = self.make("credential-expiry", "SERVER=mcp-acme", "CLEAR=1", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.secrets / "mcp-acme.expiry").exists())
+        # Locked store: records in store without touching tmpfs.
+        self.assertEqual(self.make("secrets-init", path=path, env=env).returncode, 0)
+        res = self.make("credential-expiry", "SERVER=mcp-acme",
+                        "EXPIRES=2099-02-01T00:00:00Z", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        store_rec = self.config / "secrets-store" / "mcp-acme.expiry"
+        self.assertEqual(json.loads(store_rec.read_text()),
+                         {"expires_at": "2099-02-01T00:00:00Z"})
+        self.assertFalse((runtime / "dockade" / "secrets" / "mcp-acme.expiry").exists())
+        res = self.make("credential-expiry", "SERVER=mcp-acme", "CLEAR=1", path=path, env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(store_rec.exists())
+
+    def test_make_secrets_set_with_expiry_pipes_json_secret(self):
+        # `_MakeRun.make` uses stdin=DEVNULL, which cmd_set refuses before expiry
+        # handling; pipe a valid JSON secret via make_command + subprocess.run.
+        stub, logs = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        env = {"XDG_RUNTIME_DIR": str(runtime), "STUB_LOG": str(logs)}
+        self.assertEqual(self.make("secrets-init", path=path, env=env).returncode, 0)
+        store = self.config / "secrets-store"
+        # Bad EXPIRES stores nothing.
+        cmd, run_env = self.make_command("secrets-set", "SERVER=mcp-acme",
+                                         "EXPIRES=2020-01-01T00:00:00Z", path=path, env=env)
+        res = subprocess.run(  # noqa: S603 (command from make_command)
+            cmd, env=run_env, input='{"token":"tok"}\n',
+            capture_output=True, text=True, timeout=60, check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((store / "mcp-acme.json.age").exists())
+        self.assertFalse((store / "mcp-acme.expiry").exists())
+        # Good EXPIRES stores both.
+        cmd, run_env = self.make_command("secrets-set", "SERVER=mcp-acme",
+                                         "EXPIRES=2099-03-01T00:00:00Z", path=path, env=env)
+        res = subprocess.run(  # noqa: S603 (command from make_command)
+            cmd, env=run_env, input='{"token":"tok"}\n',
+            capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((store / "mcp-acme.json.age").exists())
+        self.assertEqual(json.loads((store / "mcp-acme.expiry").read_text()),
+                         {"expires_at": "2099-03-01T00:00:00Z"})
+        # Without EXPIRES/IN leaves the recorded expiry alone.
+        cmd, run_env = self.make_command("secrets-set", "SERVER=mcp-acme",
+                                         path=path, env=env)
+        res = subprocess.run(  # noqa: S603 (command from make_command)
+            cmd, env=run_env, input='{"token":"tok2"}\n',
+            capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(json.loads((store / "mcp-acme.expiry").read_text()),
+                         {"expires_at": "2099-03-01T00:00:00Z"})
+
 
 #: A recipe that names MAKE directly. GNU make runs such a line even under `make -n`,
 #: and under .ONESHELL the line is the whole recipe. `$(MAKEFILE_LIST)` is not one.

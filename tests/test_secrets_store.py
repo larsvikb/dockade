@@ -543,6 +543,239 @@ class RealAgeRoundTripTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("bad.json.age", res.stderr)
 
+    def test_real_age_round_trip_carries_expiry_through_unlock(self):
+        if shutil.which("age") is None or shutil.which("age-keygen") is None:
+            if os.environ.get("DOCKADE_REQUIRE_TOOLS"):
+                self.fail("age/age-keygen is not installed and DOCKADE_REQUIRE_TOOLS is set")
+            self.skipTest("age is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / "config"
+            runtime = root / "runtime"
+            runtime.mkdir(mode=0o700)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            logs = root / "logs"
+            logs.mkdir()
+            (bin_dir / "stat").write_text(_STAT_STUB)
+            (bin_dir / "stat").chmod(0o755)
+            (bin_dir / "docker").write_text(_DOCKER_STUB)
+            (bin_dir / "docker").chmod(0o755)
+            env = {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "HOME": str(root / "home"),
+                "DOCKADE_CONFIG_HOME": str(config),
+                "XDG_RUNTIME_DIR": str(runtime),
+                "STUB_LOG": str(logs),
+            }
+            rc, out = self._run_pty([_BASH, str(SCRIPT), "init"], env, ["test-pass", "test-pass"])
+            self.assertEqual(rc, 0, out)
+            set_res = subprocess.run(  # noqa: S603 (fixed test command)
+                [_BASH, str(SCRIPT), "set", "mcp-github"],
+                env={**env, "IN": "2h"}, input='{"token":"real-secret"}\n',
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(set_res.returncode, 0, set_res.stderr)
+            store_expiry = config / "secrets-store" / "mcp-github.expiry"
+            self.assertTrue(store_expiry.exists())
+            expected = json.loads(store_expiry.read_text())
+            self.assertIn("expires_at", expected)
+            self.assertTrue(expected["expires_at"].endswith("Z"))
+            rc, out = self._run_pty([_BASH, str(SCRIPT), "unlock"], env, ["test-pass"])
+            self.assertEqual(rc, 0, out)
+            unlocked_expiry = runtime / "dockade" / "secrets" / "mcp-github.expiry"
+            self.assertEqual(json.loads(unlocked_expiry.read_text()), expected)
+            self.assertEqual(stat.S_IMODE(unlocked_expiry.stat().st_mode), 0o600)
+
+
+class CredentialExpiryTests(SecretsStoreTests):
+    """``secrets-store.sh expiry``, ``init`` import, ``unlock`` copy, and ``set``."""
+
+    def test_expiry_plaintext_writes_record_and_refuses_missing_dir(self):
+        # Missing directory refused, naming make secrets-dir.
+        res = self.run_cmd("expiry", "mcp-github", env_over={"IN": "1h"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("make secrets-dir", res.stderr)
+        plain = self.config / "secrets"
+        plain.mkdir(parents=True, mode=0o700)
+        res = self.run_cmd("expiry", "mcp-github", env_over={"IN": "55m"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("recorded mcp-github expiry:", res.stdout)
+        self.assertIn("Z", res.stdout)
+        rec_path = plain / "mcp-github.expiry"
+        self.assertEqual(stat.S_IMODE(rec_path.stat().st_mode), 0o600)
+        data = json.loads(rec_path.read_text())
+        self.assertEqual(set(data), {"expires_at"})
+        self.assertTrue(data["expires_at"].endswith("Z"))
+        # Works with no secret file (type: none server).
+        self.assertFalse((plain / "mcp-github.json").exists())
+
+    def test_expiry_store_locked_and_unlocked(self):
+        self.assertEqual(self.run_cmd("init").returncode, 0)
+        # Locked: writes store only, not runtime.
+        res = self.run_cmd("expiry", "mcp-acme", env_over={"IN": "1h"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        store_rec = self.store / "mcp-acme.expiry"
+        unlocked_rec = self.runtime / "dockade" / "secrets" / "mcp-acme.expiry"
+        self.assertTrue(store_rec.exists())
+        self.assertFalse(unlocked_rec.exists())
+        # Unlock copies it into tmpfs with 0600.
+        self.assertEqual(self.run_cmd("unlock").returncode, 0)
+        self.assertEqual(json.loads(unlocked_rec.read_text()), json.loads(store_rec.read_text()))
+        self.assertEqual(stat.S_IMODE(unlocked_rec.stat().st_mode), 0o600)
+        # Unlocked: writes both store and tmpfs.
+        res = self.run_cmd("expiry", "mcp-acme", env_over={"IN": "2h"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(unlocked_rec.read_text()), json.loads(store_rec.read_text()))
+
+    def test_init_imports_expiry_files_and_validates_names(self):
+        plain = self.config / "secrets"
+        plain.mkdir(parents=True, mode=0o700)
+        (plain / "mcp-acme.json").write_text('{"token":"abc"}\n')
+        (plain / "mcp-acme.expiry").write_text('{"expires_at":"2099-01-01T00:00:00Z"}\n')
+        res = self.run_cmd("init")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        imported = self.store / "mcp-acme.expiry"
+        self.assertEqual(json.loads(imported.read_text()),
+                         {"expires_at": "2099-01-01T00:00:00Z"})
+        self.assertEqual(stat.S_IMODE(imported.stat().st_mode), 0o600)
+
+    def test_init_refuses_bad_expiry_filename(self):
+        plain = self.config / "secrets"
+        plain.mkdir(parents=True, mode=0o700)
+        (plain / "BAD_NAME.expiry").write_text('{"expires_at":"2099-01-01T00:00:00Z"}\n')
+        res = self.run_cmd("init")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(self.store.exists())
+
+    def test_clear_removes_every_copy(self):
+        plain = self.config / "secrets"
+        plain.mkdir(parents=True, mode=0o700)
+        (plain / "mcp-acme.expiry").write_text('{"expires_at":"2099-01-01T00:00:00Z"}\n')
+        self.assertEqual(self.run_cmd("init").returncode, 0)
+        self.assertEqual(self.run_cmd("unlock").returncode, 0)
+        unlocked_rec = self.runtime / "dockade" / "secrets" / "mcp-acme.expiry"
+        self.assertTrue((self.store / "mcp-acme.expiry").exists())
+        self.assertTrue(unlocked_rec.exists())
+        self.assertTrue((plain / "mcp-acme.expiry").exists())
+        res = self.run_cmd("expiry", "mcp-acme", env_over={"CLEAR": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((self.store / "mcp-acme.expiry").exists())
+        self.assertFalse(unlocked_rec.exists())
+        self.assertFalse((plain / "mcp-acme.expiry").exists())
+        # Plaintext clear too.
+        shutil.rmtree(self.store)
+        (plain / "mcp-acme.expiry").write_text('{"expires_at":"2099-01-01T00:00:00Z"}\n')
+        res = self.run_cmd("expiry", "mcp-acme", env_over={"CLEAR": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse((plain / "mcp-acme.expiry").exists())
+
+    def test_timestamp_formats_all_store_utc_rfc3339(self):
+        plain = self.config / "secrets"
+        plain.mkdir(parents=True, mode=0o700)
+        # Offset stamp -> converted to UTC.
+        res = self.run_cmd("expiry", "mcp-off",
+                           env_over={"EXPIRES": "2099-06-15T14:30:00+02:00"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads((plain / "mcp-off.expiry").read_text()),
+                         {"expires_at": "2099-06-15T12:30:00Z"})
+        # Naive stamp under non-UTC TZ -> read in that zone, converted to UTC.
+        res = self.run_cmd("expiry", "mcp-naive",
+                           env_over={"EXPIRES": "2099-06-15T14:30:00",
+                                     "TZ": "America/New_York"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads((plain / "mcp-naive.expiry").read_text()),
+                         {"expires_at": "2099-06-15T18:30:00Z"})
+        # Epoch seconds -> UTC.
+        import datetime
+        epoch_val = int(datetime.datetime(2099, 6, 15, 12, 30,
+                                          tzinfo=datetime.timezone.utc).timestamp())
+        res = self.run_cmd("expiry", "mcp-epoch", env_over={"EXPIRES": str(epoch_val)})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads((plain / "mcp-epoch.expiry").read_text()),
+                         {"expires_at": "2099-06-15T12:30:00Z"})
+        # Duration IN -> UTC.
+        res = self.run_cmd("expiry", "mcp-in", env_over={"IN": "1h30m"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("1h", res.stdout)
+        self.assertRegex(json.loads((plain / "mcp-in.expiry").read_text())["expires_at"],
+                         r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def test_invalid_inputs_refused_and_write_nothing(self):
+        plain = self.config / "secrets"
+        plain.mkdir(parents=True, mode=0o700)
+        for label, server, env_over in (
+            ("past", "mcp-a", {"EXPIRES": "2020-01-01T00:00:00Z"}),
+            ("two-inputs", "mcp-a", {"EXPIRES": "2099-01-01T00:00:00Z", "IN": "1h"}),
+            ("expires-and-clear", "mcp-a", {"EXPIRES": "2099-01-01T00:00:00Z", "CLEAR": "1"}),
+            ("no-input", "mcp-a", {}),
+            ("bad-clear", "mcp-a", {"CLEAR": "0"}),
+            ("bad-in", "mcp-a", {"IN": "soon"}),
+            ("zero-in", "mcp-a", {"IN": "0m"}),
+            ("bad-expires", "mcp-a", {"EXPIRES": "not-a-date"}),
+            ("bad-name", "../evil", {"IN": "1h"}),
+        ):
+            with self.subTest(label):
+                res = self.run_cmd("expiry", server, env_over=env_over)
+                self.assertNotEqual(res.returncode, 0, res.stdout)
+                self.assertEqual(list(plain.glob("*.expiry")), [])
+
+    def test_set_validates_expiry_before_storing_and_leaves_existing_without_it(self):
+        self.assertEqual(self.run_cmd("init").returncode, 0)
+        # Bad EXPIRES refuses and stores nothing.
+        res = self.run_cmd("set", "mcp-a", stdin_text='{"token":"tok"}\n',
+                           env_over={"EXPIRES": "2020-01-01T00:00:00Z"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.store / "mcp-a.json.age").exists())
+        self.assertFalse((self.store / "mcp-a.expiry").exists())
+        # Both EXPIRES and IN on set refuses and stores nothing.
+        res = self.run_cmd("set", "mcp-a", stdin_text='{"token":"tok"}\n',
+                           env_over={"EXPIRES": "2099-01-01T00:00:00Z", "IN": "1h"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse((self.store / "mcp-a.json.age").exists())
+        self.assertFalse((self.store / "mcp-a.expiry").exists())
+        # Good EXPIRES stores both.
+        res = self.run_cmd("set", "mcp-a", stdin_text='{"token":"tok"}\n',
+                           env_over={"EXPIRES": "2099-01-01T00:00:00Z"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((self.store / "mcp-a.json.age").exists())
+        self.assertEqual(json.loads((self.store / "mcp-a.expiry").read_text()),
+                         {"expires_at": "2099-01-01T00:00:00Z"})
+        # Renewing without EXPIRES/IN leaves the recorded expiry untouched.
+        res = self.run_cmd("set", "mcp-a", stdin_text='{"token":"tok2"}\n')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads((self.store / "mcp-a.expiry").read_text()),
+                         {"expires_at": "2099-01-01T00:00:00Z"})
+        # When unlocked, set with EXPIRES/IN updates both store and tmpfs copies.
+        self.assertEqual(self.run_cmd("unlock").returncode, 0)
+        unlocked_rec = self.runtime / "dockade" / "secrets" / "mcp-a.expiry"
+        res = self.run_cmd("set", "mcp-a", stdin_text='{"token":"tok3"}\n',
+                           env_over={"EXPIRES": "2099-04-01T00:00:00Z"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads((self.store / "mcp-a.expiry").read_text()),
+                         {"expires_at": "2099-04-01T00:00:00Z"})
+        self.assertEqual(json.loads(unlocked_rec.read_text()),
+                         {"expires_at": "2099-04-01T00:00:00Z"})
+        self.assertEqual(stat.S_IMODE(unlocked_rec.stat().st_mode), 0o600)
+
+    def test_subsecond_future_epoch_truncated_to_now_is_refused(self):
+        import math
+        import time
+        plain = self.config / "secrets"
+        plain.mkdir(parents=True, mode=0o700)
+        # Start early in a whole second so `floor(now) + 0.95` is still strictly in
+        # the future when bash spawns python3, yet truncates to the current second.
+        now = time.time()
+        frac = now - math.floor(now)
+        if frac > 0.25:
+            time.sleep(1.01 - frac)
+            now = time.time()
+        subsec = math.floor(now) + 0.95
+        res = self.run_cmd("expiry", "mcp-subsec", env_over={"EXPIRES": f"{subsec:.2f}"})
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("in the past", res.stderr)
+        self.assertFalse((plain / "mcp-subsec.expiry").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

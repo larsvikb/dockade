@@ -285,6 +285,11 @@
   /* A pin that decides nothing now. Dim rather than red: it refuses nothing, it is
      standing policy that is switched off by its rule or its server. */
   .tag.inert { color: var(--dim); }
+  /* Recorded credential expiry state in the MCP servers table; the cell text always
+     names the state, so colour is only a secondary cue. */
+  .cred-expired { color: var(--deny); }
+  .cred-unusable { color: var(--hold); }
+  .cred-none, .cred-unknown { color: var(--dim); }
   .ts { color: var(--dim); white-space: nowrap; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   /* A leading-dot pattern is a SUBDOMAIN WILDCARD that looks like a hostname, so
@@ -755,15 +760,15 @@
     <div class="table-scroll">
       <table>
         <thead>
-          <tr><th>server</th><th>state</th><th>endpoint</th><th>auth</th><th>rules</th>
-              <th></th></tr>
+          <tr><th>server</th><th>state</th><th>endpoint</th><th>auth</th>
+              <th>credential</th><th>rules</th><th></th></tr>
         </thead>
         <tbody id="servers"></tbody>
       </table>
     </div>
-    <!-- Below the table, next to the rows it qualifies. Says nothing about whether a
-         server's SECRET resolves: only the gateway can know that, and it has no way to
-         tell this page yet. -->
+    <!-- Below the table, next to the rows it qualifies. The credential column shows
+         the recorded expiry the gateway reports (if any), and the tool-policy note
+         below reports the gateway's inventory status (such as a missing secret). -->
     <div class="empty" id="servers-empty" hidden></div>
 
     <h2>Tool policy <span class="note" id="toolrulecount"></span></h2>

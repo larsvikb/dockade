@@ -421,6 +421,7 @@ let toolRulesLast = false;
 export function setRules(rows) { GETS["/api/egress/rules"] = rows; }
 export function setRepoRules(rows) { GETS["/api/git/rules"] = rows; }
 export function setRepoLeases(rows) { GETS["/api/git/leases"] = rows; }
+export function setInventory(inv) { GETS["/api/mcp/inventory"] = inv; }
 export function failRules() { rulesFailing = true; }
 export function abortConfig() { configAborted = true; }
 export function answerToolRulesLast() { toolRulesLast = true; }
@@ -456,6 +457,7 @@ export function reset() {
   GETS["/api/egress/rules"] = RULES;
   GETS["/api/git/rules"] = [];
   GETS["/api/git/leases"] = [];
+  GETS["/api/mcp/inventory"] = INVENTORY;
   rulesFailing = configAborted = toolRulesLast = outcomeWait = false;
   exportAnswer = "ok";
   answered.length = 0;

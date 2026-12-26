@@ -393,6 +393,38 @@ class SchemaDigestTests(unittest.TestCase):
         self.assertEqual(again["digests"], {"issue_read": D2})
         self.assertIn("issue_read", again["changed"])
 
+    def test_valid_credential_is_kept_and_copied(self):
+        for cred in ({"expires_at": 1798280000.0, "unusable": False},
+                     {"expires_at": None, "unusable": False},
+                     {"expires_at": None, "unusable": True}):
+            with self.subTest(cred=cred):
+                inv = load_inventory()
+                inv.record({"servers": {"mcp-acme": {
+                    "status": "ok", "tools": [], "credential": cred}}})
+                seen = inv.snapshot()["mcp-acme"]
+                self.assertEqual(seen["credential"], cred)
+                seen["credential"]["unusable"] = not cred["unusable"]
+                self.assertEqual(inv.snapshot()["mcp-acme"]["credential"], cred)
+
+    def test_malformed_credential_is_dropped(self):
+        for bad in (
+            "not-a-dict",
+            None,
+            [],
+            {"expires_at": "2099-01-01T00:00:00Z", "unusable": False},
+            {"expires_at": float("nan"), "unusable": False},
+            {"expires_at": float("inf"), "unusable": False},
+            {"expires_at": True, "unusable": False},
+            {"expires_at": None, "unusable": "false"},
+            {"expires_at": None, "unusable": 0},
+            {"expires_at": None},
+        ):
+            with self.subTest(bad=bad):
+                inv = load_inventory()
+                inv.record({"servers": {"mcp-acme": {
+                    "status": "ok", "tools": [], "credential": bad}}})
+                self.assertNotIn("credential", inv.snapshot()["mcp-acme"])
+
 
 if __name__ == "__main__":
     unittest.main()

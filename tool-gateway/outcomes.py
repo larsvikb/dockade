@@ -112,7 +112,10 @@ CONTENT_RECORD_MAX = int(os.environ.get("GATEWAY_CONTENT_RECORD_MAX", str(256 <<
 #:   timeout          no answer IN TIME, which is not the same thing: the call may have
 #:                    landed upstream. For an approved write that distinction is the
 #:                    whole question, and it is why the grant is spent either way.
-STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large", "timeout")
+#:   credential-needed  the server's recorded credential expiry had passed, so nothing
+#:                    was dialled; governance was still asked first.
+STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large", "timeout",
+            "credential-needed")
 
 #: What became of the result of a call run before its card (``held.py``), on the lines
 #: about one: ``held`` on the line the call itself writes, then ``released`` when an

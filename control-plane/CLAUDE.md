@@ -15,7 +15,7 @@ lives rather than restating it.
   modules never import each other.
 - **A route:** in the `api_*` module for its surface. The "what each listener serves"
   block in `app.py` mounts it, and the comment above each `FastAPI(...)` call asks the
-  question for that listener. `ApiSurfaceSplitTests` holds the two enforcer listeners'
+  question for that listener. `ApiSurfaceSplitTests` holds the enforcer listeners'
   rosters exactly and pins the grant routes to management. If the UI calls the route,
   add it to `_RELAY_ROUTES` in `control-plane-ui/app.py`:
   `test_every_endpoint_the_page_calls_is_served_or_relayed` and

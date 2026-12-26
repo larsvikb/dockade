@@ -65,7 +65,7 @@ def _install_mitmproxy_stub() -> None:
 def _route_recorder(method: str):
     """A stub route decorator that REMEMBERS what it registered.
 
-    The control plane serves three apps, and which app a handler lands on is a
+    The control plane serves separate apps, and which app a handler lands on is a
     security property (see the module docstring in control-plane/app.py). Identity
     decorators would make that partition invisible to the suite, so the stub records
     ``(method, path)`` per app or router instance, ``include_router`` carries a
@@ -77,6 +77,16 @@ def _route_recorder(method: str):
             return fn
         return register
     return route
+
+
+def _record_middleware(self, kind):
+    """A stub ``middleware`` that keeps each registered ``(kind, fn)`` in
+    ``middlewares``, so a test asserts which apps carry ``_body_cap`` and at which
+    cap."""
+    def register(fn):
+        self.__dict__.setdefault("middlewares", []).append((kind, fn))
+        return fn
+    return register
 
 
 def _record_exception_handler(self, exc_class):
@@ -108,8 +118,8 @@ def _install_recording_routes(klass) -> None:
     klass.get = _route_recorder("GET")
     klass.post = _route_recorder("POST")
     klass.include_router = _include_router
-    # `middleware` and `on_event` take a kind ("http" / "startup"), not a path, so
-    # they stay identity — recording them as routes would be a lie.
+    # `on_event` and `api_route` stay identity; `middleware` is forced below on
+    # `FastAPI` so tests can verify `_body_cap` registration.
     for name in ("middleware", "on_event", "api_route"):
         if not hasattr(klass, name):
             setattr(klass, name, staticmethod(lambda *_a, **_k: (lambda fn: fn)))
@@ -173,6 +183,7 @@ def _install_fastapi_stub() -> None:
     _install_recording_routes(fa.APIRouter)
     _install_lifespan_recorder(fa.FastAPI)
     fa.FastAPI.exception_handler = _record_exception_handler
+    fa.FastAPI.middleware = _record_middleware
 
     responses = sys.modules.get("fastapi.responses")
     if responses is None:
@@ -334,7 +345,7 @@ def load_inventory() -> types.ModuleType:
     """The control plane's in-memory tool inventory, fresh per call.
 
     A fresh module each time IS the isolation: the inventory is module-level state by
-    design (it must be shared across the three listeners in the one process), so tests
+    design (it must be shared across the listeners in the one process), so tests
     that shared one instance would leak a previous case's servers into the next."""
     pkg_dir = str(ROOT / "control-plane")
     if pkg_dir not in sys.path:

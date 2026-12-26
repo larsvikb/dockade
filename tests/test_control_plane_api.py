@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import importlib.util
 import inspect
 import io
 import json
@@ -1075,7 +1076,7 @@ class InvalidRequestTests(unittest.TestCase):
 
     def test_every_listener_answers_a_malformed_request_itself(self):
         rejected = cp.RequestValidationError
-        for name in ("app", "authorize_app", "tool_app"):
+        for name in ("app", "authorize_app", "tool_app", "git_app"):
             with self.subTest(listener=name):
                 handlers = getattr(cp, name).__dict__.get("exception_handlers", {})
                 self.assertIs(handlers.get(rejected), cp.invalid_request)
@@ -1100,7 +1101,7 @@ class HealthProbeTests(unittest.TestCase):
         self.assertTrue(asyncio.iscoroutinefunction(cp.healthz))
 
     def test_every_listener_serves_the_same_probe(self):
-        # One function, three apps: the split is about which ROUTES each listener
+        # One function, every app: the split is about which ROUTES each listener
         # carries, and liveness is the one they deliberately share.
         self.assertEqual(asyncio.run(cp.healthz()), {"status": "ok"})
 
@@ -12056,11 +12057,11 @@ class SqliteIntegerRangeTests(unittest.TestCase):
 
 
 class ApiSurfaceSplitTests(unittest.TestCase):
-    """The control plane serves three listeners, and WHICH one a handler lands on is
-    a security property rather than a layout choice.
+    """The control plane serves separate listeners, and WHICH one a handler lands on
+    is a security property rather than a layout choice.
 
     Each enforcer has a network route to its own bridge and none to the management
-    listener or to the other enforcer's, and the authorize listener refuses peers
+    listener or to any other enforcer's, and the authorize listener refuses peers
     outside authorize-net and loopback even if a route existed. That topology is in
     docker-compose.yml, but
     it is only worth anything if the listeners an enforcer CAN reach stay harmless —
@@ -12075,6 +12076,10 @@ class ApiSurfaceSplitTests(unittest.TestCase):
     #: question; /healthz is what the container's health gate probes.
     AUTHORIZE_ROUTES: ClassVar[set] = {("POST", "/authorize"),
                                        ("GET", "/healthz")}
+    #: Everything the git service's bridge may serve. /git/authorize answers a
+    #: fetch policy question; /healthz is the shared probe.
+    GIT_ROUTES: ClassVar[set] = {("POST", "/git/authorize"),
+                                 ("GET", "/healthz")}
     #: Everything the gateway-facing listener may serve: decide a call, read the
     #: roster, claim an ask a human approved, withdraw one the agent no longer wants,
     #: report what the servers expose, report the result of a call run before its
@@ -12098,12 +12103,16 @@ class ApiSurfaceSplitTests(unittest.TestCase):
     def test_the_tool_listener_serves_exactly_its_six_routes(self):
         self.assertEqual(_routes(cp.tool_app), self.TOOL_ROUTES)
 
-    def test_the_two_enforcer_bridges_share_nothing_but_healthz(self):
-        # Separate nets AND separate sockets: a bypassed egress proxy must not reach
-        # the gateway's claim endpoint, which is the one place this bridge releases a
-        # side effect.
-        shared = _routes(cp.authorize_app) & _routes(cp.tool_app)
-        self.assertEqual(shared, {("GET", "/healthz")})
+    def test_the_git_listener_serves_exactly_two_routes(self):
+        self.assertEqual(_routes(cp.git_app), self.GIT_ROUTES)
+
+    def test_the_enforcer_bridges_share_nothing_but_healthz(self):
+        # Separate nets AND separate sockets: no enforcer may reach another's bridge.
+        bridges = (cp.authorize_app, cp.tool_app, cp.git_app)
+        for i, a in enumerate(bridges):
+            for b in bridges[i + 1:]:
+                with self.subTest(pair=(a, b)):
+                    self.assertEqual(_routes(a) & _routes(b), {("GET", "/healthz")})
 
     def test_nothing_but_healthz_is_served_on_both(self):
         shared = _routes(cp.app) & _routes(cp.authorize_app)
@@ -12113,9 +12122,13 @@ class ApiSurfaceSplitTests(unittest.TestCase):
         shared = _routes(cp.app) & _routes(cp.tool_app)
         self.assertEqual(shared, {("GET", "/healthz")})
 
+    def test_the_management_app_shares_nothing_with_the_git_bridge(self):
+        shared = _routes(cp.app) & _routes(cp.git_app)
+        self.assertEqual(shared, {("GET", "/healthz")})
+
     def test_the_endpoint_that_grants_egress_is_management_only(self):
         # resolve is THE privileged action — it is what turns a held request into
-        # allowed egress, and a tool ask into an approved call. If either enforcer
+        # allowed egress, and a tool ask into an approved call. If any enforcer
         # can reach this, the governance plane is a formality, so it gets its own
         # assertion rather than relying on the roster tests above to catch it by
         # arithmetic.
@@ -12123,6 +12136,7 @@ class ApiSurfaceSplitTests(unittest.TestCase):
         self.assertEqual(len(resolve), 1, "resolve is not on the management app")
         self.assertNotIn(resolve[0], _routes(cp.authorize_app))
         self.assertNotIn(resolve[0], _routes(cp.tool_app))
+        self.assertNotIn(resolve[0], _routes(cp.git_app))
 
     def test_the_endpoints_that_write_standing_policy_are_management_only(self):
         # The other way to grant egress, and the stronger one: a rule written here
@@ -12137,10 +12151,11 @@ class ApiSurfaceSplitTests(unittest.TestCase):
                                   ("POST", "/api/egress/rules/{rule_id}/edit")})
         self.assertEqual(writes & _routes(cp.authorize_app), set())
         self.assertEqual(writes & _routes(cp.tool_app), set())
+        self.assertEqual(writes & _routes(cp.git_app), set())
 
     def test_the_endpoints_that_write_repo_policy_are_management_only(self):
-        # The git surface's policy, held to the same roster. The git service will ask
-        # over a bridge of its own, and these writes must never appear on it.
+        # The git surface's policy, held to the same roster. The git service asks
+        # over git-authorize-net, and these writes must never appear on it.
         writes = {r for r in _routes(cp.app)
                   if r[0] == "POST" and "/api/git/" in r[1]}
         self.assertEqual(writes, {("POST", "/api/git/rules"),
@@ -12148,12 +12163,13 @@ class ApiSurfaceSplitTests(unittest.TestCase):
                                   ("POST", "/api/git/leases/{lease_id}/revoke")})
         self.assertEqual(writes & _routes(cp.authorize_app), set())
         self.assertEqual(writes & _routes(cp.tool_app), set())
+        self.assertEqual(writes & _routes(cp.git_app), set())
 
     def test_the_endpoints_that_write_tool_policy_are_management_only(self):
         # The gateway's surface, held to the same roster as the egress one. The
         # gateway READS policy over a bridge of its own — a narrow one that cannot
-        # grant — and these are the writes that must never appear on it, nor on the
-        # authorize listener the egress proxy can already reach.
+        # grant — and these are the writes that must never appear on it, nor on any
+        # other enforcer bridge.
         writes = {r for r in _routes(cp.app)
                   if r[0] == "POST" and "/api/mcp/" in r[1]}
         self.assertEqual(writes, {("POST", "/api/mcp/servers"),
@@ -12165,6 +12181,7 @@ class ApiSurfaceSplitTests(unittest.TestCase):
                                   ("POST", "/api/mcp/pins/{pin_id}/revoke")})
         self.assertEqual(writes & _routes(cp.authorize_app), set())
         self.assertEqual(writes & _routes(cp.tool_app), set())
+        self.assertEqual(writes & _routes(cp.git_app), set())
 
     def test_the_views_that_read_the_store_are_management_only(self):
         # Not privileged, but they carry the record: pending hosts and clients,
@@ -12177,13 +12194,65 @@ class ApiSurfaceSplitTests(unittest.TestCase):
                      "/status"):
             self.assertIn(("GET", path), _routes(cp.app), path)
             self.assertNotIn(("GET", path), _routes(cp.authorize_app), path)
-            # Nor on the gateway's bridge. It reads policy — that is what the roster
-            # is — but the queue, the audit record and the standing rules are the
-            # operator's view, and one of them is a read on the operator's own
-            # pending decisions.
+            # Nor on the gateway's or git service's bridge.
             self.assertNotIn(("GET", path), _routes(cp.tool_app), path)
-        for listener in (cp.app, cp.authorize_app, cp.tool_app):
+            self.assertNotIn(("GET", path), _routes(cp.git_app), path)
+        for listener in (cp.app, cp.authorize_app, cp.tool_app, cp.git_app):
             self.assertNotIn(("GET", "/api/mcp/export"), _routes(listener))
+
+
+class GitAuthorizeRouteTests(_CPTestCase):
+    """``api_git.git_authorize`` — thin sync shell over ``holds._authorize_repo``."""
+
+    audits = True
+
+    def test_route_is_sync(self):
+        self.assertFalse(asyncio.iscoroutinefunction(cp.api_git.git_authorize))
+
+    def test_passes_fields_and_returns_answer_unchanged(self):
+        cases = (
+            cp.holds.RepoAnswer("allow", "standing rule", None),
+            cp.holds.RepoAnswer("deny", "blocked", "policy"),
+            cp.holds.RepoAnswer("deny", "timed out", "unanswered"),
+            cp.holds.RepoAnswer("deny", "at cap", "busy"),
+        )
+        for answer in cases:
+            with self.subTest(answer=answer), \
+                    mock.patch.object(cp.holds, "_authorize_repo",
+                                      return_value=answer) as mocked:
+                req = cp.api_git.GitAuthorizeRequest(
+                    client="172.22.0.3", repo="github.com/acme/widgets.git",
+                    service="git-upload-pack", stage="advertise")
+                resp = cp.api_git.git_authorize(req)
+                mocked.assert_called_once_with(
+                    "172.22.0.3", "github.com/acme/widgets.git",
+                    "git-upload-pack", "advertise")
+                self.assertEqual((resp.decision, resp.reason, resp.refusal),
+                                 (answer.decision, answer.reason, answer.refusal))
+        # The route writes no audit row itself; holds._authorize_repo owns auditing.
+        with cp.store._connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0], 0)
+
+    def test_client_is_optional_and_defaults_to_none(self):
+        req = cp.api_git.GitAuthorizeRequest(
+            repo="github.com/acme/widgets.git",
+            service="git-upload-pack", stage="upload")
+        self.assertIsNone(req.client)
+
+    def test_end_to_end_does_not_write_an_extra_audit_row(self):
+        # Calling through holds._authorize_repo writes exactly one row (the deny for
+        # receive-pack) and calls no ingest._expect_line.
+        with mock.patch.object(cp.ingest, "_expect_line") as expect:
+            req = cp.api_git.GitAuthorizeRequest(
+                client="172.30.0.5", repo="github.com/acme/widgets.git",
+                service="git-receive-pack", stage="advertise")
+            resp = cp.api_git.git_authorize(req)
+        self.assertEqual(resp.decision, "deny")
+        self.assertEqual(resp.refusal, "policy")
+        expect.assert_not_called()
+        with cp.store._connect() as conn:
+            rows = conn.execute("SELECT kind, stage FROM audit").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("deny", "git-advertise")])
 
 
 class ListenerSeparationTests(unittest.TestCase):
@@ -12198,13 +12267,16 @@ class ListenerSeparationTests(unittest.TestCase):
     # the test are the spellings the guard has to reject.
     def _check(self, *, manage_bind, manage_port=8090,
                authorize_bind="0.0.0.0", authorize_port=8091,  # noqa: S104
-               tool_bind="172.27.0.2", tool_port=8092):
+               tool_bind="172.27.0.2", tool_port=8092,
+               git_bind="172.23.0.2", git_port=8093):
         with mock.patch.multiple(cp, MANAGE_BIND=manage_bind,
                                  MANAGE_PORT=manage_port,
                                  AUTHORIZE_BIND=authorize_bind,
                                  AUTHORIZE_PORT=authorize_port,
                                  TOOL_BIND=tool_bind,
-                                 TOOL_PORT=tool_port):
+                                 TOOL_PORT=tool_port,
+                                 GIT_BIND=git_bind,
+                                 GIT_PORT=git_port):
             cp._assert_listeners_separated()
 
     def test_a_pinned_management_address_is_accepted(self):
@@ -12220,24 +12292,40 @@ class ListenerSeparationTests(unittest.TestCase):
                 self._check(manage_bind="172.31.0.2", tool_bind=spelling)
             self.assertIn("CONTROL_TOOL_BIND", str(caught.exception), spelling)
 
+    def test_a_wildcard_git_bind_is_refused(self):
+        for spelling in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+            with self.assertRaises(SystemExit, msg=spelling) as caught:
+                self._check(manage_bind="172.31.0.2", git_bind=spelling)
+            self.assertIn("CONTROL_GIT_BIND", str(caught.exception), spelling)
+
     def test_a_tool_bind_on_another_enforcers_network_is_refused(self):
         # The spelling a wildcard check misses, and the whole reason the assertion
         # lives in the app: naming authorize-net's address outright puts the claim
         # endpoint within the egress proxy's reach with every healthcheck green.
-        # control-net is refused for the neighbouring reason — one bridge per
-        # enforcer, and neither belongs on the other's leg.
-        for address in ("172.29.0.2", "172.31.0.2"):
+        # control-net and git-authorize-net are refused for the same reason — one
+        # bridge per enforcer.
+        for address in ("172.29.0.2", "172.31.0.2", "172.23.0.2"):
             with self.assertRaises(SystemExit, msg=address) as caught:
                 self._check(manage_bind="172.31.0.2", tool_bind=address)
             self.assertIn("CONTROL_TOOL_BIND", str(caught.exception), address)
+
+    def test_a_git_bind_on_another_listeners_network_is_refused(self):
+        for address in ("172.31.0.2", "172.29.0.2", "172.27.0.2"):
+            with self.assertRaises(SystemExit, msg=address) as caught:
+                self._check(manage_bind="172.31.0.2", git_bind=address)
+            msg = str(caught.exception)
+            self.assertIn("CONTROL_GIT_BIND", msg, address)
+            # Distinguish _GIT_BIND_FORBIDDEN from CONTROL_AUTHORIZE_FROM, which also
+            # refuses 172.29.0.2.
+            self.assertIn("is inside", msg, address)
 
     def test_a_management_bind_on_an_enforcers_network_is_refused(self):
         # The management listener is the one that GRANTS, and it had only the
         # wildcard check: CONTROL_MANAGE_BIND=172.29.0.2 — this container's own
         # authorize-net address — started cleanly and served `resolve` to the egress
-        # proxy. Both enforcers' networks are refused; control-net is the address it
+        # proxy. Every enforcer's network is refused; control-net is the address it
         # is required to bind, so that one passes (asserted by the first test above).
-        for address in ("172.29.0.2", "172.27.0.2"):
+        for address in ("172.29.0.2", "172.27.0.2", "172.23.0.2"):
             with self.assertRaises(SystemExit, msg=address) as caught:
                 self._check(manage_bind=address)
             self.assertIn("CONTROL_MANAGE_BIND", str(caught.exception), address)
@@ -12251,13 +12339,19 @@ class ListenerSeparationTests(unittest.TestCase):
         self.assertIn("CONTROL_MANAGE_BIND_FORBIDDEN", str(caught.exception))
 
     def test_the_forbidden_list_is_a_typo_away_from_nothing_and_says_so(self):
-        # Fatal rather than tolerant: this list has two members, and dropping either
-        # silently removes the guard.
+        # Fatal rather than tolerant: dropping any entry silently removes the guard.
         with mock.patch.object(cp, "_TOOL_BIND_FORBIDDEN",
                                "172.29.0.0/24,not-a-cidr"), \
                 self.assertRaises(SystemExit) as caught:
             self._check(manage_bind="172.31.0.2")
         self.assertIn("CONTROL_TOOL_BIND_FORBIDDEN", str(caught.exception))
+
+    def test_the_git_forbidden_list_is_a_typo_away_from_nothing_and_says_so(self):
+        with mock.patch.object(cp, "_GIT_BIND_FORBIDDEN",
+                               "172.29.0.0/24,not-a-cidr"), \
+                self.assertRaises(SystemExit) as caught:
+            self._check(manage_bind="172.31.0.2")
+        self.assertIn("CONTROL_GIT_BIND_FORBIDDEN", str(caught.exception))
 
     def test_a_hostname_bind_is_not_read_as_inside_a_forbidden_net(self):
         # Resolving a name here would make the guard depend on DNS — the class of
@@ -12265,14 +12359,19 @@ class ListenerSeparationTests(unittest.TestCase):
         # an address, so it falls through to the other two refusals.
         self._check(manage_bind="172.31.0.2", tool_bind="control-plane")
 
-    def test_the_tool_listener_may_not_share_a_port_with_either_other(self):
+    def test_the_tool_listener_may_not_share_a_port_with_any_other(self):
         # Same port on different addresses is refused as well as the same socket:
         # with a wildcard in the mix — and the authorize listener is one — which app
         # answers depends on which bind is more specific for the address dialled,
         # which is not a property an operator reading a firewall rule can see.
-        for port in (8090, 8091):
+        for port in (8090, 8091, 8093):
             with self.assertRaises(SystemExit, msg=str(port)):
                 self._check(manage_bind="172.31.0.2", tool_port=port)
+
+    def test_the_git_listener_may_not_share_a_port_with_any_other(self):
+        for port in (8090, 8091, 8092):
+            with self.assertRaises(SystemExit, msg=str(port)):
+                self._check(manage_bind="172.31.0.2", git_port=port)
 
     def test_every_wildcard_spelling_is_refused(self):
         # All four reach every interface, authorize-net included. Listing them
@@ -12316,7 +12415,7 @@ class ListenerSeparationTests(unittest.TestCase):
                 self.assertIn("empty", str(caught.exception))
 
     def test_authorize_from_containing_another_listeners_bind_is_refused(self):
-        # Catches 0.0.0.0/0, a widened /12, or naming either one-address listener's
+        # Catches 0.0.0.0/0, a widened /12, or naming any one-address listener's
         # subnet directly at runtime.
         cases = (
             ("0.0.0.0/0", "CONTROL_MANAGE_BIND"),
@@ -12324,6 +12423,8 @@ class ListenerSeparationTests(unittest.TestCase):
             ("172.31.0.0/24", "CONTROL_MANAGE_BIND"),
             ("172.27.0.0/24", "CONTROL_TOOL_BIND"),
             ("172.29.0.0/24,172.27.0.2/32", "CONTROL_TOOL_BIND"),
+            ("172.23.0.0/24", "CONTROL_GIT_BIND"),
+            ("172.29.0.0/24,172.23.0.2/32", "CONTROL_GIT_BIND"),
         )
         for value, expected_var in cases:
             with self.subTest(value=value), \
@@ -12338,8 +12439,12 @@ class ListenerSeparationTests(unittest.TestCase):
         # Only CONTROL_AUTHORIZE_FROM is checked against single-address binds, not
         # _LOOPBACK_NETS, so a bind left at its 127.0.0.1 default still fails as
         # today (the peer cannot connect) rather than here.
-        self._check(manage_bind="127.0.0.1", tool_bind="172.27.0.2")
-        self._check(manage_bind="172.31.0.2", tool_bind="127.0.0.1")
+        self._check(manage_bind="127.0.0.1", tool_bind="172.27.0.2",
+                    git_bind="172.23.0.2")
+        self._check(manage_bind="172.31.0.2", tool_bind="127.0.0.1",
+                    git_bind="172.23.0.2")
+        self._check(manage_bind="172.31.0.2", tool_bind="172.27.0.2",
+                    git_bind="127.0.0.1")
 
 
 class ActorHeaderAgreementTests(unittest.TestCase):
@@ -12360,11 +12465,11 @@ class ActorHeaderAgreementTests(unittest.TestCase):
 class BodyCapTests(unittest.TestCase):
     """The enforcer-facing listeners refuse an oversized body before FastAPI reads it.
 
-    Both peers relay what the sandbox sent, and the request model materializes the
+    Each peer relays what the sandbox sent, and the request model materializes the
     whole body before any handler runs — so the cap has to sit in front of the app,
-    as middleware, and decide from the header. Both peers are stdlib urllib, which
-    always sends Content-Length and never chunks, so a POST without one is refused as
-    a peer this listener does not know rather than read to find out its size."""
+    as middleware, and decide from the header. These listeners require every POST to
+    carry a numeric Content-Length and never chunk, so a POST without one is refused
+    (411) rather than read to find out its size."""
 
     class _Request:
         def __init__(self, method="POST", headers=None):
@@ -12397,12 +12502,56 @@ class BodyCapTests(unittest.TestCase):
         self.assertEqual(self._run(100, method="GET"), "REACHED-THE-APP")
 
     def test_the_caps_are_sized_to_their_peers(self):
-        # An egress question is a host, a port and a URL; the tool bridge carries a
-        # tool call's complete arguments behind the gateway's own megabyte cap.
+        # An egress question is a host, a port and a URL; a git question is four
+        # short strings; the tool bridge carries a tool call's complete arguments
+        # behind the gateway's own megabyte cap.
         self.assertEqual(cp.AUTHORIZE_BODY_MAX, 64 * 1024)
+        self.assertEqual(cp.GIT_BODY_MAX, 64 * 1024)
         self.assertEqual(cp.TOOL_BODY_MAX, 2 * 1024 * 1024)
         self.assertGreater(cp.TOOL_BODY_MAX, 1024 * 1024,
                            "the tool bridge must accept what the gateway lets through")
+
+    def test_every_enforcer_app_registers_body_cap_at_its_own_limit(self):
+        # Load a fresh app module with distinct caps so swapping e.g.
+        # AUTHORIZE_BODY_MAX and GIT_BODY_MAX (both 64 KiB by default) fails.
+        env = {
+            "CONTROL_AUTHORIZE_BODY_MAX": "111",
+            "CONTROL_TOOL_BODY_MAX": "222",
+            "CONTROL_GIT_BODY_MAX": "333",
+        }
+        name = "dockade_cp_body_cap_probe"
+        spec = importlib.util.spec_from_file_location(
+            name, ROOT / "control-plane" / "app.py")
+        probe = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, env):
+            sys.modules[name] = probe
+            try:
+                spec.loader.exec_module(probe)
+            finally:
+                sys.modules.pop(name, None)
+        expected = (
+            ("authorize_app", 111),
+            ("tool_app", 222),
+            ("git_app", 333),
+        )
+        for app_name, cap in expected:
+            with self.subTest(app=app_name, cap=cap):
+                recorded = getattr(probe, app_name).__dict__.get("middlewares", [])
+                self.assertEqual(len(recorded), 1, recorded)
+                kind, mw = recorded[0]
+                self.assertEqual(kind, "http")
+                self.assertEqual(
+                    asyncio.run(mw(self._Request(headers={"content-length": str(cap)}),
+                                   self._reached)),
+                    "REACHED-THE-APP")
+                self.assertEqual(
+                    asyncio.run(mw(self._Request(headers={"content-length": str(cap + 1)}),
+                                   self._reached)).status_code,
+                    413)
+                self.assertEqual(
+                    asyncio.run(mw(self._Request(), self._reached)).status_code,
+                    411)
+        self.assertEqual(probe.app.__dict__.get("middlewares", []), [])
 
 
 class AuthorizeOnlyFromTests(unittest.TestCase):
@@ -12427,9 +12576,11 @@ class AuthorizeOnlyFromTests(unittest.TestCase):
         clients = (
             ("172.27.0.3", 40000),        # tool-authorize-net
             ("172.27.0.5", 40000),        # tool-authorize-net
+            ("172.23.0.3", 40000),        # git-authorize-net
             ("172.31.0.10", 40000),       # control-net
             ("10.0.0.5", 40000),          # unrelated
             ("::ffff:172.27.0.5", 40000),  # IPv4-mapped tool-authorize-net
+            ("::ffff:172.23.0.3", 40000),  # IPv4-mapped git-authorize-net
             ("not-an-ip", 40000),
             (),
             None,
@@ -12539,7 +12690,8 @@ class MainSupervisesIngestTests(unittest.TestCase):
 
     def test_the_supervisor_runs_while_the_listeners_serve(self):
         self.run_main(self._returns)
-        self.assertEqual(self.events, ["start", "serve", "serve", "serve", "stop"])
+        self.assertEqual(self.events,
+                         ["start", "serve", "serve", "serve", "serve", "stop"])
 
     def test_the_supervisor_is_stopped_when_serving_fails(self):
         with self.assertRaises(OSError):
@@ -12550,7 +12702,7 @@ class MainSupervisesIngestTests(unittest.TestCase):
 
     def test_a_disabled_ingest_starts_no_supervisor(self):
         self.run_main(self._returns, interval=0)
-        self.assertEqual(self.events, ["serve", "serve", "serve"])
+        self.assertEqual(self.events, ["serve", "serve", "serve", "serve"])
 
 
 class AuthorizeMainWiringTests(unittest.TestCase):
@@ -12580,6 +12732,7 @@ class AuthorizeMainWiringTests(unittest.TestCase):
         defaults = {
             "MANAGE_BIND": "172.31.0.2",
             "TOOL_BIND": "172.27.0.2",
+            "GIT_BIND": "172.23.0.2",
             **patches,
         }
         with mock.patch.dict(sys.modules, {"uvicorn": uvicorn}), \
@@ -12594,9 +12747,11 @@ class AuthorizeMainWiringTests(unittest.TestCase):
     def test_authorize_listener_is_wrapped_in_only_from_without_proxy_headers(self):
         configs, bootstrapped, output = self._run()
         self.assertEqual(bootstrapped, [True])
+        self.assertEqual(len(configs), 4)
         by_port = {c.port: c for c in configs}
-        self.assertEqual(set(by_port),
-                         {cp.AUTHORIZE_PORT, cp.TOOL_PORT, cp.MANAGE_PORT})
+        self.assertEqual(
+            set(by_port),
+            {cp.AUTHORIZE_PORT, cp.TOOL_PORT, cp.GIT_PORT, cp.MANAGE_PORT})
         auth = by_port[cp.AUTHORIZE_PORT]
         self.assertEqual(auth.host, cp.AUTHORIZE_BIND)
         self.assertIs(auth.kwargs.get("proxy_headers"), False)
@@ -12604,11 +12759,16 @@ class AuthorizeMainWiringTests(unittest.TestCase):
         self.assertIs(auth.app.app, cp.authorize_app)
         expected = (*cp._authorize_from_nets(), *cp._LOOPBACK_NETS)
         self.assertEqual(auth.app.networks, expected)
-        # Other two listeners serve their apps directly.
+        # Other listeners serve their apps directly at their own binds and ports.
         self.assertIs(by_port[cp.TOOL_PORT].app, cp.tool_app)
+        self.assertEqual(by_port[cp.TOOL_PORT].host, "172.27.0.2")
+        self.assertIs(by_port[cp.GIT_PORT].app, cp.git_app)
+        self.assertEqual(by_port[cp.GIT_PORT].host, "172.23.0.2")
         self.assertIs(by_port[cp.MANAGE_PORT].app, cp.app)
-        # Boot line names the admitted networks.
-        for net in ("172.29.0.0/24", "127.0.0.0/8", "::1/128"):
+        self.assertEqual(by_port[cp.MANAGE_PORT].host, "172.31.0.2")
+        # Boot line names the admitted networks and the git listener.
+        for net in ("172.29.0.0/24", "127.0.0.0/8", "::1/128",
+                    "git on 172.23.0.2:8093"):
             self.assertIn(net, output)
 
     def test_bad_authorize_from_fails_before_bootstrap_or_serving(self):
@@ -12632,6 +12792,7 @@ class AuthorizeMainWiringTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"uvicorn": uvicorn}), \
                 mock.patch.multiple(cp, MANAGE_BIND="172.31.0.2",
                                     TOOL_BIND="172.27.0.2",
+                                    GIT_BIND="172.23.0.2",
                                     _AUTHORIZE_FROM="0.0.0.0/0"), \
                 mock.patch.object(cp, "_bootstrap",
                                   side_effect=lambda: bootstrapped.append(True)), \
@@ -13462,7 +13623,7 @@ class RunFirstMigrationTests(_FreshStoreTestCase):
 
 class _RepoHoldCase(_CPTestCase):
     """Real audit rows, and real fetches blocked in ``holds._authorize_repo``, called
-    as the git service's bridge will call it."""
+    as ``api_git.git_authorize`` calls it."""
 
     audits = True
 

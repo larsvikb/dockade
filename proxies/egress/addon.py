@@ -53,7 +53,7 @@ Fail-closed, with one deliberate exception:
 Control-plane isolation: this proxy is the only component on BOTH sandbox-net and
 a control network, so it — not network segmentation — is what keeps the agent off
 the control plane. It hard-refuses any destination that names a control-plane host
-or resolves into either control subnet (``_forbidden_reason``), a guard that no rule,
+or resolves into any control subnet (``_forbidden_reason``), a guard that no rule,
 approval, or port change can widen. The name check runs before anything else; the
 resolve runs only once policy has allowed the name, so the agent cannot use a held or
 refused name to send queries to a name server it controls.
@@ -209,7 +209,7 @@ audit_logger = logging.getLogger("egress.audit")
 # network, so it — not network segmentation — is what actually keeps the agent off
 # the control plane: were the proxy to relay a connection onto authorize-net, the
 # agent would be talking to the control plane directly. We therefore refuse any
-# destination that names a control-plane host or resolves into either control
+# destination that names a control-plane host or resolves into any control
 # subnet. The checks that need no DNS run before even the port gate; the one that
 # resolves runs only after policy allowed the name, so a held or refused name never
 # sends a DNS query on the sandbox's behalf (see ``_forbidden_resolved``). No
@@ -232,8 +232,9 @@ def _parse_cidrs(env: str, default: str) -> tuple:
 # Defaults mirror docker-compose.yml. EVERY control network is listed, and
 # authorize-net (172.29.0.0/24) is the one that matters operationally: it is the
 # only one this proxy is attached to, so it is where a relayed connection could
-# actually land. control-net (172.31.0.0/24) and the MCP gateway's bridge
-# (tool-authorize-net, 172.27.0.0/24) stay listed because a guard that only blocks
+# actually land. control-net (172.31.0.0/24), the MCP gateway's bridge
+# (tool-authorize-net, 172.27.0.0/24) and the git service's bridge
+# (git-authorize-net, 172.23.0.0/24) stay listed because a guard that only blocks
 # what is currently routable would quietly stop covering the control plane the
 # moment the topology changes, and because being unroutable is a property of the
 # compose file rather than of this process — this file cannot verify it and should
@@ -243,7 +244,7 @@ def _parse_cidrs(env: str, default: str) -> tuple:
 #: of carrying its own copy. The copy is what rots: it went one control network stale
 #: the moment a third was added, and pasting a stale suggestion is how an operator
 #: recovering from that refusal silently un-guards a subnet.
-FORBIDDEN_CIDRS_DEFAULT = "172.31.0.0/24,172.29.0.0/24,172.27.0.0/24"
+FORBIDDEN_CIDRS_DEFAULT = "172.31.0.0/24,172.29.0.0/24,172.27.0.0/24,172.23.0.0/24"
 FORBIDDEN_CIDRS = _parse_cidrs("EGRESS_FORBIDDEN_CIDRS", FORBIDDEN_CIDRS_DEFAULT)
 FORBIDDEN_HOSTS = _hosts("EGRESS_FORBIDDEN_HOSTS", "control-plane,control-plane-ui")
 
@@ -484,9 +485,9 @@ def _forbidden_reason(host: str) -> str | None:
     subject to a TOCTOU/rebind gap (mitmproxy re-resolves when it dials) and to
     resolution failure. That is acceptable here ONLY because it is not the
     load-bearing control. Reaching the control plane is prevented first by network
-    topology (the sandbox has no route to either control network) and by the local
-    port gate (the control plane listens on :8090, :8091 and :8092; CONNECT/HTTP are
-    gated to :443/:80), so a rebound name is dialed on a port nothing serves — and
+    topology (the sandbox has no route to any control network) and by the local
+    port gate (the control plane listens on :8090, :8091, :8092 and :8093;
+    CONNECT/HTTP are gated to :443/:80), so a rebound name is dialed on a port nothing serves — and
     if all of that failed, the API-surface split leaves this container able to
     reach an /authorize listener and nothing else. See proxies/egress/DESIGN.md
     "Control-plane relay guard". The startup ``_assert_guard_configured`` refuses

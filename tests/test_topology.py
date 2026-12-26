@@ -2,10 +2,10 @@
 """Guards over the network topology in ``docker-compose.yml``.
 
 The API-surface split is only half code. ``control-plane/app.py`` serves
-``/authorize``, the MCP gateway's bridge and the management API on separate
-sockets, and ``tests/test_control_plane_api.py`` asserts which handler lands on
-which — but what makes that worth anything is that each enforcer has a route to its
-own bridge and to nothing else, and that lives here, in compose.
+``/authorize``, the MCP gateway's bridge, the git service's bridge and the management
+API on separate sockets, and ``tests/test_control_plane_api.py`` asserts which handler
+lands on which — but what makes that worth anything is that each enforcer has a route
+to its own bridge and to nothing else, and that lives here, in compose.
 
 Neither half is checkable from the other. The app cannot see the topology it runs
 under, and compose cannot see which routes an app serves. So the coupling has no
@@ -72,19 +72,21 @@ BOUNDARY = (ROOT / "sandbox-common" / "boundary-check.sh").read_text()
 APP = (ROOT / "control-plane" / "app.py").read_text()
 POLICY = (ROOT / "control-plane" / "policy.py").read_text()
 
-#: The control plane's three listeners. Duplicated from app.py's defaults rather
+#: The control plane's listeners. Duplicated from app.py's defaults rather
 #: than imported, deliberately: this file is asserting that compose and the app
 #: AGREE, and importing the value from one side would make half the comparison
 #: vacuous.
 AUTHORIZE_PORT = 8091
 MANAGE_PORT = 8090
 TOOL_PORT = 8092
+GIT_PORT = 8093
 #: The listener each control network carries, by network. Its keys are held equal to
 #: ``_control_networks()``, so a control network added in compose fails until its
 #: listener's port is written here.
 CONTROL_NETWORK_PORTS = {"control-net": MANAGE_PORT,
                          "authorize-net": AUTHORIZE_PORT,
-                         "tool-authorize-net": TOOL_PORT}
+                         "tool-authorize-net": TOOL_PORT,
+                         "git-authorize-net": GIT_PORT}
 
 
 #: The top-level keys each compose file may declare, each once. A ``networks:`` in
@@ -1063,7 +1065,8 @@ class ControlPlaneBindTests(unittest.TestCase):
         # process, one surface per network — the shared management path plus one
         # single-conversation bridge per enforcer.
         self.assertEqual(_networks_of("control-plane"),
-                         {"control-net", "authorize-net", "tool-authorize-net"})
+                         {"control-net", "authorize-net", "tool-authorize-net",
+                          "git-authorize-net"})
 
     def test_the_tool_listener_binds_its_own_bridge_address(self):
         # The narrower of the two bind rules, and the reason it is not the authorize
@@ -1082,6 +1085,23 @@ class ControlPlaneBindTests(unittest.TestCase):
         # which is exactly the pair nothing else compares.
         leg = _pin("control-plane", "tool-authorize-net")
         self.assertEqual(_environment_of("control-plane")["CONTROL_TOOL_BIND"], leg)
+
+    def test_the_git_listener_binds_its_own_bridge_address(self):
+        bind = _environment_of("control-plane")["CONTROL_GIT_BIND"]
+        self.assertNotIn(bind, ("0.0.0.0", "::", "*", ""))  # noqa: S104
+        net = _subnet_of("git-authorize-net").split("/")[0].rsplit(".", 1)[0]
+        self.assertTrue(bind.startswith(net + "."),
+                        f"CONTROL_GIT_BIND {bind} is not on git-authorize-net")
+
+    def test_the_bound_git_address_is_the_leg_compose_pins(self):
+        leg = _pin("control-plane", "git-authorize-net")
+        self.assertEqual(_environment_of("control-plane")["CONTROL_GIT_BIND"], leg)
+
+    def test_nothing_else_joins_the_git_bridge(self):
+        # Only the control plane until the git service joins.
+        members = {svc for svc in _service_names()
+                   if "git-authorize-net" in _raw_networks(svc)}
+        self.assertEqual(members, {"control-plane"})
 
     def test_every_probed_control_plane_address_is_one_compose_pins(self):
         # boundary-check.sh proves the sandbox has no route to the control plane by
@@ -1915,6 +1935,19 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
                          "the tool bridge's own subnet is forbidden to the listener "
                          "that is required to bind it")
 
+    def test_the_git_bind_guard_names_every_other_enforcers_network(self):
+        default = re.search(
+            r'"CONTROL_GIT_BIND_FORBIDDEN", "([^"]+)"', APP)
+        self.assertIsNotNone(default, "could not find the git bind guard's default")
+        listed = {c.strip() for c in default.group(1).split(",")}
+        for network in sorted(_control_networks() - {"git-authorize-net"}):
+            with self.subTest(network=network):
+                self.assertIn(_subnet_of(network), listed,
+                              f"{network}'s subnet is not in the git bind guard")
+        self.assertNotIn(_subnet_of("git-authorize-net"), listed,
+                         "the git bridge's own subnet is forbidden to the listener "
+                         "that is required to bind it")
+
     def test_the_management_bind_guard_names_every_enforcers_network(self):
         # Same shape for the listener that grants. Every enforcer's network must be
         # listed — the proxy's authorize-net, the gateway's tool-authorize-net, any
@@ -2128,7 +2161,7 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
     passes the added network but not those. The networks those tests check beside the
     derived set (sandbox-net, mcp-net) are held by mutating one at a time."""
 
-    #: An invented fourth control network, on a subnet no network uses, with the
+    #: An invented control network, on a subnet no network uses, with the
     #: control plane pinned on it.
     NETWORK = "widgets-authorize-net"
     TOOL_LEG = "      tool-authorize-net:\n        ipv4_address: 172.27.0.2\n"
@@ -2142,6 +2175,9 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
          "test_the_tool_bind_guard_names_every_other_enforcers_network",
          "tool-authorize-net"),
         (RelayGuardAgreesWithComposeTests,
+         "test_the_git_bind_guard_names_every_other_enforcers_network",
+         "git-authorize-net"),
+        (RelayGuardAgreesWithComposeTests,
          "test_the_management_bind_guard_names_every_enforcers_network", "control-net"),
         (GatewayPlacementTests,
          "test_the_bind_guard_names_every_network_the_agent_surface_must_not_reach", None),
@@ -2154,8 +2190,8 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
     #: fails on it too.
     SPARE_SUBNET, SPARE_BASE = "172.30.0.192/26", "172.30.0.192"
 
-    def mutant(self, subnet: str = "172.23.0.0/24",
-               pin: str = "172.23.0.2") -> Callable[[str], str]:
+    def mutant(self, subnet: str = "172.20.0.0/24",
+               pin: str = "172.20.0.2") -> Callable[[str], str]:
         return _edits(
             _swap(self.TOOL_SUBNET,
                   f"{self.TOOL_SUBNET}  {self.NETWORK}:\n    name: {self.NETWORK}\n"
@@ -2459,13 +2495,18 @@ class AppPortDefaultsAgreeTests(unittest.TestCase):
         # deployed one — and it is what boundary-check.sh probes by literal.
         self.assertEqual(self._default("CONTROL_TOOL_PORT"), TOOL_PORT)
 
-    def test_the_three_listeners_have_three_distinct_ports(self):
+    def test_git_port_default_matches_compose(self):
+        # Compose sets no port for this listener either, so the app's default is the
+        # deployed one — and it is what boundary-check.sh probes by literal.
+        self.assertEqual(self._default("CONTROL_GIT_PORT"), GIT_PORT)
+
+    def test_the_four_listeners_have_four_distinct_ports(self):
         # ``_assert_listeners_separated`` refuses a shared port at startup; this is
         # the same property read off the shipped defaults, so a collision is a failed
         # test rather than a container that will not boot.
         ports = {self._default(f"CONTROL_{name}_PORT")
-                 for name in ("AUTHORIZE", "MANAGE", "TOOL")}
-        self.assertEqual(len(ports), 3, ports)
+                 for name in ("AUTHORIZE", "MANAGE", "TOOL", "GIT")}
+        self.assertEqual(len(ports), 4, ports)
 
 
 class NoAppServesFastApiDocsTests(unittest.TestCase):
@@ -2630,7 +2671,7 @@ class TaskRegistryPlacementTests(unittest.TestCase):
         # CONNECT target too.
         self.assertTrue(subnet.subnet_of(ipaddress.ip_network("172.16.0.0/12")))
         for net in ("sandbox-net", "control-net", "authorize-net", "tool-authorize-net",
-                    "mcp-net"):
+                    "git-authorize-net", "mcp-net"):
             with self.subTest(network=net):
                 self.assertFalse(subnet.overlaps(ipaddress.ip_network(_subnet_of(net))))
 

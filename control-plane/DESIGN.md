@@ -897,9 +897,10 @@ a live lease, within the asking class, so no lease outlives a block.
 
 **The hold machinery is reused; `/authorize`'s route is not.** A held fetch blocks as a
 held request does, so `holds._authorize_repo` draws on the same registry, caps,
-deadline and saturation account, and its cards join the one queue. It is a function,
-not a route here, because no two enforcers share a bridge: the git service gets one of
-its own. Two things keep the surfaces apart inside the shared registry. The group key
+deadline and saturation account, and its cards join the one queue. It is served on
+`git_app` (`POST /git/authorize`, `control-plane/api_git.py`), not on `authorize_app`,
+because no two enforcers share a bridge. Two things keep the surfaces apart inside the
+shared registry. The group key
 carries the surface (`holds._group_key`), so an egress request for a host spelled
 `github.com/acme/widgets` never joins a repo card. And the caps are shared, so a fetch
 flood can make egress fail closed, which is the caps doing their job: the banner shows

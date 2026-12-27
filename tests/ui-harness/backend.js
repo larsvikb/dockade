@@ -404,7 +404,9 @@ const GIT_WRITES = [
                                action: body.action, client_class: body.client_class,
                                landing: `for client class ${body.client_class}, `
                                       + `${body.pattern}: `
-                                      + `${body.action === "allow" ? "allow" : "deny"}` } })],
+                                      + `${body.action === "allow" ? "allow" : "deny"}`,
+                               landing_decisions: [
+                                 body.action === "allow" ? "allow" : "deny"] } })],
   [/^\/api\/git\/rules\/[^/]+\/revoke$/, () => ({ ok: true })],
   [/^\/api\/git\/leases\/([^/]+)\/revoke$/, (_, [, id]) => (id === "2"
     ? { status: 404, json: { ok: false, detail: "unknown repo lease" } }

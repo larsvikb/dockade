@@ -34,20 +34,22 @@ class RepoRuleCreateRequest(BaseModel):
     client_class: str
 
 
-def _landing(conn, pattern: str, client_class: str) -> str:
+def _landing_words(conn, pattern: str, client_class: str) -> tuple[str, list[str]]:
     """Where the repos ``pattern`` names land for ``client_class`` now, in
-    ``policy._repo_ruling``'s words, asked on the write's own connection before it
+    ``policy._repo_ruling``'s words, and the decisions alone, as
+    ``api_egress._landing_words`` returns them: always one here, since either pattern
+    form is answered as one subject. Asked on the write's own connection before it
     commits. An `owner/*` pattern is answered for the owner's repos that no exact rule
     or lease names, which only an `owner/*` rule decides."""
     if not pattern.endswith("/*"):
         ruling = policy._repo_ruling_in(conn, pattern, client_class)
-        return f"for client class {client_class}, {pattern}: {ruling[1]}"
+        return f"for client class {client_class}, {pattern}: {ruling[1]}", [ruling[0]]
     rows = conn.execute(
         "SELECT pattern, action, client_class FROM repo_rules").fetchall()
     decided = (policy._rule_pass(rows, client_class, lambda p: p == pattern)
                or policy._held(rows, client_class, lambda p: p == pattern))
     return (f"for client class {client_class}, the repos under {pattern} that no exact "
-            f"rule or lease names: {decided[1]}")
+            f"rule or lease names: {decided[1]}"), [decided[0]]
 
 
 @router.get("/api/git/rules")
@@ -108,7 +110,7 @@ def create_repo_rule(req: RepoRuleCreateRequest, request: Request) -> JSONRespon
             "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
             "VALUES (?,?, 'operator', ?, ?)",
             (pattern, action, time.time(), client_class)).lastrowid
-        landing = _landing(conn, pattern, client_class)
+        landing, decisions = _landing_words(conn, pattern, client_class)
         conn.commit()
 
     store._audit("create", stage="git-policy", host=policy.REPO_HOST, repo=pattern,
@@ -118,7 +120,10 @@ def create_repo_rule(req: RepoRuleCreateRequest, request: Request) -> JSONRespon
     return JSONResponse({"ok": True, "created": True, "already_present": False,
                          "id": rule_id, "pattern": pattern, "action": action,
                          "source": "operator", "client_class": client_class,
-                         "landing": landing}, status_code=201)
+                         # The decisions too, so the page can tell an allow that
+                         # decides nothing without parsing the words.
+                         "landing": landing, "landing_decisions": decisions},
+                        status_code=201)
 
 
 @router.post("/api/git/rules/{rule_id}/revoke")
@@ -143,7 +148,7 @@ def revoke_repo_rule(rule_id: int, request: Request) -> JSONResponse:
             return JSONResponse({"ok": False, "detail": "unknown repo rule"},
                                 status_code=404)
         conn.execute("DELETE FROM repo_rules WHERE id=?", (rule_id,))
-        landing = _landing(conn, row["pattern"], row["client_class"])
+        landing, _ = _landing_words(conn, row["pattern"], row["client_class"])
         conn.commit()
     store._audit("revoke", stage="git-policy", host=policy.REPO_HOST,
                  repo=row["pattern"], actor=actor,

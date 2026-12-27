@@ -8503,6 +8503,12 @@ console.log(JSON.stringify({
   added_bare: git.repoAddedNotice({
     action: "block", pattern: "github.com/acme/widgets", client_class: "agent",
   }),
+  added_decisions: Object.fromEntries(
+    [["allow_denied", "allow", "deny"], ["allow_allowed", "allow", "allow"],
+     ["block_denied", "block", "deny"]].map(([name, action, decision]) =>
+      [name, git.repoAddedNotice({
+        action, pattern: "github.com/acme/widgets", client_class: "agent",
+        landing: "…", landing_decisions: [decision] })])),
   audit_repo: audit.auditRow({
     ts: 1e9, kind: "hold", stage: "git-advertise",
     host: "github.com", repo: "github.com/acme/widgets",
@@ -8620,6 +8626,16 @@ class GitSurfaceTests(unittest.TestCase):
         self.assertFalse(wild_block["danger"])
         self.assertIn("Now, for client class agent", self.probe["added_with_landing"]["text"])
         self.assertNotIn("Now,", self.probe["added_bare"]["text"])
+
+    def test_an_added_repo_allow_that_decides_nothing_is_a_bad_notice(self):
+        # The owner's block still denies the repo. A block that lands as a deny is what
+        # was asked for, and a body without the decisions claims nothing.
+        added = self.probe["added_decisions"]
+        self.assertIs(added["allow_denied"]["bad"], True)
+        self.assertIs(added["allow_allowed"]["bad"], False)
+        self.assertIs(added["block_denied"]["bad"], False)
+        self.assertIs(self.probe["added_with_landing"]["bad"], False)
+        self.assertIs(self.probe["added_bare"]["bad"], False)
 
     def test_audit_row_prefers_repo_over_host(self):
         row = self.probe["audit_repo"]

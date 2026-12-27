@@ -32,7 +32,8 @@ TOOLS = [{"name": "get_widget", "inputSchema": {"type": "object"},
 _BUILT = object()
 
 DEFAULTS = {"offer": None, "issue": "sid-0123456789abcdef", "init_error": False,
-            "init_status": None, "initialized_status": 202, "init_result": _BUILT}
+            "init_error_id": False, "init_status": None, "initialized_status": 202,
+            "init_result": _BUILT}
 
 #: The 400 a stateful server answers a sessionless request with, as the status reads.
 REFUSED = "HTTP 400 from mcp-acme — 'Bad Request'"
@@ -47,7 +48,8 @@ class _Server:
     Knobs, read per request: ``issue`` (a session id, or None to issue none),
     ``offer`` (the version ``initialize`` counter-offers; None echoes the request's),
     ``init_result`` (what ``initialize`` returns as its result, in place of one built
-    from ``offer``), ``init_error``, ``init_status`` (an HTTP status ``initialize`` is
+    from ``offer``), ``init_error``, ``init_error_id`` (that error reply issues
+    ``issue`` too), ``init_status`` (an HTTP status ``initialize`` is
     refused with), ``initialized_status``, ``session_list_status`` (answered once to a
     ``tools/list`` under a known session), ``session_list_error`` (a JSON-RPC error
     answering it, every time), ``expire_after_init`` (every session
@@ -67,6 +69,7 @@ class _Server:
         self.offer = None
         self.init_result = _BUILT
         self.init_error = False
+        self.init_error_id = False
         self.init_status = None
         self.session_list_error = None
         self.initialized_status = 202
@@ -171,20 +174,21 @@ class _Server:
                 handler.reply(self.init_status)
                 return
             params = message.get("params") or {}
+            headers = []
+            if (not self.stateless and self.issue is not None
+                    and (self.init_error_id or not self.init_error)):
+                self.sessions.add(self.issue)
+                headers.append(("Mcp-Session-Id", self.issue))
             if self.init_error or not isinstance(params.get("clientInfo"), dict):
                 handler.reply(200, {"jsonrpc": "2.0", "id": message["id"],
                                     "error": {"code": -32602,
-                                              "message": "bad initialize"}})
+                                              "message": "bad initialize"}}, headers)
                 return
             result = {"protocolVersion": self.offer or params["protocolVersion"],
                       "capabilities": {"tools": {}},
                       "serverInfo": {"name": "acme", "version": "1"}}
             if self.init_result is not _BUILT:
                 result = self.init_result
-            headers = []
-            if not self.stateless and self.issue is not None:
-                self.sessions.add(self.issue)
-                headers.append(("Mcp-Session-Id", self.issue))
             handler.reply(200, {"jsonrpc": "2.0", "id": message["id"],
                                 "result": result}, headers)
             return
@@ -521,54 +525,96 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(lines, [])
 
     def test_a_refused_handshake_keeps_nothing_and_leaves_the_mark(self):
+        """Each case: the knobs, the reason in the status, and what the one DELETE that
+        ends the issued id says (id, version, reason logged), None where none is sent."""
+        sid, offered, older = DEFAULTS["issue"], "2025-06-18", "2025-03-26"
+        spoken = "initialize offered protocol version {}, which the gateway does not speak"
+        ascii_only = "initialize issued a session id that is not visible ASCII"
+        errored = ("initialize was answered with an error: "
+                   "{'code': -32602, 'message': 'bad initialize'}")
+        refused = "notifications/initialized was not accepted: HTTP {} from mcp-acme — {!r}"
+        on_error = "initialize answered with an error"
+        on_version = "an unsupported protocol version"
+        on_ascii = "an id not visible ASCII"
+        on_initialized = "notifications/initialized failed"
         cases = {
-            "counter-offer": (
-                ("offer", "2099-01-01"),
-                "initialize offered protocol version '2099-01-01', which the gateway "
-                "does not speak"),
-            "space": (("issue", "sid with space"),
-                      "initialize issued a session id that is not visible ASCII"),
-            "non-ascii": (("issue", "sid-naïve"),
-                          "initialize issued a session id that is not visible ASCII"),
-            "error": (("init_error", True),
-                      "initialize was answered with an error: "
-                      "{'code': -32602, 'message': 'bad initialize'}"),
-            "null result": (
-                ("init_result", None),
-                "initialize offered protocol version None, which the gateway does not "
-                "speak"),
-            "list result": (
-                ("init_result", ["2025-06-18"]),
-                "initialize offered protocol version None, which the gateway does not "
-                "speak"),
-            "long counter-offer": (
-                ("offer", "2" * 100),
-                "initialize offered protocol version '" + "2" * 59 + ", which the "
-                "gateway does not speak"),
+            "counter-offer": ({"offer": "2099-01-01"}, spoken.format("'2099-01-01'"),
+                              (sid, offered, on_version)),
+            "long counter-offer": ({"offer": "2" * 100}, spoken.format("'" + "2" * 59),
+                                   (sid, offered, on_version)),
+            "null result": ({"init_result": None}, spoken.format("None"),
+                            (sid, offered, on_version)),
+            "list result": ({"init_result": [offered]}, spoken.format("None"),
+                            (sid, offered, on_version)),
+            "counter-offer, empty id": ({"offer": "2099-01-01", "issue": ""},
+                                        spoken.format("'2099-01-01'"), None),
+            "space": ({"issue": "sid with space"}, ascii_only,
+                      ("sid with space", offered, on_ascii)),
+            "space, older version": ({"issue": "sid with space", "offer": older},
+                                     ascii_only, ("sid with space", older, on_ascii)),
+            "non-ascii": ({"issue": "sid-naïve"}, ascii_only,
+                          ("sid-naïve", offered, on_ascii)),
+            "empty id": ({"issue": ""}, ascii_only, None),
+            "error": ({"init_error": True}, errored, None),
+            "error with an id": ({"init_error": True, "init_error_id": True}, errored,
+                                 (sid, offered, on_error)),
+            "error, empty id": ({"init_error": True, "init_error_id": True, "issue": ""},
+                                errored, None),
             "initialize-status": (
-                ("init_status", 500),
-                "initialize failed: HTTP 500 from mcp-acme — 'Internal Server Error'"),
-            "initialized": (
-                ("initialized_status", 500),
-                "notifications/initialized was not accepted: HTTP 500 from mcp-acme "
-                "— 'Internal Server Error'"),
+                {"init_status": 500},
+                "initialize failed: HTTP 500 from mcp-acme — 'Internal Server Error'",
+                None),
+            "initialized": ({"initialized_status": 500},
+                            refused.format(500, "Internal Server Error"),
+                            (sid, offered, on_initialized)),
+            "initialized, older version": (
+                {"initialized_status": 500, "offer": older},
+                refused.format(500, "Internal Server Error"),
+                (sid, older, on_initialized)),
+            # Unlike a 4xx under an opened session, which sends no DELETE.
+            "initialized 404": ({"initialized_status": 404},
+                                refused.format(404, "Not Found"),
+                                (sid, offered, on_initialized)),
+            "initialized 400": ({"initialized_status": 400},
+                                refused.format(400, "Bad Request"),
+                                (sid, offered, on_initialized)),
         }
-        for name, ((knob, value), reason) in cases.items():
+        for name, (knobs, reason, ended) in cases.items():
             for premarked in (False, True):
                 with self.subTest(name, premarked=premarked):
                     self.load(timeout="3")
                     self.upstream.requests.clear()
+                    self.upstream.deletes.clear()
                     if premarked:
                         self.round()
                         self.upstream.sessions.clear()
-                    setattr(self.upstream, knob, value)
+                    for knob, value in knobs.items():
+                        setattr(self.upstream, knob, value)
+                    # One redirect: the ender may print during the round, the drain or
+                    # between them.
+                    out = io.StringIO()
                     try:
-                        result, lines = self.round()
+                        with contextlib.redirect_stdout(out):
+                            result = self.discovery.reconcile(self.entry)
+                            self.assertTrue(self.discovery.sessions._drain(5.0))
                     finally:
-                        setattr(self.upstream, knob, DEFAULTS[knob])
+                        for knob in knobs:
+                            setattr(self.upstream, knob, DEFAULTS[knob])
+                    lines = out.getvalue().splitlines()
                     self.assertEqual(result["status"], f"{REFUSED}; then {reason}")
                     self.assertEqual(self.marked(), premarked)
-                    self.assertFalse(any("sid" in line for line in lines))
+                    if ended is None:
+                        self.assertEqual(self.upstream.deletes, [])
+                        self.assertEqual(lines, [])
+                    else:
+                        issued, version, which = ended
+                        self.assertEqual([(d["session"], d["version"])
+                                          for d in self.upstream.deletes],
+                                         [(issued, version)])
+                        digest = hashlib.sha256(issued.encode()).hexdigest()[:12]
+                        self.assertEqual(lines, [
+                            f"tool-gateway: mcp-acme: ended discovery session {digest} "
+                            f"(a hash of its id) (a failed handshake: {which})"])
                     since = len(self.upstream.requests)
                     self.round()
                     self.assertEqual(self.upstream.methods(since)[:2],
@@ -862,6 +908,118 @@ class SessionEndingTests(unittest.TestCase):
         self.assertIn("could not end discovery session", printed)
         self.assertIn(self._digest(sid), printed)
         self.assertNotIn(sid, printed)
+
+    def test_an_ender_error_under_an_empty_id_is_logged_as_it_is(self):
+        def ender(*_a):
+            raise RuntimeError("bo\x1bom")
+
+        session = self.discovery.sessions._Session(
+            session_id="", version="2025-06-18", endpoint=self.entry["endpoint"],
+            auth=self.entry["auth"], auth_tag="t", ender=ender)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions._run_end("mcp-acme", session, "removal")
+        self.assertEqual(out.getvalue(), (
+            f"tool-gateway: mcp-acme: could not end discovery session {self._digest('')} "
+            f"(a hash of its id) after removal: bo\\x1bom; left to the server to expire\n"))
+
+    def _failed_handshake(self) -> tuple[str, float, list[str]]:
+        """The status of a round whose handshake fails, how long it took, and its log
+        lines with the ender's, which may print during the round or after."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            started = time.monotonic()
+            result = self.discovery.reconcile(self.entry)
+            elapsed = time.monotonic() - started
+            self.assertTrue(self.discovery.sessions._drain(5.0))
+        return result["status"], elapsed, out.getvalue().splitlines()
+
+    def test_a_failed_delete_after_a_failed_handshake_changes_only_the_log(self):
+        initialized = (
+            {"initialized_status": 500}, "sid-half",
+            "notifications/initialized was not accepted: HTTP 500 from mcp-acme "
+            "— 'Internal Server Error'", "notifications/initialized failed")
+        spaced = ({}, "sid with space",
+                  "initialize issued a session id that is not visible ASCII",
+                  "an id not visible ASCII")
+        refused = {"delete_status": 500, "delete_reason": lambda sid: f"no {sid}"}
+        stalled = {"stall": {"delete": 3}}
+        for name, (knobs, sid, reason, which), failure in (
+                ("refused", initialized, refused),
+                ("stalled", initialized, stalled),
+                ("refused, spaced id", spaced, refused)):
+            with self.subTest(name):
+                self.load(timeout="2")
+                self.discovery.read_secret = self._read_secret
+                self.upstream.issue = sid
+                digest = self._digest(sid)
+                why = (f"HTTP 500 from mcp-acme — 'no {digest}'" if failure is refused
+                       else "no complete reply from mcp-acme within 2.0s")
+                turned = {**knobs, **failure}
+                before = {knob: getattr(self.upstream, knob) for knob in turned}
+                for knob, value in turned.items():
+                    setattr(self.upstream, knob, value)
+                try:
+                    status, elapsed, lines = self._failed_handshake()
+                finally:
+                    for knob, value in before.items():
+                        setattr(self.upstream, knob, value)
+                self.assertEqual(status, f"{REFUSED}; then {reason}")
+                self.assertLess(elapsed, 1.9)  # the DELETE's stall is not the round's
+                self.assertEqual(lines, [
+                    f"tool-gateway: mcp-acme: could not end discovery session {digest} "
+                    f"(a hash of its id) after a failed handshake: {which}: {why}; "
+                    f"left to the server to expire"])
+                self._open(sid="sid-next")
+                self.assertTrue(self.discovery.sessions.marked("mcp-acme"))
+
+    def test_an_ender_thread_that_cannot_start_leaves_the_round_and_the_queue(self):
+        real_start = threading.Thread.start
+
+        def start(thread):
+            if thread.name == "session-ender":
+                raise RuntimeError("can't start new thread")
+            real_start(thread)
+
+        for later in ("retire", "end_all"):
+            with self.subTest(later):
+                self.load(timeout="3")
+                self.discovery.read_secret = self._read_secret
+                sessions = self.discovery.sessions
+                self.upstream.deletes.clear()
+                self.upstream.issue = "sid-half"
+                self.upstream.initialized_status = 500
+                out = io.StringIO()
+                try:
+                    with mock.patch.object(threading.Thread, "start", start), \
+                            contextlib.redirect_stdout(out):
+                        result = self.discovery.reconcile(self.entry)
+                finally:
+                    self.upstream.initialized_status = 202
+                self.assertEqual(
+                    result["status"],
+                    f"{REFUSED}; then notifications/initialized was not accepted: "
+                    f"HTTP 500 from mcp-acme — 'Internal Server Error'")
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(self.upstream.deletes, [])
+                self._open(sid="sid-next")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    if later == "retire":
+                        sessions.retire([])
+                        self.assertTrue(sessions._drain(5.0))
+                    else:
+                        sessions.end_all(3.0)
+                self.assertEqual(sorted(d["session"] for d in self.upstream.deletes),
+                                 ["sid-half", "sid-next"])
+
+    def test_a_handshake_failing_after_end_all_sends_no_delete(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.discovery.sessions.end_all(1.0)
+        self.upstream.initialized_status = 500
+        status, _elapsed, lines = self._failed_handshake()
+        self.assertIn("notifications/initialized was not accepted", status)
+        self.assertEqual(self.upstream.deletes, [])
+        self.assertEqual(lines, [])
 
     def test_duplicate_end_session_sends_only_one_delete(self):
         self._open(sid="sid-once")

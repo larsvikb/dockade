@@ -717,7 +717,7 @@ dockade/
     stream.js               #   the SSE feed, bounded reconnect, silence watchdog, outage notice,
                             #   and the traffic-light lamp and favicon they drive
     index.html              #   static shell + styles for the SSE approval console
-    DESIGN.md               #   the browser boundary and the page's mechanics
+    CLAUDE.md, DESIGN.md    #   how to work here; the browser boundary and the page's mechanics
     requirements.txt        #   pinned deps (fastapi, uvicorn, httpx, starlette) and their resolved closure
   tasks-ui/                 # TASKS UI — the operator's page onto the task registry, its own origin
     Dockerfile              #   FastAPI + httpx; tasks-ui-net (loopback) + tasks-operator-net,
@@ -737,7 +737,9 @@ dockade/
     markdown.js             #   agent markdown as tokens: the subset the page draws, the
                             #   rest kept as typed
     index.html              #   static shell + styles
-    DESIGN.md               #   the relay's table, the not-running state, how prose is spelled
+    CLAUDE.md, DESIGN.md    #   how to work here; the relay's table, the not-running state,
+                            #   how prose is spelled
+    NOTES.md                #   the evidence behind the page's decisions
     requirements.txt        #   pinned deps and their resolved closure, held equal to the approval UI's
   ui-common/                # what every UI shares, copied in beside its own files
     guards.py               #   the browser guards, the security headers, the bind and
@@ -756,7 +758,7 @@ dockade/
     discovery.py            #   dials each server, reconciles against policy, pushes the inventory
     sessions.py             #   which servers need an MCP session, and discovery's session with each
     outcomes.py             #   how each call ended — the gateway's own audit stream
-    DESIGN.md               #   what the agent is shown, and what runs
+    CLAUDE.md, DESIGN.md    #   how to work here; what the agent is shown, and what runs
     requirements.txt        #   pinned deps and their resolved closure, held equal to the control plane's
   task-registry/            # TASK REGISTRY — the work list agent sessions and the operator share
     Dockerfile              #   FastAPI + uvicorn; mcp-net + tasks-operator-net, behind a profile
@@ -783,7 +785,7 @@ dockade/
     backup.py               #   the store copied out and put back, for make backup and
                             #   make restore-tasks
     export.py               #   a backup as markdown, for reading without the server
-    DESIGN.md               #   who writes what, and why
+    CLAUDE.md, DESIGN.md    #   how to work here; who writes what, and why
     requirements.txt        #   pinned deps and their resolved closure, every pin held equal to the control plane's
   policies/                 # seed policy config (loaded into the control plane)
     egress-allowlist.txt    #   default-deny seed for the control plane's egress policy store

@@ -36,10 +36,12 @@ def run(coro):
 # to come from 1.2.3.4 is not the client these hooks exist to serve, and using one
 # as the default would silently turn every lifeline assertion below into an
 # assertion about the fallthrough path instead. MCP_PEER is the other side of that
-# — an address on mcp-net, which this proxy also serves and which must NOT inherit
-# the agent's local allow.
+# — an MCP server's address on mcp-net, which this proxy also serves and which must
+# NOT inherit the agent's local allow. It is a catalogue server's pin (mcp-github's
+# today, under its service in mcp-servers.yml), not the tool gateway's 172.28.0.2,
+# which never dials the proxy.
 SANDBOX_PEER = "172.30.0.130"
-MCP_PEER = "172.28.0.2"
+MCP_PEER = "172.28.0.11"
 
 
 def _connect_flow(host, port=443, cid="conn-1", peer=SANDBOX_PEER):

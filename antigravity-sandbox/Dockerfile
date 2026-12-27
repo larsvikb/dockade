@@ -77,6 +77,27 @@ RUN arch="$(dpkg --print-architecture)" \
     && rm /tmp/hadolint \
     && hadolint --version
 
+# gitleaks, as claude-sandbox/Dockerfile fetches it, with its three ARGs copied and held
+# equal the same way.
+ARG GITLEAKS_VERSION=v8.30.1
+ARG GITLEAKS_SHA256_X86_64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) gitleaks_arch=x64; sha="$GITLEAKS_SHA256_X86_64" ;; \
+         arm64) gitleaks_arch=arm64; sha="$GITLEAKS_SHA256_ARM64" ;; \
+         *) echo "unsupported arch '$arch' for gitleaks" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL \
+       "https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION#v}_linux_${gitleaks_arch}.tar.gz" \
+       -o /tmp/gitleaks.tar.gz \
+    && echo "${sha}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+    && mkdir /tmp/gitleaks \
+    && tar -xzf /tmp/gitleaks.tar.gz -C /tmp/gitleaks gitleaks \
+    && install -m 0755 /tmp/gitleaks/gitleaks /usr/local/bin/gitleaks \
+    && rm -rf /tmp/gitleaks /tmp/gitleaks.tar.gz \
+    && gitleaks version
+
 # agy, from the manifest its own installer reads (cli/install.sh on antigravity.google):
 # the version, the tarball's URL and its sha512, per platform, with no signature. The
 # sha512 comes from the same host as the URL, so the check catches a broken download,
@@ -205,6 +226,36 @@ RUN chmod 0644 /etc/antigravity/settings.json /etc/antigravity/AGENTS.md.templat
                   /usr/local/bin/agy \
     && chown $USERNAME:$USERNAME /home/$USERNAME/.bashrc /home/$USERNAME/.bashrc.tier \
                                  /home/$USERNAME/.vimrc /home/$USERNAME/.inputrc /home/$USERNAME/.gitconfig
+
+# The git hooks and the secret scan on commit, copied verbatim from
+# claude-sandbox/Dockerfile (see its comment there) and held equal by
+# tests/test_sandbox_wiring.py.
+COPY sandbox-common/gitconfig /etc/gitconfig
+COPY sandbox-common/git-hook.sh /usr/local/lib/dockade/git-hook.sh
+RUN chmod 0644 /etc/gitconfig \
+    && install -d -m 0755 /usr/local/lib/dockade/git-hooks \
+    && for hook in \
+         applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
+         prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge \
+         pre-push pre-receive update proc-receive post-receive post-update \
+         reference-transaction pre-auto-gc post-rewrite sendemail-validate \
+         fsmonitor-watchman p4-changelist p4-prepare-changelist p4-post-changelist \
+         p4-pre-submit post-index-change; do \
+         install -m 0755 /usr/local/lib/dockade/git-hook.sh \
+           "/usr/local/lib/dockade/git-hooks/$hook" || exit 1; \
+       done \
+    && t="$(gosu "$USERNAME" mktemp -d)" \
+    && smoke() { gosu "$USERNAME" git -C "$t" -c user.name=smoke -c user.email=smoke@localhost "$@" 2>&1; } \
+    && smoke init -q \
+    && echo clean > "$t/file" \
+    && smoke add file \
+    && out="$(smoke commit -q -m clean)" \
+    && if [ -n "$out" ]; then echo "a clean commit was not silent: $out" >&2; exit 1; fi \
+    && printf 'token = "ghp_%.36s"\n' "$(echo smoke | sha256sum)" > "$t/file" \
+    && smoke add file \
+    && if out="$(smoke commit -q -m secret)"; then echo "a staged secret was committed: $out" >&2; exit 1; fi \
+    && if [[ "$out" != *file:github-pat:1* ]]; then echo "refused for another reason: $out" >&2; exit 1; fi \
+    && rm -rf "$t"
 
 # Container starts as root so the entrypoint can set up the firewall,
 # then drops to the non-root user via gosu.

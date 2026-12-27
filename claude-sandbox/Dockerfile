@@ -109,6 +109,30 @@ RUN arch="$(dpkg --print-architecture)" \
     && rm /tmp/hadolint \
     && hadolint --version
 
+# gitleaks — the secret scanner git-hook.sh runs on each commit. Pinned and fetched as
+# hadolint is above, except that the release is an archive, so the digest is checked
+# before anything is unpacked. A bump takes both digests from the release's
+# checksums.txt. CI reads the version and GITLEAKS_SHA256_X86_64 from here, to run the
+# hook's tests (tests/test_git_secret_scan.py) on the same binary.
+ARG GITLEAKS_VERSION=v8.30.1
+ARG GITLEAKS_SHA256_X86_64=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+ARG GITLEAKS_SHA256_ARM64=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) gitleaks_arch=x64; sha="$GITLEAKS_SHA256_X86_64" ;; \
+         arm64) gitleaks_arch=arm64; sha="$GITLEAKS_SHA256_ARM64" ;; \
+         *) echo "unsupported arch '$arch' for gitleaks" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL \
+       "https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION#v}_linux_${gitleaks_arch}.tar.gz" \
+       -o /tmp/gitleaks.tar.gz \
+    && echo "${sha}  /tmp/gitleaks.tar.gz" | sha256sum -c - \
+    && mkdir /tmp/gitleaks \
+    && tar -xzf /tmp/gitleaks.tar.gz -C /tmp/gitleaks gitleaks \
+    && install -m 0755 /tmp/gitleaks/gitleaks /usr/local/bin/gitleaks \
+    && rm -rf /tmp/gitleaks /tmp/gitleaks.tar.gz \
+    && gitleaks version
+
 # Non-root user. Unlike ubuntu:24.04 (which ships a stock `ubuntu` user at uid
 # 1000 that has to be removed first), debian:13-slim has no default uid-1000 user,
 # so the sandbox user can claim it directly. Matching the host user's uid keeps
@@ -319,6 +343,43 @@ RUN chmod 0644 /etc/claude-code/user-settings.json /etc/claude-code/CLAUDE.md.te
                   /usr/local/bin/claude \
     && chown $USERNAME:$USERNAME /home/$USERNAME/.bashrc /home/$USERNAME/.bashrc.tier \
                                  /home/$USERNAME/.vimrc /home/$USERNAME/.inputrc /home/$USERNAME/.gitconfig
+
+# Every git hook, from the system git config, and gitleaks behind pre-commit:
+# mistake-prevention (DESIGN.md, "Secret scan on commit"). A copy per hook name in
+# githooks(5), since a repo's own hook of a name missing here silently stops running;
+# push-to-checkout is left out because its mere presence replaces git's default. The
+# layer ends with two commits as the sandbox user, one clean and silent, one of a made-up
+# token that must be refused by its rule: the hook lets a commit through when it cannot
+# scan, so only a refusal shows the wiring works.
+#
+# antigravity-sandbox/Dockerfile copies the layer verbatim, held equal by
+# tests/test_sandbox_wiring.py.
+COPY sandbox-common/gitconfig /etc/gitconfig
+COPY sandbox-common/git-hook.sh /usr/local/lib/dockade/git-hook.sh
+RUN chmod 0644 /etc/gitconfig \
+    && install -d -m 0755 /usr/local/lib/dockade/git-hooks \
+    && for hook in \
+         applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
+         prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge \
+         pre-push pre-receive update proc-receive post-receive post-update \
+         reference-transaction pre-auto-gc post-rewrite sendemail-validate \
+         fsmonitor-watchman p4-changelist p4-prepare-changelist p4-post-changelist \
+         p4-pre-submit post-index-change; do \
+         install -m 0755 /usr/local/lib/dockade/git-hook.sh \
+           "/usr/local/lib/dockade/git-hooks/$hook" || exit 1; \
+       done \
+    && t="$(gosu "$USERNAME" mktemp -d)" \
+    && smoke() { gosu "$USERNAME" git -C "$t" -c user.name=smoke -c user.email=smoke@localhost "$@" 2>&1; } \
+    && smoke init -q \
+    && echo clean > "$t/file" \
+    && smoke add file \
+    && out="$(smoke commit -q -m clean)" \
+    && if [ -n "$out" ]; then echo "a clean commit was not silent: $out" >&2; exit 1; fi \
+    && printf 'token = "ghp_%.36s"\n' "$(echo smoke | sha256sum)" > "$t/file" \
+    && smoke add file \
+    && if out="$(smoke commit -q -m secret)"; then echo "a staged secret was committed: $out" >&2; exit 1; fi \
+    && if [[ "$out" != *file:github-pat:1* ]]; then echo "refused for another reason: $out" >&2; exit 1; fi \
+    && rm -rf "$t"
 
 # Container starts as root so the entrypoint can set up the firewall,
 # then drops to the non-root user via gosu.

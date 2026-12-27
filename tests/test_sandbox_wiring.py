@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from _loader import load_protocol, load_tool_gateway
+from test_git_secret_scan import hook_names
 from test_launcher_run_flags import launchers
 from test_topology import (
     _dockerfile_instructions,
@@ -706,6 +707,71 @@ class JdkVariantWiringTests(unittest.TestCase):
         opencode = (ROOT / "run-opencode-sandbox.sh").read_text()
         self.assertNotIn("sc_jdk_variant", opencode)
         self.assertNotIn("SC_BUILD_ARGS", opencode)
+
+
+class GitHookWiringTests(unittest.TestCase):
+    """The commit hook in both tier-1 images. A name missing from the list silently
+    stops that hook of every repo, and tier 2, which has no scanner, gets none of it.
+    tests/test_git_secret_scan.py runs the hook."""
+
+    DIR = "/usr/local/lib/dockade/git-hooks"
+    TIER_1 = ("claude-sandbox", "antigravity-sandbox")
+
+    @staticmethod
+    def dockerfile(tier: str) -> str:
+        return (ROOT / tier / "Dockerfile").read_text()
+
+    def layer(self, tier: str) -> str:
+        """From the config's COPY to the end of the RUN that installs the copies."""
+        text = self.dockerfile(tier)
+        start = text.index("COPY sandbox-common/gitconfig ")
+        return text[start:text.index("\n\n", start)]
+
+    def test_both_images_install_the_same_layer_as_root(self):
+        layer = self.layer("claude-sandbox")
+        self.assertEqual(self.layer("antigravity-sandbox"), layer)
+        for step in ("COPY sandbox-common/gitconfig /etc/gitconfig\n",
+                     "COPY sandbox-common/git-hook.sh /usr/local/lib/dockade/git-hook.sh\n",
+                     "RUN chmod 0644 /etc/gitconfig \\\n",
+                     f"&& install -d -m 0755 {self.DIR} \\\n",
+                     "install -m 0755 /usr/local/lib/dockade/git-hook.sh \\\n"
+                     f'           "{self.DIR}/$hook" || exit 1; \\\n'):
+            with self.subTest(step=step):
+                self.assertEqual(layer.count(step), 1)
+        self.assertNotIn("chown", layer)
+        for tier in self.TIER_1:
+            text = self.dockerfile(tier)
+            users = re.findall(r"^USER (.*)$", text[:text.index(layer)], re.M)
+            self.assertEqual(users[-1], "root")
+
+    def test_the_config_names_the_directory_the_copies_are_in(self):
+        config = (ROOT / "sandbox-common" / "gitconfig").read_text()
+        settings = [line.strip() for line in config.splitlines()
+                    if line.strip() and not line.startswith("#")]
+        self.assertEqual(settings, ["[core]", f"hooksPath = {self.DIR}"])
+
+    def test_every_hook_git_runs_by_name_is_installed_but_push_to_checkout(self):
+        # githooks(5) for the images' git 2.47.
+        self.assertEqual(sorted(hook_names(self.dockerfile("claude-sandbox"))), sorted((
+            "applypatch-msg", "commit-msg", "fsmonitor-watchman", "p4-changelist",
+            "p4-post-changelist", "p4-pre-submit", "p4-prepare-changelist", "post-applypatch",
+            "post-checkout", "post-commit", "post-index-change", "post-merge", "post-receive",
+            "post-rewrite", "post-update", "pre-applypatch", "pre-auto-gc", "pre-commit",
+            "pre-merge-commit", "pre-push", "pre-rebase", "pre-receive", "prepare-commit-msg",
+            "proc-receive", "reference-transaction", "sendemail-validate", "update")))
+
+    def test_the_build_ends_with_a_commit_that_must_be_refused_by_its_rule(self):
+        layer = self.layer("claude-sandbox")
+        for step in ('if [ -n "$out" ]; then', 'if out="$(smoke commit -q -m secret)"; then',
+                     '"$out" != *file:github-pat:1*'):
+            with self.subTest(step=step):
+                self.assertIn(step, layer)
+
+    def test_tier_2_installs_neither(self):
+        text = self.dockerfile("opencode-sandbox")
+        for name in ("gitleaks", "git-hook", "sandbox-common/gitconfig", "/etc/gitconfig"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, text)
 
 
 class TierHookPrivilegeTests(unittest.TestCase):

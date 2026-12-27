@@ -25,6 +25,7 @@ is caught and can be skipped, and the item says how.
 {{include cloud-tier/task-registry}}
 {{include cloud-tier/mcp-gaps}}
 {{include cloud-tier/no-push}}
+{{include cloud-tier/secret-scan}}
 {{include cloud-tier/no-gh}}
 {{include cloud-tier/no-docker}}
 {{include pipx-yamllint/yaml}}

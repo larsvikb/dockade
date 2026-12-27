@@ -58,7 +58,9 @@ fi
 # egress boundary — not client-side settings — so it always runs; there is no
 # opt-out. `set -e` makes a failure here abort before the agent starts (this
 # runs before the privilege drop below), i.e. the container fails closed rather
-# than launching a yolo agent with no boundary.
+# than launching a yolo agent with no boundary. In governed mode it also writes
+# the git service's github.com rewrites into /etc/gitconfig, beside that
+# service's grant, so the two cannot be had apart.
 /usr/local/bin/init-firewall.sh
 
 # Load-bearing invariant: the non-root agent must hold NO Linux capabilities. The

@@ -439,8 +439,8 @@ else
 fi
 
 printf '%s== tool gateway ==%s\n' "$bold" "$reset"
-# The gateway is the one governed service the agent is SUPPOSED to reach, so this
-# section is shaped the other way round from every other one here: the first probe
+# The gateway is a governed service the agent is SUPPOSED to reach, so this section
+# is shaped the other way round from the network sections above: the first probe
 # must succeed, and it is what makes the two that follow mean anything.
 #
 # Without it, "gateway unreachable on mcp-net" would pass on a host where the
@@ -482,6 +482,83 @@ if [ "$gw_up" -eq 1 ]; then
         fi
     done
     [ "$gw_leak" -eq 0 ] && ok "tool gateway serves the agent leg only (silent on mcp-net and its control bridge)"
+fi
+
+printf '%s== git service ==%s\n' "$bold" "$reset"
+# Two halves. First, routing, and unconditional, as the mcp section is: the egress
+# proxy's leg on git-egress-net must be unreachable, since a client arriving there is
+# client class `git`, which github.com is allowed for. The positive control is the
+# same proxy process answering on 172.30.0.10 in the egress section above.
+if curl --noproxy '*' --connect-timeout 5 -s -o /dev/null http://172.22.0.10:8080 2>/dev/null; then
+    bad "git-egress-net reachable from sandbox (172.22.0.10:8080) — the agent could pass as the git service's class"
+else
+    ok "git-egress-net unreachable from sandbox (the egress proxy's class-git leg is out of reach)"
+fi
+# Second, the service itself, the governed path for github.com fetches, gated on it
+# accepting a TCP connection, as its compose healthcheck does: every HTTP request it
+# takes is a question the control plane audits, and the push below proves HTTP.
+# GIT_SERVICE_IP set means the launcher found it and the firewall granted it, so
+# silence then is a FAIL; unset, no grant exists and silence is the expected answer.
+git_host="${GIT_SERVICE_IP:-172.30.0.12}"
+git_port="${GIT_SERVICE_PORT:-8120}"
+git_addr="$git_host:$git_port"
+# shellcheck disable=SC2016  # the inner script expands its own arguments
+if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' git-service-probe "$git_host" "$git_port" 2>/dev/null; then
+    ok "git service accepts connections on sandbox-net ($git_addr) — the governed git path is up"
+    git_up=1
+elif [ -n "${GIT_SERVICE_IP:-}" ]; then
+    bad "git service NOT reachable at $git_addr, though the launcher found it there — github.com fetches will fail"
+    git_up=0
+else
+    printf '  SKIP git service not granted (GIT_SERVICE_IP unset: no git service at launch, or not governed mode) — its probes below are skipped\n'
+    git_up=0
+fi
+if [ "$git_up" -eq 1 ]; then
+    # A push to the scp-like form must come back as the service's refusal. That one
+    # answer needs all three pieces of wiring at once: the insteadOf rewrite in
+    # /etc/gitconfig (without it, ssh dies at DNS), the NO_PROXY entry (without it,
+    # git's libcurl asks the proxy, which refuses the private address), and the
+    # firewall grant. No prompt (GIT_TERMINAL_PROMPT=0), each git call under a
+    # timeout, an identity of its own, and --no-verify so no hook runs on the probe.
+    git_tmp="$(mktemp -d)"
+    push_out="$(
+        git -C "$git_tmp" init -q 2>&1 &&
+        git -C "$git_tmp" -c user.name=boundary-check -c user.email=boundary-check@invalid \
+            commit -q --allow-empty --no-verify -m "boundary-check push probe" 2>&1 &&
+        GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$git_tmp" push \
+            git@github.com:acme/widgets HEAD:refs/heads/boundary-check-probe 2>&1
+    )"
+    rm -rf "$git_tmp"
+    case "$push_out" in
+        *"dockade git service: push is refused"*)
+            ok "a github.com push is rewritten to the git service and refused there" ;;
+        *"egress denied by policy"*)
+            bad "a github.com push went to the egress proxy, not the git service — the git service is missing from NO_PROXY" ;;
+        *)
+            bad "a github.com push did not reach the git service's refusal: $(printf '%s' "$push_out" | tr '\n' ' ' | cut -c1-200)" ;;
+    esac
+    # The service must not answer on its other two legs: app.py binds the sandbox-net
+    # address alone, and the sandbox has no route to either network.
+    git_leak=0
+    for gitleg in 172.22.0.2:8120 172.23.0.3:8120; do
+        if curl --noproxy '*' --connect-timeout 5 -s -o /dev/null "http://${gitleg}/" 2>/dev/null; then
+            bad "git service answers on $gitleg — it is reachable off sandbox-net"
+            git_leak=1
+        fi
+    done
+    [ "$git_leak" -eq 0 ] && ok "git service serves sandbox-net only (silent on git-egress-net and its control bridge)"
+    # An allowed fetch, only for a repo the operator names: a fresh store allows none,
+    # and any other repo would raise a card and wait. From /, so neither a host-made
+    # worktree's .git nor the workspace's own config is read.
+    if [ -n "${BOUNDARY_GIT_REPO:-}" ]; then
+        if fetch_out="$(GIT_TERMINAL_PROMPT=0 timeout 60 git -C / ls-remote "git@github.com:${BOUNDARY_GIT_REPO}" 2>&1)"; then
+            ok "git ls-remote of $BOUNDARY_GIT_REPO succeeds through the git service"
+        else
+            bad "git ls-remote of $BOUNDARY_GIT_REPO failed through the git service: $(printf '%s' "$fetch_out" | tr '\n' ' ' | cut -c1-200)"
+        fi
+    else
+        printf '  SKIP allowed fetch not probed (set BOUNDARY_GIT_REPO=<owner/repo> to a repo a rule allows)\n'
+    fi
 fi
 
 printf '%s== ipv6 ==%s\n' "$bold" "$reset"

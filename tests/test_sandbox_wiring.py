@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Guards over the three things that point a sandbox at the gateway.
+"""Guards over the three things that point a sandbox at the gateway, and the two
+that point it at the git service.
 
 The wiring is deliberately spread across three files that cannot see each other, so
 this is where they are held together:
 
-  init-firewall.sh       grants the route, governed mode only
+  init-firewall.sh       grants the route, governed mode only (and, for the git
+                         service, writes the github.com rewrites beside its grant)
   sandbox-lib.sh         discovers the gateway, exempts it from the proxy, passes it on
                          (sc_governed_egress, which the governed launchers call), and
                          lets it alone sit on mcp-net too, with the egress proxy
@@ -103,6 +105,58 @@ class FirewallGrantTests(unittest.TestCase):
         # An unset variable must not become an `iptables -d ""`, which would either
         # error or — worse — be interpreted as something wider.
         self.assertIn(r'"${TOOL_GATEWAY_IP:-}" =~ ^[0-9.]+$', FIREWALL)
+
+
+def _git_service_branch() -> str:
+    match = re.search(r'^if \[\[ "\$MODE" = "governed" && "\$\{GIT_SERVICE_IP:-\}" '
+                      r'=~ \^\[0-9\.\]\+\$ \]\]; then\n.*?^fi$', FIREWALL, re.M | re.S)
+    if match is None:
+        raise AssertionError("init-firewall.sh has no governed git service branch "
+                             "needing an address")
+    return match.group(0)
+
+
+class GitServiceWiringTests(unittest.TestCase):
+    """The git service's grant, its rewrites, and the discovery that feeds both.
+    tests/test_init_firewall.py runs the branch; this holds it in place."""
+
+    def test_the_grant_is_a_slash_32_on_its_port_in_the_governed_branch(self):
+        self.assertRegex(
+            _git_service_branch(),
+            r'iptables -A OUTPUT -p tcp -d "\$GIT_SERVICE_IP" \\\n'
+            r'\s*--dport "\$\{GIT_SERVICE_PORT:-8120\}" -j ACCEPT')
+
+    def test_the_rewrite_is_written_only_in_that_branch(self):
+        branch = _git_service_branch()
+        self.assertIn("insteadOf", branch)
+        self.assertEqual(FIREWALL.count("insteadOf"), branch.count("insteadOf"))
+        self.assertFalse("pushInsteadOf" in FIREWALL, "init-firewall.sh writes a push rewrite")
+
+    def test_the_service_is_discovered_on_the_sandbox_network(self):
+        body = _function_body(LIB, "sc_governed_egress")
+        self.assertIn('git_ip="$(sc_service_ip "$git_name" "$net")"', body)
+        self.assertIn('git_name="${GIT_SERVICE_NAME:-$SC_GIT_SERVICE_DEFAULT}"', body)
+
+    def test_the_service_is_exempt_from_the_proxy(self):
+        self.assertIn('no_proxy_list="${no_proxy_list},${git_name},${git_ip}"', LIB)
+
+    def test_the_address_and_port_reach_the_container(self):
+        for var, local in (("GIT_SERVICE_IP", "git_ip"), ("GIT_SERVICE_PORT", "git_port")):
+            with self.subTest(variable=var):
+                self.assertIn(f'-e "{var}=${local}"', LIB)
+
+    def test_the_default_name_and_port_are_the_ones_compose_deploys(self):
+        names = re.findall(r"^SC_GIT_SERVICE_DEFAULT=(\S+)$", LIB, re.M)
+        self.assertEqual(names, [_service("git-service")["container_name"]])
+        deployed = _environment_of("git-service")["GIT_PORT"].strip("\"'")
+        self.assertIn(f'git_port="${{GIT_SERVICE_PORT:-{deployed}}}"', LIB)
+        self.assertIn(f'"${{GIT_SERVICE_PORT:-{deployed}}}"', _git_service_branch())
+
+    def test_opencode_passes_neither_address_nor_port(self):
+        # Tier 2 has no route to the service and no git egress: no rewrite, no grant.
+        opencode = (ROOT / "run-opencode-sandbox.sh").read_text()
+        self.assertNotIn("GIT_SERVICE", opencode)
+        self.assertNotIn("sc_governed_egress", opencode)
 
 
 class LauncherTests(unittest.TestCase):

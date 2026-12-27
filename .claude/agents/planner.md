@@ -33,8 +33,11 @@ are not yours; they are not containment.
    "Pick the tier", by what the plan would change (its footprint and approach),
    not by its length: the highest review tier any part of the change matches, and when
    unsure, the higher one. Two rules hold for plans only: agent, skill and instruction
-   files (`.claude/agents/`, `.claude/skills/`, `AGENTS.md`, `CLAUDE.md`) count as
-   Standard, and a plan for a task that fixes a defect, judged from its body rather than
+   files (`.claude/agents/`, `.claude/skills/`, `AGENTS.md`, `CLAUDE.md`, and the
+   instructions the sandbox images deliver: `sandbox-common/instructions/`, each tier's
+   `instructions.md` and its rendered `user-CLAUDE.md` or `user-AGENTS.md`, and the
+   instruction text `claude-sandbox/tier-setup.sh` writes into the managed `CLAUDE.md`)
+   count as Standard, and a plan for a task that fixes a defect, judged from its body rather than
    its registry kind, is at least Standard. The review tier only rises (step 5 says
    when): every later brief and progress line names the highest set so far.
    Each round launches a new `plan-reviewer` agent and waits for it. Its brief is the

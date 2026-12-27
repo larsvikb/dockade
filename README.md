@@ -35,12 +35,13 @@ inside the sandbox.
 ```bash
 # 1. Bring up the shared infrastructure once (every compose service without a profile).
 #    Sandboxes route their traffic through it and it audits every connection.
-cd /path/to/dockade && make up   # or by hand, making the secrets directory first,
+cd /path/to/dockade && make up   # or by hand, making the secrets directories first,
                                  # as compose will not (with an encrypted store, use
                                  # `make secrets-unlock up` so MCP_SECRETS and
                                  # DOCKADE_SECRETS_EPOCH are exported):
-#   s=${XDG_CONFIG_HOME:-$HOME/.config}/dockade/secrets; mkdir -p -m 700 "$s"
-#   MCP_SECRETS=$s docker compose -f docker-compose.yml -f mcp-servers.yml up -d --build
+#   d=${XDG_CONFIG_HOME:-$HOME/.config}/dockade; mkdir -p -m 700 "$d/secrets" "$d/git-secrets"
+#   MCP_SECRETS=$d/secrets GIT_SECRETS=$d/git-secrets \
+#     docker compose -f docker-compose.yml -f mcp-servers.yml up -d --build
 
 # 2. From the directory you want the agent to work in, launch a sandbox:
 /path/to/dockade/run-claude-sandbox.sh
@@ -582,6 +583,31 @@ make credential-expiry SERVER=mcp-github CLEAR=1
 - **Opt back out:** restore plaintext `<server>.json` files into
   `~/.config/dockade/secrets/` (mode `0600`) and remove `~/.config/dockade/secrets-store/`.
 
+## The git service (fetch)
+
+`make up` also starts `git-service`, a fetch-only git server on `sandbox-net`
+(`http://172.30.0.12:8120/github.com/<owner>/<repo>`). Each fetch asks the control
+plane about the repo, which raises a card on the approval page unless a rule or lease
+already decides it, and the service fetches from GitHub through the egress proxy as a
+client class of its own, `git`. Push and every host but github.com are refused with a
+message git prints; Git LFS is refused too, and git-lfs prints its own generic
+authorization error instead of the reason. The sandbox is not pointed at it yet, so a sandbox
+still fetches straight through the proxy; until then it is reached from a container
+on `sandbox-net`.
+
+- **The first fetch waits on two cards in turn:** the repo card, then an egress card
+  for `github.com` from client class `git`. Together they can outlast the agent's
+  default shell timeout, so write the `github.com` rule for class `git` ahead in the
+  approval page's rules view. Answered on its card, give it a lease or a standing
+  rule, not allow-once: allow-once releases one connection, and every later request
+  of the fetch raises another card. The repo card has no allow-once at all.
+- **Private repos** need a read token for their owner, one line in
+  `~/.config/dockade/git-secrets/<owner>.read`, the owner in lowercase (`0600`; the directory `0700`, which
+  `make up` makes). A fine-grained, read-only token limited to the repos you choose is
+  the boundary. It is read on each request, so rotating it needs no restart, and it is
+  mounted into the git service alone. It stays plaintext even with the encrypted
+  store above. Public repos need none.
+
 ## Layout
 
 ```
@@ -750,6 +776,10 @@ dockade/
       Dockerfile            #   mitmproxy + the policy/audit addon
       addon.py              #   per-connection /authorize + local audit stream
       DESIGN.md             #   the relay guard and the proxy's side of /authorize
+    git/                    # GIT SERVICE — fetch-only smart HTTP for github.com, asked per repo
+      Dockerfile            #   stdlib Python; triple-homed, upstream through the proxy as class `git`
+      app.py                #   routes, the question to /git/authorize, the pass-through upstream
+      DESIGN.md             #   refusal shapes, which refusals are audited, the normaliser's copy
   sandbox-common/           # shared by every tier: ONE boundary implementation, dotfiles, instructions
     entrypoint.sh           # root: firewall + config, then drops to non-root
     init-firewall.sh        # default-deny egress firewall (governed/local/standalone)
@@ -798,9 +828,10 @@ dockade/
 The target architecture (see [`DESIGN.md`](DESIGN.md)) is a multi-container setup
 with the agent on an isolated network and all meaningful capability exposed through
 governed data-plane services. The governance half is built: the egress proxy, the
-control plane with its approval UI, and the MCP gateway. Still ahead is the
-enablement half of the paved road — **skills and quality-gate hooks** in the image
-and a **pull-through package cache** — beside the governed git path. Which step is
+control plane with its approval UI, the MCP gateway, and the git service's fetch.
+Still ahead is the enablement half of the paved road — **skills and quality-gate
+hooks** in the image and a **pull-through package cache** — beside the rest of the
+governed git path. Which step is
 which, and what each one landed, is one table:
 [`DESIGN.md` → "Status"](DESIGN.md#status).
 
@@ -821,6 +852,8 @@ which, and what each one landed, is one table:
   and its tests.
 - [`proxies/egress/DESIGN.md`](proxies/egress/DESIGN.md) — the egress proxy: what its
   relay guard refuses whatever policy says, and how it asks the control plane.
+- [`proxies/git/DESIGN.md`](proxies/git/DESIGN.md) — the git service: what it serves,
+  the shape of each refusal so that git prints it, and which refusals are audited.
 - [`tool-gateway/DESIGN.md`](tool-gateway/DESIGN.md) — the MCP gateway: which tools the
   agent is shown and under what name, what must hold before a call runs, and the rule
   for tools of its own.

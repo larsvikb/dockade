@@ -7,8 +7,8 @@
 #                   every image still builds (skipped when docker is unavailable).
 #                   CI-friendly: non-zero on any failure.
 #   - compose/*     thin wrappers over the shared infrastructure (egress proxy +
-#                   control plane + UI + tool gateway, plus the optional llm-*
-#                   profiles and task registry) in
+#                   control plane + UI + tool gateway + git service, plus the
+#                   optional llm-* profiles and task registry) in
 #                   docker-compose.yml. Sandboxes themselves are NOT compose
 #                   services (they are ephemeral + plural); launch them with
 #                   one `make` target per agent tier (`make help` lists them).
@@ -76,6 +76,12 @@ export MCP_SECRETS
 # epoch `secrets-unlock` wrote into the tmpfs to `up`'s containers.
 DOCKADE_SECRETS_EPOCH = $(shell [ -d "$(SECRETS_STORE)" ] && [ -r "$(MCP_SECRETS)/.dockade-epoch" ] && cat "$(MCP_SECRETS)/.dockade-epoch" || true)
 export DOCKADE_SECRETS_EPOCH
+# The git service's read tokens, one `<owner>.read` per owner, outside this repo for
+# MCP_SECRETS's reason. Bind-mounted read-only into the git service alone, so EXPORTED
+# for compose, whose fallback is an absent absolute path. Plaintext even when the age
+# store exists (task 613 brings it under the store); `git-secrets-dir` makes it.
+GIT_SECRETS ?= $(DOCKADE_CONFIG_HOME)/git-secrets
+export GIT_SECRETS
 # The gateway bind-mounts that directory read-only, and the files in it are the host
 # user's, mode 0600 — which `secrets-perm-check` below exists to keep that way. A
 # container running as its image's own system uid simply cannot read them, so it runs
@@ -89,9 +95,10 @@ export DOCKADE_GID
 # Durable per-machine config lives here, OUTSIDE the repo, for the reason above:
 # this tree is bind-mounted read-write into a sandbox, so anything configured
 # from inside it is agent-writable. Holds `secrets/` or `secrets-store/` (MCP
-# credentials), `mcp-local/` (compose files for servers outside the catalogue),
-# and a folder per tier (`claude/`, `opencode/`, `agy/`) for the operator's own
-# additions to it (`claude/` also holds `marketplaces/` and `plugins`).
+# credentials), `git-secrets/` (the git service's read tokens), `mcp-local/`
+# (compose files for servers outside the catalogue), and a folder per tier
+# (`claude/`, `opencode/`, `agy/`) for the operator's own additions to it
+# (`claude/` also holds `marketplaces/` and `plugins`).
 #
 # Spelled here AND in sandbox-lib.sh's sc_config_home, because make cannot source
 # bash and the launchers cannot read a Makefile; `make consistency` asserts the
@@ -158,7 +165,7 @@ DOCKERFILES := claude-sandbox/Dockerfile opencode-sandbox/Dockerfile \
                antigravity-sandbox/Dockerfile \
                proxies/egress/Dockerfile \
                control-plane/Dockerfile control-plane-ui/Dockerfile tasks-ui/Dockerfile \
-               tool-gateway/Dockerfile task-registry/Dockerfile
+               tool-gateway/Dockerfile task-registry/Dockerfile proxies/git/Dockerfile
 # A GLOB for the workflows, not a list, so a second workflow is linted without
 # anyone remembering to register it — same reasoning as LAUNCHERS above.
 YAMLFILES := docker-compose.yml mcp-servers.yml mcp-local.example.yml \
@@ -169,7 +176,7 @@ JSONFILES := $(shell git ls-files '*.json' 2>/dev/null)
 # linted and compiled from the moment it exists. A new directory (a component, or
 # one such as scripts/) is added here by hand: once a module in a directory missing
 # here is tracked, PyfilesTests in tests/test_suite_layout.py fails naming it.
-PYFILES := $(wildcard proxies/egress/*.py control-plane/*.py control-plane-ui/*.py \
+PYFILES := $(wildcard proxies/egress/*.py proxies/git/*.py control-plane/*.py control-plane-ui/*.py \
                       ui-common/*.py tasks-ui/*.py tool-gateway/*.py task-registry/*.py \
                       sandbox-common/instructions/*.py metrics/*.py)
 # Dependency-free unit tests for the governance-critical decision logic. Kept
@@ -201,6 +208,7 @@ REFFILES := $(SCRIPTS) \
             opencode-sandbox/dotfiles/.bashrc.tier \
             antigravity-sandbox/dotfiles/.bashrc.tier \
             proxies/egress/addon.py \
+            proxies/git/app.py \
             control-plane/app.py \
             control-plane/store.py \
             control-plane/store_backup.py \
@@ -281,7 +289,7 @@ REFFILES := $(SCRIPTS) \
 
 .PHONY: help check check-strict lint consistency test verify-build \
         up down destroy audit-prune control-tool-preflight backup restore \
-        tasks-tool-preflight restore-tasks secrets-dir secrets-perm-check \
+        tasks-tool-preflight restore-tasks secrets-dir git-secrets-dir secrets-perm-check \
         secrets-init secrets-set secrets-unlock credential-expiry \
         rebuild logs-ep logs-cp logs-tg tool-outcomes tool-content \
         print-config-home \
@@ -617,14 +625,18 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	  exit 1
 	fi
 	for launcher in $(LAUNCHERS); do
-	  if grep -qE 'control-(ui-)?net|((tool|git)-)?authorize-net|tasks-(operator|ui)-net' "$$launcher"; then
+	  # mcp-net is not in the pattern: each launcher names it, in the comment over its
+	  # sc_refuse_dual_homed call.
+	  if grep -qE 'control-(ui-)?net|((tool|git)-)?authorize-net|git-egress-net|tasks-(operator|ui)-net' "$$launcher"; then
 	    echo "  FAIL: $$launcher references a control-plane network — no sandbox tier"
 	    echo "        may EVER attach to control-net, control-ui-net, authorize-net,"
-	    echo "        tool-authorize-net, git-authorize-net, tasks-operator-net or"
-	    echo "        tasks-ui-net (the agent must have no route to the control plane,"
-	    echo "        the authorize nets reach it just as directly as the others, and"
-	    echo "        the last two are where the task registry takes the operator's"
-	    echo "        writes with no token, and the page that sends them)"
+	    echo "        tool-authorize-net, git-authorize-net, git-egress-net,"
+	    echo "        tasks-operator-net or tasks-ui-net (the agent must have no route"
+	    echo "        to the control plane, the authorize nets reach it just as"
+	    echo "        directly as the others, a sandbox on git-egress-net would reach"
+	    echo "        the proxy as client class git, and the last two are where the"
+	    echo "        task registry takes the operator's writes with no token, and the"
+	    echo "        page that sends them)"
 	    exit 1
 	  fi
 	done
@@ -635,7 +647,8 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	# service's), each of which reaches the control
 	# plane just as directly — and mcp-net, whose internal-ness is what leaves the
 	# egress proxy as the only way an MCP server container gets off the machine, from a
-	# container holding a write-capable credential — and tasks-operator-net, where the
+	# container holding a write-capable credential — git-egress-net, the same for the git
+	# service, which holds read tokens — and tasks-operator-net, where the
 	# task registry's operator listener answers with no token. Check each BY NAME — a bare count of 'internal:
 	# true' can't tell that the RIGHT nets are the internal ones (a future edit
 	# could flip sandbox-net to non-internal while some other net gained
@@ -645,7 +658,7 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	# other side, along with who is attached to what; this stays because it is the
 	# one that runs in `make consistency` alongside the launcher check above.
 	for net in sandbox-net control-net authorize-net tool-authorize-net \
-	           git-authorize-net mcp-net tasks-operator-net; do
+	           git-authorize-net git-egress-net mcp-net tasks-operator-net; do
 	  if ! awk -v net="$$net" '
 	        $$0 ~ "^  " net ":" {inb=1; next}
 	        inb && /^  [A-Za-z]/ {inb=0}
@@ -656,7 +669,7 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	    exit 1
 	  fi
 	done
-	echo "  ok — no launcher attaches the sandbox to a control network; sandbox-net, control-net, authorize-net, tool-authorize-net, git-authorize-net, mcp-net and tasks-operator-net all internal"
+	echo "  ok — no launcher attaches the sandbox to a control network; sandbox-net, control-net, authorize-net, tool-authorize-net, git-authorize-net, git-egress-net, mcp-net and tasks-operator-net all internal"
 
 # No `##` description, so it stays out of `make help`: it exists for the config-home
 # drift guard above, which needs make's own answer under a modified environment.
@@ -907,7 +920,7 @@ verify-build: ## Assert every default image still builds (skipped if docker unav
 #
 # After `secrets-dir` in the graph rather than in a recipe, so `make -j` cannot check a
 # directory not yet made and `make -n` stays a dry run. So `mcp-up` makes it too.
-secrets-perm-check: secrets-dir
+secrets-perm-check: secrets-dir git-secrets-dir
 	@if [ -d "$(MCP_SECRETS)" ]; then
 	  for f in "$(MCP_SECRETS)" "$(MCP_SECRETS)"/*.json; do
 	    [ -e "$$f" ] || continue
@@ -916,6 +929,12 @@ secrets-perm-check: secrets-dir
 	    fi
 	  done
 	fi
+	for f in "$(GIT_SECRETS)" "$(GIT_SECRETS)"/*.read; do
+	  [ -e "$$f" ] || continue
+	  if [ -n "$$(find "$$f" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
+	    echo "WARNING: $$f is group/world-readable — chmod 600 (700 for the dir)."
+	  fi
+	done
 	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh perm-check
 
 # The one place MCP_SECRETS is made: as the invoking user, before any compose call
@@ -959,6 +978,17 @@ secrets-dir:
 	if [ ! -w "$(MCP_SECRETS)" ]; then
 	  echo "WARNING: $(MCP_SECRETS) is not writable by you (owner: $$(stat -c %U "$(MCP_SECRETS)"))."
 	  advise "$(MCP_SECRETS)"
+	fi
+
+# GIT_SECRETS, made as the invoking user at 0700 before any target that can (re)create
+# the git service, for secrets-dir's reason: its mount has `create_host_path: false`.
+# A target of its own because secrets-dir makes nothing under an age store, and these
+# tokens are plaintext either way until task 613. Made, never chmod-ed: an existing
+# directory's mode is secrets-perm-check's to warn about.
+git-secrets-dir:
+	@if ! mkdir -p -m 700 "$(GIT_SECRETS)"; then
+	  echo "ERROR: cannot make $(GIT_SECRETS) — the git service will not start without it."
+	  exit 1
 	fi
 
 secrets-init: ## Initialize age-encrypted MCP secrets store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (imports secrets/*.json and *.expiry)
@@ -1492,7 +1522,7 @@ backup: control-tool-preflight ## Snapshot the control-plane store (policy + app
 	mv "$$tasks_out.md.partial" "$$tasks_out.md"
 	echo "backup: wrote $$tasks_out.md"
 
-restore: control-tool-preflight secrets-dir ## Replace the control-plane store from a backup: make restore FILE=<BACKUP_DIR>/… (destructive)
+restore: control-tool-preflight secrets-dir git-secrets-dir ## Replace the control-plane store from a backup: make restore FILE=<BACKUP_DIR>/… (destructive)
 	@# The other half of `backup`, and the destructive one: it discards the CURRENT
 	@# rules, approvals and audit history. Deliberately manual, deliberately loud,
 	@# and it validates the incoming file in two passes — a cheap one before the
@@ -1589,7 +1619,7 @@ restore-tasks: tasks-tool-preflight ## Replace the task registry's store from a 
 	fi
 	exit "$$status"
 
-rebuild: secrets-dir ## Rebuild every default image from scratch — proxy, control plane, UI, gateway, task registry, every sandbox tier — then recreate the infra
+rebuild: secrets-dir git-secrets-dir ## Rebuild every default image from scratch — proxy, control plane, UI, gateway, git service, task registry, every sandbox tier — then recreate the infra
 	# Deliberately does NOT `down` first. A build touches no running container, so
 	# taking the governance plane offline for the whole --no-cache build bought
 	# nothing and cost real downtime; the only unavoidable interruption is the

@@ -1098,10 +1098,11 @@ class ControlPlaneBindTests(unittest.TestCase):
         self.assertEqual(_environment_of("control-plane")["CONTROL_GIT_BIND"], leg)
 
     def test_nothing_else_joins_the_git_bridge(self):
-        # Only the control plane until the git service joins.
+        # Both members, and exactly these two ever, for the tool bridge's reason below:
+        # no third component reaches repo holds under the shared caps.
         members = {svc for svc in _service_names()
                    if "git-authorize-net" in _raw_networks(svc)}
-        self.assertEqual(members, {"control-plane"})
+        self.assertEqual(members, {"control-plane", "git-service"})
 
     def test_every_probed_control_plane_address_is_one_compose_pins(self):
         # boundary-check.sh proves the sandbox has no route to the control plane by
@@ -1648,9 +1649,11 @@ class GatewayPlacementTests(unittest.TestCase):
         # own: two images sharing a uid is harmless right up until they share a mount,
         # and then each can read what the other was given.
         uids = {}
-        for path in sorted(ROOT.glob("*/Dockerfile")):
+        # Nested too (proxies/git), and no deeper: a deeper glob would walk worktrees.
+        for path in sorted([*ROOT.glob("*/Dockerfile"), *ROOT.glob("*/*/Dockerfile")]):
             for match in re.finditer(r"--uid (\d+)", path.read_text()):
-                uids.setdefault(match.group(1), []).append(path.parent.name)
+                uids.setdefault(match.group(1), []).append(
+                    path.parent.relative_to(ROOT).as_posix())
         shared = {uid: who for uid, who in uids.items() if len(set(who)) > 1}
         self.assertEqual(shared, {}, f"uid claimed by more than one image: {shared}")
 
@@ -1678,6 +1681,114 @@ class GatewayPlacementTests(unittest.TestCase):
             line.strip() for line in text.splitlines()
             if line.strip() and not line.startswith("#")}
         self.assertEqual(pins(gw), pins(cp))
+
+
+GIT_APP = (ROOT / "proxies" / "git" / "app.py").read_text()
+
+
+def _git_default(variable: str) -> str:
+    """A default proxies/git/app.py sets, read as text for the reason
+    ``_gateway_forbidden_default`` gives."""
+    match = re.search(rf'"{variable}",\s*"([^"]+)"', GIT_APP)
+    if not match:
+        raise AssertionError(f"proxies/git/app.py has no {variable} default this can read")
+    return match.group(1)
+
+
+class GitServicePlacementTests(unittest.TestCase):
+    """The git service: served on its sandbox-net leg alone, asking the control plane
+    over git-authorize-net, and fetching through the egress proxy over git-egress-net,
+    where the proxy's ingress network makes it class ``git``. Placements, so asserted
+    here, as the gateway's are."""
+
+    def test_it_is_on_exactly_its_three_legs_and_has_no_egress(self):
+        self.assertEqual(_networks_of("git-service"),
+                         {"sandbox-net", "git-authorize-net", "git-egress-net"})
+
+    def test_it_binds_its_sandbox_net_pin_inside_the_subnet_the_app_checks(self):
+        pinned = _pin("git-service", "sandbox-net")
+        self.assertEqual(_environment_of("git-service")["GIT_BIND"], pinned)
+        self.assertEqual(_git_default("GIT_SANDBOX_NET"), _subnet_of("sandbox-net"))
+        self.assertNotIn("GIT_SANDBOX_NET", _environment_of("git-service"))
+
+    def test_its_port_default_is_the_one_compose_sets(self):
+        self.assertEqual(_git_default("GIT_PORT"), _environment_of("git-service")["GIT_PORT"])
+
+    def test_it_dials_the_control_planes_git_leg_by_address(self):
+        env, cp_env = _environment_of("git-service"), _environment_of("control-plane")
+        want = f"http://{cp_env['CONTROL_GIT_BIND']}:{GIT_PORT}"
+        self.assertEqual(env["GIT_CONTROL_URL"], want)
+        self.assertEqual(_git_default("GIT_CONTROL_URL"), want)
+
+    def test_it_dials_the_proxys_git_egress_leg_and_not_its_sandbox_net_one(self):
+        # The sandbox-net leg would reach the proxy too, as an unclassified client.
+        want = f"http://{_pin('egress-proxy', 'git-egress-net')}:8080"
+        self.assertEqual(_environment_of("git-service")["GIT_EGRESS_PROXY_URL"], want)
+        self.assertEqual(_git_default("GIT_EGRESS_PROXY_URL"), want)
+
+    def test_git_egress_net_is_internal_private_and_its_two_members_pinned(self):
+        self.assertTrue(_is_internal("git-egress-net"))
+        members = {svc: _pin(svc, "git-egress-net") for svc in _service_names()
+                   if "git-egress-net" in _raw_networks(svc)}
+        self.assertEqual(set(members), {"egress-proxy", "git-service"})
+        self.assertNotIn(None, members.values())
+        # Inside the relay guard's private block, so the proxy refuses it as a target.
+        private = re.search(r'"EGRESS_PRIVATE_CIDRS",(.*?)\)', ADDON, re.S)
+        self.assertIsNotNone(private, "could not find the PRIVATE_CIDRS default")
+        cidrs = re.findall(r"\d+\.\d+\.\d+\.\d+/\d+", private.group(1))
+        subnet = ipaddress.ip_network(_subnet_of("git-egress-net"))
+        self.assertTrue(any(subnet.subnet_of(ipaddress.ip_network(c)) for c in cidrs),
+                        f"{subnet} is outside every PRIVATE_CIDRS entry: {cidrs}")
+
+    def test_the_proxys_git_egress_leg_never_becomes_its_default_route(self):
+        legs = _network_legs("egress-proxy")
+        priority = {net: int(_scalar(leg, "priority") or 0) for net, leg in legs.items()}
+        self.assertEqual(min(priority, key=priority.get), "git-egress-net", priority)
+
+    def test_the_token_mount_is_read_only_its_alone_and_never_in_the_checkout(self):
+        target = re.search(r'SECRETS_DIR = "([^"]+)"', GIT_APP).group(1)
+        mount = _long_mount("git-service", target)
+        self.assertEqual(mount["read_only"], "true")
+        self.assertEqual(mount["create_host_path"], "false")
+        # Absent and absolute: never a path a sandbox working on dockade could write.
+        self.assertRegex(mount["source"], r"^\$\{GIT_SECRETS:-/[^}]+\}$")
+        holders = {svc for svc in _service_names()
+                   if any("GIT_SECRETS" in v or target in v
+                          for v in _strings(_service(svc)))}
+        self.assertEqual(holders, {"git-service"})
+
+    def test_it_runs_as_a_user_that_can_read_the_token_mount(self):
+        user = _scalar(_service("git-service"), "user")
+        self.assertRegex(user or "", _INVOKING_UID)
+
+    def test_its_root_is_read_only_and_its_probe_asks_nothing(self):
+        # A probe that sent an HTTP request would be a question audited every 30 s.
+        self.assertEqual(_scalar(_service("git-service"), "read_only"), "true")
+        probe = _probe("git-service")
+        self.assertIn("create_connection", probe)
+        self.assertIn("GIT_BIND", probe)
+        self.assertNotIn("urlopen", probe)
+
+    def test_its_waits_outlast_the_holds_behind_them(self):
+        # An advertisement may be held up to CONTROL_HOLD_TIMEOUT; the proxy may hold
+        # the CONNECT behind an allow up to EGRESS_CONTROL_TIMEOUT.
+        holds = ProxyOutlastsTheHoldWindowTests
+        hold = holds._default(HOLDS, "CONTROL_HOLD_TIMEOUT", "control-plane/holds.py")
+        proxy = holds._default(ADDON, "EGRESS_CONTROL_TIMEOUT", "proxies/egress/addon.py")
+        for name in ("GIT_CONTROL_TIMEOUT", "GIT_UPSTREAM_TIMEOUT"):
+            self.assertNotIn(name, _environment_of("git-service"))
+        self.assertGreater(float(_git_default("GIT_CONTROL_TIMEOUT")), hold)
+        self.assertGreater(float(_git_default("GIT_UPSTREAM_TIMEOUT")), proxy)
+
+    def test_every_module_beside_app_py_is_shipped(self):
+        context = posixpath.normpath(_build_of("git-service")["context"])
+        dockerfile = posixpath.join(context, "Dockerfile")
+        shipped = set(_copy_sources((ROOT / dockerfile).read_text(), dockerfile, context))
+        modules = sorted((ROOT / context).glob("*.py"))
+        self.assertIn("app.py", [p.name for p in modules])
+        for path in modules:
+            with self.subTest(module=path.name):
+                self.assertIn(path.relative_to(ROOT).as_posix(), shipped)
 
 
 class OutcomeStreamWiringTests(unittest.TestCase):
@@ -2077,7 +2188,7 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
         default = re.search(r'"EGRESS_LIFELINE_CIDRS",\s*\n?\s*"([^"]+)"', ADDON)
         lifeline = [ipaddress.ip_network(c.strip())
                     for c in default.group(1).split(",")]
-        for network in sorted(_control_networks() | {"mcp-net"}):
+        for network in sorted(_control_networks() | {"mcp-net", "git-egress-net"}):
             subnet = ipaddress.ip_network(_subnet_of(network))
             for granted in lifeline:
                 self.assertFalse(
@@ -2094,7 +2205,8 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
             r'CLIENT_CLASSES_DEFAULT = "([^"]+)"', POLICY)
         self.assertIsNotNone(default, "could not find the CLIENT_CLASSES default")
         subnets = {_subnet_of(n) for n in ("sandbox-net", "mcp-net", "control-net",
-                                           "authorize-net", "tool-authorize-net")}
+                                           "authorize-net", "tool-authorize-net",
+                                           "git-egress-net")}
         subnets.add(_pool_of("sandbox-net"))
         mapped = {}
         for entry in default.group(1).split(","):
@@ -2103,13 +2215,15 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
                           f"client class {name!r} maps to {cidr!r}, which is not a "
                           f"subnet or ip_range any network in compose declares")
             mapped[name.strip()] = cidr.strip()
-        # The two populations the egress proxy actually serves, each named. The proxy
-        # has a leg on both, so both reach /authorize and both must be placeable —
-        # an unmapped one is the union-of-needs problem returning by omission.
-        # The agent's is the pool, not the subnet, so the infra pinned below it is
-        # in no class: held, never decided as the agent.
+        # The three populations the egress proxy actually serves, each named. The
+        # proxy has a leg on each, so each reaches /authorize and each must be
+        # placeable — an unmapped one is the union-of-needs problem returning by
+        # omission. The agent's is the pool, not the subnet, so the infra pinned below
+        # it is in no class: held, never decided as the agent. The git service's is
+        # the network it dials the proxy over, not its sandbox-net address.
         self.assertEqual(mapped, {"sandbox": _pool_of("sandbox-net"),
-                                  "mcp": _subnet_of("mcp-net")})
+                                  "mcp": _subnet_of("mcp-net"),
+                                  "git": _subnet_of("git-egress-net")})
 
     def test_the_class_ranges_do_not_overlap(self):
         # First match wins, so an overlap would silently place one network's clients
@@ -2145,7 +2259,7 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
         # holding a write-capable credential. Placement is that boundary;
         # nothing inside those containers enforces it.
         control = _control_networks()
-        for network in sorted(control | {"sandbox-net", "mcp-net"}):
+        for network in sorted(control | {"sandbox-net", "mcp-net", "git-egress-net"}):
             with self.subTest(network=network):
                 leg = " (a leg of the control plane)" if network in control else ""
                 self.assertTrue(_is_internal(network),
@@ -3270,7 +3384,8 @@ class _MakeRun(unittest.TestCase):
     ``MCP_SECRETS``, ``XDG_CONFIG_HOME`` or ``BACKUP_DIR`` nor the ``make test`` it runs
     under (``-n``, ``-j``) decides what this one does. Stdin is closed."""
 
-    CLEARED = ("MCP_SECRETS", "XDG_CONFIG_HOME", "DOCKADE_CONFIG_HOME", "BACKUP_DIR",
+    CLEARED = ("MCP_SECRETS", "GIT_SECRETS", "XDG_CONFIG_HOME", "DOCKADE_CONFIG_HOME",
+               "BACKUP_DIR",
                "DOCKADE_SECRETS_EPOCH",
                "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEOVERRIDES",
                "MAKEFILES")
@@ -3642,10 +3757,65 @@ class SecretsDirTests(_MakeRun):
         for target in ("up", "rebuild", "restore", "tasks-up", "mcp-up", "check-boundary"):
             with self.subTest(target=target):
                 self.assertTrue(reaches(target, "secrets-dir"))
+        # And the git service's token directory, which compose will not make either.
+        for target in ("up", "rebuild", "restore", "check-boundary", "secrets-perm-check"):
+            with self.subTest(target=target, goal="git-secrets-dir"):
+                self.assertTrue(reaches(target, "git-secrets-dir"))
         # Every start of a server that reads the directory checks its mode, too.
         for target in ("up", "tasks-up", "mcp-up"):
             with self.subTest(target=target, goal="secrets-perm-check"):
                 self.assertTrue(reaches(target, "secrets-perm-check"))
+
+    def test_the_git_token_directory_is_made_with_or_without_an_age_store(self):
+        # secrets-dir makes nothing under an age store; the git service's mount needs
+        # its directory all the same.
+        git_secrets = self.config / "git-secrets"
+        for store in (False, True):
+            with self.subTest(store=store):
+                if store:
+                    git_secrets.rmdir()
+                    (self.config / "secrets-store").mkdir()
+                run = self.make("git-secrets-dir")
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(git_secrets.stat().st_uid, os.getuid())
+                self.assertEqual(stat.S_IMODE(git_secrets.stat().st_mode), 0o700)
+        print_it = "print-git-secrets: ; @printf '%s\\n' \"$(GIT_SECRETS)\""
+        run = self.make("--eval", print_it, "print-git-secrets")
+        self.assertEqual(run.stdout.strip(), str(git_secrets))
+
+    def test_a_git_token_directory_it_cannot_make_fails(self):
+        self.config.mkdir(parents=True)
+        (self.config / "git-secrets").write_text("")
+        run = self.make("git-secrets-dir")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("cannot make", run.stdout)
+
+    def test_the_secrets_paths_reach_recipes_and_compose(self):
+        # compose reads both from the environment make runs it in, so each is exported.
+        for name, expected in (("GIT_SECRETS", self.config / "git-secrets"),
+                               ("MCP_SECRETS", self.secrets)):
+            with self.subTest(name=name):
+                run = self.make("--eval", f"p: ; @printenv {name}", "p")
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(run.stdout.strip(), str(expected))
+
+    def test_the_mode_check_warns_on_a_readable_git_token(self):
+        git_secrets = self.config / "git-secrets"
+        git_secrets.mkdir(parents=True, mode=0o700)
+        token = git_secrets / "acme.read"
+        token.write_text("ghp_x\n")
+        token.chmod(0o600)
+        run = self.make("secrets-perm-check")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn(str(token), run.stdout)
+        token.chmod(0o640)
+        run = self.make("secrets-perm-check")
+        self.assertIn(f"WARNING: {token} is group/world-readable", run.stdout)
+        token.chmod(0o600)
+        git_secrets.chmod(0o750)
+        self.addCleanup(git_secrets.chmod, 0o700)
+        run = self.make("secrets-perm-check")
+        self.assertIn(f"WARNING: {git_secrets} is group/world-readable", run.stdout)
 
     def _stub_bin(self) -> tuple[Path, Path]:
         stub = self.tmp / "stub-bin"

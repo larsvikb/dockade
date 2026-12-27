@@ -21,9 +21,10 @@ networks:
   # sandbox firewall allowlists.
   #
   # ip_range is the sandbox pool, the agent's client class and lifeline range. Every
-  # pin sits below it, so infra here is not the agent (DESIGN.md, "Policy is scoped
-  # to a client class"). The gateway is pinned because, left unset, Docker may take
-  # it from the pool and put the host-side bridge in the agent's class.
+  # pin sits below it, so infra here (the tool gateway, the git service, the llm) is
+  # not the agent (DESIGN.md, "Policy is scoped to a client class"). The gateway is
+  # pinned because, left unset, Docker may take it from the pool and put the
+  # host-side bridge in the agent's class.
   sandbox-net:
     name: sandbox-net
     driver: bridge
@@ -42,8 +43,8 @@ networks:
   # control-plane API — approvals, resolve, the read-only views — between the
   # control plane and control-plane-ui, and NOTHING ELSE. The sandbox is never
   # attached (the load-bearing invariant), and neither is the egress proxy: it has
-  # its own authorize-net below, so a future control-net tenant (the git or
-  # secrets broker) is out of the proxy's reach before it exists. Fixed subnet so
+  # its own authorize-net below, so a future control-net tenant (the secrets
+  # broker) is out of the proxy's reach before it exists. Fixed subnet so
   # boundary-check.sh can probe a literal control-net address and prove the
   # sandbox cannot reach it.
   control-net:
@@ -113,9 +114,9 @@ networks:
   # alone — app.py refuses to start on a wildcard here, as for the management and
   # tool listeners.
   #
-  # The control plane is the only member until the git service joins. The sandbox
-  # is never attached — `make consistency` fails on a launcher that names any
-  # control network, and boundary-check.sh probes this network's address from
+  # Two members: the control plane's git listener and the git service that asks it.
+  # The sandbox is never attached — `make consistency` fails on a launcher that names
+  # any control network, and boundary-check.sh probes this network's address from
   # inside a running sandbox.
   git-authorize-net:
     name: git-authorize-net
@@ -124,6 +125,25 @@ networks:
     ipam:
       config:
         - subnet: 172.23.0.0/24
+  # The git service's UPSTREAM path. internal:true. Carries one conversation: the git
+  # service dialling the egress proxy to reach github.com. Its own network so the
+  # proxy's ingress network names the client: this subnet is client class `git`
+  # (CLIENT_CLASSES_DEFAULT, control-plane/policy.py), so github.com is allowed for
+  # the git service by a rule no other client shares (DESIGN.md, "Git service — the
+  # governed git path").
+  # Off the lifeline range, and inside the private range the relay guard hard-blocks,
+  # so the proxy's leg here is only ever dialled, as its mcp-net leg is.
+  #
+  # Two members, both pinned: the git service, which dials the proxy's address here
+  # and never its sandbox-net one (unclassified), and the proxy. Neither the sandbox
+  # nor anything else.
+  git-egress-net:
+    name: git-egress-net
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.22.0.0/24
   # MCP data path. internal:true. Carries two conversations and no others: the MCP
   # gateway dialing the MCP server containers, in the catalogue or not, and, while its
   # profile runs, the task registry's agent listener (an operator's `make mcp-tools`
@@ -315,6 +335,13 @@ services:
         # a route rather than the absence of a listener.
         ipv4_address: 172.28.0.10
         priority: 5
+      # Be reachable BY the git service, whose upstream is decided as client class
+      # `git` because it arrives on this network. Inbound-only in effect, as mcp-net
+      # is: the subnet is inside PRIVATE_CIDRS, so the guard refuses it as a CONNECT
+      # target. Lowest priority, so it never becomes the default route.
+      git-egress-net:
+        ipv4_address: 172.22.0.10
+        priority: 1
     environment:
       # Where the proxy asks for policy decisions. Resolved by name via Docker's
       # embedded DNS (127.0.0.11): `control-plane` gives this container the
@@ -411,7 +438,8 @@ services:
     security_opt:
       - no-new-privileges:true
     # Not a router between its legs: with forwarding on, a sandbox-net neighbour that
-    # could add a route would cross to egress-net, mcp-net or authorize-net through it.
+    # could add a route would cross to egress-net, mcp-net, authorize-net or
+    # git-egress-net through it.
     sysctls:
       net.ipv4.ip_forward: "0"
 
@@ -784,6 +812,91 @@ services:
       - no-new-privileges:true
     # Not a router between its legs: with forwarding on, a sandbox-net neighbour that
     # could add a route would cross to mcp-net or tool-authorize-net through it.
+    sysctls:
+      net.ipv4.ip_forward: "0"
+
+  # ── Git service (GOVERNED data-plane tool) ──────────────────────────────────
+  # A fetch-only smart-HTTP pass-through: serves git-upload-pack for github.com repos
+  # to the sandbox, asks the control plane per repo, and fetches through the egress
+  # proxy as client class `git`. See proxies/git/DESIGN.md, and DESIGN.md, "Git service
+  # — the governed git path".
+  #
+  # TRIPLE-HOMED, as the gateway is, and with the same asymmetry: served on one leg,
+  # dialled out of the other two. No egress-net leg: upstream goes through the proxy.
+  git-service:
+    build:
+      context: ./proxies/git
+    image: dockade-git-service
+    container_name: git-service
+    hostname: git-service
+    # See egress-proxy for why the infra services are `always`. Not service_healthy
+    # on anything, for the gateway's reason: present and failing each request closed
+    # beats absent.
+    restart: always
+    networks:
+      # The agent's network, the only leg served on. Pinned because GIT_BIND names
+      # it; below the pool, so its traffic is never the agent's class.
+      sandbox-net:
+        ipv4_address: 172.30.0.12
+      # Dialled OUT to the control plane's /git/authorize; .2 is the control plane.
+      git-authorize-net:
+        ipv4_address: 172.23.0.3
+      # Dialled OUT to the egress proxy, which decides this leg as class `git`.
+      git-egress-net:
+        ipv4_address: 172.22.0.2
+    environment:
+      # One address, and app.py refuses a wildcard or one outside sandbox-net.
+      GIT_BIND: 172.30.0.12
+      GIT_PORT: "8120"
+      # Both by ADDRESS, for the reason GATEWAY_CONTROL_URL gives: an address names
+      # the leg. Held equal to CONTROL_GIT_BIND and the proxy's pin here by
+      # tests/test_topology.py.
+      GIT_CONTROL_URL: http://172.23.0.2:8093
+      GIT_EGRESS_PROXY_URL: http://172.22.0.10:8080
+    # The invoking user, for the gateway's reason: the token files are the host
+    # user's, mode 0600. `:-`, never `:?`; the Makefile exports the real ids.
+    user: "${DOCKADE_UID:-1000}:${DOCKADE_GID:-1000}"
+    volumes:
+      # Read tokens, one `<owner>.read` per owner, READ-ONLY and this service's alone.
+      # The long form, so a missing directory fails the start rather than being made
+      # by dockerd as root; `make` makes it (git-secrets-dir). The fallback is an
+      # absent ABSOLUTE path, never one in the checkout, which a sandbox working on
+      # dockade can write.
+      - type: bind
+        source: ${GIT_SECRETS:-/nonexistent/dockade-git-secrets}
+        target: /run/dockade/git-secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    # Writes nothing: its record is stdout and the control plane's audit.
+    read_only: true
+    tmpfs:
+      - /tmp
+    # A plain TCP connect, as the egress proxy's: an HTTP probe would be a request,
+    # and every request is a question the control plane audits.
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - >-
+          import os, socket; socket.create_connection((os.environ['GIT_BIND'],
+          int(os.environ['GIT_PORT'])), 3).close()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # See egress-proxy for the rationale. Request bodies are held whole, up to
+    # GIT_BODY_MAX each and GIT_CONCURRENCY_MAX at once; answers stream.
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Not a router between its legs: with forwarding on, a sandbox-net neighbour that
+    # could add a route would cross to git-authorize-net or git-egress-net through it.
     sysctls:
       net.ipv4.ip_forward: "0"
 

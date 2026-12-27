@@ -492,9 +492,9 @@ def _authorize_repo(client: str | None, repo: str, service: str,
     if why_not == store.UNENCODABLE:
         return refused(why_not)
     if service != REPO_SERVICE:
+        push = ", and a push is not served yet" if service == "git-receive-pack" else ""
         return refused(f"git service {policy._quoted(service)} is refused; the git "
-                       f"surface serves {REPO_SERVICE}, a fetch, only, and a push is "
-                       f"not served yet")
+                       f"surface serves {REPO_SERVICE}, a fetch, only{push}")
     if stage not in REPO_STAGES:
         return refused(f"stage {policy._quoted(stage)} is not one of "
                        f"{', '.join(REPO_STAGES)}")

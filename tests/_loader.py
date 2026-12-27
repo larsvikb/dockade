@@ -480,6 +480,22 @@ def load_tool_gateway(env: dict[str, str] | None = None) -> types.ModuleType:
                 os.environ[key] = was
 
 
+def load_git_service(env: dict[str, str] | None = None) -> types.ModuleType:
+    """The git service (``proxies/git/app.py``), stdlib only, with ``env`` applied at
+    import, fresh per call: its settings are read into constants when the module
+    executes, as ``load_tool_gateway`` says of the gateway's."""
+    previous = {k: os.environ.get(k) for k in (env or {})}
+    os.environ.update(env or {})
+    try:
+        return _load(f"dockade_git_service_{len(sys.modules)}", "proxies/git/app.py")
+    finally:
+        for key, was in previous.items():
+            if was is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = was
+
+
 def load_task_registry() -> types.SimpleNamespace:
     """The task registry's store modules, imported by plain name as they import each
     other. The store is wherever ``taskdb.DB_PATH`` points when a call runs, so a test

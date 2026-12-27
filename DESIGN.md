@@ -2111,8 +2111,11 @@ never reads (its `readOnlyHint` is read at a call only to take run first away), 
 rule is written there and no approval is decided there, which is why `resolve` stays
 off it, why the claim can only release what a human already approved, why a
 withdrawal can only retire an ask, and why the report only puts a card in front of a
-human. A claim refused by policy may retire a pending ask too, because
-its agent is told the ask is final; that only closes a question, as a withdrawal does.
+human. Nor does any of them carry the policy export, whole or cut, toward the agent:
+the roster is the gateway's own configuration and never reaches it, and the agent gets
+no read on the export, for the reason given after "One id at a time" below. A claim
+refused by policy may retire a pending ask too, because its agent is told the ask is
+final; that only closes a question, as a withdrawal does.
 
 How the control plane keeps what the gateway brings it — tool policy in a table of its
 own rather than a scope on `rules`, tool asks in their own approvals table, and one
@@ -2471,9 +2474,24 @@ which every tier shares, so a roster would leak approvals the caller never raise
 past the leak it hands the agent a read on the operator's queue, a nudge surface kept
 away from it everywhere else here.
 
-Resume and withdraw are the gateway's own tools, proxied from no server; the rule the
-next one must meet is in `tool-gateway/DESIGN.md` → "Gateway-native tools are a
-category".
+**The agent gets no read on the policy export.** Nothing dockade ships, whether a
+native tool, a server or a route on the tool listener, returns the export or a cut of
+it to the agent; a server the operator registers is the operator's own affair. Today,
+beyond the committed seed (`policies/egress-allowlist.txt`), the agent sees policy
+where it meets it: its curated tool list, the ask marking, the ruling on a call it
+makes, and a host it may reach unasked, found by trying it, each try audited and an
+unknown host held where the operator sees it. The export would hand every tier, all
+sharing the gateway's `sandbox-net` listener, the names of denied tools, every
+permanent pin's values, every registration, and every class's egress and repo rules,
+in one read no one is asked about. Served from the tool listener, it would also cross
+the line `test_the_views_that_read_the_store_are_management_only` draws, which keeps
+the store's views off every enforcer bridge, and a compromised gateway would read all
+of policy rather than its roster. The operator's copy is the download
+(`control-plane/DESIGN.md` → "The policy export").
+
+Resume and withdraw are the gateway's own tools, proxied from no server; the rules the
+next one must meet are in `tool-gateway/DESIGN.md` → "Gateway-native tools are a
+category" and the paragraph above.
 
 **Elicitation routes to the wrong human.** Worth naming because it is the protocol's
 own answer to everything above: MCP lets a server ask the *client* to prompt its user

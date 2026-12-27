@@ -146,4 +146,6 @@ the same client raised, which removes capability and never adds any. Resume may 
 a pending ask too, when policy now denies its call, admissible for withdraw's reason:
 it only takes capability away. The next native
 tool will inherit neither property, which is why the criterion is written here rather
-than left to be inferred from these two being safe.
+than left to be inferred from these two being safe. Meeting it is necessary, not
+sufficient: a native tool can still be refused for what it returns, as a read on the
+policy export is (`DESIGN.md` → "The agent gets no read on the policy export").

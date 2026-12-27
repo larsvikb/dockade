@@ -113,10 +113,12 @@ ASK_NOTICE = ("Approval required: calling this returns a resume token rather tha
 #: and is admissible only because the effect is bound to an ask a human explicitly
 #: approved, with arguments they read: the call, or, for a call run before its card,
 #: the release of the result the human read, bound by its hash. Withdrawal meets it the
-#: other way: its only
-#: effect is to retire an ask, which takes capability away and never adds any. The
-#: next native tool will inherit neither property, which is why the criterion is
-#: written down rather than left to be inferred from these two being safe.
+#: other way: its only effect is to retire an ask, which takes capability away and
+#: never adds any. The next native tool will inherit neither property, which is why
+#: the criterion is written down rather than left to be inferred from these two being
+#: safe. Meeting it is necessary, not sufficient: a native tool can still be refused
+#: for what it returns (`tool-gateway/DESIGN.md` → "Gateway-native tools are a
+#: category").
 #:
 #: The name carries NO `__`, and that is structural rather than stylistic: every
 #: proxied name is built by ``exposed_name``, which always inserts the separator, so

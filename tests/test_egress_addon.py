@@ -123,6 +123,39 @@ class LifelineScopeTests(unittest.TestCase):
             self.assertFalse(addon._is_lifeline("api.anthropic.com", self.SANDBOX))
 
 
+class RefusedClientTests(unittest.TestCase):
+    """``_refused_client``: the infra that never has egress, by address. That the
+    default is every such compose pin is ``RefusedClientsAgreeWithComposeTests``'s, in
+    tests/test_topology.py."""
+
+    INFRA = ("172.28.0.2", "172.30.0.11", "172.30.0.12", "172.30.0.20", "172.28.0.3",
+             "172.29.0.2")
+
+    def test_each_infra_address_is_refused_with_a_reason_naming_it(self):
+        for client in self.INFRA:
+            with self.subTest(client=client):
+                self.assertEqual(addon._refused_client(client),
+                                 f"client {client} never has egress, whatever policy "
+                                 "says (EGRESS_REFUSED_CLIENTS)")
+
+    def test_a_v4_mapped_infra_address_is_the_same_client(self):
+        for client in self.INFRA:
+            with self.subTest(client=client):
+                self.assertIsNotNone(addon._refused_client(f"::ffff:{client}"))
+
+    def test_a_client_that_may_have_egress_is_not_refused(self):
+        # A sandbox, a catalogue server, one from the reserved block, the git
+        # service's upstream leg.
+        for client in ("172.30.0.130", "172.28.0.11", "172.28.0.128", "172.22.0.2"):
+            with self.subTest(client=client):
+                self.assertIsNone(addon._refused_client(client))
+
+    def test_an_unknown_client_is_left_to_policy(self):
+        for client in (None, "", "not-an-address"):
+            with self.subTest(client=client):
+                self.assertIsNone(addon._refused_client(client))
+
+
 class InCidrsTests(unittest.TestCase):
     NETS = addon._parse_cidrs("DOCKADE_UNSET_LIFELINE", "172.30.0.0/24")
 
@@ -246,7 +279,7 @@ class EnvParsingTests(unittest.TestCase):
         bad = [(env, "O") for env in (
             "EGRESS_AUDIT_MAX_BYTES", "EGRESS_AUDIT_BACKUPS", "EGRESS_CONTROL_TIMEOUT",
             "EGRESS_CONNECT_PORTS", "EGRESS_HTTP_PORTS", "EGRESS_FORBIDDEN_CIDRS",
-            "EGRESS_PRIVATE_CIDRS", "EGRESS_LIFELINE_CIDRS")]
+            "EGRESS_PRIVATE_CIDRS", "EGRESS_LIFELINE_CIDRS", "EGRESS_REFUSED_CLIENTS")]
         bad.append(("EGRESS_CONTROL_TIMEOUT", "0"))
         for env, value in bad:
             with self.subTest(env=env, value=value):
@@ -443,9 +476,10 @@ class EmbeddedIPv4GuardTests(unittest.TestCase):
 
 
 class GuardConfigTests(unittest.TestCase):
-    """The relay guard must never be silently disabled by configuration: with no
-    forbidden CIDRs the literal-IP and resolve branches vanish, leaving only exact
-    hostname matching. Startup must fail CLOSED in that case."""
+    """Neither local refusal may be silently disabled by configuration: with no
+    forbidden CIDRs the relay guard's literal-IP and resolve branches vanish, leaving
+    only exact hostname matching, and with no refused clients the infra goes back to
+    policy. Startup must fail CLOSED in both cases."""
 
     def test_startup_ok_with_default_cidrs(self):
         # Defaults include 172.31.0.0/24, so this must not raise.
@@ -453,8 +487,17 @@ class GuardConfigTests(unittest.TestCase):
 
     def test_startup_fails_closed_without_forbidden_cidrs(self):
         with mock.patch.object(addon, "FORBIDDEN_CIDRS", ()), \
-                self.assertRaises(SystemExit):
+                self.assertRaises(SystemExit) as caught:
             addon._assert_guard_configured()
+        self.assertIn("EGRESS_FORBIDDEN_CIDRS", str(caught.exception))
+
+    def test_startup_fails_closed_without_refused_clients(self):
+        with mock.patch.object(addon, "REFUSED_CLIENTS", ()), \
+                self.assertRaises(SystemExit) as caught:
+            addon._assert_guard_configured()
+        message = str(caught.exception)
+        self.assertIn("EGRESS_REFUSED_CLIENTS is empty", message)
+        self.assertIn(addon.REFUSED_CLIENTS_DEFAULT, message)
 
 
 class MetadataProbeTests(unittest.TestCase):
@@ -517,7 +560,19 @@ class AuditFileRotationTests(unittest.TestCase):
 class StartupAuditFieldTests(unittest.TestCase):
     """``load()``'s ``startup`` row names ``AUDIT_PATH`` only when the file sink
     attached; when ``_setup_audit_file`` fails, it says so with the error. It also
-    carries the numeric settings in effect."""
+    carries the numeric settings and the refused clients in effect."""
+
+    def test_startup_reports_the_refused_clients_in_effect(self):
+        audit = mock.Mock()
+        with mock.patch.object(addon, "_assert_guard_configured"), \
+                mock.patch.object(addon, "METADATA_CHECK", False), \
+                mock.patch.object(addon, "_setup_audit_file", return_value=None), \
+                mock.patch.object(addon, "_audit", audit), \
+                mock.patch.object(addon, "REFUSED_CLIENTS",
+                                  addon._parse_cidrs("DOCKADE_UNSET", "10.9.0.4/32")):
+            addon.load(None)
+        audit.assert_called_once()
+        self.assertEqual(audit.call_args.kwargs["refused_clients"], ["10.9.0.4/32"])
 
     def test_startup_reports_the_numeric_settings_in_effect(self):
         # Non-defaults, so a field written from a literal default fails. The ports

@@ -1233,7 +1233,7 @@ console.log(JSON.stringify({
                                                status: "ok" }).request,
         // The client class, which is what the decision was actually taken against.
         classed: m.auditRow({ ts: 1e9, kind: "allow", host: "api.github.com",
-                              client: "172.28.0.3", client_class: "mcp" }),
+                              client: "172.28.0.11", client_class: "mcp" }),
         // A row from before the column existed, and one the backend could not place.
         // Both render nothing rather than an invented label — these rows are evidence.
         unclassed: m.auditRow({ ts: 1e9, kind: "allow", host: "a.example",
@@ -3106,7 +3106,7 @@ class PageScriptTests(unittest.TestCase):
         # class is what the rule was written for. An operator scanning this column
         # wants "agent or MCP server", not a fourth octet.
         self.assertEqual(a["classed"]["clientClassPrefix"], "mcp · ")
-        self.assertEqual(a["classed"]["client"], "172.28.0.3")
+        self.assertEqual(a["classed"]["client"], "172.28.0.11")
         # Absent for a row that predates the column, or one the backend could not
         # place. Nothing is rendered rather than a guess: an invented label would be
         # a claim, and these rows are evidence.

@@ -1929,7 +1929,7 @@ class GitServicePlacementTests(unittest.TestCase):
         self.assertEqual(_git_default("GIT_CONTROL_URL"), want)
 
     def test_it_dials_the_proxys_git_egress_leg_and_not_its_sandbox_net_one(self):
-        # The sandbox-net leg would reach the proxy too, as an unclassified client.
+        # The sandbox-net leg would reach the proxy too, and be refused there.
         want = f"http://{_pin('egress-proxy', 'git-egress-net')}:8080"
         self.assertEqual(_environment_of("git-service")["GIT_EGRESS_PROXY_URL"], want)
         self.assertEqual(_git_default("GIT_EGRESS_PROXY_URL"), want)
@@ -2483,7 +2483,7 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
         # proxy has a leg on each, so each reaches /authorize and each must be
         # placeable — an unmapped one is the union-of-needs problem returning by
         # omission. The agent's is the pool, not the subnet, so the infra pinned below
-        # it is in no class: held, never decided as the agent. The git service's is
+        # it is in no class: never decided as the agent. The git service's is
         # the network it dials the proxy over, not its sandbox-net address.
         self.assertEqual(mapped, {"sandbox": _pool_of("sandbox-net"),
                                   "mcp": _subnet_of("mcp-net"),
@@ -2528,6 +2528,90 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
                 leg = " (a leg of the control plane)" if network in control else ""
                 self.assertTrue(_is_internal(network),
                                 f"network {network}{leg} is not internal: true")
+
+
+def _refused_client_pins() -> set[str]:
+    """Every address the egress proxy must refuse whatever policy says, from compose:
+    each service's pin on each network it shares with the proxy, but the catalogue's
+    servers and the legs EGRESS_CLIENT_LEGS names."""
+    pins = set()
+    for svc in _service_names():
+        if svc == "egress-proxy" or svc in _mcp_service_names():
+            continue
+        for net in _raw_networks(svc) & _networks_of("egress-proxy"):
+            if (svc, net) in EGRESS_CLIENT_LEGS:
+                continue
+            pin = _pin(svc, net)
+            if pin is None:
+                raise AssertionError(f"{svc} floats on {net}, so no address refuses it")
+            pins.add(f"{pin}/32")
+    return pins
+
+
+#: The legs outside the MCP catalogue whose service does need egress, as (service,
+#: network). A service newly on one of the proxy's networks belongs here or in the
+#: addon's REFUSED_CLIENTS_DEFAULT.
+EGRESS_CLIENT_LEGS = {("git-service", "git-egress-net")}
+
+
+class RefusedClientsAgreeWithComposeTests(unittest.TestCase):
+    """The proxy refuses infra by address, and each address is written twice: a pin
+    in compose, an entry in the setting in force, ``addon.py``'s default or compose's
+    override of it. Renumbering one side alone would put a service that needs no egress
+    back to policy."""
+
+    RULE = "test_the_setting_in_force_is_every_infra_pin_on_the_proxys_networks"
+    #: An mcp-net address nothing pins.
+    MOVED = "172.28.0.9"
+
+    def test_the_setting_in_force_is_every_infra_pin_on_the_proxys_networks(self):
+        value = _environment_of("egress-proxy").get("EGRESS_REFUSED_CLIENTS")
+        source = "compose's override"
+        if value is None:
+            default = re.search(r'REFUSED_CLIENTS_DEFAULT = \(([^)]*)\)', ADDON)
+            self.assertIsNotNone(default, "could not find REFUSED_CLIENTS_DEFAULT")
+            value = "".join(re.findall(r'"([^"]*)"', default.group(1)))
+            source = "addon.py's default"
+        self.assertEqual({c.strip() for c in value.split(",")}, _refused_client_pins(),
+                         f"EGRESS_REFUSED_CLIENTS, from {source}, is not every infra "
+                         "pin on the proxy's networks")
+
+    def _failure_with(self, override: str | None, moved: bool) -> str | None:
+        """The rule's failure, or None, with ``override`` as compose's only override of
+        the setting and, if ``moved``, the task registry's pin at MOVED."""
+        name = "docker-compose.yml"
+        edits = [lambda text: re.sub(r"      EGRESS_REFUSED_CLIENTS:.*\n", "", text)]
+        if moved:
+            edits.append(_swap(f"        ipv4_address: {_pin('tasks', 'mcp-net')}\n",
+                               f"        ipv4_address: {self.MOVED}\n"))
+        if override is not None:
+            url = "      EGRESS_CONTROL_PLANE_URL: http://control-plane:8091\n"
+            edits.append(_swap(url,
+                               f'{url}      EGRESS_REFUSED_CLIENTS: "{override}"\n'))
+        text = _edits(*edits)(COMPOSE_TEXTS[name])
+        self.assertEqual(_form_violations(name, text), [])
+        with mock.patch.dict(COMPOSE_TEXTS, {name: text}):
+            return _failure(type(self), self.RULE)
+
+    def test_a_compose_override_is_held_to_the_pins_in_the_defaults_place(self):
+        pins = ",".join(sorted(_refused_client_pins()))
+        moved = pins.replace(f"{_pin('tasks', 'mcp-net')}/32", f"{self.MOVED}/32")
+        self.assertNotEqual(pins, moved)
+        self.assertIsNone(self._failure_with(moved, moved=True))
+        for case, override, move in (("moved pins, no override", None, True),
+                                     ("moved pins, stale override", pins, True),
+                                     ("wrong override", moved, False),
+                                     ("empty override", "", False)):
+            with self.subTest(case=case):
+                failure = self._failure_with(override, moved=move)
+                self.assertIsNotNone(failure, f"{case} passes")
+                self.assertIn("EGRESS_REFUSED_CLIENTS", failure)
+
+    def test_each_named_egress_client_leg_is_one_compose_has(self):
+        for svc, net in EGRESS_CLIENT_LEGS:
+            with self.subTest(service=svc, network=net):
+                self.assertIn(net, _networks_of("egress-proxy"))
+                self.assertIsNotNone(_pin(svc, net))
 
 
 class ControlNetworksAreDerivedTests(unittest.TestCase):

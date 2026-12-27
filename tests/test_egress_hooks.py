@@ -858,6 +858,80 @@ class RequestTests(unittest.TestCase):
         posted.assert_not_called()
 
 
+class RefusedClientHookTests(unittest.TestCase):
+    """A client that never has egress is refused by both hooks before any other
+    check, so nothing it asks for reaches policy: /authorize is patched to allow, and
+    is never called. Which addresses those are is ``RefusedClientTests``'s, in
+    tests/test_egress_addon.py."""
+
+    REGISTRY = "172.28.0.3"             # in class `mcp`, so a rule could allow it
+    GATEWAY = "172.30.0.11"             # in no class, so one approval could
+
+    def setUp(self):
+        addon._conn_authority.clear()
+
+    def _refused(self, hook, flow):
+        """Run ``hook`` over ``flow``, which must be refused as policy without
+        asking, and return the one audit line it wrote."""
+        with mock.patch.object(addon.http.Response, "make") as make, \
+             mock.patch.object(addon.socket, "getaddrinfo",
+                               return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]), \
+             mock.patch.object(addon, "_post_authorize",
+                               return_value={"decision": "allow", "reason": "ok"}
+                               ) as posted, \
+             mock.patch.object(addon, "_audit") as audited:
+            run(hook(flow))
+        posted.assert_not_called()
+        make.assert_called_once_with(*_POLICY_403)
+        self.assertIs(flow.response, make.return_value)
+        self.assertEqual(addon._conn_authority, {})
+        audited.assert_called_once()
+        self.assertEqual(audited.call_args.args, ("deny",))
+        return audited.call_args.kwargs
+
+    def test_a_connect_is_refused_and_audited(self):
+        for client in (self.REGISTRY, self.GATEWAY, f"::ffff:{self.REGISTRY}"):
+            with self.subTest(client=client):
+                line = self._refused(addon.http_connect,
+                                     _connect_flow("allowed.example", peer=client))
+                self.assertEqual(line, {
+                    "stage": "connect", "proto": "connect", "host": "allowed.example",
+                    "port": 443, "client": client, "central": False,
+                    "reason": addon._refused_client(client)})
+
+    def test_a_request_is_refused_and_audited(self):
+        # The asserted name is the one recorded, as the port gate records it.
+        for client in (self.REGISTRY, self.GATEWAY):
+            with self.subTest(client=client):
+                flow = _http_flow("transport.example", "asserted.example",
+                                  scheme="http", port=80, method="POST", peer=client)
+                self.assertEqual(self._refused(addon.request, flow), {
+                    "stage": "http", "proto": "http", "host": "asserted.example",
+                    "port": 80, "client": client, "method": "POST",
+                    "url": "http://asserted.example/", "central": False,
+                    "reason": addon._refused_client(client)})
+
+    def test_the_refusal_comes_before_the_relay_guard_and_the_port_gate(self):
+        for host, port in (("control-plane", 443), ("allowed.example", 8443)):
+            for hook, flow in (
+                    (addon.http_connect,
+                     _connect_flow(host, port=port, peer=self.REGISTRY)),
+                    (addon.request,
+                     _http_flow(host, host, port=port, peer=self.REGISTRY))):
+                with self.subTest(host=host, port=port, hook=hook.__name__):
+                    self.assertEqual(self._refused(hook, flow)["reason"],
+                                     addon._refused_client(self.REGISTRY))
+
+    def test_the_audited_host_is_the_a_label(self):
+        name = "b\u00fccher.example"
+        for hook, flow in (
+                (addon.http_connect, _connect_flow(name, peer=self.REGISTRY)),
+                (addon.request, _http_flow(name, name, peer=self.REGISTRY))):
+            with self.subTest(hook=hook.__name__):
+                self.assertEqual(self._refused(hook, flow)["host"],
+                                 "xn--bcher-kva.example")
+
+
 def _unencodable(name, *_args, **_kwargs):
     """What the real resolver does with a name IDNA cannot encode: raise
     ``UnicodeError`` (not ``OSError``) before any query is sent. Verified against

@@ -492,7 +492,7 @@ function start() {
     meta.className = "meta";
     // The client class rides WITH the address rather than replacing it: the address
     // is what was observed and the class is what a persisted rule would be scoped to,
-    // and an operator deciding a card needs both — "from 172.28.0.3 (mcp)" answers
+    // and an operator deciding a card needs both — "from 172.28.0.11 (mcp)" answers
     // both "who asked" and "who would this grant cover".
     const who = a.client
       ? `from ${a.client}` + (a.client_class ? ` (${a.client_class})` : "")
@@ -573,9 +573,8 @@ function start() {
         b.title = `No ${action.endsWith("lease") ? "lease" : "standing rule"} can be `
                 + `written for an unclassified client — ${spec.unclassifiedHint}, `
                 + "or map its network in CONTROL_CLIENT_CLASSES. Deny "
-                + "requests from infra (the tool gateway, the llm) rather than mapping "
-                + "its network; a sandbox outside sandbox-net's pool means that "
-                + "network kept its old IPAM.";
+                + "requests from infra rather than mapping its network; a sandbox "
+                + "outside sandbox-net's pool means that network kept its old IPAM.";
         actions.append(b);
         continue;
       }

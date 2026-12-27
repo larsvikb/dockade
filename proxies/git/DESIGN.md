@@ -68,8 +68,9 @@ repo does not exist, or is private and no token is configured for its owner.
 
 ## Upstream
 
-- Through the egress proxy alone, at its `git-egress-net` pin, by address: the proxy's
-  `sandbox-net` address would reach it too, as an unclassified client. CONNECT to
+- Through the egress proxy alone, at its `git-egress-net` pin, by address: on its
+  `sandbox-net` address the proxy refuses this service whatever policy says
+  (`proxies/egress/DESIGN.md` → "Clients refused whatever policy says"). CONNECT to
   github.com, then TLS with the system's CA bundle. The origin is a constant
   (`UPSTREAM_HOST`), not a setting.
 - The path is built from the normal form alone, `/<owner>/<name>.git/…`, never from

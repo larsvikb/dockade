@@ -1314,9 +1314,10 @@ sandbox resolves only sibling names via the embedded resolver (local, works on
 internal nets); external resolution happens at the proxy on egress-net.
 
 What the proxy refuses whatever policy says — the control-plane relay guard, the
-private and special-use ranges, the spelling normalization both rest on, and the honest
-limit of the resolve branch — is the proxy's own code, and is designed in
-`proxies/egress/DESIGN.md` → "The relay guard — refused whatever policy says".
+private and special-use ranges, the spelling normalization both rest on, the honest
+limit of the resolve branch, and the infra clients that get no egress — is the proxy's
+own code, and is designed in `proxies/egress/DESIGN.md` → "The relay guard — refused
+whatever policy says" and "Clients refused whatever policy says".
 
 *One destination, one spelling — the IDNA fold.* The same problem as "A destination,
 not a string" in `proxies/egress/DESIGN.md` recurs one layer up, where the consumers
@@ -1518,13 +1519,13 @@ class.
 
 On sandbox-net the agent's class is the network's dynamic pool (`ip_range`), not its
 subnet, because infra shares that network: the tool gateway, the git service and the
-llm are pinned below the pool, so their traffic through the proxy is unclassified
-(held, never a standing grant, attributed to its own address) and never takes the
-lifeline. The pool is still a topology fact compose declares, and it also keeps Docker
-from handing a sandbox an infra address while that service is down. The git service
-fetches through the proxy over a network of its own instead, `git-egress-net`, which
-is class `git`: its upstream is a third population, so github.com allowed for it is
-allowed for nothing else.
+llm are pinned below the pool, so they are in no class and never take the lifeline, and
+the proxy refuses them outright (`proxies/egress/DESIGN.md` → "Clients refused whatever
+policy says"). The pool is still a topology fact compose declares, and it also keeps
+Docker from handing a sandbox an infra address while that service is down. The git
+service fetches through the proxy over a network of its own instead, `git-egress-net`,
+which is class `git`: its upstream is a third population, so github.com allowed for it
+is allowed for nothing else.
 
 **Every cloud agent tier shares the agent class.** A Codex or Antigravity sandbox on
 sandbox-net lands in the same pool as Claude's, and that is the decision, not an
@@ -1553,25 +1554,27 @@ why these triggers are written here.
 
 **The classification is the control plane's, not the proxy's**, which is the one
 placement decision here worth arguing. The proxy observes the peer address and
-already CIDR-matches one — but only for the lifeline, and only because the lifeline
-is the allow it makes *without* asking. Every other decision belongs to the policy
-authority, so the class is derived where the decision is taken. One mapping then
-serves however many governed proxies call `/authorize`, rather than each carrying a
-copy to drift. The second client population is not the MCP gateway, which never calls
-`/authorize` and has no egress, but the server containers on `mcp-net` — class `mcp`.
+already CIDR-matches one — but only for the two decisions it makes *without* asking: the
+lifeline's allow, and the refusal of infra that gets no egress, which is a list of
+compose pins a test holds to compose and not a class, so it cannot drift. Every
+other decision belongs to the policy authority, so the class is derived where the
+decision is taken. One mapping then serves however many governed proxies call
+`/authorize`, rather than each carrying a copy to drift. The second client population is
+not the MCP gateway, which never calls `/authorize` and has no egress, but the server
+containers on `mcp-net` — class `mcp`.
 
 How the control plane applies the class, what it refuses for a client it cannot place
 and how the rules already written were scoped, is in `control-plane/DESIGN.md` →
 "Client classes, where the control plane applies them".
 
 **Ingesting the decisions the proxy makes alone.** The lifeline and the fail-closed
-deny, plus the relay guard, the port gate and the SNI anti-fronting check, mean a
-real share of egress decisions are made *in the proxy* and never travel the authorize
-path. They were always audited — the invariant held — but only to the proxy's own
-stream, so the UI's "Recent decisions" was a record of round-trips, and a
-**domain-fronting refusal**, the most alarming line the proxy can emit, appeared
-nowhere a human was looking. The control plane now mounts the proxy's audit volume
-**read-only** and tails it, ingesting the lines the proxy marks `central: false`.
+deny, plus the refused clients, the relay guard, the port gate and the SNI anti-fronting
+check, mean a real share of egress decisions are made *in the proxy* and never travel
+the authorize path. They were always audited — the invariant held — but only to the
+proxy's own stream, so the UI's "Recent decisions" was a record of round-trips, and a
+**domain-fronting refusal**, the most alarming line the proxy can emit, appeared nowhere
+a human was looking. The control plane now mounts the proxy's audit volume **read-only**
+and tails it, ingesting the lines the proxy marks `central: false`.
 
 The reasoning is why this is a *pull* and not a push, which is not obvious and
 spans all three components:
@@ -1976,12 +1979,13 @@ waiting: today one server shares a class with nobody, and what a second server's
 needs look like is not yet known. What is *not* deferrable is the pin, because it has
 to be true before any of it is sound.
 
-The bound while it waits, stated so it is known rather than rediscovered: containers
-on `mcp-net` share one egress class, so a second MCP server inherits the first's
-approved hosts. It reaches nothing approved only for the agent. The bound covers servers
-outside the catalogue too: by the operator's decision they get no class of their own, so
-an unreviewed server inherits every host approved for a catalogue server, and the
-reverse.
+The bound while it waits, stated so it is known rather than rediscovered: the MCP
+servers on `mcp-net` share one egress class, so a second one inherits the first's
+approved hosts. (The tool gateway and the task registry are pinned there too and get no
+egress at all: `proxies/egress/DESIGN.md` → "Clients refused whatever policy says".) It
+reaches nothing approved only for the agent. The bound covers servers outside the
+catalogue too: by the operator's decision they get no class of their own, so an
+unreviewed server inherits every host approved for a catalogue server, and the reverse.
 
 **The alternative that would remove the pins is worth naming, and rejecting.** Point
 each server's `HTTPS_PROXY` at the *gateway*, have it forward upstream, and it can
@@ -2936,7 +2940,8 @@ tick in `tool-gateway/app.py`), and a tool with no allow or ask rule is never li
 
 **It parses agent text, so it joins no network the agent or the control plane is
 on.** Never `sandbox-net` or a control network, and no egress leg; from `mcp-net` it
-reaches what any server does.
+reaches the servers, as any server does, but not the outside: the egress proxy refuses
+its address whatever policy says.
 
 **Its page is a UI of its own, with no leg on `control-net`.** The operator reads and
 moves the work list in `tasks-ui`, a container beside the registry in its profile,
@@ -3406,7 +3411,7 @@ the evidence behind decisions recorded here (see AGENTS.md → "Where writing go
 which file takes what). A component whose reasoning is its own keeps it beside its code:
 tier 2 in `opencode-sandbox/DESIGN.md` and `opencode-sandbox/NOTES.md`, the control
 plane in `control-plane/DESIGN.md`, its frontend in `control-plane-ui/DESIGN.md`, the
-egress proxy's relay guard and its side of `/authorize` in `proxies/egress/DESIGN.md`,
+egress proxy's own refusals and its side of `/authorize` in `proxies/egress/DESIGN.md`,
 the git service's routes and refusal shapes in `proxies/git/DESIGN.md`, what the MCP gateway shows and runs in `tool-gateway/DESIGN.md`, and who writes what in
 the task registry in `task-registry/DESIGN.md`. Still-planned
 additions to the tree:

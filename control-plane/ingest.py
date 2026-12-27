@@ -5,13 +5,13 @@ TWO STREAMS, one mechanism. Both are JSONL files this process mounts READ-ONLY f
 shared named volume, and both exist because their writer knows something this process
 structurally cannot:
 
-  egress    Not every egress decision is made by /authorize — the relay guard, the port
-            gate, the SNI anti-fronting check and the permanent-lifeline allow are all
-            decided locally in the proxy, on purpose, and a control-plane outage
-            produces local fail-closed denials by definition. Without this stream the
-            UI's list would record round-trips rather than decisions, and a
-            domain-fronting refusal — the single most alarming thing the proxy can
-            emit — would be visible only in `make logs-ep`.
+  egress    Not every egress decision is made by /authorize — the refused clients, the
+            relay guard, the port gate, the SNI anti-fronting check and the
+            permanent-lifeline allow are all decided locally in the proxy, on purpose,
+            and a control-plane outage produces local fail-closed denials by definition.
+            Without this stream the UI's list would record round-trips rather than
+            decisions, and a domain-fronting refusal — the single most alarming thing
+            the proxy can emit — would be visible only in `make logs-ep`.
 
   tool      How a tool call ENDED. This process writes its claim row BEFORE the call
             runs, so by the time one succeeds or fails the authority has already
@@ -215,10 +215,10 @@ def _egress_row(line: bytes) -> dict | None:
         port = None
     client = _ingest_field(rec.get("client"))
     # Classified HERE rather than read off the line: the proxy does not send a class
-    # and should not start, because it is deliberately client-agnostic about
-    # everything except the lifeline (see policy.CLIENT_CLASSES). These rows are the
-    # proxy's LOCAL decisions, so no rule was consulted for them and the class is
-    # descriptive rather than load-bearing. Deriving it anyway keeps the column
+    # and should not start: the class is this side's word, and the proxy knows only the
+    # lifeline's range and the addresses it refuses (see policy.CLIENT_CLASSES). These
+    # rows are the proxy's LOCAL decisions, so no rule was consulted for them and the
+    # class is descriptive rather than load-bearing. Deriving it anyway keeps the column
     # populated across the whole audit view, so an operator filtering by client class
     # does not silently lose exactly the alarming rows.
     # `decision` on the WIRE, `kind` in the column, and neither is a missed rename:

@@ -135,7 +135,7 @@ networks:
   # so the proxy's leg here is only ever dialled, as its mcp-net leg is.
   #
   # Two members, both pinned: the git service, which dials the proxy's address here
-  # and never its sandbox-net one (unclassified), and the proxy. Neither the sandbox
+  # and never its sandbox-net one (refused there), and the proxy. Neither the sandbox
   # nor anything else.
   git-egress-net:
     name: git-egress-net
@@ -504,11 +504,11 @@ services:
     volumes:
       - control-state:/var/lib/control-plane
       # The egress proxy's own audit file, READ-ONLY. Not all egress decisions are
-      # made by /authorize — the relay guard, port gate, SNI anti-fronting check and
-      # permanent-lifeline allow are decided locally in the proxy — so the control
-      # plane tails this file and ingests those (see _egress_row). `:ro` is
-      # the point: the proxy owns the record, and the reader must not be able to
-      # rewrite the evidence it is reading.
+      # made by /authorize — the refused clients, relay guard, port gate, SNI
+      # anti-fronting check and permanent-lifeline allow are decided locally in the
+      # proxy — so the control plane tails this file and ingests those (see
+      # _egress_row). `:ro` is the point: the proxy owns the record, and the reader
+      # must not be able to rewrite the evidence it is reading.
       - egress-audit:/var/log/egress:ro
       # The tool gateway's outcome stream, READ-ONLY, drained by the same ingest for
       # the same reason: this process records the DECISION, but how the call ENDED is

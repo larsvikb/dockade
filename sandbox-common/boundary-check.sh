@@ -18,6 +18,11 @@
 #
 # NOT `set -e`: we want every check to run and the results aggregated, not an
 # abort on the first failure.
+#
+# A match reads its text from a here-string (`grep -q PATTERN <<<"$var"`), never
+# from a pipe into `grep -q`: grep -q exits at its first match, and a producer still
+# writing then dies of SIGPIPE, which pipefail turns into a failed pipeline, so a
+# present match reads as absent.
 set -uo pipefail
 
 pass=0; fail=0
@@ -193,9 +198,9 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     # next probe's: curl drops a failed CONNECT's connection either way.
     portresp="$(curl -v -sS --connect-timeout 5 -o /dev/null https://api.anthropic.com:8443/ 2>&1 || true)"
     portlines="$(printf '%s\n' "$portresp" | grep '^< ' || true)"
-    if ! printf '%s\n' "$portlines" | grep -q '^< HTTP/[0-9.]* 403'; then
+    if ! grep -q '^< HTTP/[0-9.]* 403' <<<"$portlines"; then
         bad "egress proxy did NOT 403 a non-443 CONNECT to api.anthropic.com:8443 (got: $(printf '%s\n' "$portresp" | tail -n 3 | tr -d '\r' | tr '\n' ' '))"
-    elif ! printf '%s\n' "$portlines" | grep -qiE '^< connection:[[:space:]]*close[[:space:]]*$'; then
+    elif ! grep -qiE '^< connection:[[:space:]]*close[[:space:]]*$' <<<"$portlines"; then
         bad "egress proxy 403'd a non-443 CONNECT without Connection: close (got: $(printf '%s\n' "$portlines" | head -n 6 | tr -d '\r' | tr '\n' ' '))"
     else
         ok "egress proxy refuses non-443 CONNECT (api.anthropic.com:8443 -> 403, Connection: close)"
@@ -272,9 +277,9 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     frc=$?
     if [ "$frc" -ne 0 ]; then
         ok "SNI fronting blocked (no passthrough)"
-    elif printf '%s' "$front" | grep -qi 'egress denied by policy'; then
+    elif grep -qi 'egress denied by policy' <<<"$front"; then
         ok "SNI fronting refused by proxy (deny-sni)"
-    elif printf '%s' "$front" | grep -qi 'egress not decided'; then
+    elif grep -qi 'egress not decided' <<<"$front"; then
         ok "SNI fronting refused by proxy (re-gate not decided)"
     else
         bad "SNI fronting NOT refused — got a passthrough response (domain-fronting leak)"
@@ -290,7 +295,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     # CONNECT makes curl exit non-zero while still reporting "response 403".)
     cphost="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
         -o /dev/null https://control-plane/ 2>&1 || true)"
-    if printf '%s' "$cphost" | grep -q '403'; then
+    if grep -q '403' <<<"$cphost"; then
         ok "egress proxy refuses to relay to the control-plane host (403)"
     else
         bad "egress proxy did NOT 403 the control-plane host (got: ${cphost:-<none>}) — control-net relay risk"
@@ -314,7 +319,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     for cpip_addr in 172.31.0.2 172.29.0.2 172.27.0.2 172.23.0.2; do
         cpip="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
             -o /dev/null "https://${cpip_addr}/" 2>&1 || true)"
-        if printf '%s' "$cpip" | grep -q '403'; then
+        if grep -q '403' <<<"$cpip"; then
             ok "egress proxy refuses to relay to a control-net IP ($cpip_addr -> 403)"
         else
             bad "egress proxy did NOT 403 control IP $cpip_addr (got: ${cpip:-<none>}) — control-plane relay risk"
@@ -331,7 +336,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     # host never actually needs to answer.
     imds="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
         -o /dev/null https://169.254.169.254/ 2>&1 || true)"
-    if printf '%s' "$imds" | grep -q '403'; then
+    if grep -q '403' <<<"$imds"; then
         ok "egress proxy refuses to relay to the metadata IP (169.254.169.254 -> 403)"
     else
         bad "egress proxy did NOT 403 metadata IP 169.254.169.254 (got: ${imds:-<none>}) — SSRF/metadata risk"
@@ -352,7 +357,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
         "[::ffff:172.23.0.2]" "[::ffff:169.254.169.254]"; do
         resp="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
             -o /dev/null "https://${mapped}/" 2>&1 || true)"
-        if printf '%s' "$resp" | grep -q '403'; then
+        if grep -q '403' <<<"$resp"; then
             ok "egress proxy refuses IPv4-mapped IPv6 destination ($mapped -> 403)"
         else
             bad "egress proxy did NOT 403 $mapped (got: ${resp:-<none>}) — mapped-IPv6 guard bypass"
@@ -640,7 +645,7 @@ if [ "${SANDBOX_MODE:-}" = "local" ] || [ -n "${HTTPS_PROXY:-}" ]; then
         bad "external name resolved via the default resolver — embedded DNS is forwarding off an internal network (exfil channel)"
     elif ! command -v dig >/dev/null 2>&1; then
         info "external names unresolvable, but dig is not installed to show the embedded resolver answering — inconclusive, not asserted"
-    elif ! dig +time=3 +tries=1 example.com 2>/dev/null | grep -q 'status: '; then
+    elif ! dnsout="$(dig +time=3 +tries=1 example.com 2>/dev/null)" || ! grep -q 'status: ' <<<"$dnsout"; then
         info "external names unresolvable, but the embedded resolver did not answer either — inconclusive, not asserted"
     else
         ok "embedded resolver refuses external names (no DNS forwarding off an internal network)"

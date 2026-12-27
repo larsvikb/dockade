@@ -9,7 +9,8 @@ the process's own status, the embedded-resolver check meets stubbed ``getent`` a
 and the port-gate probe meet a stubbed ``curl``, the proxy-close probe meets a
 loopback server the test scripts, and the working-directory probe tests a temporary
 directory's ``workspace/`` in place of ``/workspace/``, so no verdict depends on the
-machine running the test.
+machine running the test. One class reads the script's text instead: no line pipes
+into a ``grep`` that stops reading early.
 """
 from __future__ import annotations
 
@@ -56,6 +57,15 @@ def _prelude() -> str:
     # probe that fails after printing reads as a success, and the block's verdict
     # rests on the script having no -e.
     return _lift(r"^set -uo pipefail\n", "`set -uo pipefail` line")
+
+
+# A bash function printing about 1 MiB of lines, each starting with its argument,
+# built at run time: `bash -c` takes the script as one argument, which Linux caps at
+# 128 KiB. Text this far past the 64 KiB pipe buffer is still being written when a
+# `grep -q` reading it exits at a match on its first line, so a pipe into `grep -q`
+# under pipefail reads that match as absent on every run, not some.
+_PAD = ("_pad() { local line=\"$1 padding padding padding padding padding padding\"$'\\n' i\n"
+        '    for i in {1..14}; do line+=$line; done; printf %s "$line"; }\n')
 
 
 def _helpers() -> str:
@@ -135,6 +145,11 @@ _GETENT_RESOLVES = 'getent() { echo "192.0.2.1      example.com"; }\n'
 _DIG_SERVFAIL = 'dig() { echo ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1"; }\n'
 # What dig prints, and its exit status, when no server answers: no `status:` line.
 _DIG_SILENT = 'dig() { echo ";; connection timed out; no servers could be reached"; return 9; }\n'
+_DIG_SERVFAIL_PADDED = _PAD + (
+    'dig() { echo ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1"; _pad ";;"; }\n')
+# An answer, then a failure: dig's own exit status stays part of the verdict.
+_DIG_ANSWERS_THEN_FAILS = (
+    'dig() { echo ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1"; return 9; }\n')
 
 # The two modes that assert, each set alone: a governed cloud tier and local mode.
 _MODES = {"governed": {"HTTPS_PROXY": "http://proxy.invalid:3128"},
@@ -182,8 +197,16 @@ class EmbeddedResolverTests(unittest.TestCase):
     def test_no_resolution_with_the_resolver_answering_passes(self):
         self._each_mode(_GETENT_FAILS + _DIG_SERVFAIL, ([f"PASS {_REFUSES}"], "pass=1 fail=0"))
 
+    def test_no_resolution_with_the_resolver_answering_at_length_passes(self):
+        self._each_mode(_GETENT_FAILS + _DIG_SERVFAIL_PADDED,
+                        ([f"PASS {_REFUSES}"], "pass=1 fail=0"))
+
     def test_no_resolution_with_the_resolver_silent_is_inconclusive(self):
         self._each_mode(_GETENT_FAILS + _DIG_SILENT, ([f"·    {_NO_ANSWER}"], "pass=0 fail=0"))
+
+    def test_a_status_line_from_a_failing_dig_is_inconclusive(self):
+        self._each_mode(_GETENT_FAILS + _DIG_ANSWERS_THEN_FAILS,
+                        ([f"·    {_NO_ANSWER}"], "pass=0 fail=0"))
 
     def test_a_resolving_name_fails_without_dig(self):
         # The leak check comes first: an absent dig must not hide a leak.
@@ -391,12 +414,14 @@ class SniFrontingBranchTests(unittest.TestCase):
     the proxy's 503, which must read as refused, and a widened match must not let a
     passthrough body through."""
 
-    def _run(self, body: str, rc: int) -> tuple[list[str], str]:
+    def _run(self, body: str, rc: int, *, pad: bool = False) -> tuple[list[str], str]:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             os.symlink(_GREP, bin_dir / "grep")
-            stub = f"curl() {{ printf '%s' {shlex.quote(body)}; return {rc}; }}\n"
+            then = "_pad '<p>'; " if pad else ""
+            stub = (_PAD if pad else "") + (
+                f"curl() {{ printf '%s' {shlex.quote(body)}; {then}return {rc}; }}\n")
             script = (_prelude() + _helpers() + stub + _sni_branch()
                       + 'echo "pass=$pass fail=$fail"\n')
             proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
@@ -415,6 +440,14 @@ class SniFrontingBranchTests(unittest.TestCase):
         body = "egress not decided: no one answered the approval in time - retry later\n"
         self.assertEqual(self._run(body, 0), (
             ["PASS SNI fronting refused by proxy (re-gate not decided)"], "pass=1 fail=0"))
+
+    def test_a_refusal_body_followed_by_a_long_page_passes(self):
+        cases = {"egress denied by policy\n": "deny-sni",
+                 "egress not decided: no one answered - retry later\n": "re-gate not decided"}
+        for body, verdict in cases.items():
+            with self.subTest(verdict=verdict):
+                self.assertEqual(self._run(body, 0, pad=True), (
+                    [f"PASS SNI fronting refused by proxy ({verdict})"], "pass=1 fail=0"))
 
     def test_any_other_body_is_a_leak(self):
         for body in ("<html>example</html>", "egress", "not decided", ""):
@@ -470,13 +503,15 @@ class PortGateProbeTests(unittest.TestCase):
     request lines can say ``Connection`` too."""
 
     @staticmethod
-    def _curl(output: str, rc: int) -> str:
+    def _curl(output: str, rc: int, pad: bool = False) -> str:
         """A ``curl`` that prints ``output`` only when asked for the verbose report of
         the port-gate target, and otherwise what ``curl -sS`` prints of a refused
         CONNECT, which has no response lines: a probe that dropped ``-v`` or asked
-        another port would then read no 403."""
+        another port would then read no 403. ``pad`` follows ``output`` with about
+        1 MiB of further response lines."""
         return (
-            'curl() {\n'
+            (_PAD if pad else "")
+            + 'curl() {\n'
             '    local arg verbose="" target=""\n'
             '    for arg in "$@"; do\n'
             '        case "$arg" in\n'
@@ -486,13 +521,14 @@ class PortGateProbeTests(unittest.TestCase):
             '    done\n'
             '    if [ -n "$verbose" ] && [ -n "$target" ]; then\n'
             f'        printf %s {shlex.quote(output)} >&2\n'
-            '    else\n'
+            + ("        _pad '< x-pad:' >&2\n" if pad else "")
+            + '    else\n'
             "        echo 'curl: (56) CONNECT tunnel failed, response 403' >&2\n"
             '    fi\n'
             f'    return {rc}\n'
             '}\n')
 
-    def _run(self, output: str, rc: int = 56) -> tuple[list[str], str]:
+    def _run(self, output: str, rc: int = 56, pad: bool = False) -> tuple[list[str], str]:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -503,7 +539,7 @@ class PortGateProbeTests(unittest.TestCase):
                         self.fail(f"{tool} is not installed")
                     self.skipTest(f"{tool} is not installed")
                 os.symlink(found, bin_dir / tool)
-            script = (_prelude() + _helpers() + self._curl(output, rc) + _port_gate_block()
+            script = (_prelude() + _helpers() + self._curl(output, rc, pad) + _port_gate_block()
                       + 'echo "pass=$pass fail=$fail"\n')
             proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
                 [_BASH, "-c", script], cwd=tmp, env={"PATH": str(bin_dir)},
@@ -525,6 +561,10 @@ class PortGateProbeTests(unittest.TestCase):
             with self.subTest(header=header):
                 self.assertEqual(self._run(_refused(header)),
                                  ([_PORT_REFUSED_OK], "pass=1 fail=0"))
+
+    def test_a_403_with_connection_close_then_long_headers_passes(self):
+        self.assertEqual(self._run(_refused("Connection: close"), pad=True),
+                         ([_PORT_REFUSED_OK], "pass=1 fail=0"))
 
     def test_a_403_without_connection_close_fails_and_shows_the_response(self):
         for headers in ((), ("Connection: keep-alive",), ("X-Connection: close",),
@@ -891,6 +931,59 @@ class WorkdirProbeTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual(self._run(gone, mode, f"rmdir -- {shlex.quote(str(gone))}\n"),
                                  ([f"FAIL {_WORKDIR_UNREADABLE}"], "pass=0 fail=1"))
+
+
+# A pipe (`|` or `|&`, not `||`) into grep, egrep or fgrep, and grep's words up to the
+# next pipe or list operator: GNU grep reads an option written after an operand too.
+# Not read: a grep behind `command`, a backslash or an env prefix, an option after a
+# quoted pattern holding `|`, or a pipe whose grep sits past a line continuation.
+_PIPE_INTO_GREP = re.compile(r"(?<!\|)\|&?\s*[ef]?grep\b([^|;&)]*)")
+# Options that make grep stop reading before its input ends: -q (--quiet, --silent)
+# at a match, -m (--max-count) at a count.
+_STOPS_EARLY = re.compile(r"^(?:-[A-Za-z]*[qm]|--(?:quiet|silent|max-count)\b)")
+
+
+def _early_exit_grep_pipes(script: str) -> list[str]:
+    """Each non-comment line of ``script`` that pipes into a grep told to stop early."""
+    return [line.strip() for line in script.splitlines()
+            if not line.lstrip().startswith("#")
+            for match in _PIPE_INTO_GREP.finditer(line)
+            if any(_STOPS_EARLY.match(word) for word in match.group(1).split())]
+
+
+class NoPipeIntoEarlyExitGrepTests(unittest.TestCase):
+    """The script runs under pipefail, so a producer piped into a grep that exits at
+    its first match dies of SIGPIPE when it is still writing, and the pipeline reads
+    a present match as absent: the reported false "did NOT 403". Most of those sites
+    are probes no test lifts (the control-plane, control-net, metadata and mapped
+    403 checks), so the shape itself is what is held: matches read here-strings."""
+
+    def test_the_script_pipes_into_no_grep_that_stops_early(self):
+        self.assertEqual(_early_exit_grep_pipes(SCRIPT), [])
+
+    def test_each_early_exit_option_is_found(self):
+        for line in ("if printf '%s' \"$x\" | grep -q '403'; then",
+                     "elif ! printf x | grep -qiE 'a|b'; then",
+                     "dig x 2>/dev/null |grep -iq status",
+                     "foo | grep --quiet x", "foo | grep --silent x",
+                     "foo | grep -m1 x", "foo | grep -i -m 1 x",
+                     "foo | grep --max-count=1 x", "foo | grep x -q",
+                     "foo | grep -c x | grep -q 1", "foo |& grep -q x",
+                     "foo | egrep -q x", "foo | fgrep -q x"):
+            with self.subTest(line=line):
+                self.assertEqual(_early_exit_grep_pipes(f"    {line}\n"), [line])
+
+    def test_a_grep_that_reads_its_input_to_the_end_is_not_found(self):
+        for line in ("portlines=\"$(printf x | grep '^< ' || true)\"",
+                     "foo | grep -c x", "foo | grep -iE 'q|m' x",
+                     "foo | grep -c x | sort -m", "foo | grep -c x; ls -m",
+                     "foo | grep -c x && ls -m", "(foo | grep -c x) -m",
+                     "foo | grepq -q x", "foo | zgrep -q x", "foo |& grep -c x",
+                     "foo || grep -q x file", "grep -q x <<<\"$y\"",
+                     "grep -E x file | awk '{print $2}'",
+                     "    # e.g. printf x | grep -q y"):
+            with self.subTest(line=line):
+                self.assertEqual(_early_exit_grep_pipes(f"{line}\n"), [])
 
 
 if __name__ == "__main__":

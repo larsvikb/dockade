@@ -218,17 +218,21 @@ and remote control, accepted for now with their reach stated. Each tier's table 
 agent, from the directory the session started in, which one of its checks reads)
 for an on-demand pass/fail check of the invariants — arbitrary egress
 blocked, IPv6 blocked, the control plane unreachable on any of its internal
-networks, agent holds no capabilities, `no_new_privs` set, no Docker socket, plus a
-set of attempts to abuse the egress proxy (non-443 CONNECT, SNI fronting, relaying
-to a control network by name, by IP and by IPv4-mapped IPv6, relaying to the
-metadata IP, and plaintext HTTP going through the proxy rather than around it). It
-prints a pass/fail line each and an aggregate; run it rather than counting them
-here.
+networks, the operator's surfaces unreachable (the approval UI, the tasks UI and the
+task registry's operator listener), agent holds no capabilities, `no_new_privs` set,
+no Docker socket, plus a set of attempts to abuse the egress proxy (non-443 CONNECT,
+SNI fronting, relaying to a control network by name, and to a control or operator
+network by IP and by IPv4-mapped IPv6, relaying to the metadata IP, and plaintext HTTP
+going through the proxy rather than around it). It prints a pass/fail line each and an
+aggregate; run it rather than counting them here.
 It is **tier-aware**: a cloud tier asserts Anthropic, the lifeline every cloud tier
 reaches, and its own model hosts are reachable *via the proxy*, a model host still
-held for approval failing until it is approved with a persisted rule; local mode
-asserts Anthropic is unreachable and that the inference service is the one destination
-that answers. It exits non-zero on any violation, so it doubles as a regression baseline
+held for approval failing until it is approved with a persisted rule, and, when
+governed, that the inference service is unreachable; local mode asserts Anthropic, the
+egress proxy, the tool gateway and the git service are unreachable and that the
+inference service is the one destination that answers. A sandbox-net service that must
+be refused but is not running is reported as not asserted, never as a pass. It exits
+non-zero on any violation, so it doubles as a regression baseline
 to run before and after changes — `make boundary` runs it in a live sandbox, and
 `make boundary GIT_REPO=<owner/repo>` also fetches that repo through the git service,
 which needs a repo rule allowing it. When the service accepts a connection, it also

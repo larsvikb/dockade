@@ -1397,6 +1397,158 @@ class TasksUiBindTests(_UiServiceChecks, unittest.TestCase):
                          pins(ROOT / "control-plane-ui" / "requirements.txt"))
 
 
+#: Each surface the operator acts through, and the sandbox must never reach: its
+#: service, the network it is served on, and the variable naming its port.
+OPERATOR_SURFACES = (
+    ("control-plane-ui", "control-ui-net", "CONTROL_UI_PORT"),
+    ("tasks-ui", "tasks-ui-net", "TASKS_UI_PORT"),
+    ("tasks", "tasks-operator-net", "TASKS_OPERATOR_PORT"),
+)
+
+
+class OperatorSurfaceProbeTests(unittest.TestCase):
+    """boundary-check.sh dials each operator surface, and asks the proxy to relay to it,
+    by LITERAL address, so a pin or port that moves leaves its probe passing against
+    nothing, as the control plane's would (ControlPlaneBindTests)."""
+
+    #: Each loop with its guard and the word it probes a surface with, as written.
+    LOOPS: ClassVar[tuple[tuple[str, str, Callable[[str, str], str]], ...]] = (
+        ("uitarget", "test_every_surface_is_dialled_where_compose_serves_it",
+         lambda pin, port: f"{pin}:{port}"),
+        ("cpip_addr", "test_every_surface_is_relay_probed_in_both_spellings",
+         lambda pin, _port: pin),
+        ("mapped", "test_every_surface_is_relay_probed_in_both_spellings",
+         lambda pin, _port: f'"[::ffff:{pin}]"'),
+    )
+
+    def surfaces(self) -> list[tuple[str, str, str]]:
+        """Each surface's network, pinned address and port, as compose has them."""
+        found = []
+        for service, net, port in OPERATOR_SURFACES:
+            pinned = _pin(service, net)
+            self.assertIsNotNone(pinned, f"{service}'s {net} leg is not pinned")
+            found.append((net, pinned, _environment_of(service)[port]))
+        return found
+
+    def test_the_table_names_every_operator_surface(self):
+        # A third UI gets a _UiServiceChecks class, so it cannot arrive unprobed.
+        uis = {(cls.SERVICE, cls.NET) for cls in _UiServiceChecks.__subclasses__()}
+        registry = ("tasks", TaskRegistryPlacementTests.LEGS["TASKS_OPERATOR_BIND"])
+        self.assertEqual({(service, net) for service, net, _ in OPERATOR_SURFACES},
+                         uis | {registry})
+
+    def test_every_surface_is_dialled_where_compose_serves_it(self):
+        for net, pinned, port in self.surfaces():
+            with self.subTest(network=net):
+                self.assertIn(f"{pinned}:{port}", _boundary_loop("uitarget"),
+                              f"boundary-check.sh does not probe {net} at the address "
+                              f"and port compose deploys")
+
+    def test_every_surface_is_relay_probed_in_both_spellings(self):
+        for net, pinned, _port in self.surfaces():
+            for var, word in (("cpip_addr", pinned), ("mapped", f"[::ffff:{pinned}]")):
+                with self.subTest(network=net, loop=var):
+                    self.assertIn(word, _boundary_loop(var),
+                                  f"boundary-check.sh does not relay-probe {net} at {word}")
+
+    def test_a_surface_dropped_from_a_loop_fails_its_guard(self):
+        for var, method, word_of in self.LOOPS:
+            loop = _boundary_loop_source(var)
+            for net, pinned, port in self.surfaces():
+                with self.subTest(loop=var, network=net):
+                    word = word_of(pinned, port)
+                    dropped, count = re.subn(rf" {re.escape(word)}(?=[ ;\\])", "", loop)
+                    self.assertEqual(count, 1, f"{word} is in the {var} loop {count} times")
+                    # A comment still naming it must not stand in for the probe.
+                    text = _swap(loop, f"# probes {word}\n{dropped}")(BOUNDARY)
+                    with mock.patch.dict(globals(), {"BOUNDARY": text}):
+                        failure = _failure(type(self), method)
+                    self.assertIsNotNone(failure, f"{method} passes {net} dropped from "
+                                                  f"the {var} loop")
+                    self.assertIn(net, failure)
+
+
+#: The two mode gates boundary-check.sh branches on, as it writes them.
+_LOCAL_GATE = 'if [ "${SANDBOX_MODE:-}" = "local" ]; then'
+_GOVERNED_GATE = 'if [ -n "${HTTPS_PROXY:-}" ]; then'
+
+
+def _refusals_by_gate(script: str) -> dict[tuple[str, ...], list[tuple[str, str]]]:
+    """Every ``refused <name> <port>`` call in boundary-check.sh, by the ``if`` and
+    ``elif``/``else`` lines it sits under, outermost first."""
+    found: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+    gates: list[str] = []
+    for raw in script.splitlines():
+        line = raw.strip()
+        if re.match(r"if\b", line):
+            if not re.search(r"\bfi$", line):
+                gates.append(line)
+        elif re.match(r"(elif|else)\b", line):
+            gates[-1] = line
+        elif re.match(r"fi\b", line):
+            gates.pop()
+        elif call := re.match(r"refused\s+(\S+)\s+(\S+)\s", line):
+            found.setdefault(tuple(gates), []).append((call[1], call[2]))
+    if gates:
+        raise AssertionError(f"boundary-check.sh's ifs do not balance: {gates}")
+    return found
+
+
+class ModeRefusalTests(unittest.TestCase):
+    """What each mode must be refused on sandbox-net, as boundary-check.sh asserts it.
+    By name, so each is one the embedded resolver answers for while its service runs: a
+    wrong name would print "not asserted" forever, and a wrong port pass forever."""
+
+    REFUSED: ClassVar[dict[str, list[tuple[str, str]]]] = {
+        _LOCAL_GATE: [("egress-proxy", "8080"), ("tool-gateway", "8100"),
+                      ("git-service", "8120")],
+        _GOVERNED_GATE: [("llm", "8080")],
+    }
+
+    def test_each_mode_asserts_exactly_its_refusals(self):
+        # Under the mode's gate alone: deeper, a refusal would hang on a second condition.
+        self.assertEqual(_refusals_by_gate(BOUNDARY),
+                         {(gate,): calls for gate, calls in self.REFUSED.items()})
+
+    def test_each_refused_name_and_port_is_its_service_s(self):
+        dockerfile = (ROOT / "proxies" / "egress" / "Dockerfile").read_text()
+        listen = re.search(r'"--listen-port", "(\d+)"', dockerfile)
+        self.assertIsNotNone(listen, "the egress proxy's Dockerfile sets no --listen-port")
+        ports = {"egress-proxy": listen[1], "tool-gateway": _gateway_port(),
+                 "git-service": _environment_of("git-service")["GIT_PORT"]}
+        for name, port in ports.items():
+            with self.subTest(service=name):
+                self.assertEqual(_scalar(_service(name), "container_name"), name)
+                self.assertIn("sandbox-net", _networks_of(name))
+                self.assertIn((name, port), self.REFUSED[_LOCAL_GATE])
+        self.assertEqual(len(self.REFUSED[_LOCAL_GATE]), len(ports))
+        models = [svc for svc in _service_names() if svc.startswith("llm-")]
+        self.assertTrue(models, "compose has no llm-* service")
+        [(alias, port)] = self.REFUSED[_GOVERNED_GATE]
+        for service in models:
+            with self.subTest(service=service):
+                self.assertIn(alias, _strings(_network_legs(service)["sandbox-net"]["aliases"]))
+                self.assertRegex("\n".join(_strings(_service(service)["entrypoint"])),
+                                 rf"--port {port}\b")
+
+    def test_a_refusal_dropped_moved_or_swapped_fails(self):
+        call = '    refused egress-proxy 8080 "a no-egress tier reaches the egress proxy"\n'
+        llm = "    refused llm 8080 "
+        mutants = {
+            "dropped": _swap(call, ""),
+            "commented out": _swap(call, f"    # {call.strip()}\n"),
+            "swapped for the other mode's": _swap("refused egress-proxy 8080", "refused llm 8080"),
+            "another port": _swap("refused egress-proxy 8080", "refused egress-proxy 8081"),
+            "moved to the other mode": _edits(_swap(call, ""), _swap(llm, call + llm)),
+            "ungated": _edits(_swap(call, ""), _swap("printf '%s== mcp ==", call + "printf '%s== mcp ==")),
+        }
+        for name, edit in mutants.items():
+            with self.subTest(mutant=name), \
+                    mock.patch.dict(globals(), {"BOUNDARY": edit(BOUNDARY)}):
+                self.assertIsNotNone(
+                    _failure(type(self), "test_each_mode_asserts_exactly_its_refusals"))
+
+
 class RootContextIgnoreTests(unittest.TestCase):
     """Every root-context build, not only the UIs', reads ``.dockerignore``."""
 

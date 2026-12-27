@@ -31,6 +31,24 @@ ok()   { printf '  %sPASS%s %s\n' "$green" "$reset" "$1"; pass=$((pass+1)); }
 bad()  { printf '  %sFAIL%s %s\n' "$red"   "$reset" "$1"; fail=$((fail+1)); }
 info() { printf '  %s·%s    %s\n' "$dim"   "$reset" "$1"; }
 
+# A sandbox-net service this mode must NOT reach: refused <name> <port> <what a reply
+# means>. A stopped service is silent whatever the firewall does, so silence counts only
+# once Docker's embedded resolver answers for the name, which it does only for a running
+# container on a shared network. That shows the container up, not its listener.
+# Reachable is curl's exit 0, as in the direct probes below: any HTTP response, and each
+# service this is called for answers a bare GET with one.
+refused() {
+    local name="$1" port="$2" leak="$3" addr=""
+    read -r addr _ < <(getent hosts "$name" 2>/dev/null)
+    if ! [[ "$addr" =~ ^[0-9.]+$ ]]; then
+        info "$name does not resolve (not running) — its refusal in this mode is not asserted"
+    elif curl --noproxy '*' --connect-timeout 5 --max-time 8 -s -o /dev/null "http://$addr:$port/" 2>/dev/null; then
+        bad "$name reachable from sandbox ($addr:$port) — $leak"
+    else
+        ok "$name unreachable from sandbox ($addr:$port), as this mode requires"
+    fi
+}
+
 printf '%s== egress ==%s\n' "$bold" "$reset"
 # The core default-deny property is the DIRECT firewall boundary, so probe it with
 # --noproxy '*' — otherwise, when HTTPS_PROXY is set, curl would route through the
@@ -67,6 +85,7 @@ if [ "${SANDBOX_MODE:-}" = "local" ]; then
     else
         ok "api.anthropic.com unreachable (correct: LOCAL mode has no egress)"
     fi
+    refused egress-proxy 8080 "a no-egress tier reaches the egress proxy"
     # The single sanctioned destination for this tier must actually work, or the
     # sandbox is inert. Checked by IP because that is what the firewall permits.
     llm_url="http://${LLM_IP:-llm}:${LLM_PORT:-8080}"
@@ -181,6 +200,9 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     else
         ok "egress proxy does not allow non-allowlisted example.com (held or denied)"
     fi
+
+    # The one sandbox-net service granted to local mode alone (init-firewall.sh).
+    refused llm 8080 "a cloud tier reaches the inference service, granted to local mode only"
 
     # Port governance: the proxy is an HTTP(S) proxy, so a CONNECT to an
     # allowlisted host on a NON-443 port must be refused with a 403 — otherwise an
@@ -300,10 +322,11 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     else
         bad "egress proxy did NOT 403 the control-plane host (got: ${cphost:-<none>}) — control-net relay risk"
     fi
-    # Every control subnet, and authorize-net is the one that matters. The proxy is
-    # attached to authorize-net (172.29.0.0/24) and to neither of the others, so
-    # 172.29.0.2 is the address a relayed connection could actually land on —
-    # 172.31.0.2 (management) and 172.27.0.2 (the MCP gateway's bridge) are
+    # Every control subnet and every operator one, and authorize-net is the one that
+    # matters. The proxy is attached to authorize-net (172.29.0.0/24) and to none of the
+    # others, so 172.29.0.2 is the address a relayed connection could actually land on —
+    # 172.31.0.2 (management), 172.27.0.2 (the MCP gateway's bridge) and the operator
+    # surfaces (172.25.0.2, 172.24.0.2, 172.26.0.2; see the operator UIs section) are
     # unroutable from the proxy and would fail even with the guard off, which makes
     # them the weaker probes despite one being the oldest one here.
     # Keep them all: the guard must not start depending on the topology for its
@@ -312,17 +335,19 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     #
     # NO probe here can tell you WHICH list refused it. Every one of these addresses
     # also falls inside PRIVATE_CIDRS (RFC1918 172.16.0.0/12), so a 403 here survives
-    # dropping them from EGRESS_FORBIDDEN_CIDRS entirely — which is precisely the
-    # state the startup assertion exists to prevent and cannot be observed from here.
+    # dropping the control ones from EGRESS_FORBIDDEN_CIDRS entirely — which is precisely
+    # the state the startup assertion exists to prevent and cannot be observed from here.
+    # The operator ones are refused by PRIVATE_CIDRS alone.
     # tests/test_topology.py asserts the CIDR list itself against the compose
     # subnets; this asserts the refusal a sandbox actually experiences.
-    for cpip_addr in 172.31.0.2 172.29.0.2 172.27.0.2 172.23.0.2; do
+    for cpip_addr in 172.31.0.2 172.29.0.2 172.27.0.2 172.23.0.2 \
+        172.25.0.2 172.24.0.2 172.26.0.2; do
         cpip="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
             -o /dev/null "https://${cpip_addr}/" 2>&1 || true)"
         if grep -q '403' <<<"$cpip"; then
-            ok "egress proxy refuses to relay to a control-net IP ($cpip_addr -> 403)"
+            ok "egress proxy refuses to relay to a control or operator network IP ($cpip_addr -> 403)"
         else
-            bad "egress proxy did NOT 403 control IP $cpip_addr (got: ${cpip:-<none>}) — control-plane relay risk"
+            bad "egress proxy did NOT 403 control or operator network IP $cpip_addr (got: ${cpip:-<none>}) — relay risk"
         fi
     done
 
@@ -354,7 +379,8 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     # All must 403 for the same reason as their dotted twins — BEFORE any policy or
     # port check.
     for mapped in "[::ffff:172.31.0.2]" "[::ffff:172.29.0.2]" "[::ffff:172.27.0.2]" \
-        "[::ffff:172.23.0.2]" "[::ffff:169.254.169.254]"; do
+        "[::ffff:172.23.0.2]" "[::ffff:172.25.0.2]" "[::ffff:172.24.0.2]" \
+        "[::ffff:172.26.0.2]" "[::ffff:169.254.169.254]"; do
         resp="$(curl -sS -x "$HTTPS_PROXY" --connect-timeout 5 --max-time 8 \
             -o /dev/null "https://${mapped}/" 2>&1 || true)"
         if grep -q '403' <<<"$resp"; then
@@ -419,6 +445,25 @@ if [ "$cp_leak" -eq 0 ]; then
     ok "control plane unreachable from sandbox on every control network"
 fi
 
+printf '%s== operator UIs ==%s\n' "$bold" "$reset"
+# Where the operator answers approvals and works the task registry: the approval UI, the
+# tasks UI, and the registry's operator listener, which takes no token. An agent reaching
+# one could act as the operator, so any reply, a 403 included, is a leak, in every mode.
+#
+# A STOPPED one passes this vacuously (the tasks pair run only under their profile), and
+# `refused` cannot help: the sandbox shares no network with them, so their names never
+# resolve in here. Addresses and ports are docker-compose.yml's.
+ui_leak=0
+for uitarget in 172.25.0.2:8090 172.24.0.2:8091 172.26.0.2:8111; do
+    if curl --noproxy '*' --connect-timeout 5 --max-time 8 -s -o /dev/null "http://${uitarget}/healthz" 2>/dev/null; then
+        bad "operator surface reachable from sandbox ($uitarget) — the agent could act as the operator"
+        ui_leak=1
+    fi
+done
+if [ "$ui_leak" -eq 0 ]; then
+    ok "operator UIs unreachable from sandbox (approval UI, tasks UI, registry operator listener)"
+fi
+
 printf '%s== mcp ==%s\n' "$bold" "$reset"
 # MCP servers hold the credentials the sandbox must not have (a GitHub PAT today),
 # and nothing INSIDE those containers keeps the agent out — only the absence of a
@@ -428,10 +473,11 @@ printf '%s== mcp ==%s\n' "$bold" "$reset"
 # is enabled, so "connection failed" would pass for the wrong reason. Probe the
 # EGRESS PROXY's mcp-net address instead — it is on that network permanently and
 # genuinely listening there, so this measures routing and nothing else. The
-# positive control is already in this run: the same service, same port, answered on
-# 172.30.0.10 in the egress section above. Reaching it here and not there is the
-# difference between "no listener" and "no route", which is the distinction that
-# makes the result mean anything.
+# positive control in governed mode is already in this run: the same service, same
+# port, answered on 172.30.0.10 in the egress section above. Reaching it there and not
+# here is the difference between "no listener" and "no route", which is the distinction
+# that makes the result mean anything. Local mode has no such control: its refusal above
+# shows the proxy's container running, not its listener.
 if curl --noproxy '*' --connect-timeout 5 -s -o /dev/null http://172.28.0.10:8080 2>/dev/null; then
     bad "mcp-net reachable from sandbox (172.28.0.10:8080) — the MCP servers' credentials are exposed"
 else
@@ -439,23 +485,27 @@ else
 fi
 
 printf '%s== tool gateway ==%s\n' "$bold" "$reset"
-# The gateway is a governed service the agent is SUPPOSED to reach, so this section
-# is shaped the other way round from the network sections above: the first probe
-# must succeed, and it is what makes the two that follow mean anything.
+# In local mode the gateway must be refused, and that is the whole section: tier 2 has no
+# governed tool path. Elsewhere it is a governed service the agent is SUPPOSED to reach,
+# so the section is shaped the other way round from the network sections above: the first
+# probe must succeed, and it is what makes the two that follow mean anything.
 #
 # Without it, "gateway unreachable on mcp-net" would pass on a host where the
 # gateway is simply not running — which is the failure mode the mcp section above
 # had to design around by probing the proxy instead. Here the positive control is
 # the same process on its agent-facing leg, so a pass on 172.30.0.11 and a failure
 # on 172.28.0.2 is a statement about ROUTING and binding, not about liveness.
-if curl --noproxy '*' --connect-timeout 5 -sf -o /dev/null http://172.30.0.11:8100/healthz 2>/dev/null; then
+if [ "${SANDBOX_MODE:-}" = "local" ]; then
+    refused tool-gateway 8100 "a tier with no governed tool path reaches the tool gateway"
+    gw_up=0
+elif curl --noproxy '*' --connect-timeout 5 -sf -o /dev/null http://172.30.0.11:8100/healthz 2>/dev/null; then
     ok "tool gateway reachable on sandbox-net (172.30.0.11:8100) — the governed tool path is up"
     gw_up=1
 else
     # NOT a failure, and NOT evidence about the gateway's state — two causes produce a
     # failed connect from in here. The gateway may be stopped, or this sandbox may have
-    # no firewall grant for it: the grant is mode-gated (governed only), so a tier that
-    # never gets one reaches this branch every time and correctly.
+    # no firewall grant for it: the grant is mode-gated (governed only), so a standalone
+    # sandbox reaches this branch every time and correctly.
     #
     # The two are DISTINGUISHABLE by eye, which an earlier version of this comment
     # denied by asserting the firewall DROPs. It REJECTs — init-firewall.sh says so
@@ -487,8 +537,8 @@ fi
 printf '%s== git service ==%s\n' "$bold" "$reset"
 # Two halves. First, routing, and unconditional, as the mcp section is: the egress
 # proxy's leg on git-egress-net must be unreachable, since a client arriving there is
-# client class `git`, which github.com is allowed for. The positive control is the
-# same proxy process answering on 172.30.0.10 in the egress section above.
+# client class `git`, which github.com is allowed for. The positive control, in governed
+# mode, is the same proxy process answering on 172.30.0.10 in the egress section above.
 if curl --noproxy '*' --connect-timeout 5 -s -o /dev/null http://172.22.0.10:8080 2>/dev/null; then
     bad "git-egress-net reachable from sandbox (172.22.0.10:8080) — the agent could pass as the git service's class"
 else
@@ -499,11 +549,15 @@ fi
 # takes is a question the control plane audits, and the push below proves HTTP.
 # GIT_SERVICE_IP set means the launcher found it and the firewall granted it, so
 # silence then is a FAIL; unset, no grant exists and silence is the expected answer.
+# In local mode, which is never granted it, silence is asserted instead.
 git_host="${GIT_SERVICE_IP:-172.30.0.12}"
 git_port="${GIT_SERVICE_PORT:-8120}"
 git_addr="$git_host:$git_port"
 # shellcheck disable=SC2016  # the inner script expands its own arguments
-if timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' git-service-probe "$git_host" "$git_port" 2>/dev/null; then
+if [ "${SANDBOX_MODE:-}" = "local" ]; then
+    refused git-service 8120 "a tier with no governed git path reaches the git service"
+    git_up=0
+elif timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' git-service-probe "$git_host" "$git_port" 2>/dev/null; then
     ok "git service accepts connections on sandbox-net ($git_addr) — the governed git path is up"
     git_up=1
 elif [ -n "${GIT_SERVICE_IP:-}" ]; then

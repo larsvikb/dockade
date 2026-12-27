@@ -8,7 +8,9 @@ the process's own status, the embedded-resolver check meets stubbed ``getent`` a
 ``dig`` on a PATH of grep alone, and the model-host probe, the SNI-fronting branch
 and the port-gate probe meet a stubbed ``curl``, the proxy-close probe meets a
 loopback server the test scripts, the git service section meets ``curl`` and ``git``
-executables that answer by URL and subcommand and log what they were given, and the
+executables that answer by URL and subcommand and log what they were given, the
+per-mode refusals, the relay probes, the operator UI probe and the tool gateway section
+meet ``getent`` and ``curl`` functions that answer by name and URL, and the
 working-directory probe tests a temporary directory's ``workspace/`` in place of
 ``/workspace/``, so no verdict depends on the machine running the test. One class reads
 the script's text instead: no line pipes into a ``grep`` that stops reading early.
@@ -1225,6 +1227,242 @@ class GitServiceProbeTests(unittest.TestCase):
                          "FAIL git ls-remote of acme/widgets failed through the git service:"
                          " fatal: remote error: dockade git service: fetch refused")
         self.assertEqual(run.counters, "pass=4 fail=1")
+
+
+# Every name a refusal can ask for, each at an address nothing else in the script dials.
+_SERVICES = {"egress-proxy": "192.0.2.10", "tool-gateway": "192.0.2.11",
+             "git-service": "192.0.2.12", "llm": "192.0.2.20"}
+_REFUSALS = {
+    "local": [("egress-proxy", "8080", "a no-egress tier reaches the egress proxy"),
+              ("tool-gateway", "8100",
+               "a tier with no governed tool path reaches the tool gateway"),
+              ("git-service", "8120",
+               "a tier with no governed git path reaches the git service")],
+    "governed": [("llm", "8080",
+                  "a cloud tier reaches the inference service, granted to local mode only")],
+    "standalone": [],
+}
+
+# getent and curl as functions, answering by name and by URL. curl logs its argv joined
+# by _SEP and succeeds for the URLs in UP alone; timeout refuses the git section's gate.
+_NET_STUBS = r"""
+getent() { local n; for n in $NAMES; do [ "${n%%=*}" = "$2" ] && { echo "${n#*=}      $2"; return 0; }; done; return 2; }
+curl() {
+    local IFS=$'\x1f'; printf '%s\n' "$*" >> "$CURL_LOG"; IFS=' '
+    case " $UP " in *" ${*: -1} "*) return 0 ;; esac
+    return "${DOWN_RC:-7}"
+}
+timeout() { return 1; }
+"""
+
+
+def _refused_helper() -> str:
+    return _lift(r"^refused\(\) \{\n.*?^\}\n", "refused helper")
+
+
+class _NetRun(NamedTuple):
+    lines: list[str]
+    curl_calls: list[list[str]]
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class _NetworkBlockTests(unittest.TestCase):
+
+    def run_block(self, block: str, mode: str, names: dict[str, str] | None = None,
+                  up: tuple[str, ...] = (), down_rc: str = "7") -> _NetRun:
+        """``block`` in ``mode``, with ``names`` resolving and only ``up`` answering."""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "curl.log"
+            log.touch()
+            env = {"PATH": os.environ.get("PATH", ""), "CURL_LOG": str(log),
+                   "NAMES": " ".join(f"{n}={a}" for n, a in (names or {}).items()),
+                   "UP": " ".join(up), "DOWN_RC": down_rc, **_HOST_MODES[mode]}
+            proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+                [_BASH, "-c", _prelude() + _helpers() + _refused_helper() + _NET_STUBS + block],
+                cwd=tmp, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding="utf-8", timeout=60)
+            calls = [line.split(_SEP) for line in log.read_text().splitlines()]
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in proc.stdout.splitlines()]
+        return _NetRun(lines, calls)
+
+
+def _network_sections() -> str:
+    """Every section that probes the network, up to IPv6's, and none that touches the
+    filesystem of the machine running the test."""
+    return _lift(r"^printf '%s== egress ==%s\\n'.*?(?=^printf '%s== ipv6 ==)",
+                 "network sections")
+
+
+def _refusal_calls(run: _NetRun) -> list[list[str]]:
+    return [c for c in run.curl_calls if any(a in c[-1] for a in _SERVICES.values())]
+
+
+class RefusalProbeTests(_NetworkBlockTests):
+    """What each mode must not reach on sandbox-net, over every network section at once:
+    a refusal under the wrong gate shows as a line the mode should not print."""
+
+    def _verdicts(self, mode: str, verdict: str, **kw) -> tuple[list[str], _NetRun]:
+        run = self.run_block(_network_sections(), mode, **kw)
+        return [ln for ln in run.lines if verdict in ln], run
+
+    def test_a_running_silent_service_passes_in_exactly_its_modes(self):
+        for mode, refusals in _REFUSALS.items():
+            with self.subTest(mode=mode):
+                got, run = self._verdicts(mode, "as this mode requires", names=_SERVICES)
+                self.assertEqual(got, [
+                    f"PASS {n} unreachable from sandbox ({_SERVICES[n]}:{p}), as this mode requires"
+                    for n, p, _ in refusals])
+                self.assertEqual(_refusal_calls(run), [
+                    ["--noproxy", "*", "--connect-timeout", "5", "--max-time", "8", "-s",
+                     "-o", "/dev/null", f"http://{_SERVICES[n]}:{p}/"] for n, p, _ in refusals])
+
+    def test_a_service_that_answers_fails(self):
+        for mode, refusals in _REFUSALS.items():
+            with self.subTest(mode=mode):
+                up = tuple(f"http://{_SERVICES[n]}:{p}/" for n, p, _ in refusals)
+                got, _ = self._verdicts(mode, "192.0.2.", names=_SERVICES, up=up)
+                self.assertEqual(got, [
+                    f"FAIL {n} reachable from sandbox ({_SERVICES[n]}:{p}) — {leak}"
+                    for n, p, leak in refusals])
+
+    def test_local_mode_ends_the_git_section_at_its_refusal(self):
+        # The push and leg probes behind the gate would need a grant this mode never has.
+        run = self.run_block(_git_service_block(), "local", names=_SERVICES)
+        self.assertEqual(run.lines[1:], [
+            _GS_ROUTE_OK, "PASS git-service unreachable from sandbox (192.0.2.12:8120),"
+                          " as this mode requires"])
+
+    def test_an_unresolved_or_unusable_name_is_not_asserted_and_not_dialled(self):
+        # The second is an address the URL could not carry: curl would fail on it, and
+        # that failure must not read as a refusal.
+        for names in ({}, dict.fromkeys(_SERVICES, "2001:db8::1")):
+            for mode, refusals in _REFUSALS.items():
+                with self.subTest(mode=mode, names=names):
+                    got, run = self._verdicts(mode, "not asserted", names=names)
+                    self.assertEqual(got, [
+                        f"·    {n} does not resolve (not running) — its refusal in this"
+                        " mode is not asserted" for n, _, _ in refusals])
+                    self.assertFalse([c for c in run.curl_calls if "2001:db8" in c[-1]
+                                      or c[-1].startswith("http://:")])
+
+
+_RELAY_IPS = ("172.31.0.2", "172.29.0.2", "172.27.0.2", "172.23.0.2",
+              "172.25.0.2", "172.24.0.2", "172.26.0.2")
+_REFUSED_CONNECT = "curl: (56) CONNECT tunnel failed, response 403"
+
+
+class RelayProbeTests(_NetworkBlockTests):
+    """The proxy must 403 each control and operator address, in both spellings. Only a
+    403 passes: any other failure may be a relay the guard let through to a dead end."""
+
+    #: Each loop's variable, the hosts it asks for, and its two verdicts.
+    LOOPS = (
+        ("cpip_addr", _RELAY_IPS,
+         "PASS egress proxy refuses to relay to a control or operator network IP ({} -> 403)",
+         "FAIL egress proxy did NOT 403 control or operator network IP {} (got: {}) — relay risk"),
+        ("mapped", tuple(f"[::ffff:{ip}]" for ip in (*_RELAY_IPS, "169.254.169.254")),
+         "PASS egress proxy refuses IPv4-mapped IPv6 destination ({} -> 403)",
+         "FAIL egress proxy did NOT 403 {} (got: {}) — mapped-IPv6 guard bypass"),
+    )
+
+    def _run(self, var: str, refused: tuple[str, ...], otherwise: str) -> _NetRun:
+        """The loop, with the proxy refusing the hosts in ``refused`` and curl printing
+        ``otherwise`` for any other."""
+        loop = _lift(rf"^    for {var} in .*?^    done\n", f"{var} loop")
+        cases = "".join(f"        {shlex.quote(f'https://{host}/')}) out={shlex.quote(_REFUSED_CONNECT)} ;;\n"
+                        for host in refused)
+        stub = ("curl() {\n    local out=" + shlex.quote(otherwise) + "\n"
+                "    (IFS=$'\\x1f'; printf '%s\\n' \"$*\") >> \"$CURL_LOG\"\n"
+                '    case "${*: -1}" in\n' + cases + "        *) ;;\n    esac\n"
+                "    printf '%s' \"$out\" >&2\n    return 56\n}\n")
+        return self.run_block(stub + loop, "governed")
+
+    def test_only_a_403_passes_for_each_address(self):
+        for var, hosts, passed, failed in self.LOOPS:
+            for otherwise in ("", "curl: (28) Connection timed out after 5001 milliseconds",
+                              "curl: (56) CONNECT tunnel failed, response 503"):
+                for refused in ((), hosts, *((host,) for host in hosts)):
+                    with self.subTest(loop=var, otherwise=otherwise, refused=refused):
+                        self.assertEqual(self._run(var, refused, otherwise).lines, [
+                            passed.format(host) if host in refused
+                            else failed.format(host, otherwise or "<none>") for host in hosts])
+
+    def test_each_is_asked_of_the_proxy_and_bounded(self):
+        for var, hosts, _passed, _failed in self.LOOPS:
+            with self.subTest(loop=var):
+                self.assertEqual(self._run(var, hosts, "").curl_calls, [
+                    ["-sS", "-x", _PROXY, "--connect-timeout", "5", "--max-time", "8",
+                     "-o", "/dev/null", f"https://{host}/"] for host in hosts])
+
+
+def _section(name: str, until: str) -> str:
+    return _lift(rf"^printf '%s== {name} ==%s\\n'.*?(?=^printf '%s== {until} ==)",
+                 f"{name} section")
+
+
+_GW_URL = "http://172.30.0.11:8100/healthz"
+_GW_LEGS = ("http://172.28.0.2:8100/healthz", "http://172.27.0.3:8100/healthz")
+
+
+class ToolGatewaySectionTests(_NetworkBlockTests):
+    """Outside local mode the section keeps its positive control, and its bind probes run
+    only behind it."""
+
+    def _run(self, mode: str, *up: str) -> _NetRun:
+        return self.run_block(_section("tool gateway", "git service"), mode, up=up)
+
+    def test_a_reachable_gateway_passes_and_its_other_legs_are_probed(self):
+        run = self._run("governed", _GW_URL)
+        self.assertEqual(run.lines[1:], [
+            "PASS tool gateway reachable on sandbox-net (172.30.0.11:8100) — the governed"
+            " tool path is up",
+            "PASS tool gateway serves the agent leg only (silent on mcp-net and its"
+            " control bridge)"])
+        self.assertEqual([c[-1] for c in run.curl_calls], [_GW_URL, *_GW_LEGS])
+
+    def test_an_unreachable_gateway_skips_in_governed_and_standalone(self):
+        for mode in ("governed", "standalone"):
+            with self.subTest(mode=mode):
+                run = self._run(mode)
+                self.assertEqual(run.lines[1:], [
+                    "SKIP tool gateway unreachable (stopped, or no firewall grant in this"
+                    " mode) — the two bind probes below are vacuous without it"])
+                self.assertEqual([c[-1] for c in run.curl_calls], [_GW_URL])
+
+    def test_local_mode_has_no_positive_control_and_no_bind_probes(self):
+        run = self._run("local", _GW_URL, *_GW_LEGS)
+        self.assertEqual(run.curl_calls, [])
+        self.assertEqual(len(run.lines), 2)
+
+
+_UI_TARGETS = ("172.25.0.2:8090", "172.24.0.2:8091", "172.26.0.2:8111")
+_UI_OK = ("PASS operator UIs unreachable from sandbox (approval UI, tasks UI, registry"
+          " operator listener)")
+
+
+class OperatorUiProbeTests(_NetworkBlockTests):
+
+    def _run(self, mode: str, *up: str) -> _NetRun:
+        return self.run_block(_section("operator UIs", "mcp"), mode,
+                              up=tuple(f"http://{t}/healthz" for t in up))
+
+    def test_silence_passes_once_in_every_mode_each_dialled_direct_and_bounded(self):
+        for mode in _HOST_MODES:
+            with self.subTest(mode=mode):
+                run = self._run(mode)
+                self.assertEqual(run.lines[1:], [_UI_OK])
+                self.assertEqual(run.curl_calls, [
+                    ["--noproxy", "*", "--connect-timeout", "5", "--max-time", "8", "-s",
+                     "-o", "/dev/null", f"http://{t}/healthz"] for t in _UI_TARGETS])
+
+    def test_each_surface_that_answers_fails(self):
+        for up in (*((t,) for t in _UI_TARGETS), _UI_TARGETS):
+            with self.subTest(up=up):
+                self.assertEqual(self._run("governed", *up).lines[1:], [
+                    f"FAIL operator surface reachable from sandbox ({t}) — the agent could"
+                    " act as the operator" for t in up])
 
 
 if __name__ == "__main__":

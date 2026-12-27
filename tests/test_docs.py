@@ -387,6 +387,21 @@ class NetworkRosterTests(unittest.TestCase):
                               f"DESIGN.md's network roster describes {net}, which no "
                               f"compose file declares")
 
+    @classmethod
+    def _count_claims(cls, section: str) -> list[re.Match[str]]:
+        """The counts of networks in ``section`` that claim to be all of them.
+
+        The citation patterns run over the raw text, not ``SectionCitationTests._flat``'s,
+        which would shift their spans off the count matches."""
+        cited = [m.span(1) for p in CrossReferenceTests.REFERENCE_PATTERNS
+                 for m in re.finditer(p, section, re.S | re.I)]
+        cited += [m.span(2) for m in SectionCitationTests.NAMED_FIRST.finditer(section)]
+        cited += [m.span(1) for m in SectionCitationTests.QUOTE_FIRST.finditer(section)]
+        pattern = rf"\b({'|'.join(COUNT_WORDS)})\s+((?:\w+\s+){{0,2}}?)(?:nets?|networks?)\b"
+        return [m for m in re.finditer(pattern, section, re.I)
+                if not m.group(2)       # qualified — names a subset, not the roster
+                and not any(start <= m.start() < end for start, end in cited)]
+
     def test_any_unqualified_count_of_networks_is_the_number_declared(self):
         # "all five networks are implemented" was true when written and wrong two
         # commits later, silently — and a reader has no way to tell which.
@@ -397,16 +412,43 @@ class NetworkRosterTests(unittest.TestCase):
         # number and the noun exempts the claim. The fix for a failure here is
         # usually to drop the number, not to update it: AGENTS.md's rule is that
         # numbers in prose rot, and this section can say "every network above".
+        #
+        # A count inside a cited section's name is exempt too: the name of a section is
+        # not a claim about the roster's size. What is a citation is what the citation
+        # guards' own patterns read as one, so any other quoted count is still checked.
         total = len(_declared_networks())
-        pattern = rf"\b({'|'.join(COUNT_WORDS)})\s+((?:\w+\s+){{0,2}}?)(?:nets?|networks?)\b"
-        for m in re.finditer(pattern, self.SECTION, re.I):
-            if m.group(2):
-                continue            # qualified — names a subset, not the roster
+        for m in self._count_claims(self.SECTION):
             with self.subTest(claim=m.group(0)):
                 self.assertEqual(
                     COUNT_WORDS[m.group(1).lower()], total,
                     f"DESIGN.md's network roster says {m.group(0)!r} but "
                     f"{total} networks are declared")
+
+    def _assert_claims(self, text: str, expected: list[str]) -> None:
+        with self.subTest(text=text):
+            self.assertEqual([m.group(0) for m in self._count_claims(text)], expected)
+
+    def test_a_count_inside_a_cited_section_name_is_no_claim(self):
+        name = "Two surfaces, two networks, one process"
+        for text in (f"see {_Q}{name}{_Q}", f"under {_Q}{name}{_Q}", f"in {_Q}{name}{_Q}",
+                     f"see *{name}*", f"under *{name}*",
+                     f"DESIGN.md, {_Q}{name}{_Q}", f"{_B}DESIGN.md{_B} → {_Q}{name}{_Q}",
+                     f"{_Q}{name}{_Q} in NOTES.md",
+                     # The count opens the name.
+                     f"see {_Q}Two networks, one process{_Q}",
+                     # Sentence-initial, and wrapped inside the count.
+                     f"See {_Q}Two surfaces, two\n  networks, one process{_Q}."):
+            self._assert_claims(text, [])
+
+    def test_a_count_outside_a_cited_section_name_is_a_claim(self):
+        cite = f"see {_Q}Two surfaces, two networks, one process{_Q}"
+        for text in (f"It joins two networks ({cite}).", f"As {cite}, it joins two networks.",
+                     # Quoted, but no citation.
+                     f"The {_Q}two networks{_Q} it joins.",
+                     "It joins two networks."):
+            self._assert_claims(text, ["two networks"])
+        self._assert_claims("Two networks join it.", ["Two networks"])
+        self._assert_claims("It joins two internal networks.", [])
 
 
 class McpNetReservedNameTests(unittest.TestCase):

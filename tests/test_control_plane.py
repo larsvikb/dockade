@@ -2015,7 +2015,7 @@ class DeadCapWarningTests(_HoldRegistryTestCase):
 
 
 class OrphanedHoldSweepTests(_ToolAskTestCase):
-    """``_expire_orphaned_holds`` retires the egress cards a previous process left
+    """``_expire_orphaned_holds`` retires the blocking cards a previous process left
     pending, and leaves an audit row for each.
 
     Built on the tool-ask fixture because one case is a tool ask the sweep must leave
@@ -2035,6 +2035,7 @@ class OrphanedHoldSweepTests(_ToolAskTestCase):
             conn.execute("DELETE FROM approvals")
             conn.execute("DELETE FROM repo_approvals")
             conn.execute("DELETE FROM push_approvals")
+            conn.execute("DELETE FROM audit WHERE stage='boot-sweep'")
             conn.commit()
 
     @staticmethod
@@ -2178,6 +2179,91 @@ class OrphanedHoldSweepTests(_ToolAskTestCase):
         self.assertTrue(reason.startswith(
             f"refs/heads/x {'a' * 40}..{'b' * 40} (force): left pending by a previous "
             f"control-plane process"), reason)
+
+    @staticmethod
+    def _cards_of_every_kind(conn, suffix):
+        """Insert one pending card into each table the sweep covers, on ``conn``."""
+        conn.execute("INSERT INTO approvals(id, ts, host, status) "
+                     "VALUES (?, 0, 'example.org', 'pending')", (f"egress-{suffix}",))
+        conn.execute("INSERT INTO repo_approvals(id, ts, repo, status) "
+                     "VALUES (?, 0, 'github.com/acme/widgets', 'pending')",
+                     (f"repo-{suffix}",))
+        conn.execute(
+            "INSERT INTO push_approvals(id, ts, repo, ref, old_sha, new_sha, force, "
+            "default_branch, commits, subjects, files, insertions, deletions, paths, "
+            "status) VALUES (?, 0, 'github.com/acme/widgets', 'refs/heads/x', ?, ?, 0, "
+            "'trunk', 1, '[]', 0, 0, 0, '[]', 'pending')",
+            (f"push-{suffix}", "a" * 40, "b" * 40))
+        conn.commit()
+
+    @staticmethod
+    def _expired_and_audited():
+        """The ids of the cards expired with a time, and of the sweep's audit rows,
+        each sorted with its duplicates kept."""
+        with cp.store._connect() as conn:
+            return (sorted(r[0] for r in conn.execute(
+                        "SELECT id FROM approvals WHERE status='expired' "
+                        "AND resolved_at IS NOT NULL "
+                        "UNION ALL SELECT id FROM repo_approvals WHERE status='expired' "
+                        "AND resolved_at IS NOT NULL "
+                        "UNION ALL SELECT id FROM push_approvals WHERE status='expired' "
+                        "AND resolved_at IS NOT NULL")),
+                    sorted(r[0] for r in conn.execute(
+                        "SELECT approval_id FROM audit WHERE stage='boot-sweep'")))
+
+    def test_every_pending_card_is_expired_and_audited_once(self):
+        with cp.store._connect() as conn:
+            for n in range(3):
+                self._cards_of_every_kind(conn, n)
+        self.assertEqual(cp.holds._expire_orphaned_holds(), 9)
+        expired, audited = self._expired_and_audited()
+        self.assertEqual(expired, sorted(f"{kind}-{n}" for n in range(3)
+                                         for kind in ("egress", "repo", "push")))
+        self.assertEqual(audited, expired)
+
+    def test_a_card_raised_during_the_sweep_is_never_expired_without_a_row(self):
+        # A second writer gets in before each statement the sweep runs outside a
+        # transaction. Inside one it would only wait on the sweep's write lock.
+        connect = cp.store._connect
+        injected = []
+
+        class Raced:
+            """The sweep's own connection, with that writer ahead of its statements."""
+
+            def __init__(self):
+                self._conn = connect()
+
+            def __enter__(self):
+                self._conn.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._conn.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def execute(self, *args):
+                if not self._conn.in_transaction:
+                    with connect() as other:
+                        OrphanedHoldSweepTests._cards_of_every_kind(other, len(injected))
+                    injected.append(args[0])
+                return self._conn.execute(*args)
+
+        # The first connection is the sweep's; those after it are ``_audit``'s.
+        opened = []
+
+        def first_is_raced():
+            opened.append(connect() if opened else Raced())
+            return opened[-1]
+
+        with mock.patch.object(cp.store, "_connect", first_is_raced):
+            swept = cp.holds._expire_orphaned_holds()
+        self.assertTrue(injected)
+        expired, audited = self._expired_and_audited()
+        self.assertTrue(expired)
+        self.assertEqual(audited, expired)
+        self.assertEqual(swept, len(expired))
 
     def test_boot_runs_the_sweep(self):
         # The wiring: ``_bootstrap`` is what a restart actually runs.

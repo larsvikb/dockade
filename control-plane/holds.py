@@ -336,11 +336,13 @@ def _expire_orphaned_holds() -> int:
     """Retire every blocking card a previous process left pending: egress, repo and
     push. Returns how many.
 
-    Called once at boot, before any listener binds. A held request cannot survive a
-    restart: its blocked connection is gone, and the proxy or the git service records
-    it as a fail-closed deny unless it went down too. The card is what is left, retired
+    For boot only: a card pending then has no waiter in this process, while one pending
+    later normally does, and this would strand it. A held request cannot survive a
+    restart: its blocked connection is gone, and the proxy or the git service records it
+    as a fail-closed deny unless it went down too. The card is what is left, retired
     here with an AUDIT ROW per card, as ``_expire_tool_asks`` writes one per lapsed ask,
-    so the trail can say what became of a card the operator saw disappear.
+    so the trail can say what became of a card the operator saw disappear. The rows
+    audited are the ones each UPDATE returns, so they are exactly the cards it changed.
 
     ``tool_approvals`` is NOT swept: nothing blocks on a tool ask, so a pending one is
     still a live question an agent can come back for. Its own ``deadline`` ends it.
@@ -350,19 +352,17 @@ def _expire_orphaned_holds() -> int:
     now = time.time()
     with store._connect() as conn:
         due = conn.execute(
-            "SELECT id, host, port, proto, client, client_class, method, url "
-            "FROM approvals WHERE status='pending'").fetchall()
+            "UPDATE approvals SET status='expired', resolved_at=? "
+            "WHERE status='pending' RETURNING id, host, port, proto, client, "
+            "client_class, method, url", (now,)).fetchall()
         repos = conn.execute(
-            "SELECT id, repo, client, client_class FROM repo_approvals "
-            "WHERE status='pending'").fetchall()
+            "UPDATE repo_approvals SET status='expired', resolved_at=? "
+            "WHERE status='pending' RETURNING id, repo, client, client_class",
+            (now,)).fetchall()
         pushes = conn.execute(
-            "SELECT id, repo, ref, old_sha, new_sha, force, client, client_class "
-            "FROM push_approvals WHERE status='pending'").fetchall()
-        # One UPDATE per table for the rows just read, with nothing between them: no
-        # listener has bound yet, so nothing else can be writing any of them.
-        for table in ("approvals", "repo_approvals", "push_approvals"):
-            conn.execute(f"UPDATE {table} SET status='expired', resolved_at=? "  # noqa: S608
-                         "WHERE status='pending'", (now,))      # a literal of the tuple
+            "UPDATE push_approvals SET status='expired', resolved_at=? "
+            "WHERE status='pending' RETURNING id, repo, ref, old_sha, new_sha, force, "
+            "client, client_class", (now,)).fetchall()
         conn.commit()
     why = ("left pending by a previous control-plane process — default-deny; nothing "
            "is left to answer it, and its held requests went down with that process")

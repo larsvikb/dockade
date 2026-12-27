@@ -62,6 +62,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterable, Iterator
 
+import gateway_settings
 import outcomes
 import sessions
 
@@ -162,14 +163,25 @@ SECRETS_DIR = os.environ.get("GATEWAY_SECRETS_DIR", "/run/dockade/secrets")
 #: Every network call here is a diagnostic on a timer, so a slow peer must cost a
 #: report rather than a thread. Short on purpose: these are all sibling containers on
 #: a local bridge, where a second is already an eternity.
-TIMEOUT = float(os.environ.get("GATEWAY_DISCOVERY_TIMEOUT", "5"))
+TIMEOUT = gateway_settings.seconds(
+    "GATEWAY_DISCOVERY_TIMEOUT", 5,
+    "It bounds reading the roster and each server's tool list; at 0 the time is up "
+    "before anything is sent.")
 
 #: The most of one reply read, in bytes: every byte of the body counts, SSE comments,
 #: pings and the server's requests included. A reply is held whole before its outcome
 #: is recorded, so without a cap one large enough would take the gateway down first.
 #: 16 MiB because Claude Code reads no MCP response past 16 MB: a bigger result would
 #: cost the gateway memory and reach nobody.
-REPLY_MAX = int(os.environ.get("GATEWAY_REPLY_MAX", str(16 << 20)))
+#:
+#: The ceiling is a judgement, below where Python fails: a reply that names no length is
+#: read with this as the read's size, reserved up front, and one that cannot be reserved
+#: raises MemoryError or OverflowError, which nothing on that path catches. It is no
+#: promise that a reply so large fits the container's memory.
+REPLY_MAX = gateway_settings.count(
+    "GATEWAY_REPLY_MAX", 16 << 20,
+    "It caps the bytes read of one server's reply: at 0 every reply would be refused, "
+    "and a read far past 1 GiB cannot be reserved.", low=1, high=1 << 30)
 
 
 #: Key for the per-process HMAC identifying which auth header opened a session, so

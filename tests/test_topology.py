@@ -1927,15 +1927,8 @@ class OutcomeStreamWiringTests(unittest.TestCase):
         # gateway's call timeout: a grace shorter than that reports a slow call as a
         # stalled file. Two images, no compiler, so the timeout is read from the
         # gateway's default and compose's override, and the grace from ingest's source.
-        source = (ROOT / "tool-gateway" / "execute.py").read_text()
-        found = re.search(r'^CALL_TIMEOUT = float\(os\.environ\.get\("GATEWAY_CALL_TIMEOUT"'
-                          r', "([0-9.]+)"\)\)', source, re.M)
-        self.assertIsNotNone(found, "execute.CALL_TIMEOUT moved or changed form")
-        timeout = float(found.group(1))
-        override = _environment_of("tool-gateway").get("GATEWAY_CALL_TIMEOUT")
-        if override is not None:
-            default = re.fullmatch(r"\$\{[A-Z_]+:-([^}]*)\}", override)
-            timeout = float(default.group(1) if default else override)
+        timeout = self._seconds("tool-gateway/execute.py", "CALL_TIMEOUT",
+                                "GATEWAY_CALL_TIMEOUT", "tool-gateway")
         namespace: dict = {}
         for node in ast.parse((ROOT / "control-plane" / "ingest.py").read_text()).body:
             if (isinstance(node, ast.Assign) and len(node.targets) == 1
@@ -1950,12 +1943,15 @@ class OutcomeStreamWiringTests(unittest.TestCase):
                                 timeout + namespace["STALL_GRACE"])
 
     def _seconds(self, module: str, name: str, variable: str, service: str) -> float:
-        """``name``'s default in ``module``, or compose's value for ``service``."""
+        """``name``'s default in ``module``, or compose's value for ``service``. The
+        gateway reads through ``gateway_settings.seconds``, the control plane through a
+        bare ``float``."""
         source = (ROOT / module).read_text()
-        found = re.search(rf'^{name} = float\(os\.environ\.get\("{variable}", '
-                          rf'"([0-9.]+)"\)\)', source, re.M)
+        found = re.search(
+            rf'^{name} = (?:float\(os\.environ\.get\("{variable}", "([0-9.]+)"\)\)'
+            rf'|gateway_settings\.seconds\(\s*"{variable}", ([0-9.]+),)', source, re.M)
         self.assertIsNotNone(found, f"{module}'s {name} moved or changed form")
-        value = float(found.group(1))
+        value = float(found.group(1) or found.group(2))
         override = _environment_of(service).get(variable)
         if override is not None:
             default = re.fullmatch(r"\$\{[A-Z_]+:-([^}]*)\}", override)

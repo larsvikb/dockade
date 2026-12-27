@@ -56,7 +56,6 @@ import hashlib
 import http.client
 import json
 import math
-import os
 import re
 import threading
 import time
@@ -64,6 +63,7 @@ import urllib.error
 import urllib.request
 
 import discovery
+import gateway_settings
 import held
 import outcomes
 import protocol
@@ -109,7 +109,10 @@ _LAPSED_TEXT = "A human approved this request, but the approval lapsed before it
 #: things: enumeration is a sibling answering from memory, and this is a server making
 #: a real internet request through the egress proxy — which may itself be holding the
 #: request for a human.
-CALL_TIMEOUT = float(os.environ.get("GATEWAY_CALL_TIMEOUT", "60"))
+CALL_TIMEOUT = gateway_settings.seconds(
+    "GATEWAY_CALL_TIMEOUT", 60,
+    "It bounds a whole tool call; at 0 the time is up before the call is sent, and an "
+    "approval already claimed for it is spent.")
 
 #: The control plane's tool bridge. Same address discovery dials, and by ADDRESS for
 #: the same reason: the control plane is multi-homed and only its tool-authorize-net
@@ -121,7 +124,10 @@ CONTROL_URL = discovery.CONTROL_URL
 #: answer that is slow is a governance answer that is broken. A call whose decision
 #: cannot be obtained is refused, so this bound is the one that keeps a wedged control
 #: plane from wedging the agent instead of failing it closed.
-DECIDE_TIMEOUT = float(os.environ.get("GATEWAY_DECIDE_TIMEOUT", "10"))
+DECIDE_TIMEOUT = gateway_settings.seconds(
+    "GATEWAY_DECIDE_TIMEOUT", 10,
+    "It bounds the wait for a governance decision; a value no socket can wait would "
+    "refuse every call.")
 
 #: The longest ``resume_tool_call`` will hold its own call waiting for a human, and
 #: how often it re-asks while it waits.
@@ -144,13 +150,18 @@ DECIDE_TIMEOUT = float(os.environ.get("GATEWAY_DECIDE_TIMEOUT", "10"))
 #: Nothing about governance depends on any of it. The approval row is the authority,
 #: the wait is latency, and an expired wait returns precisely what a zero wait
 #: returns today.
-MAX_RESUME_WAIT = float(os.environ.get("GATEWAY_MAX_RESUME_WAIT", "45"))
+MAX_RESUME_WAIT = gateway_settings.seconds(
+    "GATEWAY_MAX_RESUME_WAIT", 45,
+    "It caps how long resume_tool_call may wait, a cap NaN or an infinity would lift; "
+    "0 never waits.", zero_ok=True)
 #: Re-ask cadence while waiting. A claim answered as pending is a read that changed
 #: nothing (the control plane answers "still pending" without touching the row; under
 #: a policy that now denies, it retires the ask and answers terminal instead), so this
 #: is a cheap indexed select against a sibling — a second is far below what a human's
 #: click latency makes worth optimising.
-RESUME_POLL_INTERVAL = float(os.environ.get("GATEWAY_RESUME_POLL_INTERVAL", "1"))
+RESUME_POLL_INTERVAL = gateway_settings.seconds(
+    "GATEWAY_RESUME_POLL_INTERVAL", 1,
+    "It is the wait between a resume's checks for an answer; at 0 they run back to back.")
 #: Set by ``app.main`` when uvicorn begins its shutdown, before it waits on in-flight
 #: requests. ``resume`` waits on this instead of ``time.sleep`` so an idle agent's
 #: ``wait_seconds`` call returns early and uvicorn reaches lifespan shutdown

@@ -32,15 +32,21 @@ resumption and the next withdrawal (``execute._drop_due``).
 """
 from __future__ import annotations
 
-import os
 import threading
 from typing import NamedTuple
 
+import gateway_settings
+
+_MAX_WHY = ("It bounds the results held for a human; 0 holds none, so every call set to run "
+            "before its card is refused unmade.")
+
 #: The most results held at once, and the most bytes they may take together, counted
-#: as the agent would be sent them. Env vars like every bound that fails closed: too
-#: small refuses calls that were made, never releases one that was not approved.
-MAX_ENTRIES = int(os.environ.get("GATEWAY_HELD_MAX_ENTRIES", "32"))
-MAX_BYTES = int(os.environ.get("GATEWAY_HELD_MAX_BYTES", str(32 << 20)))
+#: as the agent would be sent them. Env vars like every bound that fails closed: with
+#: no room left a call is refused before it is made (``room``), and the result of one that
+#: was made and does not fit is not held (``put``); neither releases one that was not
+#: approved.
+MAX_ENTRIES = gateway_settings.count("GATEWAY_HELD_MAX_ENTRIES", 32, _MAX_WHY, low=0)
+MAX_BYTES = gateway_settings.count("GATEWAY_HELD_MAX_BYTES", 32 << 20, _MAX_WHY, low=0)
 
 
 class Held(NamedTuple):

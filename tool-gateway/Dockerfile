@@ -32,6 +32,7 @@ RUN pip install --no-cache-dir --no-deps -r requirements.txt && pip check
 # an added module becomes a deliberate line here, and the build context cannot
 # smuggle in a stray file beside them.
 COPY app.py ./app.py
+COPY gateway_settings.py ./gateway_settings.py
 COPY outcomes.py ./outcomes.py
 COPY discovery.py ./discovery.py
 COPY execute.py ./execute.py

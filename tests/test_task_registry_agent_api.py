@@ -439,6 +439,17 @@ class DescriptionTests(unittest.TestCase):
             with self.subTest(edit_proposal=phrase):
                 self.assertIn(phrase, edit_said)
 
+    def test_propose_asks_a_finding_for_its_reproduction_and_commit(self):
+        said = " ".join(self.described("propose").split())
+        # In the mechanics, after the routing rule, so a client that cuts the
+        # description drops this before the rule.
+        mechanics = said[said.index("The body says what and why"):]
+        for phrase in ("for a finding, whether it was reproduced",
+                       "the command or test that shows it", "why it was not run",
+                       "the commit it was checked against"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, mechanics)
+
     def test_search_tasks_says_how_many_matching_notes_a_hit_carries(self):
         self.assertIn(f"up to {reg.notes.IN_READ} matching notes",
                       " ".join(self.described("search_tasks").split()))

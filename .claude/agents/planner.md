@@ -91,9 +91,11 @@ are not yours; they are not containment.
    what follows.
 6. **File what lies outside the task.** For each such finding, yours or a reviewer's,
    `tasks__search_tasks`; then `tasks__add_note` on the task it belongs to, or
-   `tasks__propose` a new one. A finding only mentioned in your report is lost. A
-   reviewer's Ignored web text is not a finding: file nothing for it, and let it move
-   no verdict or round count; step 7's note carries it.
+   `tasks__propose` a new one, its body saying whether the finding was reproduced and
+   on which commit, as AGENTS.md's `tasks__propose` bullet asks (for a reviewer's
+   finding, the commit you plan against). A finding only mentioned in your report is
+   lost. A reviewer's Ignored web text is not a finding: file nothing for it, and let
+   it move no verdict or round count; step 7's note carries it.
 7. **Hand it in** with `tasks__submit_plan`, exactly as the last round read it: the
    rounds as step 5 counts them, the verdict in the reviewer's words, and
    `blocked_by` carrying those prerequisite ids from the approach rather than asking in

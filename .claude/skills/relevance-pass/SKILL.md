@@ -216,7 +216,8 @@ Run these steps cleanly and self-contained at the end of the pass:
    - If a report used a `/tmp` fallback clone (`D`), delete `D`.
 3. **File outside findings:** for each finding outside the checked tasks, search with
    `tasks__search_tasks`, then add a note to an existing task with `tasks__add_note` or
-   file a new one with `tasks__propose`.
+   file a new one with `tasks__propose`, its body saying whether the finding was
+   reproduced and on which commit, as AGENTS.md's `tasks__propose` bullet asks.
 4. **Closing read-back:** after the operator makes the UI moves from step 5 stage (c),
    re-read every task on the UI list — closes, folds, deferrals, reparents, and blocker
    changes — with `tasks__get_task`, and report what is still waiting.

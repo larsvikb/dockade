@@ -601,7 +601,9 @@
       so a host allowed for the agent is still unknown to an MCP server, and is held
       the first time one asks. Rules are written by &ldquo;+ persist&rdquo; approvals,
       by the seed file, and by the form below; operator rules can be revoked here,
-      seed rules only by editing <code>policies/egress-allowlist.txt</code>.
+      seed rules cannot. Editing <code>policies/egress-allowlist.txt</code> and
+      rebuilding changes only a fresh store; changing or retiring a seed rule on an
+      existing store takes a migration shipped with the code.
     </div>
     <!-- Every server registration, tool rule, permanent pin, and standing egress and
          repo rule as a JSON file (control-plane/DESIGN.md, "The policy export").

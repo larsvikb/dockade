@@ -117,6 +117,7 @@ import api_tool
 import api_views
 import holds
 import ingest
+import policy
 import store
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -404,9 +405,11 @@ def _bootstrap() -> None:
     """Prepare the store. Called by ``main`` BEFORE any listener binds, so no request
     can observe an unseeded database. Not a startup handler: each app has its own
     lifespan, and the authorize listener would race the management one's seed."""
+    # Read before the store is touched, so a boot the seed refuses writes nothing.
+    seed = policy._seed_patterns(store.SEED_PATH)
     store._init_db()
     holds._expire_orphaned_holds()
-    seeded = store._seed_if_empty()
+    seeded = store._seed_if_empty(seed)
     if seeded:
         print(f"control-plane: seeded {seeded} allow rules from {store.SEED_PATH}",
               flush=True)

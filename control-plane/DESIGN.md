@@ -598,16 +598,23 @@ recording, because none of them is the obvious one:
   rather than the row, the same discipline the persist confirm uses. An unrecognised
   action warns as the dangerous direction rather than the safe one.
 - **Seed rules cannot be revoked, and the refusal is in the BACKEND.** Their source
-  of truth is `policies/egress-allowlist.txt`, a reviewed file under version control,
-  and a click that left the file disagreeing with the store would make the file a
-  lie. It also closes a trap for free: `_seed_if_empty` re-reads that file whenever
-  the rules table is empty, so a store whose every rule could be revoked would
-  resurrect the entire seed allowlist on the next restart. With seed rules
-  undeletable that state is unreachable — which is why the property is asserted as
+  of truth is reviewed and under version control: `policies/egress-allowlist.txt` for a
+  fresh store, and a migration for an existing one. A click that left the store
+  disagreeing with both would make them a lie. It also closes a trap for free: a boot
+  loads that file whenever the rules table is empty, so a store whose every rule could
+  be revoked would resurrect the entire seed allowlist on the next restart. With seed
+  rules undeletable that state is unreachable — which is why the property is asserted as
   behaviour rather than left as a consequence. The cost is that retiring a
   *transitional* seed entry (npm, PyPI) is a migration shipped beside the
   code that replaces it, not an operator action. That is the right shape for a
   versioned change to a declared policy.
+- **A seed line is validated at every boot, and a bad one refuses it.**
+  `policy._seed_patterns` holds each line to what `create_rule` holds an operator's
+  pattern to. It refuses rather than skips because a skipped line seeds a partial
+  allowlist that no later boot completes: the store then holds rules, so the file is
+  not loaded again, and the entry returns only by a migration. It runs whether or not
+  the store is empty, before the store is touched: a bad line is a defect of the image,
+  and would otherwise wait for the first fresh install to show.
 - **Keyed on `id`, not pattern.** A pattern-keyed delete would have to exact-match the
   stored `rules.pattern` string, inheriting every normalization subtlety (case, a
   leading wildcard dot) and possibly missing the row the operator is looking at; an
@@ -635,13 +642,14 @@ files is what does *not* carry over from the persist path:
 - **The pattern is caller-supplied, so it must be validated rather than constrained.**
   A persist is safe because `_persist_candidates` derives a bounded ladder from an
   observed host and `resolve` re-checks the choice against it. Here there is no observed
-  host, so that guarantee is unavailable and `policy._rule_error` replaces it. Both live
-  in `policy.py`, beside the `_match` that defines what a pattern means, so the grammar
-  has one home rather than a copy per entrance — and `_normalize_pattern` is shared for
-  the sharper reason that `_decide` strips a trailing FQDN dot from the *host*: a
-  pattern that keeps one matches nothing while reading, in the rules view, as policy in
-  force. An **inert rule is worse than a refused one**, which is why malformed input is
-  a 400 and not a stored row.
+  host, so that guarantee is unavailable and `policy._rule_error` replaces it, as it
+  does for an edit and for each line of the seed file. Both live in `policy.py`,
+  beside the `_match` that defines what a pattern means, so the grammar has one home
+  rather than a copy per entrance — and every writer stores the form
+  `_normalize_pattern` defines, for the sharper reason that `_decide` strips a trailing
+  FQDN dot from the *host*: a pattern that keeps one matches nothing while reading, in the
+  rules view, as policy in force. An **inert rule is worse than a refused one**, which
+  is why malformed input is a 400 and not a stored row.
 - **The wildcard floor applies to `allow` only.** `.com` as an allow ends governance for
   a TLD in one call and nothing afterwards raises a hold to notice it by; as a block it
   only tightens, announces itself the first time anything is denied, and is revocable.
@@ -649,9 +657,9 @@ files is what does *not* carry over from the persist path:
   this endpoint cannot express.
 - **`source` is server-set to `operator` and is not a field on the request model.**
   `seed` is the value `revoke_rule` refuses to delete, so a caller that could set it
-  could write an *unrevocable* rule — and one that would also stop `_seed_if_empty` from
-  ever re-reading the file. The two guards are in different modules and only compose
-  because neither trusts the caller for this one string.
+  could write an *unrevocable* rule — and one that would also stop every later
+  boot from loading the seed file. The two guards are in different modules and only
+  compose because neither trusts the caller for this one string.
 - **The class is checked against `CLIENT_CLASSES`, and the UI is told the list.** An
   unlisted class inserts cleanly, lists cleanly and decides nothing, so a typo is the
   quiet failure this endpoint is most exposed to. `GET /api/config` carries the names
@@ -670,7 +678,7 @@ files is what does *not* carry over from the persist path:
   `control-plane-ui/egress-rules.js` checks the wildcard floor, a conflicting rule and
   an identical one — the floor because it is the refusal that would otherwise arrive
   only *after* clicking a button labelled with a grant the operator wanted, the other
-  two because their fix is on screen already.
+  two because the rule in the way is on screen already.
   Everything else a pattern can be wrong about is left to the backend and rendered from
   its `detail`. That keeps the duplicated policy down to one constant instead of a
   second copy of the grammar, and the constant plus the normalizer are held equal across
@@ -701,8 +709,8 @@ Four things follow, and each is a consequence of *which* endpoint this resembles
   than the operator meant. The wildcard floor matters more here than anywhere: an edit is
   the one operation that can walk a narrow allow outward a label at a time.
 - **The seed refusal is the same one `revoke_rule` makes, for a stronger reason.** A
-  revoked seed rule at least *leaves*, and `store._seed_if_empty` re-reads the file on the
-  next empty-table start. An edited one stays, indexed and deciding, while
+  revoked seed rule at least *leaves*, and the next boot on an empty table loads the
+  file again. An edited one stays, indexed and deciding, while
   `policies/egress-allowlist.txt` says something else about the same host.
 - **The class is not editable.** Moving a rule between client classes takes policy from
   one population and gives it to another, which is two changes wearing one audit row —

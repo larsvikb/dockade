@@ -66,6 +66,13 @@ STREAM_JS = UI_DIR / "stream.js"
 PAYLOAD_JS = UI_DIR / "payload.js"
 INDEX_HTML = UI_DIR / "index.html"
 
+#: What the page says of changing a seed rule, wherever it does: the words of the
+#: backend's refusals (``SEED_RULE_CHANGE`` in tests/test_control_plane_api.py).
+SEED_RULE_CHANGE = (
+    "Editing policies/egress-allowlist.txt and rebuilding changes only a fresh store; "
+    "changing or retiring a seed rule on an existing store takes a migration shipped "
+    "with the code.")
+
 
 def _page_modules(ui_dir: Path) -> dict[str, Path]:
     """Every module a page is made of, by the name it is served under: its folder's,
@@ -1512,7 +1519,11 @@ console.log(JSON.stringify({
         tld_allow: m.createPreview(".com", "allow", "sandbox", []),
         tld_block: m.createPreview(".com", "block", "sandbox", []),
         conflict: m.createPreview("evil.example", "allow", "sandbox",
-          [{ pattern: "evil.example", action: "block", client_class: "sandbox" }]),
+          [{ pattern: "evil.example", action: "block", client_class: "sandbox",
+             source: "operator" }]),
+        seed_conflict: m.createPreview("pypi.org", "block", "sandbox",
+          [{ pattern: "pypi.org", action: "allow", client_class: "sandbox",
+             source: "seed" }]),
         redundant: m.createPreview("evil.example", "block", "sandbox",
           [{ pattern: "evil.example", action: "block", client_class: "sandbox" }]),
         // The same pattern in ANOTHER class is not a conflict — uniqueness is the
@@ -3412,13 +3423,15 @@ class PageScriptTests(unittest.TestCase):
             with self.subTest(preview=name):
                 self.assertNotIn("unless a block", p["text"])
 
-    def test_a_seed_rule_is_not_revocable_and_says_where_to_change_it(self):
+    def test_a_seed_rule_is_not_revocable_and_says_how_it_changes(self):
         """Shown WITH the reason rather than as a missing control, so nobody wonders
         whether the button failed to render. The backend refuses it too — this is the
         explanation, not the enforcement."""
         seed = self.probe["saturation"]["revoke"]["seed_rule"]
         self.assertFalse(seed["allowed"])
-        self.assertIn("egress-allowlist.txt", seed["text"])
+        self.assertEqual(seed["text"],
+                         f"pypi.org comes from the policy seed and cannot be revoked "
+                         f"here. {SEED_RULE_CHANGE}")
 
     def test_an_unrecognised_action_warns_as_the_dangerous_one(self):
         # Under-warning is the failure worth avoiding; an over-warned allow costs the
@@ -3487,11 +3500,25 @@ class PageScriptTests(unittest.TestCase):
 
     def test_a_conflicting_rule_is_reported_with_its_fix(self):
         # Nothing ADDED here replaces a rule, so the next step is to revoke or edit the
-        # one in the way — and it is on screen already.
+        # one in the way, which is on screen already.
         c = self.probe["saturation"]["create"]["conflict"]
         self.assertFalse(c["ok"])
         self.assertTrue(c["conflict"])
-        self.assertIn("Revoke", c["text"])
+        self.assertEqual(c["text"],
+                         "evil.example is already a standing BLOCK rule for sandbox, "
+                         "and nothing ADDED here replaces a rule. Revoke that one first, "
+                         "edit it in place, or write a different pattern.")
+
+    def test_a_conflicting_seed_rule_is_reported_with_how_it_changes(self):
+        # The backend refuses to revoke or edit one, so neither is the fix. The add
+        # button is off here, so this text is what the operator sees.
+        c = self.probe["saturation"]["create"]["seed_conflict"]
+        self.assertFalse(c["ok"])
+        self.assertTrue(c["conflict"])
+        self.assertEqual(c["text"],
+                         f"pypi.org is already a standing ALLOW rule for sandbox, and "
+                         f"nothing ADDED here replaces a rule. {SEED_RULE_CHANGE} Or "
+                         f"write a different pattern.")
 
     def test_an_identical_rule_is_a_no_op_rather_than_an_error(self):
         # The backend answers 200 with created:false, which is easy to misread as a
@@ -3585,7 +3612,9 @@ class PageScriptTests(unittest.TestCase):
         # same division revokePreview draws.
         e = self.probe["saturation"]["edit"]["seed"]
         self.assertFalse(e["ok"])
-        self.assertIn("egress-allowlist.txt", e["text"])
+        self.assertEqual(e["text"],
+                         f"pypi.org comes from the policy seed and cannot be edited "
+                         f"here. {SEED_RULE_CHANGE}")
 
     def test_a_rule_that_vanished_under_the_form_says_so(self):
         """Revoked in another tab while the form was open. The alternative is a disabled
@@ -4644,6 +4673,17 @@ class AuditTableSourceTests(unittest.TestCase):
         self.assertIn("<code>${a.request}</code>", cells[4])
         self.assertIn("a.stagePrefix", cells[2])
         self.assertIn("a.clientClassPrefix", cells[3])
+
+    def test_the_policy_intro_says_how_a_seed_rule_changes(self):
+        section = re.search(r'<section id="view-policy".*?</section>',
+                            INDEX_HTML.read_text(), re.S)
+        self.assertIsNotNone(section, "the policy section was renamed")
+        intro = re.search(r'<div class="empty">(.*?)</div>', section.group(0), re.S)
+        self.assertIsNotNone(intro, "the policy intro is missing")
+        words = " ".join(re.sub(r"</?code>", "", intro.group(1)).split())
+        self.assertTrue(words.endswith(
+            f" operator rules can be revoked here, seed rules cannot. "
+            f"{SEED_RULE_CHANGE}"), words)
 
     def test_the_policy_table_body_agrees_with_its_header(self):
         """Same guard as the decisions table above, for the table that shows STANDING

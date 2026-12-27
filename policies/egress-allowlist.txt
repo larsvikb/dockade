@@ -6,9 +6,11 @@
 #
 # The control plane loads this file into its SQLite policy store on first boot
 # (idempotent: only when the rules table is empty). After that the store is the
-# source of truth — edit rules via the control plane, not this file; this file
-# just bootstraps a fresh store. The egress proxy no longer reads it; it asks
-# the control plane per connection (see proxies/egress/addon.py).
+# source of truth: editing this file and rebuilding changes only a fresh store, and
+# changing or retiring a seed rule on an existing store takes a migration shipped with
+# the code. Every line is checked at every boot, and one that could not be created as
+# an allow rule in the control plane stops it from starting. The egress proxy no longer
+# reads it; it asks the control plane per connection (see proxies/egress/addon.py).
 #
 # Grouped by target-state disposition, mirroring init-firewall.sh.
 

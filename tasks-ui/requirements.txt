@@ -2,10 +2,10 @@
 # control-plane-ui/requirements.txt (tests/test_topology.py): both run ui-common's
 # guards, which were tested against these. starlette is pinned for the reasons
 # control-plane/requirements.txt gives.
-fastapi==0.168.3
+fastapi==0.169.1
 uvicorn==0.58.0
 httpx==0.29.0
-starlette==1.10.0
+starlette==1.11.2
 
 # Everything else the pins above resolve to, for the Python of this service's
 # Dockerfile FROM. The Dockerfile installs with --no-deps and runs pip check, so

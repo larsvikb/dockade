@@ -6,11 +6,12 @@
 # the UIs relies on its behaviour: StreamingResponse's disconnect watch, gated on
 # the ASGI spec version the server reports, which cancels approvals_stream's tick
 # (api_approvals.py) and closes the UI relays' upstream when the browser leaves;
-# the `{path:path}` converter dropping one trailing newline before the relays'
-# allowlists see the path; and the exception paths behind the 422 answers.
-fastapi==0.168.3
+# the router's handling of a trailing newline in the path, ahead of the relays'
+# allowlists, which starlette 1.11.1 changed (NOTES.md, "Starlette's router and a
+# trailing newline"); and the exception paths behind the 422 answers.
+fastapi==0.169.1
 uvicorn==0.58.0
-starlette==1.10.0
+starlette==1.11.2
 
 # Everything else the pins above resolve to, for the Python of this service's
 # Dockerfile FROM. The Dockerfile installs with --no-deps and runs pip check, so

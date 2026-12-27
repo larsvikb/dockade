@@ -62,6 +62,9 @@ Four structural guards sit in front: three that every UI installs from
   from a page means forged audit rows and consumed hold slots on the governance
   authority. The old catch-all `/{path:path}` relayed it. The task registry's operator
   API is no upstream of this UI: its page is `tasks-ui/`, with a table of its own.
+  The table is held with `fullmatch`, so it does not lean on what the router does with
+  a trailing newline, which a starlette release changed (NOTES.md, "Starlette's router
+  and a trailing newline").
 - **Refusal to be embedded** — closes **clickjacking**, which is the gap the first
   three guards structurally cannot see, and it was open until now. An attacker page
   that frames the UI's loopback origin produces a request with a perfectly legitimate

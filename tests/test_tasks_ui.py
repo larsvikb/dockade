@@ -149,10 +149,10 @@ class RelayTests(unittest.TestCase):
 
     def test_a_relayed_path_with_a_trailing_newline_is_refused(self):
         # As the approval UI's: `$` matches before a final newline, so the table is
-        # held with `fullmatch`. Starlette's catch-all already drops one trailing
-        # newline before `proxy` sees it, so nothing changes on the live stack; the
-        # allowlist means what it spells without leaning on the router. Called as a
-        # function, so it shows the allowlist, not the router.
+        # held with `fullmatch`. Starlette's router answers such a path 404 before
+        # `proxy` sees it, so nothing changes on the live stack; the allowlist means
+        # what it spells without leaning on the router. Called as a function, so it
+        # shows the allowlist, not the router.
         resp = self._proxy("api/repos\n")
         self.assertEqual(resp.status_code, 403)
         self.assertEqual(sent, {})

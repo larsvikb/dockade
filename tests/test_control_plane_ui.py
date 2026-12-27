@@ -127,10 +127,10 @@ class RelayAllowlistTests(unittest.TestCase):
 
     def test_a_relayed_path_with_a_trailing_newline_is_not_relayed(self):
         # `$` matches before a final newline, so the table is held with `fullmatch`.
-        # Starlette's catch-all already drops one trailing newline before `proxy`
-        # sees it, so this changes nothing on the live stack: it keeps the allowlist
-        # meaning what it spells without leaning on the router. Called as a function,
-        # so it shows the allowlist, not the router.
+        # Starlette's router answers such a path 404 before `proxy` sees it, so this
+        # changes nothing on the live stack: it keeps the allowlist meaning what it
+        # spells without leaning on the router, whose handling a release has changed.
+        # Called as a function, so it shows the allowlist, not the router.
         resp = self._proxy("api/egress/rules\n")
         self.assertEqual(resp.status_code, 403)
         self.assertEqual(_sent, {}, "must not reach the backend at all")

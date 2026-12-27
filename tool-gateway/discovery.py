@@ -493,6 +493,9 @@ def _unsendable_char(value: str) -> tuple[int, str] | None:
 #: An SSE line end: CRLF, CR or LF.
 _LINE_END = re.compile(rb"\r\n|\r|\n")
 
+#: A ``data:`` field at the start of a body or of a line, by ``_LINE_END``'s line ends.
+_SSE_DATA_LINE = re.compile(rb"(?:\A|[\r\n])data:")
+
 
 def _join_and_clear(parts: list[bytes]) -> bytes:
     """Join ``parts`` and drop its references before returning, so ``_lines`` holds no
@@ -645,7 +648,7 @@ def response_message(raw: bytes, request_id: int) -> dict:
     (``_Reply.read``). On the plain-JSON path, the reference to ``raw`` is dropped
     after decoding and before ``strip`` and parsing, so only the decoded text and the
     parsed message overlap (``read_reply`` keeps no reference of its own)."""
-    if re.search(rb"(?m)^data:", raw):
+    if _SSE_DATA_LINE.search(raw):
         return _response(_events(io.BytesIO(raw)), request_id, _unanswered)
     body = raw.decode("utf-8", "replace")
     del raw

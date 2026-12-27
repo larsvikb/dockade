@@ -104,31 +104,40 @@ def _forbidden_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ..
     An unparseable entry is FATAL, matching control-plane/app.py's
     ``_forbidden_tool_nets`` and for its reason: this list is short and every member
     is load-bearing, so dropping one silently would remove the guard while leaving a
-    process that starts and looks healthy."""
+    process that starts and looks healthy. An empty list is FATAL for the same reason:
+    it would forbid nothing."""
     nets = []
     for raw in (part.strip() for part in _BIND_FORBIDDEN.split(",")):
         if not raw:
             continue
         try:
-            nets.append(ipaddress.ip_network(raw, strict=False))
+            nets.append(ipaddress.ip_network(raw))
         except ValueError as exc:
             raise SystemExit(
                 f"tool-gateway: GATEWAY_BIND_FORBIDDEN entry {raw!r} is not a CIDR "
                 f"({exc}), so the bind guard cannot be evaluated. Refusing to start "
                 f"(fail closed).") from exc
+    if not nets:
+        raise SystemExit(
+            "tool-gateway: GATEWAY_BIND_FORBIDDEN is empty, so the bind guard cannot be "
+            "evaluated. Refusing to start (fail closed).")
     return tuple(nets)
 
 
-def _bind_within(bind: str, net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
-    """Whether ``bind`` names an address inside ``net``.
+def _agent_address() -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """``GATEWAY_AGENT_BIND`` as the address the guards test.
 
-    A hostname is not "inside" anything and answers False rather than being
-    resolved. A guard that depended on DNS would be the class of check the relay
-    guard exists because it cannot trust."""
+    A name is refused, not resolved: a guard that depended on DNS would be the class
+    of check the relay guard exists because it cannot trust, and one that let a name
+    through would check nothing, since ``localhost`` and the service's own name bind."""
     try:
-        return ipaddress.ip_address(bind) in net
-    except ValueError:
-        return False
+        return ipaddress.ip_address(AGENT_BIND)
+    except ValueError as exc:
+        raise SystemExit(
+            f"tool-gateway: GATEWAY_AGENT_BIND={AGENT_BIND!r} is not an IP address, and "
+            f"a name cannot be checked against the forbidden networks without trusting "
+            f"DNS. Bind the sandbox-net address instead. Refusing to start "
+            f"(fail closed).") from exc
 
 
 def _assert_bind_is_agent_facing_only() -> None:
@@ -137,7 +146,8 @@ def _assert_bind_is_agent_facing_only() -> None:
     Two refusals, because the mistake has two spellings and neither check implies
     the other — the same pair control-plane/app.py refuses for its tool bridge. A
     wildcard serves every interface; a concrete address on mcp-net serves exactly
-    the one that matters. Both end with a server container able to reach the
+    the one that matters. (A name could be either, so ``_agent_address`` refuses it
+    between the two.) Both end with a server container able to reach the
     agent-facing endpoint, and nothing downstream can detect either: the agent's own
     calls keep working and every healthcheck stays green."""
     if AGENT_BIND in _WILDCARDS:
@@ -147,8 +157,9 @@ def _assert_bind_is_agent_facing_only() -> None:
             f"containers can reach it — a compromised server could then drive approved "
             f"tool calls laterally. Bind the sandbox-net address instead. Refusing to "
             f"start (fail closed).")
+    address = _agent_address()
     for net in _forbidden_nets():
-        if _bind_within(AGENT_BIND, net):
+        if address in net:
             raise SystemExit(
                 f"tool-gateway: GATEWAY_AGENT_BIND={AGENT_BIND!r} is inside {net}, "
                 f"which is not the agent's network. The agent-facing surface belongs "
@@ -162,7 +173,7 @@ def _assert_mcp_net_excludes_the_agent() -> None:
     This catches what strict parsing cannot, a typo that lands on a network boundary
     (``172.28.0.0/14`` for ``/24``). A range that holds part of sandbox-net but not
     this address still passes."""
-    if _bind_within(AGENT_BIND, discovery.MCP_NET):
+    if _agent_address() in discovery.MCP_NET:
         raise SystemExit(
             f"tool-gateway: GATEWAY_MCP_NET {discovery.MCP_NET} contains "
             f"GATEWAY_AGENT_BIND={AGENT_BIND!r}, the agent's network, so a server's "

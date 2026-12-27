@@ -12363,11 +12363,44 @@ class ListenerSeparationTests(unittest.TestCase):
             self._check(manage_bind="172.31.0.2")
         self.assertIn("CONTROL_GIT_BIND_FORBIDDEN", str(caught.exception))
 
-    def test_a_hostname_bind_is_not_read_as_inside_a_forbidden_net(self):
+    def test_a_forbidden_entry_with_host_bits_is_refused(self):
+        for name in ("MANAGE", "TOOL", "GIT"):
+            with self.subTest(listener=name), \
+                    mock.patch.object(cp, f"_{name}_BIND_FORBIDDEN",
+                                      "172.29.0.0/24,172.28.0.1/24"):
+                with self.assertRaises(SystemExit) as caught:
+                    self._check(manage_bind="172.31.0.2")
+                self.assertIn(f"CONTROL_{name}_BIND_FORBIDDEN entry '172.28.0.1/24' is "
+                              f"not a CIDR", str(caught.exception))
+
+    def test_an_empty_forbidden_list_is_refused(self):
+        for name in ("MANAGE", "TOOL", "GIT"):
+            for empty in ("", "   ", ", ,"):
+                with self.subTest(listener=name, value=empty), \
+                        mock.patch.object(cp, f"_{name}_BIND_FORBIDDEN", empty):
+                    with self.assertRaises(SystemExit) as caught:
+                        self._check(manage_bind="172.31.0.2")
+                    self.assertIn(f"CONTROL_{name}_BIND_FORBIDDEN is empty",
+                                  str(caught.exception))
+
+    def test_a_hostname_bind_is_refused_and_not_resolved(self):
         # Resolving a name here would make the guard depend on DNS — the class of
-        # check the relay guard exists because it cannot trust. A name is simply not
-        # an address, so it falls through to the other two refusals.
-        self._check(manage_bind="172.31.0.2", tool_bind="control-plane")
+        # check the relay guard exists because it cannot trust. Each of these can bind
+        # ("0" as every interface), so letting one through would leave it unchecked.
+        # The authorize listener is held to it too, though it has no forbidden list.
+        for listener in ("manage", "tool", "git", "authorize"):
+            for name in ("localhost", "control-plane", "0"):
+                binds = {"manage_bind": "172.31.0.2", f"{listener}_bind": name}
+                with self.subTest(listener=listener, bind=name):
+                    with self.assertRaises(SystemExit) as caught:
+                        self._check(**binds)
+                    self.assertIn(f"CONTROL_{listener.upper()}_BIND={name!r} is not an "
+                                  f"IP address", str(caught.exception))
+
+    def test_the_authorize_bind_may_be_any_wildcard_or_an_address(self):
+        for bind in ("0.0.0.0", "::", "*", "", "172.29.0.2", "fd00::2"):  # noqa: S104
+            with self.subTest(bind=bind):
+                self._check(manage_bind="172.31.0.2", authorize_bind=bind)
 
     def test_the_tool_listener_may_not_share_a_port_with_any_other(self):
         # Same port on different addresses is refused as well as the same socket:
@@ -12750,12 +12783,17 @@ class ManagementOnlyFromTests(unittest.TestCase):
         cases = (
             ("172.31.0.2", (relay, ipaddress.ip_network("172.31.0.2/32"))),
             ("fd00::2", (relay, ipaddress.ip_network("fd00::2/128"))),
-            # A name is not resolved, so it admits nobody.
-            ("control-plane", (relay,)),
         )
         for bind, expected in cases:
             with self.subTest(bind=bind), mock.patch.object(cp, "MANAGE_BIND", bind):
                 self.assertEqual(cp._manage_admitted(), expected)
+
+    def test_a_name_for_the_listeners_own_address_is_refused(self):
+        with mock.patch.object(cp, "MANAGE_BIND", "control-plane"), \
+                self.assertRaises(SystemExit) as caught:
+            cp._manage_admitted()
+        self.assertIn("CONTROL_MANAGE_BIND='control-plane' is not an IP address",
+                      str(caught.exception))
 
 
 class MainSupervisesIngestTests(unittest.TestCase):

@@ -5458,6 +5458,14 @@ class EditRuleSourceTests(unittest.TestCase):
                               self.src, re.S)
         self.assertIsNotNone(self.body, "the edit submit handler moved — renamed?")
 
+    def _sent(self) -> str:
+        """What is inside the braces of the request-body literal, up to the brace that
+        matches: a `})` inside it does not end it."""
+        body = self.body.group(0)
+        sent = re.search(r"body:\s*JSON\.stringify\(\{", body)
+        self.assertIsNotNone(sent, "the edit request body moved — restructured?")
+        return body[sent.end():_scan_code(body, sent.end(), [], True) - 1]
+
     def test_the_body_carries_the_pattern_that_was_confirmed(self):
         # The create path's twin, and the same failure: `p.pattern` is normalized and
         # the input box is not, so sending the raw value stores a rule the confirm never
@@ -5474,16 +5482,13 @@ class EditRuleSourceTests(unittest.TestCase):
         Scoped to the REQUEST body: the success notice reads `body.client_class` back
         off the response to say who the rule decides for, which is the opposite of
         sending one."""
-        sent = re.search(r"body:\s*JSON\.stringify\(\{(.*?)\}\)",
-                         self.body.group(0), re.S)
-        self.assertIsNotNone(sent, "the edit request body moved — restructured?")
         # The body spreads `editingExpected` in, so its literal is part of what is
         # sent; there the class may appear only as the expectation.
         spread = re.search(r"editingExpected = \{(.*?)\};",
                            _fn_body(self.src, "enterEditMode(row)", ""), re.S)
         self.assertIsNotNone(spread, "the expectation literal moved — restructured?")
-        for literal in (sent.group(1), spread.group(1)):
-            self.assertNotRegex(literal, r"(?<!expected_)client_class\s*:")
+        for literal in (self._sent(), spread.group(1)):
+            self.assertNotRegex(literal, r"(?<!expected_)client_class[\"']?\s*:")
 
     def test_an_edit_that_wrote_nothing_is_not_reported_as_a_write(self):
         self.assertIn("body.changed === false", self.body.group(0))
@@ -5491,15 +5496,46 @@ class EditRuleSourceTests(unittest.TestCase):
     def test_the_save_sends_the_rule_as_it_was_opened(self):
         """The backend refuses an edit whose expectation does not match the row (409).
         Built from `rulesById` at save time, the expectation would match whatever rule
-        holds the id by then, so it is the row captured when edit mode began."""
-        sent = re.search(r"body:\s*JSON\.stringify\(\{(.*?)\}\)",
-                         self.body.group(0), re.S)
-        self.assertIsNotNone(sent, "the edit request body moved — restructured?")
-        self.assertIn("...editingExpected", sent.group(1))
+        holds the id by then, so it is the row captured when edit mode began. That
+        nothing replaces it before the save is the next three tests'."""
+        self.assertIn("...editingExpected", self._sent())
         enter = _fn_body(self.src, "enterEditMode(row)", "")
         for field in ("pattern", "action", "client_class"):
             self.assertRegex(enter, rf"expected_{field}:\s*row\.{field}\b")
         self.assertIn("editingExpected = null;", _fn_body(self.src, "leaveEditMode()", ""))
+
+    def test_nothing_re_sets_the_expectation_while_the_form_is_open(self):
+        """Every use of `editingExpected` in the module is listed, not only the writes:
+        a write has too many spellings to search for (a property, a destructuring, a
+        shadowing `const`, an alias). A new use that only reads it is added here."""
+        def uses(code):
+            return re.findall(r"(?:[^\s;]+[^\S\n]+)?[^\s;]*(?<![\w$])editingExpected"
+                              r"(?![\w$])[^\s;,)}]*(?: = [^\s;]+)?", code)
+
+        code = _code_outside_literals(self.src)
+        self.assertEqual(uses(_fn_body(code, "submitEdit(p)", "")),
+                         ["...editingExpected"],
+                         "`submitEdit` may only send the expectation, never write it")
+        self.assertEqual(uses(_fn_body(code, "enterEditMode(row)", "")),
+                         ["editingExpected = {"])
+        self.assertEqual(uses(_fn_body(code, "leaveEditMode()", "")),
+                         ["editingExpected = null"])
+        self.assertEqual(uses(code), ["let editingExpected = null",
+                                      "editingExpected = {", "editingExpected = null",
+                                      "...editingExpected"])
+        self.assertEqual(len(re.findall(r"(?<![\w$])enterEditMode(?![\w$])", code)), 2,
+                         "only the edit button may call `enterEditMode`: any other "
+                         "call re-captures the expectation under an open form")
+
+    def test_the_save_names_no_expectation_beside_the_captured_one(self):
+        # A later key overrides the spread. Quoted keys count, so strings are kept.
+        self.assertNotIn("expected_", _code(self._sent()))
+
+    def test_the_save_does_not_read_the_live_rules(self):
+        # `rulesById` is where a re-captured expectation would come from, whatever
+        # form it was sent in.
+        self.assertNotIn("rulesById", _fn_body(_code_outside_literals(self.src),
+                                               "submitEdit(p)", ""))
 
     def test_a_stale_save_leaves_edit_mode(self):
         """The form's expectation is the one the backend refused, so staying in edit

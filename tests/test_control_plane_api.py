@@ -1213,23 +1213,7 @@ class RevokeRuleTests(_CPTestCase):
 
     def test_a_revoke_racing_another_write_is_refused(self):
         # As the edit's race test: the DELETE carries the checked row in its WHERE.
-        # A rule revoked meanwhile is a 404, as it would have been a moment earlier.
-        for other, status in (("UPDATE rules SET action='allow' WHERE id=?", 409),
-                              ("DELETE FROM rules WHERE id=?", 404)):
-            with self.subTest(other=other):
-                rid = self._rule("race.example", "block")
-
-                def other_operator(rule_id, row, req, sql=other):
-                    with cp.store._connect() as conn:
-                        conn.execute(sql, (rule_id,))
-                    return None
-
-                with mock.patch.object(cp.api_egress, "_stale",
-                                       side_effect=other_operator):
-                    resp = _revoke_rule(rid)
-                self.assertEqual(resp.status_code, status)
-                with cp.store._connect() as conn:
-                    conn.execute("DELETE FROM rules")
+        _assert_a_racing_write_stands(self, _revoke_rule)
 
     def test_a_revoke_from_a_page_older_than_another_edit_is_refused(self):
         # Another operator turned the block into an allow; this page still offers to
@@ -1530,6 +1514,50 @@ def _revoke_rule(rule_id, request=None, seen=None):
     return cp.api_egress.revoke_rule(
         rule_id, cp.api_egress.RuleRevokeRequest(**_shown_rule(rule_id, seen)),
         request if request is not None else _FakeRequest())
+
+
+#: What another operator can do to `race.example (block)` between the check and the
+#: write: the column it changes and the new value, or None for a revoke. No route
+#: changes a rule's class, so that one is a backstop, as the id-reuse tests are.
+_RACING_WRITES = (("action", "allow"), ("pattern", "moved.example"),
+                  ("client_class", "mcp"), None)
+
+
+def _assert_a_racing_write_stands(case, write):
+    """``write(rule_id)`` loses to each of ``_RACING_WRITES`` committing after
+    ``_stale``'s check, which only its own WHERE can notice: a 409 naming the rule as
+    it now is, or a 404 where it is gone, with the store as the other write left it."""
+    def stored():
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM rules")]
+
+    for change in _RACING_WRITES:
+        with case.subTest(other=change or "revoked"):
+            _set_rules([("race.example", "block")])
+            rule_id = stored()[0]["id"]
+            left = []
+
+            def other_operator(rid, row, req, change=change, left=left):
+                with cp.store._connect() as conn:
+                    if change is None:
+                        conn.execute("DELETE FROM rules WHERE id=?", (rid,))
+                    else:
+                        conn.execute(f"UPDATE rules SET {change[0]}=? WHERE id=?",  # noqa: S608 (fixed names)
+                                     (change[1], rid))
+                left.extend(stored())
+
+            with mock.patch.object(cp.api_egress, "_stale",
+                                   side_effect=other_operator):
+                resp = write(rule_id)
+            if change is None:
+                case.assertEqual(resp.status_code, 404)
+                case.assertEqual(resp.body, {"ok": False, "detail": "unknown rule"})
+            else:
+                case.assertEqual(resp.status_code, 409)
+                case.assertEqual(resp.body["current"], {
+                    "id": rule_id, "pattern": "race.example", "action": "block",
+                    "client_class": CLASS, change[0]: change[1]})
+            case.assertEqual(stored(), left)
 
 
 #: Path ids SQLite cannot bind (``store.SQLITE_INTEGERS``): the first past each end,
@@ -1902,20 +1930,10 @@ class EditRuleTests(_CPTestCase):
         self.assertEqual(cp.policy._decide("evil.example", CLASS)[0], "deny")
 
     def test_a_write_landing_after_the_check_is_not_overwritten(self):
-        # Another operator's edit commits between `_stale`'s read and this write. The
+        # Another operator's write commits between `_stale`'s read and this one. The
         # write's own WHERE is what notices.
-        rid = self._rule("race.example", "block")
-
-        def other_operator(rule_id, row, req):
-            with cp.store._connect() as conn:
-                conn.execute("UPDATE rules SET action='allow' WHERE id=?", (rule_id,))
-            return None
-
-        with mock.patch.object(cp.api_egress, "_stale", side_effect=other_operator):
-            resp = self._edit(rid, "api.race.example", "block")
-        self.assertEqual(resp.status_code, 409)
-        self.assertEqual(resp.body["current"]["action"], "allow")
-        self.assertEqual(_rules(), {("race.example", "allow")})
+        _assert_a_racing_write_stands(
+            self, lambda rule_id: self._edit(rule_id, "api.race.example", "block"))
 
     def test_the_class_is_part_of_what_the_edit_expects(self):
         rid = self._rule("example.com", "block")
@@ -5294,22 +5312,47 @@ class McpToolRuleTests(_CPTestCase):
         self.assertEqual(cp.policy._decide_tool("mcp-github", "get_me")[0], "deny")
 
     def test_a_write_landing_after_the_check_is_not_overwritten(self):
-        # Another tab's edit commits between the check and the write; injected at the
-        # validation call that runs between them.
-        rule_id = _tool_rule("get_me", "ask").body["id"]
+        # Another tab's write commits between the check and this one; injected at the
+        # validation call that runs between them. No route changes a rule's server
+        # or tool, so those two are backstops.
         real = cp.api_mcp.policy._tool_rule_error
 
-        def other_tab(tool, action):
+        def stored():
             with cp.store._connect() as conn:
-                conn.execute("UPDATE tool_rules SET action='deny' WHERE id=?",
-                             (rule_id,))
-            return real(tool, action)
+                return [dict(r) for r in conn.execute("SELECT * FROM tool_rules")]
 
-        with mock.patch.object(cp.api_mcp.policy, "_tool_rule_error",
-                               side_effect=other_tab):
-            resp = _edit_tool_rule(rule_id, "allow")
-        self.assertEqual(resp.status_code, 409)
-        self.assertEqual(cp.policy._decide_tool("mcp-github", "get_me")[0], "deny")
+        for change in (("action", "deny"), ("server", "mcp-other"),
+                       ("tool", "delete_repo"), None):
+            with self.subTest(other=change or "revoked"):
+                with cp.store._connect() as conn:
+                    conn.execute("DELETE FROM tool_rules")
+                rule_id = _tool_rule("get_me", "ask").body["id"]
+                left = []
+
+                def other_tab(tool, action, change=change, rid=rule_id, left=left):
+                    with cp.store._connect() as conn:
+                        if change is None:
+                            conn.execute("DELETE FROM tool_rules WHERE id=?", (rid,))
+                        else:
+                            conn.execute(
+                                f"UPDATE tool_rules SET {change[0]}=? WHERE id=?",  # noqa: S608 (fixed names)
+                                (change[1], rid))
+                    left.extend(stored())
+                    return real(tool, action)
+
+                with mock.patch.object(cp.api_mcp.policy, "_tool_rule_error",
+                                       side_effect=other_tab):
+                    resp = _edit_tool_rule(rule_id, "allow")
+                if change is None:
+                    self.assertEqual(resp.status_code, 404)
+                    self.assertEqual(resp.body,
+                                     {"ok": False, "detail": "unknown rule"})
+                else:
+                    self.assertEqual(resp.status_code, 409)
+                    self.assertEqual(resp.body["current"], {
+                        "id": rule_id, "server": "mcp-github", "tool": "get_me",
+                        "action": "ask", change[0]: change[1]})
+                self.assertEqual(stored(), left)
 
     def test_the_server_is_part_of_what_the_edit_expects(self):
         # The same tool and action on another server, under the id the page showed:

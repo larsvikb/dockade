@@ -324,9 +324,9 @@ standalone; proxy-only in governed).
 Claude Code, with yolo available as a conscious opt-in (`claude-yolo`). This
 image is where **enablement** lives:
 - curated toolchain + pre-wired linters / formatters / test runners
+- a git hook that scans each commit for secrets (see "Secret scan on commit")
 - baseline Claude Code settings and **hooks as quality gates**
-  (e.g. format/test on write, block known-bad patterns) — *hooks: planned, not
-  yet in the image (see Status)*
+  (e.g. format/test on write) — *hooks: planned, not yet in the image (see Status)*
 - a default **status line** (`sandbox-common/statusline.sh`, seeded into user
   settings by Claude's setup hook the entrypoint runs — see below)
 - the **skills** that are the sanctioned interface to every capability, doing
@@ -792,6 +792,39 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   the built image and visible in `docker history`); and on opencode's 24k window
   every line of an `AGENTS.md` comes out of what the session has left.
 
+### Secret scan on commit
+
+A session can commit a token it read from a tool result, a log or a `.env`. In the
+tier-1 images the system git config points `core.hooksPath` at one script
+(`sandbox-common/git-hook.sh`), which as pre-commit runs gitleaks over what is staged
+and refuses the commit on a finding. It is mistake-prevention, not a boundary: the
+agent owns its own git config and the workspace's `.git`.
+
+- **The system config, not the workspace's `.git/hooks`.** It covers every repo in the
+  sandbox and nothing of it reaches the host, where a planted hook would be the delayed
+  execution path `SECURITY.md` names. `core.hooksPath` replaces a repo's own hooks, so
+  the script is installed under every hook name and runs the repo's hook of that name.
+  That costs a shell per hook event, so a first fetch of many refs is slower: git runs
+  `reference-transaction` for each ref (NOTES.md).
+- **What allows a finding comes from HEAD.** A `.gitleaksignore` or `.gitleaks.toml`
+  only staged or untracked is not read, nor is an inline `gitleaks:allow`, so allowing
+  a finding takes a commit of its own, which a reviewer sees. The exception is a file
+  HEAD's `.gitleaks.toml` names in `[extend] path`, which gitleaks reads from the work
+  tree.
+- **It fails open.** A missing or failing scanner must not stop work: the commit goes
+  through, and a line says it was not scanned.
+- **No matched text is printed**, only file, rule and line: a session's output goes to
+  its model's provider, and would carry the secret there.
+- **What passes it is accepted, not engineered against:** `--no-verify`, a
+  `core.hooksPath` set by the repo or the user (that repo's hooks run, the scan does
+  not), `GIT_CONFIG_NOSYSTEM`, `-c`, the commits git makes without pre-commit (merge,
+  rebase, cherry-pick, revert, `am`), what git diffs as binary (a `-diff` attribute
+  included), and commit messages. Finishing a conflicted merge with `git commit` does
+  scan what the other side brought.
+
+Tier 2 has neither the hook nor gitleaks: with no egress and no credentials it lacks the
+main sources of a token.
+
 ### Git identity — from the host at launch, not the tree
 
 Git **conventions** are shared and safe to ship, so the baked `~/.gitconfig`
@@ -874,7 +907,7 @@ single-container image and launcher centered on this design. Notable properties:
   the one trade-off, minor under rebuild-to-update.
 - Baseline stack: **Node, current LTS** + pipx, plus baked linters
   (shellcheck / hadolint / ruff / yamllint, all self-contained so they run under
-  default-deny egress), and Chromium's headless shell, so a test can drive a web
+  default-deny egress), gitleaks for the commit hook, and Chromium's headless shell, so a test can drive a web
   frontend in a real browser engine (why the shell, and when to switch to the full
   browser: `claude-sandbox/Dockerfile`), and an opt-in JDK with the JUnit 5
   console launcher (`SANDBOX_JDK`). Node tracks the latest LTS line (even
@@ -3143,7 +3176,7 @@ what-must-be-true and a requirement encoded only in CI is invisible to whoever r
 checks by hand.
 
 **The linters are pinned; base images and runner-image tools still float.**
-`hadolint`, `ruff` and `yamllint` are pinned in `claude-sandbox/Dockerfile` and read
+`hadolint`, `ruff`, `yamllint` and `gitleaks` are pinned in `claude-sandbox/Dockerfile` and read
 from there by CI, so a bump is a reviewed diff rather than drift — and nothing
 announces a new release automatically, the weekly run included; bumps come from
 periodic version surveys. `ruff.toml` still pins the rule *selection* as well, since
@@ -3155,12 +3188,13 @@ own rather than ambushing the next pull request, and every tool's version is pri
 so a verdict traces to what produced it. Three consequences that are load-bearing
 rather than incidental:
 
-- **The three linters' pins are *derived* from `claude-sandbox/Dockerfile`'s `ARG`s**,
-  not restated (for hadolint, the checksum too), and CI fails loudly rather than
+- **These pins are *derived* from `claude-sandbox/Dockerfile`'s `ARG`s**, not restated
+  (for hadolint and gitleaks, the checksum too), and CI fails loudly rather than
   falling back to `latest` or unpinned pipx installs, or to an unverified binary.
   `antigravity-sandbox/Dockerfile` copies those `ARG`s, held equal by
   `tests/test_topology.py`'s `SandboxToolchainPinsAgreeTests`, so CI and the tier-1
-  images cannot drift apart and a deliberate bump moves all three together.
+  images cannot drift apart and a deliberate bump moves all three together. CI has
+  gitleaks only to run the commit hook's tests; it does not scan this repo.
   `.hadolint.yaml` leaves `DL3013` enabled so a future unpinned pip or pipx install
   fails the gate.
 - **The pipx linters install into a private `PIPX_HOME` under `RUNNER_TEMP`.** The
@@ -3229,7 +3263,8 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | unit suite + CI gate | **done** |
 | 2c-1 | audit browsing — filters + the paged record view | **done** |
 | 2c-2 | egress rule editing (atomic mutation) | **done** |
-| 3 | skills + quality-gate hooks in the image | planned |
+| — | secret scan on commit in the tier-1 images — gitleaks behind a system git hook | **done** — skippable by design; staged changes only, not commit messages |
+| 3 | skills + the other quality-gate hooks (format/test on write) in the image | planned |
 | 4 | pull-through package cache | planned |
 | — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot); GitHub stays open to the agent's class |
 | — | governed git path — push, phase 1: the control plane's side — `POST /git/push`, `push_approvals`, push cards, the result stream's ingest | **done** — nothing sends a push yet, no page draws the card, and the stream is not drained |
@@ -3345,5 +3380,5 @@ dockade/
   tools/              # ungoverned data-plane services (cache, scratch DB, ...)
   claude-sandbox/
     skills/           # sanctioned capability + workflow interface
-    hooks/            # quality-gate hooks
+    hooks/            # quality-gate hooks (format/test on write)
 ```

@@ -38,7 +38,7 @@ on:
   pull_request:
   # Weekly, because the service and sandbox base images float by tag (the egress
   # proxy's base is digest-pinned), and the runner image's shellcheck and node float
-  # with the runner. The linters (hadolint, ruff, yamllint) are pinned in
+  # with the runner. The linters (hadolint, ruff, yamllint) and gitleaks are pinned in
   # claude-sandbox/Dockerfile and read below, so a bump is a reviewed diff rather
   # than a weekly surprise. The consequence of what still floats is that a green
   # commit can go red with no code change — a rebuilt python base image, a newer
@@ -145,6 +145,25 @@ jobs:
           echo "$sha  $RUNNER_TEMP/hadolint" | sha256sum -c -
           sudo install -m 0755 "$RUNNER_TEMP/hadolint" /usr/local/bin/hadolint
 
+      # Only so the commit hook's tests run on the binary the images carry: nothing here
+      # scans this repo. Pinned as hadolint is, except that the digest is the archive's.
+      - name: Install gitleaks (version and checksum pinned by claude-sandbox/Dockerfile)
+        run: |
+          version=$(sed -n 's/^ARG GITLEAKS_VERSION=//p' claude-sandbox/Dockerfile)
+          sha=$(sed -n 's/^ARG GITLEAKS_SHA256_X86_64=//p' claude-sandbox/Dockerfile)
+          if [ -z "$version" ] || [ -z "$sha" ]; then
+            echo "could not read ARG GITLEAKS_VERSION / GITLEAKS_SHA256_X86_64 from" >&2
+            echo "claude-sandbox/Dockerfile. Did an ARG get renamed or moved?" >&2
+            exit 1
+          fi
+          echo "pinned gitleaks: $version ($sha)"
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/$version/gitleaks_${version#v}_linux_x64.tar.gz"
+          echo "$sha  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          sudo install -m 0755 "$RUNNER_TEMP/gitleaks/gitleaks" /usr/local/bin/gitleaks
+
       - name: Install age
         run: |
           sudo apt-get update
@@ -167,6 +186,7 @@ jobs:
         run: |
           shellcheck --version | sed -n 2p
           hadolint --version
+          gitleaks version
           ruff --version
           yamllint --version
           python3 --version

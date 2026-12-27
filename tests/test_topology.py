@@ -3237,8 +3237,8 @@ class EveryMultiHomedServiceForwardsNothingTests(unittest.TestCase):
 
 class SandboxToolchainPinsAgreeTests(unittest.TestCase):
     """Each sandbox image that copies claude-sandbox/Dockerfile's toolchain copies its
-    pins too: the hadolint, ruff and yamllint ARGs, which CI reads from Claude's file
-    alone, and the NodeSource major. Both tier-1 images also share the
+    pins too: the hadolint, gitleaks, ruff and yamllint ARGs, which CI reads from
+    Claude's file alone, and the NodeSource major. Both tier-1 images also share the
     ``chromium-headless-shell`` ``RUN`` layer (package, flags and build-time render
     check), so a copy left behind or edited alone would build with another render
     check, silently. The baseline apt set is unpinned in every image, so there is
@@ -3247,6 +3247,7 @@ class SandboxToolchainPinsAgreeTests(unittest.TestCase):
     CLAUDE = "claude-sandbox/Dockerfile"
     TIER_1 = (CLAUDE, "antigravity-sandbox/Dockerfile")
     HADOLINT = re.compile(r"^ARG (HADOLINT_[A-Z0-9_]+)=(\S+)$", re.M)
+    GITLEAKS = re.compile(r"^ARG (GITLEAKS_[A-Z0-9_]+)=(\S+)$", re.M)
     PIPX_PINS: ClassVar = {"ruff": "RUFF_VERSION", "yamllint": "YAMLLINT_VERSION"}
     PLAIN_VERSION = re.compile(r"\d+(?:\.\d+)+(?:(?:a|b|rc)\d+)?")
     NODESOURCE = re.compile(r"deb\.nodesource\.com/setup_(\d+)\.x")
@@ -3350,6 +3351,25 @@ class SandboxToolchainPinsAgreeTests(unittest.TestCase):
             with self.subTest(dockerfile=name):
                 self.assertEqual(sorted(found), sorted(pins.items()))
         self.assertGreaterEqual(copies, 2)
+
+    def test_the_tier_1_images_carry_the_gitleaks_pins_ci_reads(self):
+        files = self._dockerfiles()
+        pins = dict(self.GITLEAKS.findall(files[self.CLAUDE]))
+        self.assertEqual(set(pins), {"GITLEAKS_VERSION", "GITLEAKS_SHA256_X86_64",
+                                     "GITLEAKS_SHA256_ARM64"})
+        for name in self.TIER_1:
+            with self.subTest(dockerfile=name):
+                self.assertEqual(sorted(self.GITLEAKS.findall(files[name])),
+                                 sorted(pins.items()))
+                runs = [instr for _, instr in _dockerfile_instructions(files[name])
+                        if "gitleaks/releases/download" in instr]
+                self.assertEqual(len(runs), 1)
+                # The release is an archive: nothing unpacks it before its digest passes,
+                # and `&&` straight after the check, so an `|| true` cannot waive it.
+                checked = re.search(
+                    r'echo "\$\{sha\}  /tmp/gitleaks\.tar\.gz" \| sha256sum -c -\s+&& ', runs[0])
+                self.assertIsNotNone(checked)
+                self.assertLess(checked.end(), runs[0].index("tar -x"))
 
     def test_every_image_installs_one_nodesource_major(self):
         majors = {name: self.NODESOURCE.findall(text)

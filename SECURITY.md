@@ -283,8 +283,12 @@ report.
   keeps a narrow, allowlisted, *unaudited* direct path by design, for hosts that
   cannot run the infrastructure. Governed mode is the default and the one the
   invariants describe.
+- **A commit that gets past the secret scan.** The tier-1 images' git hook is
+  mistake-prevention, not a control: `--no-verify`, a repo's own `core.hooksPath`, a
+  rebase or an allowlist committed first passes it, and a scanner that fails lets the
+  commit through. See "Secret scan on commit" in `DESIGN.md`.
 - **Components that do not exist yet** — the secrets broker, package cache, skills
-  and quality-gate hooks, and the git service's push half, are described in
+  and the other quality-gate hooks, and the git service's push half, are described in
   `DESIGN.md` as planned. They cannot have vulnerabilities until they are built. The
   MCP gateway and the git service's fetch are no longer among them: they ship, and
   they are in scope above.

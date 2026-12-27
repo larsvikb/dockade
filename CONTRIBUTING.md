@@ -32,7 +32,7 @@ paragraph below names: the layer's manifest is built with GNU `find`'s `-printf`
 BSD `find` lacks, and refuses to build without `sha256sum`.
 
 For the full gate you also want `shellcheck`, `hadolint`, `ruff`, `yamllint`, `node`,
-`git`, `python3`, `jq` and `age` (which provides `age-keygen` too). You do not have to
+`git`, `python3`, `jq`, `gitleaks` and `age` (which provides `age-keygen` too). You do not have to
 install them: every linter stage and test that needs one **skips** when its tool is
 absent, so a partial toolchain still runs the checks it can. CI provides all of them and
 refuses to skip (see below). The gate also assumes `bash` 4 or later and a GNU userland

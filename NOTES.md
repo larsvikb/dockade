@@ -2364,6 +2364,35 @@ holds. With that `.deb` extracted onto `PATH`, the strict
 strict `make test` passed with no failure, so 1.2.1 also reads an identity on `-i -`
 while prompting on `/dev/tty`.
 
+## gitleaks v8.30.1 behind a git hook: where it reads from, and when it passes silently
+
+Measured in a tier-1 container on 2026-12-20 and 2026-12-27, with git 2.47.3.
+`gitleaks git --staged <source>` runs `git diff --staged` in `<source>` and parses the
+output, so its verdict depends on the environment and git config it inherits:
+
+- **`.gitleaksignore`** is read from the `-i` path and from `<source>`, committed or not.
+  With `<source>` an empty directory and `GIT_DIR` and `GIT_WORK_TREE` exported, the
+  diff is still the repo's, and the work tree's `.gitleaksignore` is not read.
+- **`GITLEAKS_CONFIG` and `GITLEAKS_CONFIG_TOML`** outrank `<source>/.gitleaks.toml`.
+- **These find nothing and exit 0:** a relative `GIT_INDEX_FILE` (what `git commit` gives
+  its hooks) with `<source>` elsewhere, and `color.ui=always`, whose escapes the diff
+  parser does not read. `diff.noprefix=true` finds the secret under a wrong path, so a
+  `.gitleaksignore` line does not match it.
+- **A failed `git diff`** is logged to stderr and exits 0. Exit 1 means a finding or an
+  error, unless `--exit-code` gives findings their own.
+- **Cost of the scan:** a commit of one small file took about 1.1 s with the hook and
+  0.02 s without, nearly all of it gitleaks, with other sessions running in the container.
+- **Cost of a script under every hook name:** nearly all `reference-transaction`, which
+  a non-atomic fetch runs twice per ref. Two runs each, on a quieter container: fetching
+  400 new refs took 2.5 and 3.3 s with every hook, and 0.04 to 0.06 s both without hooks
+  and with only that one removed. A 25-commit rebase, which scans nothing, took 1.5 and
+  1.4 s, against 0.3 s with only that one removed and 0.05 s without hooks. 50
+  `git status` runs took the same with and without.
+- **False positives:** dockade's whole history gives 3 findings, all `generic-api-key`,
+  in one commit's `tests/test_control_plane_api.py`.
+- **`git init` runs `reference-transaction`** before `git rev-parse` can resolve the new
+  repo, and a hook that fails there fails the init.
+
 ## Git 2.47.3 behaviour for marketplace freshness checks
 
 Probed in-container on git 2.47.3 against throwaway local repos:

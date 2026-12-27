@@ -808,6 +808,8 @@ dockade/
     operator-settings.sh    # sourced at boot: merges the operator's own settings over the baked ones
     credential-names.sh     # sourced: the names that look like a credential, warned on, never refused
     statusline.sh           # the Claude and agy tiers' sandbox-indicator status line
+    git-hook.sh             # tier 1 only: every git hook; scans a commit for secrets, runs the repo's own
+    gitconfig               # tier 1 only: /etc/gitconfig, pointing git at that hook
     dotfiles/               # shared .bashrc / .gitconfig / .inputrc / .vimrc, baked into every tier
     instructions/           # the agent instructions' shared fragments (every-tier/, cloud-tier/, bashrc-shell/, pipx-yamllint/), in no image
       render.py             #   make instructions: each <tier>/instructions.md to the file it names
@@ -849,9 +851,10 @@ The target architecture (see [`DESIGN.md`](DESIGN.md)) is a multi-container setu
 with the agent on an isolated network and all meaningful capability exposed through
 governed data-plane services. The governance half is built: the egress proxy, the
 control plane with its approval UI, the MCP gateway, and the git service's fetch.
-Still ahead is the enablement half of the paved road — **skills and quality-gate
-hooks** in the image and a **pull-through package cache** — beside the rest of the
-governed git path. Which step is
+Of the paved road's enablement half, the tier-1 images scan each commit for secrets
+(mistake-prevention, which `--no-verify` skips). Still ahead are **skills and the other
+quality-gate hooks** in the image and a **pull-through package cache**, beside the rest
+of the governed git path. Which step is
 which, and what each one landed, is one table:
 [`DESIGN.md` → "Status"](DESIGN.md#status).
 

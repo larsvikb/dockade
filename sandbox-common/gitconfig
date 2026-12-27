@@ -1,0 +1,4 @@
+# The tier-1 images' /etc/gitconfig. git-hook.sh beside this file says what the hooks
+# do. At boot init-firewall.sh adds the git service's github.com rewrites below.
+[core]
+	hooksPath = /usr/local/lib/dockade/git-hooks

@@ -156,6 +156,7 @@ SCRIPTS := $(LAUNCHERS) \
            sandbox-common/operator-settings.sh \
            sandbox-common/credential-names.sh \
            sandbox-common/statusline.sh \
+           sandbox-common/git-hook.sh \
            claude-sandbox/tier-setup.sh \
            opencode-sandbox/tier-setup.sh \
            antigravity-sandbox/tier-setup.sh \
@@ -204,6 +205,7 @@ REFFILES := $(SCRIPTS) \
             sandbox-common/dotfiles/.vimrc \
             sandbox-common/dotfiles/.inputrc \
             sandbox-common/dotfiles/.gitconfig \
+            sandbox-common/gitconfig \
             claude-sandbox/dotfiles/.bashrc.tier \
             opencode-sandbox/dotfiles/.bashrc.tier \
             antigravity-sandbox/dotfiles/.bashrc.tier \

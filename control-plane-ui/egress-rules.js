@@ -243,19 +243,25 @@ export function editPreview(rule, pattern, action, rules) {
                + `immediately, without being held for approval.`) };
 }
 
+// Whether the rule a 201 describes is an allow that decides nothing: a wider block
+// still denies everything it names (`landing_decisions`, one per subject the rule
+// names). False for a body without the field. For the egress and the repo notices.
+export function allowDecidesNothing(body) {
+  const decisions = Array.isArray(body.landing_decisions) ? body.landing_decisions : [];
+  return body.action === "allow" && decisions.length > 0
+    && decisions.every(d => d === "deny");
+}
+
 // The notice for a 201 from `POST /api/egress/rules`.
 //
 // Where the hosts land is the backend's sentence (`landing`), computed from the store
-// the write produced: a wider block can still deny what this allow names. When it
-// denies every host the rule names (`landing_decisions`), the allow just written
-// decides nothing, and the notice is marked bad so that is seen. A body without
-// those fields says only what was written.
+// the write produced: a wider block can still deny what this allow names. When the
+// allow decides nothing, the notice is marked bad so that is seen. A body without the
+// landing fields says only what was written.
 export function addedNotice(body) {
   const b = body || {};
-  const decisions = Array.isArray(b.landing_decisions) ? b.landing_decisions : [];
   return {
-    bad: b.action === "allow" && decisions.length > 0
-         && decisions.every(d => d === "deny"),
+    bad: allowDecidesNothing(b),
     text: `Added the ${b.action} rule ${b.pattern} for ${b.client_class}.`
         + (b.landing ? ` Now, ${b.landing}.` : ""),
   };

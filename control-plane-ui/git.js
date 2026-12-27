@@ -12,7 +12,7 @@
 
 import { refreshAudit } from "./audit.js";
 import { html, setHtml } from "./dom.js";
-import { markPolicyUnseen } from "./egress-rules.js";
+import { allowDecidesNothing, markPolicyUnseen } from "./egress-rules.js";
 import { leaseCountdown, leaseRemaining } from "./leases.js";
 import { renderListStatus } from "./list-status.js";
 import { shortActor } from "./provenance.js";
@@ -74,11 +74,12 @@ export function repoRulePreview(pattern, action, clientClass) {
 }
 
 // The notice for a 201 from `POST /api/git/rules`, quoting the pattern the backend
-// stored and its `landing` sentence.
+// stored and its `landing` sentence. Marked bad, as `addedNotice`'s is, for an allow
+// that a wider block leaves deciding nothing (`allowDecidesNothing`, egress-rules.js).
 export function repoAddedNotice(body) {
   const b = body || {};
   return {
-    bad: false,
+    bad: allowDecidesNothing(b),
     text: `Added the ${b.action} repo rule ${b.pattern} for ${b.client_class}.`
         + (b.landing ? ` Now, ${b.landing}.` : ""),
   };

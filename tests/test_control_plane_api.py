@@ -14540,6 +14540,45 @@ class RepoRulesApiTests(_CPTestCase):
                           "actor": cp.provenance._actor(_FakeRequest())})
         self.assertIn("blocked by rule", row["reason"])
 
+    def test_the_reason_and_the_response_say_where_the_repo_lands(self):
+        """The decision read after the write, not assumed from the action: an exact
+        allow under the owner's block is still denied, and the page marks its notice
+        by ``landing_decisions`` rather than parsing the words."""
+        owner_block = "blocked by rule (github.com/acme/*"
+        cases = (
+            ("allow alone", [], "allow", "allow", "allowed by rule"),
+            ("allow under the owner's block", [("github.com/acme/*", "block")],
+             "allow", "deny", owner_block),
+            ("allow beside another class's block",
+             [("github.com/acme/*", "block", "mcp")], "allow", "allow",
+             "allowed by rule"),
+            ("block", [], "block", "deny", "blocked by rule"),
+        )
+        for name, standing, action, decision, words in cases:
+            with self.subTest(case=name):
+                _set_repo_rules(standing)
+                resp = _create_repo_rule(REPO, action)
+                self.assertEqual(resp.status_code, 201)
+                after = cp.policy._repo_ruling(REPO, CLASS)
+                self.assertEqual(resp.body["landing_decisions"], [decision])
+                self.assertEqual(after[0], decision)
+                self.assertIn(words, resp.body["landing"])
+                self.assertIn(after[1], resp.body["landing"])
+                self.assertIn(resp.body["landing"], self._audit()[-1]["reason"])
+
+    def test_an_owner_rule_lands_as_a_repo_no_other_rule_names(self):
+        # The exact rules under the owner decide their own repos, not the answer.
+        for action, decision, exact in (("allow", "allow", "block"),
+                                        ("block", "deny", "allow")):
+            with self.subTest(action=action):
+                _set_repo_rules([(REPO, exact)])
+                resp = _create_repo_rule("github.com/acme/*", action)
+                self.assertEqual(resp.body["landing_decisions"], [decision])
+                self.assertIn("that no exact rule or lease names", resp.body["landing"])
+                self.assertEqual(
+                    cp.policy._repo_ruling("github.com/acme/unnamed", CLASS)[0],
+                    decision)
+
     def test_the_action_and_the_class_are_trimmed_and_case_folded(self):
         resp = _create_repo_rule(REPO, " Allow ", f" {CLASS.upper()} ")
         self.assertEqual(resp.status_code, 201)
@@ -14570,7 +14609,11 @@ class RepoRulesApiTests(_CPTestCase):
         _set_repo_rules([("github.com/acme/*", "allow")])
         rule_id = _create_repo_rule(REPO, "block").body["id"]
         cp.api_repos.revoke_repo_rule(rule_id, _FakeRequest())
-        self.assertIn("allowed by rule (github.com/acme/*", self._audit()[-1]["reason"])
+        reason = cp.policy._repo_ruling(REPO, CLASS)[1]
+        self.assertIn("allowed by rule (github.com/acme/*", reason)
+        self.assertEqual(
+            self._audit()[-1]["reason"],
+            f"block repo rule revoked; for client class {CLASS}, {REPO}: {reason}")
 
     def test_revoking_an_unknown_rule_is_a_404(self):
         for rule_id in (999, 2**63, -2**63 - 1):

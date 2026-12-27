@@ -544,11 +544,13 @@ class StatusLineTests(unittest.TestCase):
         self.plain = Path(tmp.name) / "widgets"
         self.plain.mkdir()
 
-    def raw(self, payload: object, launch_id: str | None = None,
-            addr: str | None = "", path: str | None = None) -> str:
+    def raw(self, payload: object = None, launch_id: str | None = None,
+            addr: str | None = "", path: str | None = None,
+            stdin: str | None = None) -> str:
         """What the script prints, colours and all. ``addr`` defaults to empty so
         existing whole-line expectations never see the test host's address; pass
-        ``None`` to exercise the ``hostname -I`` fallback."""
+        ``None`` to exercise the ``hostname -I`` fallback. ``stdin`` is sent as it
+        is, in place of ``payload``'s JSON."""
         env = {k: v for k, v in os.environ.items()
                if k not in ("DOCKADE_SESSION_ID", "DOCKADE_SANDBOX_ADDR")}
         if launch_id is not None:
@@ -558,15 +560,17 @@ class StatusLineTests(unittest.TestCase):
         if path is not None:
             env["PATH"] = path
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
-            [_BASH, str(self.SCRIPT)], input=json.dumps(payload), capture_output=True,
-            text=True, env=env, timeout=60)
+            [_BASH, str(self.SCRIPT)],
+            input=json.dumps(payload) if stdin is None else stdin,
+            capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         return proc.stdout
 
-    def line(self, payload: object, launch_id: str | None = None,
-             addr: str | None = "", path: str | None = None) -> str:
+    def line(self, payload: object = None, launch_id: str | None = None,
+             addr: str | None = "", path: str | None = None,
+             stdin: str | None = None) -> str:
         """What the script prints, with its own colours taken out."""
-        return self._SGR.sub("", self.raw(payload, launch_id, addr, path))
+        return self._SGR.sub("", self.raw(payload, launch_id, addr, path, stdin))
 
     def agy(self, **over) -> dict:
         """agy 1.5.17's payload before the first turn, as measured, with the cwd."""
@@ -673,12 +677,16 @@ class StatusLineTests(unittest.TestCase):
             self.assertEqual(
                 self.line(self.agy(quota={"pro-daily": {"remaining_fraction": 0.5}})), base)
 
-    def test_rate_limits_win_over_a_quota_and_a_null_one_does_not(self):
+    def test_a_rate_limits_object_wins_over_a_quota_and_nothing_else_does(self):
         claude = "🔒 sandbox · widgets · id abcdef01 · ctx 142k/1M 14%"
         self.assertEqual(self.line(self.claude(quota=self.quota())),
                          claude + " · 5h 30% · 7d 60%")
-        self.assertEqual(self.line(self.claude(rate_limits=None, quota=self.quota())),
-                         claude + " · 3p 5h 10% ⟳2h1m · 3p wk 79% ⟳10m · gem wk 49% ⟳100h")
+        for name, limits in (("null", None), ("false", False), ("a string", "x"),
+                             ("a number", 42), ("an array", [1])):
+            with self.subTest(rate_limits=name):
+                self.assertEqual(
+                    self.line(self.claude(rate_limits=limits, quota=self.quota())),
+                    claude + " · 3p 5h 10% ⟳2h1m · 3p wk 79% ⟳10m · gem wk 49% ⟳100h")
 
     def test_claudes_payload_shows_its_own_id_context_and_limits(self):
         self.assertEqual(
@@ -706,6 +714,13 @@ class StatusLineTests(unittest.TestCase):
                     self.assertEqual(text, "🔒 sandbox · widgets")
                 else:
                     self.assertEqual(text, f"🔒 sandbox · widgets · id {shown}")
+
+    def test_a_non_string_payload_id_shows_no_id(self):
+        for name, bad in (("a number", 1234567890), ("true", True),
+                          ("an object", {"a": "b"}), ("an array", ["abcdef01"])):
+            with self.subTest(session_id=name):
+                self.assertEqual(self.line(self.agy(session_id=bad)),
+                                 "🔒 sandbox · widgets")
 
     def test_an_id_keeps_only_the_characters_an_agent_id_may_hold(self):
         bad = "a\x1b]0;b\x07c/d e-_f.g"
@@ -794,9 +809,25 @@ class StatusLineTests(unittest.TestCase):
                  "gadgets"),
                 ("non-string current_dir",
                  {"workspace": {"current_dir": 123}, "cwd": str(other)}, "gadgets"),
-                ("non-string cwd", {"cwd": ["a", "b"]}, "workspace")):
+                ("empty current_dir",
+                 {"workspace": {"current_dir": ""}, "cwd": str(other)}, "gadgets"),
+                ("non-string cwd", {"cwd": ["a", "b"]}, "workspace"),
+                ("empty cwd", {"cwd": ""}, "workspace")):
             with self.subTest(case=name):
                 self.assertEqual(self.line(payload), f"🔒 sandbox · {shown}")
+
+    def test_a_directory_named_like_an_option_shows_as_its_name(self):
+        for name in ("-f", "--"):
+            with self.subTest(cwd=name):
+                self.assertEqual(self.line({"cwd": name}), f"🔒 sandbox · {name}")
+            with self.subTest(current_dir=name):
+                self.assertEqual(self.line({"workspace": {"current_dir": name}}),
+                                 f"🔒 sandbox · {name}")
+
+    def test_empty_or_malformed_stdin_shows_the_sandbox_and_placeholder(self):
+        for stdin in ("", "{", "[1,", "plain text", '{"cwd": "/tmp"} {'):
+            with self.subTest(stdin=stdin):
+                self.assertEqual(self.line(stdin=stdin), "🔒 sandbox · workspace")
 
     def test_a_non_object_top_level_payload_shows_the_sandbox_and_placeholder(self):
         for name, payload in (("array", []), ("string", "hello")):
@@ -860,6 +891,11 @@ class StatusLineTests(unittest.TestCase):
             return {"total_input_tokens": 142000, "context_window_size": 1000000,
                     "current_usage": {"input_tokens": 142000}, **over}
         for name, cw in (("no current usage", window(current_usage=None)),
+                         ("a false current usage", window(current_usage=False)),
+                         ("a true current usage", window(current_usage=True)),
+                         ("a zero current usage", window(current_usage=0)),
+                         ("a string current usage", window(current_usage="x")),
+                         ("an array current usage", window(current_usage=[1])),
                          ("a zero total", window(total_input_tokens=0)),
                          ("a zero size", window(context_window_size=0)),
                          ("a string total", window(total_input_tokens="142000")),

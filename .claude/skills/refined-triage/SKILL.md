@@ -31,10 +31,11 @@ c. **Check one or two load-bearing claims against local `main`**, never the work
    tree, which is often a task branch: a cited line still reads as quoted
    (`git show main:<path>`), or a cheap measurement reproduces. Run anything in a
    scratch clone set up as `.claude/agents/plan-reviewer.md` does (its `origin/main` is
-   local `main` at clone time), never in the checkout, and delete it with
-   `command rm -rf`, since the `rm -I` alias skips a non-interactive recursive delete. A
-   measurement that runs tests keeps the bounds in CONTRIBUTING.md, "Tests". Say what was
-   checked at which commit: review rounds read the plan, not today's `main`.
+   local `main` at clone time), never in the checkout, and delete its temp parent,
+   plan-reviewer's D, with `command rm -rf`, since the `rm -I` alias skips a
+   non-interactive recursive delete. A measurement that runs tests keeps the bounds in
+   CONTRIBUTING.md, "Tests". Say what was checked at which commit: review rounds read the
+   plan, not today's `main`.
 d. **Read the notes against the spec** (`tasks__task_notes` for those older than the
    latest 20): which open hand-in findings the body or plan already requires, and which
    belong to a superseded plan and contradict the spec. Where it matters, offer a short

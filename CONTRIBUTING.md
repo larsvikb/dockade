@@ -125,10 +125,11 @@ process a mutant runs — and the unmutated baseline first — its own temporary
 a file-size limit and a timeout, in the same command as `PYTHONDONTWRITEBYTECODE=1`
 (the `__pycache__` deletes stay). Create the directory explicitly with
 `mktemp -d -p /tmp` (or `mktemp -d` before any `TMPDIR` is exported) so it lands beside
-any clone in `/tmp` rather than inside a checkout or clone — reviewers' `D` is the
-clone itself, and `.claude/agents/implementer.md` creates no temporary directory — and
-pass it as `TMPDIR`; it must exist, since Python's `tempfile` silently falls back to
-`/tmp` for a missing directory, and it must be outside the clone, since
+any clone in `/tmp` rather than inside a checkout or clone — a reviewer's
+clone is `D/repo`, inside a `mktemp -d` parent `D`, and `.claude/agents/implementer.md`
+creates no temporary directory — and pass it as `TMPDIR`; it must exist, since Python's
+`tempfile` silently falls back to `/tmp` for a missing directory, and it must be
+outside the clone, since
 `tests/test_suite_layout.py`'s `test_a_directory_git_cannot_read_fails` fails when git
 finds the clone around the temp directory. Delete it afterwards with `command rm -rf`
 (so no `rm` alias can skip it) in a step that runs whatever the bounded command's exit

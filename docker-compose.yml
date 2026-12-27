@@ -43,8 +43,8 @@ networks:
   # control-plane API — approvals, resolve, the read-only views — between the
   # control plane and control-plane-ui, and NOTHING ELSE. The sandbox is never
   # attached (the load-bearing invariant), and neither is the egress proxy: it has
-  # its own authorize-net below, so a future control-net tenant (the secrets
-  # broker) is out of the proxy's reach before it exists. Fixed subnet so
+  # its own authorize-net below. A later tenant here reaches the management API
+  # only once CONTROL_MANAGE_FROM (app.py) admits it. Fixed subnet so
   # boundary-check.sh can probe a literal control-net address and prove the
   # sandbox cannot reach it.
   control-net:
@@ -487,6 +487,8 @@ services:
       # listener keeps the wildcard bind so the healthcheck below reaches it over
       # loopback, and OnlyFrom in app.py refuses every peer outside authorize-net
       # (CONTROL_AUTHORIZE_FROM) and loopback with a static 403 before FastAPI runs.
+      # OnlyFrom wraps the management listener too: it answers control-plane-ui's
+      # pinned address (CONTROL_MANAGE_FROM) and its own, and no other peer.
       CONTROL_MANAGE_BIND: 172.31.0.2
       # The gateway's bridge binds ONE address for the same reason the management
       # listener does, and it is the narrower case of the two: this surface can
@@ -586,7 +588,9 @@ services:
       # Reach the backend (internal, no egress). Fixed only to stay out of
       # control-plane's way: it pins .2 here, and a dynamic member is handed the
       # lowest free address — which is .2. See egress-proxy's authorize-net leg for
-      # why that is a reboot-order race and not a theoretical one.
+      # why that is a reboot-order race and not a theoretical one. The backend admits
+      # this address alone beside its own, so moving the pin moves the default of
+      # CONTROL_MANAGE_FROM in control-plane/app.py.
       control-net:
         ipv4_address: 172.31.0.10
       # Host-UI reachability only; not an egress path (see control-ui-net). The one

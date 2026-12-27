@@ -24,12 +24,14 @@ and `guards.check_bind` refuses to start on any other. A wildcard would serve th
 relay on every leg, and were it ever to gain a leg on a network whose other members
 parse agent text, that would be a route from them to the management API.
 
-BUT it is not indifferent to WHO is calling, because it publishes the one API that
-can grant egress: `POST /approvals/{id}/resolve` is self-approval if reached. It
-therefore enforces four cheap, structural guards: the three every UI here installs
-from `guards.py` (a Host allowlist against DNS rebinding, the refusal of a
-cross-origin state change against CSRF, the refusal to be embedded against
-clickjacking; each is explained there), plus the relay allowlist:
+BUT it is not indifferent to WHO is calling, because it publishes the API that
+grants: `POST /approvals/{id}/resolve` is self-approval if reached, and so are the
+policy writes it relays (an egress, repo or MCP tool rule, revoking an egress or repo
+block, enabling an MCP server that has allow rules). It therefore enforces four
+cheap, structural guards: the three every UI here installs from `guards.py` (a Host
+allowlist against DNS rebinding, the refusal of a cross-origin state change against
+CSRF, the refusal to be embedded against clickjacking; each is explained there),
+plus the relay allowlist:
 
   4. **Relay path allowlist** — the backend surface is NOT all equally suitable for
      a browser. `POST /authorize` is the proxy's decision endpoint; reaching it from
@@ -129,7 +131,7 @@ ALLOWED_HOSTNAMES = guards.allowed_hostnames("CONTROL_UI_ALLOWED_HOSTS",
 # the SSE stream the page actually opens — and unlike /status it carries the pending
 # hosts, clients and URLs, so an uncalled route was relaying real data.
 #
-# Both remain reachable on control-net for `docker exec` debugging, which is what they
+# Both remain reachable by `docker exec control-plane`, for debugging, which is what they
 # are for; only the BROWSER's path to them is gone. Add a route here when a fetch needs
 # it, never in anticipation of one — a test asserts this list and the UI modules agree
 # in both directions.
@@ -184,11 +186,11 @@ _RELAY_ROUTES = (
     # Revoking TIGHTENS: ends a live lease early.
     ("POST", re.compile(r"^/api/git/leases/[0-9]{1,19}/revoke$")),
     # ── MCP servers: which of the running servers policy may be written about ──
-    # None of these four grants, which is worth saying because they are writes on the
-    # crown jewel's relay and a reader will ask. Registering leaves `enabled=0` with no
-    # rules; enabling a server with no rules still denies every call, since an
-    # unconfigured tool is denied rather than held. Compare `POST /api/egress/rules`
-    # above, which decides future requests outright.
+    # One of these four can grant: an edit that enables a server whose tool rules
+    # already allow makes those calls run with no hold and no click, as `POST
+    # /api/egress/rules` above decides future requests outright. The others do not.
+    # Registering leaves `enabled=0` with no rules, and enabling a server with no rules
+    # still denies every call, since an unconfigured tool is denied rather than held.
     ("GET", re.compile(r"^/api/mcp/servers$")),
     ("POST", re.compile(r"^/api/mcp/servers$")),
     # A NAME in the path segment, where the egress entries carry an id — so the bound

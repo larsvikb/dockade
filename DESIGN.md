@@ -172,8 +172,9 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
 - `sandbox-net` (`internal: true`) — sandbox ↔ all data-plane services (governed
   + ungoverned). The agent lives only here.
 - `control-net` (`internal: true`) — the MANAGEMENT path: control plane ↔
-  control-plane-ui, and later the secrets broker. Sandbox not attached, and
-  neither is the egress proxy.
+  control-plane-ui. The management listener answers that peer and its own address
+  alone, so a later tenant reaches it only once admitted (`CONTROL_MANAGE_FROM`).
+  Sandbox not attached, and neither is the egress proxy.
 - `authorize-net` (`internal: true`) — the AUTHORIZE path, one conversation only:
   egress proxy → the control plane's `/authorize` listener. Exists so the proxy
   can ask policy questions without gaining a route to the management API; see
@@ -1317,7 +1318,7 @@ the property that a bypass of one enforcer reaches a policy query and not anothe
 enforcer's surface.
 
 `control-net` stays hard-`internal` because it is the **shared** control path for
-the whole governed data plane (the UI today; a secrets broker later), and egress
+the whole governed data plane (the UI today; a later tenant once admitted), and egress
 is granted **only** by `egress-net` membership — a non-internal `control-net` would
 silently hand ungoverned egress to every service on it (see "Networks"). Publishing
 a host port, though, forces *some* non-internal surface, so `control-ui-net`
@@ -1392,6 +1393,10 @@ listeners bind **one address**, like
 the management one, because the tool listener's claim endpoint has a side effect to
 release and the git listener raises repo holds under the shared caps; `app.py`
 refuses to start on a wildcard there for the same reason it does for management.
+The management listener has both: its one address keeps it off the enforcers' bridges,
+and `OnlyFrom` admits only `control-plane-ui`'s address (`CONTROL_MANAGE_FROM`, held to
+its compose pin by `tests/test_topology.py`) and the listener's own, for `docker exec
+control-plane`. The host's address on that bridge is refused.
 
 Three guards stand where no compiler can: `tests/test_topology.py` reads
 `docker-compose.yml` and asserts who is attached to what (the app cannot see its
@@ -1662,15 +1667,18 @@ outcome.
 
 **The ceiling on host-local forgery.** A human-presence gesture (WebAuthn user-presence,
 or an out-of-band confirm) would close forgery of a grant by a process that does not run
-as the operator, reaching the loopback ports or a network the host is on — and only if
-the control plane itself checks it, in the backend, on every write that can grant or
-widen standing policy: `resolve`, and the rule and server writes that do so (writing an
-egress or git rule, revoking a block, enabling an MCP server that already has `allow`
-rules). A host process reaches the management listener directly, not only through the UI
-relay, so a check on the relay's routes alone is walked around. On `resolve` alone it
-closes only a forged resolve. Even then, a WebAuthn gesture holds only while the operator
-touches the authenticator when they asked to, since a host process can raise the
-browser's or the platform's prompt itself. It does not close the threat named above.
+as the operator, reaching the approval UI's relay, the host's one route to the
+management listener — and only if the control plane itself checks it, in the backend,
+on every write that can grant or widen standing policy: `resolve`, and the rule and
+server writes that do so (writing an egress, git or MCP tool rule, revoking a block,
+enabling an MCP server that already has `allow` rules). A host process reaches the
+management listener only through the UI relay, since the listener refuses the host's own
+address, and the check still belongs in the backend: the relay holds no state and no
+governance decision depends on it, and a tenant admitted to the listener later would
+skip a check made there. On `resolve` alone it closes only a forged resolve. Even then,
+a WebAuthn gesture holds only while the operator touches the authenticator when they
+asked to, since a host process can raise the browser's or the platform's prompt itself.
+It does not close the threat named above.
 Anyone who can get code run as the operator's user counts as the operator here: for
 example root, a user the Docker daemon answers, or one who can write the operator's
 checkout or home. Code reaching host execution through the workspace bind mount runs as
@@ -1696,13 +1704,14 @@ on. The relay strips client-supplied provenance headers (`X-Dockade-Actor`,
 peer address it actually observed; the backend's `_actor` records that on the
 approvals row (`resolved_by`) and on the audit row (`actor`), in labelled fields
 (`control-plane/provenance.py`). The labels keep trust levels apart: `peer=` is
-observed by the backend, so it tells a request through the relay from one that called
-the API directly; `via-ui=` is asserted by the relay, and for a browser on the host it
-is Docker's bridge gateway, so it names no host user. Neither tells a human's click
-from a host process using the relay (`SECURITY.md`, "Out of scope"). `origin=` and
-`ua=` are self-reported and forgeable — recorded anyway because they are usually what
-betrays a non-browser caller. None of this was recorded before: an operator's click
-and a scripted POST were indistinguishable after the fact. The tasks UI's relay asserts the
+observed by the backend, so it tells a request from the relay's container from one made
+inside the backend's own, the only other caller the listener answers; `via-ui=` is
+asserted by the relay, and for a browser on the host it is Docker's bridge gateway, so it
+names no host user. Neither tells a human's click from a host process using the relay
+(`SECURITY.md`, "Out of scope"). `origin=` and `ua=` are self-reported and forgeable —
+recorded anyway because they are usually what betrays a non-browser caller. None of this
+was recorded before: an operator's click and a scripted POST were indistinguishable after
+the fact. The tasks UI's relay asserts the
 same header to the task registry, which records it, in the same fields, on every
 operator write's history row (`tasks-ui/DESIGN.md`, "Where an operator write came
 from").

@@ -2181,6 +2181,20 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
                          "CONTROL_AUTHORIZE_FROM overlaps other control network(s): "
                          + "; ".join(overlaps))
 
+    def test_the_manage_from_default_is_the_relays_pin_and_compose_leaves_it_unset(self):
+        # Held equal to control-plane-ui's control-net pin, so moving the pin cannot
+        # leave every page call refused with every healthcheck green.
+        default = re.search(r'"CONTROL_MANAGE_FROM", "([^"]+)"', APP)
+        self.assertIsNotNone(default, "could not find the manage-from default")
+        listed = [c.strip() for c in default.group(1).split(",") if c.strip()]
+        pin = AddressAllocationTests._legs()["control-net"]["control-plane-ui"]
+        self.assertEqual(
+            listed, [f"{pin}/32"],
+            "CONTROL_MANAGE_FROM default must equal control-plane-ui's control-net pin")
+        self.assertNotIn(
+            "CONTROL_MANAGE_FROM", _environment_of("control-plane"),
+            "docker-compose.yml must not override CONTROL_MANAGE_FROM")
+
     def _assert_pool_inside_subnet(self, network: str) -> None:
         subnet = ipaddress.ip_network(_subnet_of(network))
         pool = ipaddress.ip_network(_pool_of(network))
@@ -2441,6 +2455,25 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
             "test_the_authorize_from_default_is_authorize_net_and_compose_leaves_it_unset")
         self.assertIsNotNone(failure, "renumbered authorize-net passes")
         self.assertIn("authorize-net", failure)
+
+    def test_the_manage_from_guard_fails_on_each_way_to_drift(self):
+        cls = RelayGuardAgreesWithComposeTests
+        method = ("test_the_manage_from_default_is_the_relays_pin_and_compose_"
+                  "leaves_it_unset")
+        moved = self.failure_with(self.renumbered("control-net"), cls, method)
+        self.assertIsNotNone(moved, "a moved relay pin passes")
+        self.assertIn("control-net pin", moved)
+        wider = self.failure_in_source(
+            "APP", '"CONTROL_MANAGE_FROM", "172.31.0.10/32"',
+            '"CONTROL_MANAGE_FROM", "172.31.0.0/24"', cls, method)
+        self.assertIsNotNone(wider, "a default of the whole subnet passes")
+        self.assertIn("control-net pin", wider)
+        overridden = self.failure_with(
+            _swap("      CONTROL_MANAGE_BIND: 172.31.0.2\n",
+                  "      CONTROL_MANAGE_BIND: 172.31.0.2\n"
+                  "      CONTROL_MANAGE_FROM: 172.31.0.0/24\n"), cls, method)
+        self.assertIsNotNone(overridden, "a compose override passes")
+        self.assertIn("must not override", overridden)
 
     def test_widening_authorize_from_fails_the_overlap_guard(self):
         failure = self.failure_in_source(

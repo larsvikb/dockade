@@ -18,6 +18,7 @@ import contextlib
 import importlib.util
 import inspect
 import io
+import ipaddress
 import json
 import os
 import re
@@ -1227,7 +1228,8 @@ class RevokeRuleTests(_CPTestCase):
         """Editing standing policy is more consequential than any single egress
         decision, and nothing recorded that it had happened at all. Attribution is
         detection rather than prevention — the fields are forgeable by a host-local
-        caller — but a forged revocation is at least visible afterwards."""
+        caller — but a revocation, forged or not, is at least on the record
+        afterwards."""
         rid = self._rule(".github.com", "allow")
         with mock.patch.object(cp.store, "_audit") as audit:
             _revoke_rule(rid, _FakeRequest(peer="172.31.0.9"))
@@ -12451,6 +12453,36 @@ class ListenerSeparationTests(unittest.TestCase):
                     git_bind="127.0.0.1")
 
 
+    def test_manage_from_typo_is_refused(self):
+        # Host bits set (172.31.0.10/24) is a typo too, not silently widened.
+        for bad in ("not-a-cidr", "172.31.0.10/32,not-a-cidr", "172.31.0.10/24"):
+            with self.subTest(value=bad), mock.patch.object(cp, "_MANAGE_FROM", bad):
+                with self.assertRaises(SystemExit) as caught:
+                    self._check(manage_bind="172.31.0.2")
+                self.assertIn("CONTROL_MANAGE_FROM entry", str(caught.exception))
+                self.assertIn("is not a CIDR", str(caught.exception))
+                self.assertIn("management peer guard", str(caught.exception))
+
+    def test_manage_from_empty_is_refused(self):
+        for empty in ("", "   ", ", ,"):
+            with self.subTest(value=empty), \
+                    mock.patch.object(cp, "_MANAGE_FROM", empty):
+                with self.assertRaises(SystemExit) as caught:
+                    self._check(manage_bind="172.31.0.2")
+                self.assertIn("CONTROL_MANAGE_FROM is empty", str(caught.exception))
+
+    def test_manage_from_overlapping_an_enforcers_network_is_refused(self):
+        # Wider than an enforcer's network, equal to it, or one address inside it.
+        for value in ("0.0.0.0/0", "172.16.0.0/12", "172.29.0.0/24", "172.29.0.5/32",
+                      "172.27.0.3/32", "172.31.0.10/32,172.23.0.3/32"):
+            with self.subTest(value=value), \
+                    mock.patch.object(cp, "_MANAGE_FROM", value):
+                with self.assertRaises(SystemExit) as caught:
+                    self._check(manage_bind="172.31.0.2")
+                self.assertIn("CONTROL_MANAGE_FROM", str(caught.exception))
+                self.assertIn("overlaps", str(caught.exception))
+
+
 class ActorHeaderAgreementTests(unittest.TestCase):
     def test_actor_header_agrees_with_the_relay(self):
         """The backend reads ``ACTOR_HEADER`` as the relay's assertion about the
@@ -12572,7 +12604,7 @@ class AuthorizeOnlyFromTests(unittest.TestCase):
             sent.append(message)
 
         admitted = (*cp._authorize_from_nets(), *cp._LOOPBACK_NETS)
-        wrapped = cp.OnlyFrom(inner, admitted)
+        wrapped = cp.OnlyFrom(inner, admitted, cp._OFF_NETWORK)
         asyncio.run(wrapped(scope, None, send))
         return seen, sent
 
@@ -12649,6 +12681,79 @@ class AuthorizeOnlyFromTests(unittest.TestCase):
         self.assertEqual(self._call(scope), ([scope], []))
 
 
+class ManagementOnlyFromTests(unittest.TestCase):
+    """``OnlyFrom`` as ``main`` builds it for the management listener: control-plane-ui's
+    address and the listener's own reach the app that grants, and no other peer does."""
+
+    BODY: ClassVar = {
+        "ok": False,
+        "detail": "the management listener answers control-plane-ui and its own "
+                  "address only",
+    }
+
+    def _call(self, scope: dict,
+              manage_bind: str = "172.31.0.2") -> tuple[list[dict], list[dict]]:
+        seen, sent = [], []
+
+        async def inner(s, receive, send):
+            seen.append(s)
+
+        async def send(message):
+            sent.append(message)
+
+        with mock.patch.object(cp, "MANAGE_BIND", manage_bind):
+            admitted = cp._manage_admitted()
+        wrapped = cp.OnlyFrom(inner, admitted, cp._OFF_MANAGEMENT)
+        asyncio.run(wrapped(scope, None, send))
+        return seen, sent
+
+    def test_the_relay_and_the_listeners_own_address_reach_the_app(self):
+        for host in ("172.31.0.10", "::ffff:172.31.0.10", "172.31.0.2"):
+            scope = {"type": "http", "path": "/approvals", "client": (host, 40000)}
+            with self.subTest(host=host):
+                self.assertEqual(self._call(scope), ([scope], []))
+
+    def test_every_other_peer_gets_the_static_403_and_the_app_never_runs(self):
+        clients = (
+            ("172.31.0.1", 40000),   # the host's address on control-net, if it has one
+            ("172.31.0.3", 40000),   # a later control-net tenant
+            ("172.29.0.3", 40000),   # authorize-net
+            ("172.27.0.3", 40000),   # tool-authorize-net
+            ("172.23.0.3", 40000),   # git-authorize-net
+            ("127.0.0.1", 40000),
+            ("::1", 40000),
+            None,
+        )
+        for client in clients:
+            with self.subTest(client=client):
+                seen, sent = self._call({"type": "http", "path": "/approvals",
+                                         "query_string": b"q=probe-sentinel",
+                                         "client": client})
+                self.assertEqual(seen, [])
+                self.assertEqual(sent[0], {
+                    "type": "http.response.start", "status": 403,
+                    "headers": [(b"content-type", b"application/json")]})
+                self.assertEqual(len(sent), 2)
+                self.assertEqual(sent[1]["type"], "http.response.body")
+                self.assertEqual(json.loads(sent[1]["body"]), self.BODY)
+
+    def test_an_outside_websocket_is_closed_before_handshake(self):
+        self.assertEqual(self._call({"type": "websocket", "client": ("172.31.0.1", 1)}),
+                         ([], [{"type": "websocket.close"}]))
+
+    def test_the_listeners_own_address_is_admitted_as_one_address(self):
+        relay = ipaddress.ip_network("172.31.0.10/32")
+        cases = (
+            ("172.31.0.2", (relay, ipaddress.ip_network("172.31.0.2/32"))),
+            ("fd00::2", (relay, ipaddress.ip_network("fd00::2/128"))),
+            # A name is not resolved, so it admits nobody.
+            ("control-plane", (relay,)),
+        )
+        for bind, expected in cases:
+            with self.subTest(bind=bind), mock.patch.object(cp, "MANAGE_BIND", bind):
+                self.assertEqual(cp._manage_admitted(), expected)
+
+
 class MainSupervisesIngestTests(unittest.TestCase):
     """``app.main`` starts the drain supervisor before serving and stops it however
     serving ends, and starts none when ingest is disabled. uvicorn is a stub: only the
@@ -12710,9 +12815,10 @@ class MainSupervisesIngestTests(unittest.TestCase):
 
 
 class AuthorizeMainWiringTests(unittest.TestCase):
-    """``app.main`` wraps ``authorize_app`` in ``OnlyFrom`` with ``proxy_headers=False``
-    and names the admitted networks in its boot line, and refuses a bad
-    ``CONTROL_AUTHORIZE_FROM`` before bootstrapping or binding any listener."""
+    """``app.main`` wraps ``authorize_app`` and the management ``app`` in ``OnlyFrom``
+    with ``proxy_headers=False`` and names the admitted networks in its boot line, and
+    refuses a bad ``CONTROL_AUTHORIZE_FROM`` or ``CONTROL_MANAGE_FROM`` before
+    bootstrapping or binding any listener."""
 
     def _run(self, **patches):
         configs = []
@@ -12763,19 +12869,36 @@ class AuthorizeMainWiringTests(unittest.TestCase):
         self.assertIs(auth.app.app, cp.authorize_app)
         expected = (*cp._authorize_from_nets(), *cp._LOOPBACK_NETS)
         self.assertEqual(auth.app.networks, expected)
-        # Other listeners serve their apps directly at their own binds and ports.
+        self.assertEqual(auth.app.refusal, cp._OFF_NETWORK)
+        # The gateway's and the git service's serve their apps directly.
         self.assertIs(by_port[cp.TOOL_PORT].app, cp.tool_app)
         self.assertEqual(by_port[cp.TOOL_PORT].host, "172.27.0.2")
         self.assertIs(by_port[cp.GIT_PORT].app, cp.git_app)
         self.assertEqual(by_port[cp.GIT_PORT].host, "172.23.0.2")
-        self.assertIs(by_port[cp.MANAGE_PORT].app, cp.app)
-        self.assertEqual(by_port[cp.MANAGE_PORT].host, "172.31.0.2")
         # Boot line names the admitted networks and the git listener.
         for net in ("172.29.0.0/24", "127.0.0.0/8", "::1/128",
                     "git on 172.23.0.2:8093"):
             self.assertIn(net, output)
 
-    def test_bad_authorize_from_fails_before_bootstrap_or_serving(self):
+    def test_management_listener_is_wrapped_in_only_from_without_proxy_headers(self):
+        configs, _, output = self._run()
+        manage = {c.port: c for c in configs}[cp.MANAGE_PORT]
+        self.assertEqual(manage.host, "172.31.0.2")
+        self.assertIs(manage.kwargs.get("proxy_headers"), False)
+        self.assertIsInstance(manage.app, cp.OnlyFrom)
+        self.assertIs(manage.app.app, cp.app)
+        self.assertEqual(manage.app.networks,
+                         (*cp._manage_from_nets(), ipaddress.ip_network("172.31.0.2/32")))
+        self.assertEqual(manage.app.refusal, cp._OFF_MANAGEMENT)
+        self.assertIn("management on 172.31.0.2:8090 "
+                      "(from 172.31.0.10/32, 172.31.0.2/32)", output)
+
+    def test_a_bad_peer_list_fails_before_bootstrap_or_serving(self):
+        for name in ("_AUTHORIZE_FROM", "_MANAGE_FROM"):
+            with self.subTest(variable=name):
+                self._refuses(name)
+
+    def _refuses(self, name):
         configs = []
         bootstrapped = []
 
@@ -12797,14 +12920,14 @@ class AuthorizeMainWiringTests(unittest.TestCase):
                 mock.patch.multiple(cp, MANAGE_BIND="172.31.0.2",
                                     TOOL_BIND="172.27.0.2",
                                     GIT_BIND="172.23.0.2",
-                                    _AUTHORIZE_FROM="0.0.0.0/0"), \
+                                    **{name: "0.0.0.0/0"}), \
                 mock.patch.object(cp, "_bootstrap",
                                   side_effect=lambda: bootstrapped.append(True)), \
                 mock.patch.object(cp.ingest, "DRAIN_INTERVAL", 0), \
                 contextlib.redirect_stdout(io.StringIO()), \
                 self.assertRaises(SystemExit) as caught:
             asyncio.run(cp.main())
-        self.assertIn("CONTROL_AUTHORIZE_FROM", str(caught.exception))
+        self.assertIn(f"CONTROL{name}", str(caught.exception))
         self.assertEqual(bootstrapped, [])
         self.assertEqual(configs, [])
 

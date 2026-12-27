@@ -62,8 +62,12 @@ self-approve, while an enforcer's bridge can only answer a policy question:
   - the GIT listener (CONTROL_GIT_PORT, on git-authorize-net) serves exactly
     POST /git/authorize and GET /healthz — ``git_app`` below.
   - the MANAGEMENT listener (CONTROL_MANAGE_PORT, bound to the control-net address
-    ALONE — a wildcard bind is refused at startup) serves everything else, and is
-    reachable only from control-plane-ui.
+    ALONE — a wildcard bind is refused at startup) serves everything else. The bind
+    keeps it off the enforcers' bridges; ``OnlyFrom`` answers control-plane-ui
+    (``CONTROL_MANAGE_FROM``) and the listener's own address, which is where a
+    ``docker exec control-plane`` call to it comes from. Every other peer gets the
+    static 403: the host's address on that bridge, a later control-net tenant, and a
+    packet for this address that arrived on another leg.
 
 The enforcer bridges are separate networks and sockets, not one shared "ask
 policy" surface. The proxy's relay guard is best-effort by construction, and a
@@ -124,7 +128,8 @@ from fastapi.responses import JSONResponse
 # static 403 before FastAPI sees it. The management surface binds ONE address, and
 # the default is loopback so that a deployment which forgets to set it fails VISIBLY
 # (the UI cannot reach the backend) instead of silently re-exposing `resolve` to the
-# proxy's network.
+# proxy's network. ``OnlyFrom`` wraps it too (``CONTROL_MANAGE_FROM``), since the bind
+# says which address it answers on, not who on control-net may call it.
 AUTHORIZE_BIND = os.environ.get("CONTROL_AUTHORIZE_BIND", "0.0.0.0")  # noqa: S104
 AUTHORIZE_PORT = int(os.environ.get("CONTROL_AUTHORIZE_PORT", "8091"))
 MANAGE_BIND = os.environ.get("CONTROL_MANAGE_BIND", "127.0.0.1")
@@ -177,6 +182,12 @@ _MANAGE_BIND_FORBIDDEN = os.environ.get(
 #: mirrors authorize-net in docker-compose.yml (held equal by tests/test_topology.py).
 #: An allowlist, so a control bridge added later is refused without listing it.
 _AUTHORIZE_FROM = os.environ.get("CONTROL_AUTHORIZE_FROM", "172.29.0.0/24")
+#: Peers admitted to the management listener beside its own address, as CIDRs. Default
+#: mirrors control-plane-ui's pinned control-net leg in docker-compose.yml (held equal
+#: by tests/test_topology.py): the relay alone, not the subnet, on which the host can
+#: hold an address too. Startup refuses only an enforcer's network here, so an override
+#: naming the whole subnet starts, and admits the host.
+_MANAGE_FROM = os.environ.get("CONTROL_MANAGE_FROM", "172.31.0.10/32")
 #: Always admitted to the authorize listener so the container's own healthcheck
 #: reaches /healthz over loopback. Kept out of the bind-overlap check in
 #: ``_assert_listeners_separated`` so a bind left at its 127.0.0.1 default fails
@@ -275,6 +286,11 @@ git_app.middleware("http")(_body_cap(GIT_BODY_MAX))
 _OFF_NETWORK = (
     b'{"ok": false, "detail": "this listener answers authorize-net and loopback only"}'
 )
+#: What the management listener answers a peer ``_manage_admitted`` leaves out. Static too.
+_OFF_MANAGEMENT = (
+    b'{"ok": false, "detail": "the management listener answers control-plane-ui and '
+    b'its own address only"}'
+)
 
 
 class OnlyFrom:
@@ -282,8 +298,10 @@ class OnlyFrom:
 
     The authorize listener keeps its wildcard bind so the container's loopback
     healthcheck reaches it, which also puts its socket on the other control bridges.
+    The management listener binds one address, which any peer on control-net can dial.
     This sits outside FastAPI, so a refused peer reaches no handler, ``_body_cap``,
-    validation handler or threadpool worker, and raises no hold, card or audit row.
+    validation handler or threadpool worker, and raises no hold, card or audit row; it
+    is answered ``refusal``, the listener's own static body.
 
     A ``::ffff:``-mapped IPv6 peer is judged as its IPv4 address. Written here rather
     than reusing ``ui-common/guards.py``'s ``OnlyFrom``: that one is a UI's
@@ -292,9 +310,9 @@ class OnlyFrom:
     the socket's."""
 
     def __init__(self, app: object,
-                 networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
-                 ) -> None:
-        self.app, self.networks = app, networks
+                 networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+                 refusal: bytes) -> None:
+        self.app, self.networks, self.refusal = app, networks, refusal
 
     def _admits(self, client: object) -> bool:
         try:
@@ -310,7 +328,7 @@ class OnlyFrom:
             if scope["type"] == "http":
                 await send({"type": "http.response.start", "status": 403,
                             "headers": [(b"content-type", b"application/json")]})
-                await send({"type": "http.response.body", "body": _OFF_NETWORK})
+                await send({"type": "http.response.body", "body": self.refusal})
             else:
                 # Refused before the handshake, which uvicorn answers with a 403.
                 await send({"type": "websocket.close"})
@@ -468,28 +486,49 @@ def _forbidden_manage_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Netw
     return _forbidden_nets("CONTROL_MANAGE_BIND_FORBIDDEN", _MANAGE_BIND_FORBIDDEN)
 
 
-def _authorize_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    """The networks ``CONTROL_AUTHORIZE_FROM`` admits to the authorize listener.
+def _from_nets(var: str, value: str, listener: str,
+               ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """The networks an ``OnlyFrom`` allowlist admits to ``listener``, parsed from one
+    of the ``CONTROL_*_FROM`` lists (``var`` names it for the error).
 
-    An empty list or an unparseable entry is FATAL (fail closed): the default is
-    authorize-net alone, so empty cannot mean "admit none" quietly or "admit all",
-    and dropping a typo would silently change who may ask."""
+    An empty list or an unparseable entry is FATAL (fail closed): each default names
+    the one peer the listener serves, so empty cannot mean "admit none" quietly or
+    "admit all", and dropping a typo would silently change who may ask."""
     nets = []
-    for raw in (part.strip() for part in _AUTHORIZE_FROM.split(",")):
+    for raw in (part.strip() for part in value.split(",")):
         if not raw:
             continue
         try:
             nets.append(ipaddress.ip_network(raw))
         except ValueError as exc:
             raise SystemExit(
-                f"control-plane: CONTROL_AUTHORIZE_FROM entry {raw!r} is not a CIDR "
-                f"({exc}), so the authorize peer guard cannot be evaluated. Refusing "
-                f"to start (fail closed).") from exc
+                f"control-plane: {var} entry {raw!r} is not a CIDR ({exc}), so the "
+                f"{listener} peer guard cannot be evaluated. Refusing to start "
+                f"(fail closed).") from exc
     if not nets:
         raise SystemExit(
-            "control-plane: CONTROL_AUTHORIZE_FROM is empty, so the authorize peer "
-            "guard cannot be evaluated. Refusing to start (fail closed).")
+            f"control-plane: {var} is empty, so the {listener} peer guard cannot be "
+            f"evaluated. Refusing to start (fail closed).")
     return tuple(nets)
+
+
+def _authorize_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    return _from_nets("CONTROL_AUTHORIZE_FROM", _AUTHORIZE_FROM, "authorize")
+
+
+def _manage_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    return _from_nets("CONTROL_MANAGE_FROM", _MANAGE_FROM, "management")
+
+
+def _manage_admitted() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Who the management listener answers: ``CONTROL_MANAGE_FROM`` and its own
+    address, the source of a ``docker exec control-plane`` call to a route the relay
+    does not forward. A hostname bind adds nothing, as ``_bind_within`` resolves none."""
+    try:
+        own = (ipaddress.ip_network(ipaddress.ip_address(MANAGE_BIND)),)
+    except ValueError:
+        own = ()
+    return (*_manage_from_nets(), *own)
 
 
 def _bind_within(bind: str, net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
@@ -599,6 +638,16 @@ def _assert_listeners_separated() -> None:
                     f"{var}={bind!r}, which is another listener's network — the "
                     f"authorize listener must refuse peers on other bridges. "
                     f"Refusing to start (fail closed).")
+    # Overlap, not containment of a bind: one admitted enforcer address is enough to
+    # hand it `resolve` should a packet of its reach this listener.
+    for net in _manage_from_nets():
+        for forbidden in _forbidden_manage_nets():
+            if net.overlaps(forbidden):
+                raise SystemExit(
+                    f"control-plane: CONTROL_MANAGE_FROM entry {net} overlaps "
+                    f"{forbidden}, which is an enforcer's network — the management "
+                    f"listener (including /approvals/{{id}}/resolve) must refuse every "
+                    f"enforcer. Refusing to start (fail closed).")
 
 
 # ── entry point ─────────────────────────────────────────────────────────────
@@ -613,12 +662,14 @@ async def main() -> None:
 
     _assert_listeners_separated()
     admitted = (*_authorize_from_nets(), *_LOOPBACK_NETS)
+    manage_admitted = _manage_admitted()
     _bootstrap()
     print(f"control-plane: authorize on {AUTHORIZE_BIND}:{AUTHORIZE_PORT} "
           f"(from {', '.join(str(n) for n in admitted)}), "
           f"tool on {TOOL_BIND}:{TOOL_PORT}, "
           f"git on {GIT_BIND}:{GIT_PORT}, "
-          f"management on {MANAGE_BIND}:{MANAGE_PORT}", flush=True)
+          f"management on {MANAGE_BIND}:{MANAGE_PORT} "
+          f"(from {', '.join(str(n) for n in manage_admitted)})", flush=True)
 
     # A task on this loop, not a lifespan hook, as with _bootstrap: it belongs to the
     # PROCESS. The supervisor holds it and restarts it if it dies.
@@ -645,7 +696,7 @@ async def main() -> None:
     # displaces asyncio's), so there are none.
     servers = [
         uvicorn.Server(uvicorn.Config(
-            OnlyFrom(authorize_app, admitted),
+            OnlyFrom(authorize_app, admitted, _OFF_NETWORK),
             host=AUTHORIZE_BIND, port=AUTHORIZE_PORT,
             proxy_headers=False, log_level="info")),
         uvicorn.Server(uvicorn.Config(
@@ -653,7 +704,9 @@ async def main() -> None:
         uvicorn.Server(uvicorn.Config(
             git_app, host=GIT_BIND, port=GIT_PORT, log_level="info")),
         uvicorn.Server(uvicorn.Config(
-            app, host=MANAGE_BIND, port=MANAGE_PORT, log_level="info")),
+            OnlyFrom(app, manage_admitted, _OFF_MANAGEMENT),
+            host=MANAGE_BIND, port=MANAGE_PORT,
+            proxy_headers=False, log_level="info")),
     ]
     try:
         await asyncio.gather(*(s.serve() for s in servers))

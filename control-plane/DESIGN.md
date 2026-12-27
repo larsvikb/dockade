@@ -457,13 +457,14 @@ agents are running.
 row concerns, and `client_class` is derived from it alone, so a row no sandbox asked
 for — a rule written, a server registered, an inventory push — carries neither, and an
 egress rule's class goes in its reason. Whoever performed the act, when that is not
-the client, is `actor`: the operator behind a click, or the gateway behind a push, and
-only there, since a reason says what happened rather than who did it. A row with both
-is a human answering a sandbox's request. Kept apart because a search
-for one sandbox or one class must return what that population asked for, not the
-configuration written about it. `ActorColumnTests` holds every writer to this. On the
-page the two share one `who` cell, the actor on a labelled line of its own (`auditRow`
-in `control-plane-ui/audit.js`): apart in the store, adjacent where a reader asks "who".
+the client, is `actor`: the operator behind a click, the gateway behind a push, or the
+migration step that removed a seed rule (`schema=vN`), and only there, since a reason
+says what happened rather than who did it. A row with both is a human answering a
+sandbox's request. Kept apart because a search for one sandbox or one class must
+return what that population asked for, not the configuration written about it.
+`ActorColumnTests` holds every writer to this. On the page the two share one `who`
+cell, the actor on a labelled line of its own (`auditRow` in
+`control-plane-ui/audit.js`): apart in the store, adjacent where a reader asks "who".
 
 This is not a reversal of keeping client identity out of the saturation banner's
 headline. That banner is a glanceable alert where a bare IP is noise; this table is the
@@ -604,7 +605,7 @@ recording, because none of them is the obvious one:
   resurrect the entire seed allowlist on the next restart. With seed rules
   undeletable that state is unreachable — which is why the property is asserted as
   behaviour rather than left as a consequence. The cost is that retiring a
-  *transitional* seed entry (npm, PyPI, GitHub) is a migration shipped beside the
+  *transitional* seed entry (npm, PyPI) is a migration shipped beside the
   code that replaces it, not an operator action. That is the right shape for a
   versioned change to a declared policy.
 - **Keyed on `id`, not pattern.** A pattern-keyed delete would have to exact-match the

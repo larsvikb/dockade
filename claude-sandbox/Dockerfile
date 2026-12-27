@@ -74,12 +74,11 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 # public API calls — and a write-capable token is precisely what the credential
 # invariant keeps out of this container. So it was capability theatre: an apt
 # repo, a keyring and a build-time dependency on cli.github.com, in exchange for
-# a binary that cannot do anything. Public GitHub reads go through WebFetch
-# (governed and audited); git fetch goes through the git service, and push, once
-# it is built there, too, with its write credential in that service and never in
-# this image (DESIGN.md, "Git service — the governed git path"). So the governed
-# git path is no reason to reinstate `gh`: anything else authenticated stays on the
-# host or behind the MCP gateway.
+# a binary that cannot do anything. Git fetch goes through the git service, and
+# push, once it is built there, too, with its write credential in that service and
+# never in this image (DESIGN.md, "Git service — the governed git path"). So the
+# governed git path is no reason to reinstate `gh`: anything else authenticated
+# stays on the host or behind the MCP gateway.
 
 # hadolint — Dockerfile linter. Single static binary with no runtime deps, so it
 # works under the sandbox's default-deny egress (nothing to fetch at run time).

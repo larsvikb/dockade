@@ -913,7 +913,7 @@ single-container image and launcher centered on this design. Notable properties:
   browser: `claude-sandbox/Dockerfile`), and an opt-in JDK with the JUnit 5
   console launcher (`SANDBOX_JDK`). Node tracks the latest LTS line (even
   majors); bump the NodeSource `setup_NN.x` major to move it. Firewall allowlist
-  trimmed to this design (Anthropic + GitHub + npm + PyPI).
+  trimmed to this design (Anthropic + npm + PyPI).
 - **Own user-defined bridge `sandbox-net`** (owned by `docker-compose.yml`,
   created idempotently by the launcher when the compose infra is absent), not
   Docker's default bridge — gets embedded DNS (`127.0.0.11`, which the firewall
@@ -1098,11 +1098,14 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   (create and update), and the GitHub API file-writing tools stay the operator's
   per-tool policy, default-deny. The rewrite is mistake-prevention, not a boundary:
   a fetch that steps around it, and every fetch from a governed sandbox launched with
-  no git service, still reaches GitHub over HTTPS under the transitional GitHub group in
-  `policies/egress-allowlist.txt`, and a standalone sandbox's under
-  `init-firewall.sh`'s direct GitHub IP ranges. A push token is a write-capable credential and never
-  enters the sandbox; a read token for a private repo lives in the git service
-  alone.
+  no git service, meets the egress proxy, where no GitHub host is allowed for the
+  agent's class: each is held like any unknown host, and so is a WebFetch of a GitHub
+  page, a raw file, a release download or a `github:` npm dependency. GitHub's hosts
+  serve any repo's contents without naming the repo to a rule, so allowing one would be
+  a way past the per-repo card. A standalone sandbox reaches no GitHub at all: it has no
+  service, no hold and no audit, so its human fetches on the host. A push token is a
+  write-capable credential and never enters the sandbox; a read token for a private repo
+  lives in the git service alone.
 - **MCP gateway** *(see "MCP gateway")* — the sole MCP surface offered to
   the sandbox, exposing a curated tool set from configured MCP servers under
   per-tool allow/deny/ask policy. It holds those servers' credentials so the
@@ -1245,7 +1248,10 @@ consequences are this repo's:
   blind spots"). `ENABLE_CLAUDEAI_MCP_SERVERS=false` is the switch if their deny-log
   noise ever becomes a nuisance. The CLI's other hosts stay out of that log by the
   image's `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
-  (`claude-sandbox/Dockerfile`), or are inside the GitHub rules already.
+  (`claude-sandbox/Dockerfile`), except the official marketplace's at a fresh config's
+  first start (from Claude Code's docs, not measured here): its download from
+  `downloads.claude.ai` is held, and the fallback clone from github.com meets the proxy,
+  which holds it too, or the git service if the rewrite applies.
 - **Proxy variables are real process environment** — `docker run -e` from the
   launcher, as the Dockerfile's `ENV` is for the hardening opt-outs — never a shell
   export, because a background or supervisor process does not reliably inherit one.
@@ -2800,9 +2806,9 @@ which refuses a private address. A push follows the same rewrite, with no
 `pushInsteadOf`, and is refused there with a message git prints. Tier 2 gets none:
 it has no route to the service. The rewrite is mistake-prevention, not a boundary:
 `GitHub.com`, `git -c`, `GIT_CONFIG_NOSYSTEM` or a repo's own config steps around it
-and leaves the fetch to the egress proxy's rules for the agent's class, where GitHub
-is transitionally allowed; once that allowance goes, those fail closed. Two
-consequences follow for every governed sandbox. A fetch into `/workspace` moves the
+and leaves the fetch to the egress proxy's rules for the agent's class, where no
+GitHub host is allowed, so it is held and fails closed. Two consequences follow for
+every governed sandbox. A fetch into `/workspace` moves the
 host checkout's `refs/remotes` at once. And Claude Code's own fetch of the default
 branch when it creates a worktree now reaches the service: on a repo not yet allowed
 it gives up after its few seconds for the cached ref, leaving a repo card nobody asked
@@ -3275,7 +3281,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | secret scan on commit in the tier-1 images — gitleaks behind a system git hook | **done** — skippable by design; staged changes only, not commit messages |
 | 3 | skills + the other quality-gate hooks (format/test on write) in the image | planned |
 | 4 | pull-through package cache | planned |
-| — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot); GitHub stays open to the agent's class |
+| — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot), and no GitHub host is allowed for the agent's class |
 | — | governed git path — push, phase 1: the control plane's side — `POST /git/push`, `push_approvals`, push cards, the result stream's ingest | **done** — nothing sends a push yet, no page draws the card, and the stream is not drained |
 | — | governed git path — push, phase 1: the push card on the page, and the git service's receive-then-push | planned |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
@@ -3324,16 +3330,16 @@ The rationale for each shipped item lives under **Governance surfaces** above, n
 only place that tracks *sequence*; nothing else in this document should need updating
 when a step lands.
 
-**Transitional allowlist entries (remove at the cache/git phase):** the
+**Transitional allowlist entries (remove at the cache phase):** the
 **standalone-mode** firewall allowlist and the control-plane policy seed still
-whitelist package registries (npm/PyPI) and GitHub only because the data plane
+whitelist package registries (npm/PyPI) only because the pull-through cache
 that should mediate them doesn't exist yet. (Governed mode — the default —
 already gives the sandbox no direct egress at all; there the entries live on as
 proxy policy, not firewall rules.) In the target design packages come from the
-pull-through cache (upstream via the egress proxy) and git via the governed git
-path. Only the Anthropic API/auth lifeline is permanent, and it already routes
-through the proxy as an always-allow in governed mode. The allowlist is grouped
-PERMANENT vs TRANSITIONAL in `init-firewall.sh` to make this explicit.
+pull-through cache (upstream via the egress proxy). Only the Anthropic API/auth
+lifeline is permanent, and it already routes through the proxy as an always-allow in
+governed mode. The allowlist is grouped PERMANENT vs TRANSITIONAL in
+`init-firewall.sh` to make this explicit.
 
 ## Open decisions
 

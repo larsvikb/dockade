@@ -12073,6 +12073,144 @@ class LegacyClassNameTests(unittest.TestCase):
                          cp.store.LEGACY_CLIENT_CLASS)
 
 
+class GithubSeedMigrationTests(_FreshStoreTestCase):
+    """v21: the seed's GitHub rules leave the agent's class. Nothing else moves."""
+
+    _GITHUB = ("github.com", ".github.com", "codeload.github.com",
+               "objects.githubusercontent.com", "raw.githubusercontent.com")
+    _SEED_KEPT = tuple((p, "allow", "seed", CLASS) for p in (
+        "api.anthropic.com", "claude.ai", "platform.claude.com",
+        "registry.npmjs.org", "pypi.org", "files.pythonhosted.org"))
+    # The operator's: under a GitHub host, and lookalikes that are not. The `git` seed
+    # row is made up, so that the step's class clause can fail.
+    _OTHERS_KEPT = (
+        ("gist.github.com", "allow", "operator", CLASS),
+        ("release-assets.githubusercontent.com", "deny", "operator", CLASS),
+        # No route writes a newline into a pattern; one already stored must not forge a
+        # line of the boot log.
+        ("forged\nline.github.com", "allow", "operator", CLASS),
+        ("notgithub.com", "allow", "operator", CLASS),
+        ("github.com.example", "allow", "operator", CLASS),
+        ("ghcr.github.com", "allow", "operator", "mcp"),
+        ("github.com", "allow", "seed", "git"),
+    )
+
+    def _v20_store(self, name, rules):
+        self._use_store(name)
+        cp.store._init_db()
+        with cp.store._connect() as conn:
+            conn.executemany(
+                "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+                "VALUES (?,?,?,1.0,?)", rules)
+            conn.execute("PRAGMA user_version = 20")
+            conn.commit()
+
+    def _full_store(self, name):
+        self._v20_store(name, [(p, "allow", "seed", CLASS) for p in self._GITHUB]
+                        + [*self._SEED_KEPT, *self._OTHERS_KEPT])
+
+    @staticmethod
+    def _rows(sql):
+        with cp.store._connect() as conn:
+            return [tuple(r) for r in conn.execute(sql)]
+
+    def _rules(self):
+        return self._rows("SELECT pattern, action, source, client_class FROM rules "
+                          "ORDER BY id")
+
+    def _migrate(self):
+        """The step's own lines, without ``_migrate``'s."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cp.store._migrate()
+        return [line for line in out.getvalue().splitlines() if "schema v" not in line]
+
+    def test_v21_is_the_current_step(self):
+        self.assertEqual(cp.store.SCHEMA_VERSION, 21)
+        self.assertEqual(cp.store._STEPS[-1][:2], (21, "the seed's GitHub rules removed"))
+
+    def test_only_the_agents_seeded_github_rules_go_each_audited(self):
+        self._full_store("github-seed.db")
+        before = time.time()
+        printed = self._migrate()
+        self.assertEqual(self._rules(), [*self._SEED_KEPT, *self._OTHERS_KEPT])
+        self.assertEqual(
+            self._rows("SELECT kind, stage, host, actor, client, client_class, reason "
+                       "FROM audit ORDER BY id"),
+            [("revoke", "policy", p, "schema=v21", None, None,
+              f"allow rule revoked for client class sandbox: the policy seed no longer "
+              f"allows {p}, and git fetches go through the git service")
+             for p in self._GITHUB])
+        for (ts,) in self._rows("SELECT ts FROM audit"):
+            self.assertTrue(before <= ts <= time.time())
+        kept = ("control-plane: kept the {} rule for {} ('sandbox'); revoke it in the "
+                "rules view if it is no longer wanted")
+        self.assertEqual(printed, [
+            "control-plane: removed 5 seeded GitHub rule(s) from 'sandbox', each "
+            "audited as revoked",
+            kept.format("allow", "gist.github.com"),
+            kept.format("deny", "release-assets.githubusercontent.com"),
+            kept.format("allow", r"forged\nline.github.com")])
+
+    def test_the_agent_is_held_on_every_host_no_operator_rule_covers(self):
+        self._full_store("github-seed-decide.db")
+        self.assertEqual(cp.policy._decide("GitHub.com", CLASS)[0], "allow")
+        self._migrate()
+        for host in ("github.com", "GitHub.com", "api.github.com", "codeload.github.com",
+                     "raw.githubusercontent.com", "objects.githubusercontent.com"):
+            with self.subTest(host=host):
+                self.assertEqual(cp.policy._decide(host, CLASS)[0], "hold")
+        self.assertEqual(cp.policy._decide("gist.github.com", CLASS)[0], "allow")
+        self.assertEqual(cp.policy._decide("github.com", "git")[0], "allow")
+
+    def test_a_second_start_changes_nothing(self):
+        self._full_store("github-seed-again.db")
+        cp.store._init_db()
+        everything = ("SELECT * FROM rules", "SELECT * FROM audit")
+        first = [self._rows(sql) for sql in everything]
+        cp.store._init_db()
+        self.assertEqual([self._rows(sql) for sql in everything], first)
+        self.assertEqual(self._rows("PRAGMA user_version"), [(cp.store.SCHEMA_VERSION,)])
+
+    def test_an_operators_rule_for_a_seeded_host_is_kept_and_not_audited(self):
+        # A store whose seed never loaded: the operator wrote what the seed would have.
+        rule = ("codeload.github.com", "allow", "operator", CLASS)
+        wide = (".githubusercontent.com", "allow", "operator", CLASS)
+        apex = ("github.com", "allow", "operator", CLASS)
+        self._v20_store("github-seed-operator.db", [rule, wide, apex])
+        printed = self._migrate()
+        self.assertEqual(self._rules(), [rule, wide, apex])
+        self.assertEqual(self._rows("SELECT * FROM audit"), [])
+        self.assertIn("removed 0 seeded", printed[0])
+        self.assertEqual([line.split()[6] for line in printed[1:]],
+                         [rule[0], wide[0], apex[0]])
+
+    def test_a_migrated_and_a_fresh_store_have_one_schema(self):
+        schema = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name"
+        self._full_store("github-seed-schema-migrated.db")
+        cp.store._init_db()
+        migrated = self._rows(schema)
+        self._use_store("github-seed-schema-fresh.db")
+        cp.store._init_db()
+        self.assertEqual(migrated, self._rows(schema))
+
+
+class CommittedSeedTests(_FreshStoreTestCase):
+    """``policies/egress-allowlist.txt`` itself, loaded into a fresh store."""
+
+    def test_a_fresh_store_allows_the_agent_no_github_host(self):
+        self._use_store("committed-seed.db")
+        self.addCleanup(setattr, cp.store, "SEED_PATH", cp.store.SEED_PATH)
+        cp.store.SEED_PATH = str(ROOT / "policies" / "egress-allowlist.txt")
+        cp.store._init_db()
+        self.assertGreater(cp.store._seed_if_empty(), 0)
+        with cp.store._connect() as conn:
+            patterns = [r["pattern"] for r in conn.execute("SELECT pattern FROM rules")]
+        self.assertEqual([p for p in patterns if "github" in p], [])
+        self.assertEqual(cp.policy._decide("GitHub.com", CLASS)[0], "hold")
+        self.assertEqual(cp.policy._decide("api.anthropic.com", CLASS)[0], "allow")
+
+
 class SeedTests(_CPTestCase):
     def test_seed_loads_lowercased_allow_rules_and_is_idempotent(self):
         seed = os.path.join(_TMP, "seed.txt")
@@ -15273,9 +15411,8 @@ class PushSurfaceMigrationTests(_FreshStoreTestCase):
                 "SELECT type, name, sql FROM sqlite_master "
                 "WHERE tbl_name='push_approvals'"))
 
-    def test_v20_is_the_current_step(self):
-        self.assertEqual(cp.store.SCHEMA_VERSION, 20)
-        self.assertEqual(cp.store._STEPS[-1][:2], (20, "the push surface"))
+    def test_v20_is_the_twentieth_step(self):
+        self.assertEqual(cp.store._STEPS[19][:2], (20, "the push surface"))
 
     def test_the_step_alone_makes_the_table_and_keeps_the_rows(self):
         self._v19_store("push-steps-only.db")
@@ -15289,7 +15426,8 @@ class PushSurfaceMigrationTests(_FreshStoreTestCase):
                 "SELECT COUNT(*) FROM push_approvals").fetchone()[0], 0)
             self.assertEqual(conn.execute(
                 "SELECT pattern FROM repo_rules").fetchone()[0], "github.com/a/b")
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 20)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0],
+                             cp.store.SCHEMA_VERSION)
 
     def test_a_migrated_and_a_fresh_store_agree(self):
         self._v19_store("push-agree-migrated.db")

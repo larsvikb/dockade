@@ -1,19 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Five blocks of ``init-firewall.sh``: the :53 allow rules, the GitHub ranges, the
-allowed-domains loop, the host gateway allow and the git service's grant with its
-github.com rewrites.
+"""Four blocks of ``init-firewall.sh``: the :53 allow rules, the standalone allowlist
+(its allowed-domains loop also on its own), the host gateway allow and the git service's
+grant with its github.com rewrites.
 
 Only the blocks run, lifted out of the script: the rest arms a firewall as root.
-bash and jq run for real (the GitHub block's jq filter is under test), and so does
-git, writing a temporary file in place of ``/etc/gitconfig``; iptables, ipset, curl,
-aggregate, dig and ip are stubbed as shell functions that log what they are given or
-answer per domain or per case. The CI image has no ``aggregate``, so it is stubbed
-both as a passthrough and as failing, which covers both arms of the script's ``||``
-fallback.
+bash runs for real, and so does git, writing a temporary file in place of
+``/etc/gitconfig``; iptables, ipset, curl, dig and ip are stubbed as shell functions
+that log what they are given or answer per domain or per case.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -26,7 +22,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (ROOT / "sandbox-common" / "init-firewall.sh").read_text()
 
 _BASH = shutil.which("bash")
-_JQ = shutil.which("jq")
 _GIT = shutil.which("git")
 # Missing tools SKIP on a dev machine and FAIL under DOCKADE_REQUIRE_TOOLS, which CI
 # sets — as in tests/test_launcher_lib.py.
@@ -51,10 +46,10 @@ def _dns_block(resolv_conf: Path) -> str:
     return swapped
 
 
-def _github_block() -> str:
-    return _lift(r"^    _sane_cidr\(\) \{.*?"
-                 r'^        echo "WARNING: could not fetch GitHub IP ranges"\n    fi\n',
-                 "GitHub ranges block")
+def _standalone_block() -> str:
+    # From the set's creation to the `fi` that closes the mode branch.
+    return _lift(r"^    if ! ipset create allowed-domains .*?^    done\n(?=fi\n)",
+                 "standalone allowlist block")
 
 
 def _domain_loop() -> str:
@@ -79,7 +74,7 @@ def _run(script: str, env: dict[str, str], cwd: str) -> subprocess.CompletedProc
         capture_output=True, text=True, timeout=60)
 
 
-@unittest.skipUnless((_BASH and _JQ) or _STRICT, "bash or jq is not installed")
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
 class DnsAllowTests(unittest.TestCase):
 
     def _rules(self, direct_egress: int, nameservers: list[str], upstream: str) -> list[str]:
@@ -112,41 +107,36 @@ class DnsAllowTests(unittest.TestCase):
         self.assertEqual(rules, self._expected("127.0.0.11"))
 
 
-_V4_SANE = ["140.82.112.0/20", "192.30.252.0/22", "185.199.108.0/22"]
-_V4_BAD = "10.0.0.0/8"
-_V6 = ["2a0a:a440::/29", "2606:50c0::/32"]
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class StandaloneAllowlistTests(unittest.TestCase):
+    """What standalone mode may reach directly: the listed names' addresses, no GitHub
+    host among them, and no range fetched from anywhere."""
 
-
-@unittest.skipUnless((_BASH and _JQ) or _STRICT, "bash or jq is not installed")
-class GithubRangesTests(unittest.TestCase):
-
-    def _run_block(self, aggregate: str) -> tuple[list[str], str]:
-        meta = {"web": [_V4_SANE[0], _V6[0]], "api": [_V4_SANE[1], _V4_BAD],
-                "git": [_V4_SANE[2], _V6[1]]}
+    def test_only_the_listed_names_are_added_and_none_is_githubs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "meta.json").write_text(json.dumps(meta))
-            log = Path(tmp) / "ipset.log"
-            stubs = (f"curl() {{ cat {Path(tmp) / 'meta.json'}; }}\n"
-                     f'ipset() {{ local IFS=" "; echo "$*" >> {log}; }}\n'
-                     f"aggregate() {{ {aggregate}; }}\n")
-            proc = _run(stubs + _github_block(), dict(os.environ), tmp)
+            err, queries, log, fetched = (Path(tmp) / n for n in (
+                "ipset.err", "dig.log", "ipset.log", "curl.log"))
+            block = _standalone_block()
+            self.assertEqual(block.count("/tmp/ipset.err"), 2)  # noqa: S108 (read, not used)
+            block = block.replace("/tmp/ipset.err", str(err))  # noqa: S108
+            stubs = (f'ipset() {{ local IFS=" "; echo "$*" >> {log}; }}\n'
+                     f'curl() {{ echo called >> {fetched}; }}\n'
+                     f'dig() {{ echo "${{!#}}" >> {queries}; '
+                     f'echo "${{!#}}. 60 IN A 192.0.2.$(wc -l < {queries})"; }}\n')
+            proc = _run(stubs + block, dict(os.environ), tmp)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            added = log.read_text().splitlines() if log.exists() else []
-            return added, proc.stdout
+            names = queries.read_text().splitlines()
+            added = log.read_text().splitlines()
+            self.assertFalse(fetched.exists(), "the block fetched something")
+        self.assertIn("api.anthropic.com", names)
+        self.assertEqual([n for n in names if "github" in n], [])
+        self.assertEqual(added, ["create allowed-domains hash:net"]
+                         + [f"add allowed-domains 192.0.2.{n + 1}"
+                            for n in range(len(names))])
 
-    def _check(self, aggregate: str) -> None:
-        added, out = self._run_block(aggregate)
-        self.assertEqual(sorted(added),
-                         sorted(f"add allowed-domains {c}" for c in _V4_SANE))
-        self.assertIn(f"skipping suspicious GitHub CIDR: {_V4_BAD}", out)
-        for prefix in _V6:
-            self.assertNotIn(prefix, out)
-
-    def test_aggregate_passthrough_gets_only_ipv4(self):
-        self._check("cat")
-
-    def test_failing_aggregate_falls_back_to_ipv4_only(self):
-        self._check("cat >/dev/null; return 1")
+    def test_the_set_is_filled_nowhere_else(self):
+        self.assertEqual(SCRIPT.count("ipset add "), _standalone_block().count("ipset add "))
+        self.assertNotIn("api.github.com", SCRIPT)
 
 
 # A dig stub answering per domain with these stdout lines and this exit status. The

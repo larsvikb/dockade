@@ -58,7 +58,8 @@ cd /path/to/dockade && make up   # or by hand, making the secrets directories fi
 Step 1 is optional: without it, `run-claude-sandbox.sh` still runs the sandbox
 **standalone** (direct egress governed by the in-container firewall, no proxy
 audit). Standalone needs kernel ipset support, which stock WSL2 kernels lack —
-there, bring the infra up and use the proxy path. With the infra up, the launcher auto-detects the proxy, routes the
+there, bring the infra up and use the proxy path. A standalone sandbox cannot reach
+GitHub, so fetch on the host. With the infra up, the launcher auto-detects the proxy, routes the
 sandbox's HTTP(S) through it, and allowlists it in the firewall. You can start
 **several sandboxes** against one proxy — each gets a unique name (override with
 `SANDBOX_NAME`). Held requests are approved, and the audit trail browsed, in the UI
@@ -607,7 +608,7 @@ authorization error instead of the reason. A governed sandbox launched while it 
 is pointed at it: its boot rewrites every `https://github.com/`, `git@github.com:` and
 `ssh://git@github.com/` remote to the service in `/etc/gitconfig`, so `git fetch` on an
 SSH-remote checkout works there. The rewrite is a convenience, not the boundary: a
-fetch that steps around it reaches GitHub through the proxy's own rules. A service
+fetch that steps around it is held by the proxy like any unknown host. A service
 started after the sandbox goes unused until the sandbox is relaunched.
 
 - **Allow your own repos ahead** with a repo rule. Claude Code fetches the default

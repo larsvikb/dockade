@@ -462,17 +462,22 @@ def _forbidden_nets(var: str, value: str,
 
     An unparseable entry is FATAL, as it is in the egress addon's ``_parsed``: these
     lists are short and dropping any entry silently removes the guard. A typo in a
-    hand-set override must not read as "nothing is forbidden"."""
+    hand-set override must not read as "nothing is forbidden", and neither may an
+    empty list."""
     nets = []
     for raw in (part.strip() for part in value.split(",")):
         if not raw:
             continue
         try:
-            nets.append(ipaddress.ip_network(raw, strict=False))
+            nets.append(ipaddress.ip_network(raw))
         except ValueError as exc:
             raise SystemExit(
                 f"control-plane: {var} entry {raw!r} is not a CIDR ({exc}), so the "
                 f"bind guard cannot be evaluated. Refusing to start (fail closed).") from exc
+    if not nets:
+        raise SystemExit(
+            f"control-plane: {var} is empty, so the bind guard cannot be evaluated. "
+            f"Refusing to start (fail closed).")
     return tuple(nets)
 
 
@@ -525,25 +530,30 @@ def _manage_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, 
 def _manage_admitted() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
     """Who the management listener answers: ``CONTROL_MANAGE_FROM`` and its own
     address, the source of a ``docker exec control-plane`` call to a route the relay
-    does not forward. A hostname bind adds nothing, as ``_bind_within`` resolves none."""
+    does not forward."""
+    return (*_manage_from_nets(), ipaddress.ip_network(_manage_address()))
+
+
+def _bind_address(var: str, bind: str, instead: str,
+                  ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """``bind`` as the address the guards test (``var`` names it for the error, and
+    ``instead`` says what to set).
+
+    A name is refused, not resolved: resolving it would make the guard depend on DNS,
+    which is the class of check the relay guard exists because it cannot trust, and
+    letting it through would check nothing, since ``localhost`` and the service's own
+    name bind."""
     try:
-        own = (ipaddress.ip_network(ipaddress.ip_address(MANAGE_BIND)),)
-    except ValueError:
-        own = ()
-    return (*_manage_from_nets(), *own)
+        return ipaddress.ip_address(bind)
+    except ValueError as exc:
+        raise SystemExit(
+            f"control-plane: {var}={bind!r} is not an IP address, and a name is not "
+            f"resolved, since the bind guard would then trust DNS. Bind "
+            f"{instead} instead. Refusing to start (fail closed).") from exc
 
 
-def _bind_within(bind: str, net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
-    """Whether ``bind`` names an address inside ``net``.
-
-    A bind that is not an address at all — a hostname, or a wildcard the caller has
-    already rejected — is not "inside" anything and answers False. Resolving a name
-    here would make the guard depend on DNS, which is the class of check the relay
-    guard exists because it cannot trust."""
-    try:
-        return ipaddress.ip_address(bind) in net
-    except ValueError:
-        return False
+def _manage_address() -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    return _bind_address("CONTROL_MANAGE_BIND", MANAGE_BIND, "the control-net address")
 
 
 def _assert_listeners_separated() -> None:
@@ -555,7 +565,8 @@ def _assert_listeners_separated() -> None:
     nothing downstream can detect it (the shape of the proxy's
     ``_assert_guard_configured``). There are three ways to do it: a wildcard, an
     address on an enforcer's network, and a shared port. Every one-address bind gets
-    all three checks."""
+    all three checks. A bind that is a name, which the address check cannot read, is
+    refused on every listener, the authorize one included."""
     if MANAGE_BIND in _WILDCARDS:
         raise SystemExit(
             f"control-plane: CONTROL_MANAGE_BIND={MANAGE_BIND!r} is a wildcard, "
@@ -577,10 +588,18 @@ def _assert_listeners_separated() -> None:
             f"edge between enforcers that can raise git cards under the shared hold "
             f"caps. Bind the git-authorize-net address instead. Refusing to start "
             f"(fail closed).")
+    manage_address = _manage_address()
+    tool_address = _bind_address("CONTROL_TOOL_BIND", TOOL_BIND,
+                                 "the tool-authorize-net address")
+    git_address = _bind_address("CONTROL_GIT_BIND", GIT_BIND,
+                                "the git-authorize-net address")
+    if AUTHORIZE_BIND not in _WILDCARDS:
+        # Not the authorize-net address: compose's healthcheck probes loopback.
+        _bind_address("CONTROL_AUTHORIZE_BIND", AUTHORIZE_BIND, "the wildcard 0.0.0.0")
     # The same mistake spelled as an address on an enforcer's network, which a
     # wildcard test misses.
     for net in _forbidden_manage_nets():
-        if _bind_within(MANAGE_BIND, net):
+        if manage_address in net:
             raise SystemExit(
                 f"control-plane: CONTROL_MANAGE_BIND={MANAGE_BIND!r} is inside {net}, "
                 f"which is an enforcer's network — serving the management API "
@@ -589,7 +608,7 @@ def _assert_listeners_separated() -> None:
                 f"it. Bind the control-net address instead. Refusing to start "
                 f"(fail closed).")
     for net in _forbidden_tool_nets():
-        if _bind_within(TOOL_BIND, net):
+        if tool_address in net:
             raise SystemExit(
                 f"control-plane: CONTROL_TOOL_BIND={TOOL_BIND!r} is inside {net}, "
                 f"which is another enforcer's network — serving the claim endpoint "
@@ -597,7 +616,7 @@ def _assert_listeners_separated() -> None:
                 f"nothing downstream can detect it. Bind the tool-authorize-net "
                 f"address instead. Refusing to start (fail closed).")
     for net in _forbidden_git_nets():
-        if _bind_within(GIT_BIND, net):
+        if git_address in net:
             raise SystemExit(
                 f"control-plane: CONTROL_GIT_BIND={GIT_BIND!r} is inside {net}, "
                 f"which is another listener's network — serving git holds there is "
@@ -628,16 +647,16 @@ def _assert_listeners_separated() -> None:
     # still fails as today (the peer cannot connect) rather than here. This catches
     # 0.0.0.0/0 or a widened /12 at runtime.
     single_binds = (
-        ("CONTROL_MANAGE_BIND", MANAGE_BIND),
-        ("CONTROL_TOOL_BIND", TOOL_BIND),
-        ("CONTROL_GIT_BIND", GIT_BIND),
+        ("CONTROL_MANAGE_BIND", manage_address),
+        ("CONTROL_TOOL_BIND", tool_address),
+        ("CONTROL_GIT_BIND", git_address),
     )
     for net in _authorize_from_nets():
-        for var, bind in single_binds:
-            if _bind_within(bind, net):
+        for var, address in single_binds:
+            if address in net:
                 raise SystemExit(
                     f"control-plane: CONTROL_AUTHORIZE_FROM entry {net} contains "
-                    f"{var}={bind!r}, which is another listener's network — the "
+                    f"{var}={address}, which is another listener's network — the "
                     f"authorize listener must refuse peers on other bridges. "
                     f"Refusing to start (fail closed).")
     # Overlap, not containment of a bind: one admitted enforcer address is enough to

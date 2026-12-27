@@ -2439,6 +2439,11 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
         self.assertIsNotNone(default, "could not find the LIFELINE_CIDRS default")
         listed = {c.strip() for c in default.group(1).split(",")}
         self.assertEqual(listed, {_pool_of("sandbox-net")})
+        override = _environment_of("egress-proxy").get("EGRESS_LIFELINE_CIDRS")
+        if override is not None:
+            self.assertEqual({c.strip() for c in override.split(",")},
+                             {_pool_of("sandbox-net")},
+                             "compose overrides EGRESS_LIFELINE_CIDRS with another range")
 
     def test_no_other_network_is_inside_the_lifeline_range(self):
         # The assertion the one above cannot make on its own: equality with
@@ -2680,6 +2685,19 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
                                     "test_no_other_network_is_inside_the_lifeline_range")
         self.assertIsNotNone(failure, "a control network in the lifeline range passes")
         self.assertIn(self.NETWORK, failure)
+
+    def test_a_lifeline_override_must_be_the_sandbox_pool(self):
+        url = "      EGRESS_CONTROL_PLANE_URL: http://control-plane:8091\n"
+
+        def overridden(cidr: str) -> str | None:
+            return self.failure_with(
+                _swap(url, f"{url}      EGRESS_LIFELINE_CIDRS: {cidr}\n"),
+                RelayGuardAgreesWithComposeTests,
+                "test_the_lifeline_range_is_the_sandbox_pool")
+        failure = overridden(_subnet_of("sandbox-net"))
+        self.assertIsNotNone(failure, "an override of the whole subnet passes")
+        self.assertIn("compose overrides EGRESS_LIFELINE_CIDRS", failure)
+        self.assertIsNone(overridden(_pool_of("sandbox-net")))
 
     def test_each_moved_control_network_fails_every_guard_but_its_exclusion(self):
         lifeline = (RelayGuardAgreesWithComposeTests,

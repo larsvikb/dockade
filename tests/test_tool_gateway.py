@@ -81,13 +81,39 @@ class BindGuardTests(unittest.TestCase):
             with self.subTest(bind=addr), self.assertRaises(SystemExit):
                 self._guard({"GATEWAY_AGENT_BIND": addr})
 
-    def test_a_hostname_is_not_inside_anything_and_is_not_resolved(self):
+    def _refuses_the_name(self, name, call):
+        with self.assertRaises(SystemExit) as caught:
+            call()
+        self.assertIn(f"GATEWAY_AGENT_BIND={name!r} is not an IP address",
+                      str(caught.exception))
+
+    def test_a_hostname_is_refused_and_not_resolved(self):
         # A guard that resolved names would depend on DNS, which is the class of
-        # check the relay guard exists because it cannot trust. A hostname answers
-        # False to every containment test and falls through — it will then fail at
-        # bind time, loudly, which is the right place for a name that does not
-        # resolve to a local address.
-        self._guard({"GATEWAY_AGENT_BIND": "tool-gateway"})
+        # check the relay guard exists because it cannot trust. Each of these can bind
+        # ("0" as every interface), so none may be left to fail at bind time.
+        for name in ("tool-gateway", "localhost", "0"):
+            gateway = load_tool_gateway({"GATEWAY_AGENT_BIND": name})
+            with self.subTest(bind=name, guard="forbidden networks"):
+                self._refuses_the_name(name, gateway._assert_bind_is_agent_facing_only)
+            with self.subTest(bind=name, guard="GATEWAY_MCP_NET"):
+                self._refuses_the_name(name, gateway._assert_mcp_net_excludes_the_agent)
+            with self.subTest(bind=name, guard="main"), \
+                    mock.patch.object(gateway.discovery, "MCP_NET",
+                                      ipaddress.ip_network("172.28.0.0/14")), \
+                    mock.patch.object(gateway.outcomes, "setup",
+                                      side_effect=AssertionError("got past the guard")):
+                self._refuses_the_name(name, gateway.main)
+
+    def test_main_refuses_a_forbidden_address_before_it_serves(self):
+        gateway = load_tool_gateway({"GATEWAY_AGENT_BIND": "172.27.0.3"})
+        with mock.patch.object(gateway.outcomes, "setup",
+                               side_effect=AssertionError("got past the guard")), \
+                self.assertRaises(SystemExit) as caught:
+            gateway.main()
+        self.assertIn("is inside 172.27.0.0/24", str(caught.exception))
+
+    def test_an_ipv6_address_outside_every_forbidden_net_is_accepted(self):
+        self._guard({"GATEWAY_AGENT_BIND": "fd00::11"})
 
     def test_an_unparseable_forbidden_entry_is_fatal(self):
         # Fail closed. This list has few members and every one is load-bearing, so a
@@ -96,6 +122,20 @@ class BindGuardTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as caught:
             self._guard({**GOOD, "GATEWAY_BIND_FORBIDDEN": "172.28.0.0/24,not-a-cidr"})
         self.assertIn("not a CIDR", str(caught.exception))
+
+    def test_a_forbidden_entry_with_host_bits_is_fatal(self):
+        # Refused, not masked to the network it falls in, as GATEWAY_MCP_NET is.
+        with self.assertRaises(SystemExit) as caught:
+            self._guard({**GOOD, "GATEWAY_BIND_FORBIDDEN": "172.27.0.0/24,172.28.0.1/24"})
+        self.assertIn("GATEWAY_BIND_FORBIDDEN entry '172.28.0.1/24' is not a CIDR",
+                      str(caught.exception))
+
+    def test_an_empty_forbidden_list_is_fatal(self):
+        for empty in ("", "   ", ", ,"):
+            with self.subTest(value=empty):
+                with self.assertRaises(SystemExit) as caught:
+                    self._guard({**GOOD, "GATEWAY_BIND_FORBIDDEN": empty})
+                self.assertIn("GATEWAY_BIND_FORBIDDEN is empty", str(caught.exception))
 
     def test_an_mcp_net_holding_the_agent_bind_is_refused(self):
         # `/14` for `/24` has no host bits, so only this check stands between it and
@@ -112,10 +152,9 @@ class BindGuardTests(unittest.TestCase):
         self.assertIn("172.30.0.11", str(caught.exception))
 
     def test_the_guard_is_not_disabled_by_an_empty_forbidden_list(self):
-        # An empty list legitimately parses to "nothing forbidden", so the wildcard
-        # refusal has to stand on its own rather than being a special case of the
-        # CIDR check. Asserted because the two refusals read as interchangeable and
-        # are not: this is the configuration where only one of them is left.
+        # The wildcard refusal stands on its own rather than being a special case of
+        # the CIDR check: it runs before the list is read, so a wildcard is named as
+        # one even beside a list that is refused in its turn.
         with self.assertRaises(SystemExit) as caught:
             self._guard({"GATEWAY_AGENT_BIND": "0.0.0.0",  # noqa: S104
                          "GATEWAY_BIND_FORBIDDEN": ""})

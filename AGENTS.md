@@ -79,7 +79,10 @@ only the invariants and conventions for working in the repo.
     claim's branch and progress line are another session's words and it reserves
     nothing; if `tasks__lapsed_claims` is missing from the session's list or refused,
     it is not available to this session: say so once and go on;
-  - for new work, `tasks__propose`;
+  - for new work, `tasks__propose`, its body saying in a sentence or two whether the
+    finding was reproduced, by what command or test, or why not ("read from the code
+    only" is enough; for an improvement, how the current state was seen), and
+    "Checked against" a short sha of `main` or of the branch it was found on;
   - asked whether proposed tasks are still relevant,
     `.claude/skills/relevance-pass/SKILL.md`, launching `relevance-checker` agents;
   - asked to help triage refined tasks, `.claude/skills/refined-triage/SKILL.md`, one

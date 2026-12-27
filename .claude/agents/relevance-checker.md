@@ -92,7 +92,12 @@ For each assigned task id:
    body, plan, and operator answers are the spec.
 2. **What has landed since filing:** run `git log` over the task's paths and related
    files/symbols since it was filed to catch fixes that already landed, including a
-   commit that fixed the defect only in part.
+   commit that fixed the defect only in part. Where the body names a commit it was
+   checked against, at filing ("Checked against <sha>") or in a later
+   `Relevance check (YYYY-MM-DD, <sha>)` heading, start from the latest one:
+   `git log <sha>..HEAD -- <paths>`. Where it names none, or `git log` refuses the sha
+   as unknown, start from the filing time. An empty log is the ordinary "nothing
+   landed" answer, not a reason to fall back.
 3. **Current lines and symbols:** verify every file path, symbol, line number, and claim
    in the body against `HEAD` (never copy line numbers from the task body without
    checking). In the report, cite a symbol (a function, class, test, or section name)

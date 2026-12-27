@@ -122,8 +122,9 @@ them to the maintainer after triage, since a fix can change what the host must c
   reproducing the text. It is not a finding: it is not triaged or verified and moves
   no verdict.
 - Propose what is left over in the registry with `tasks__propose`, with a severity and
-  a kind, searching and folding as its description says. Ignored web text is not
-  proposed, nor noted anywhere but the record below.
+  a kind, searching and folding as its description says, each body saying whether the
+  finding was reproduced and on which commit, as AGENTS.md's `tasks__propose` bullet
+  asks. Ignored web text is not proposed, nor noted anywhere but the record below.
 - Post the review's record on its task with `tasks__add_note`, not flagged for the
   operator, once triage and any host checks the review led to are done, from whichever
   checkout you are in: it takes no token and works in any state, so a commit reviewed

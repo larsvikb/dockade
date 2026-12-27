@@ -1329,6 +1329,18 @@ class JdkVariantDocTests(unittest.TestCase):
                 self.assertEqual(set(re.findall(r"/opt/junit/\S+?\.jar", text)), {self.jar()})
 
 
+class CheckedAgainstPhraseTests(unittest.TestCase):
+    """AGENTS.md tells a proposer to name its commit as "Checked against" a sha, and
+    relevance-checker.md step 2 looks for that phrase to start its ``git log``: a
+    rewording on either side leaves the checker reading every task from its filing
+    time, with nothing failing."""
+
+    def test_the_proposer_writes_the_phrase_the_checker_looks_for(self):
+        for name in ("AGENTS.md", ".claude/agents/relevance-checker.md"):
+            with self.subTest(file=name):
+                self.assertIn('"Checked against', (ROOT / name).read_text())
+
+
 class TierFolderListTests(unittest.TestCase):
     """The operator's per-tier folders in the config home, as the docs list them, are
     exactly ``_SC_TIERS`` in ``sandbox-lib.sh``.

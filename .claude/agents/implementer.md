@@ -53,8 +53,9 @@ session's; they are not containment.
 7. **After each commit,** `tasks__update` with the token and a one-line progress
    message.
 8. **File what lies outside the task.** For each such finding, `tasks__search_tasks`;
-   then `tasks__add_note` on the task it belongs to, or `tasks__propose` a new one. A
-   finding only mentioned in your report is lost.
+   then `tasks__add_note` on the task it belongs to, or `tasks__propose` a new one, its
+   body saying whether the finding was reproduced and on which commit, as AGENTS.md's
+   `tasks__propose` bullet asks. A finding only mentioned in your report is lost.
 
 Review findings may come back by `SendMessage` (`review-before-push`, step 4): fix them,
 run step 5 over the fix, amend while the commit is unpushed, and `tasks__update` again.

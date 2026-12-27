@@ -57,6 +57,14 @@ class RuleRevokeRequest(RuleExpectation):
     pass
 
 
+# How a seed rule changes, for every refusal of one. The page says the same in its own
+# copies (egress-rules.js, index.html), and the tests hold each to one wording.
+_SEED_RULE_CHANGE = (
+    "Editing policies/egress-allowlist.txt and rebuilding changes only a fresh store; "
+    "changing or retiring a seed rule on an existing store takes a migration shipped "
+    "with the code.")
+
+
 def _landing_words(conn, pattern: str, client_class: str) -> tuple[str, list[str]]:
     """Where the hosts ``pattern`` names land now, in ``policy._decide``'s words for
     an audit reason, and the decisions alone, one per host or subtree named. Asked
@@ -186,14 +194,14 @@ def create_rule(req: RuleCreateRequest, request: Request) -> JSONResponse:
         if existing is not None and existing["action"] != action:
             # The UI shows `detail` verbatim, so it names a fix that works: a seed rule
             # can be neither edited nor revoked here.
-            fix = ("Change it in policies/egress-allowlist.txt"
-                   if existing["source"] == "seed" else "Edit it, or revoke it first")
+            fix = (f"{_SEED_RULE_CHANGE} Or write a different pattern."
+                   if existing["source"] == "seed" else
+                   "Edit it, or revoke it first, or write a different pattern.")
             return JSONResponse(
                 {"ok": False,
                  "detail": f"a standing rule for {pattern!r} already exists for client "
                            f"class {client_class!r} and {existing['action']}s it; "
-                           f"nothing here replaces a rule. {fix}, or write a "
-                           f"different pattern.",
+                           f"nothing here replaces a rule. {fix}",
                  "conflict": {"id": existing["id"], "pattern": pattern,
                               "action": existing["action"], "source": existing["source"],
                               "client_class": client_class}},
@@ -273,7 +281,7 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request) -> JSONRespo
             return JSONResponse(
                 {"ok": False,
                  "detail": f"{row['pattern']} came from the policy seed and cannot be "
-                           f"edited here — edit policies/egress-allowlist.txt"},
+                           f"edited here. {_SEED_RULE_CHANGE}"},
                 status_code=403)
         if row["pattern"] == pattern and row["action"] == action:
             # Already in force: a non-write, as in ``create_rule``, so no audit row
@@ -324,12 +332,11 @@ def revoke_rule(rule_id: int, req: RuleRevokeRequest,
     """Remove one operator-created rule.
 
     **Seed rules are refused here, not merely hidden in the UI.** Their source of
-    truth is ``policies/egress-allowlist.txt``, reviewed and versioned, which a click
-    must not leave disagreeing with the store. It also closes a trap:
-    ``store._seed_if_empty`` re-reads the file whenever the table is empty, so if every
-    rule could be revoked, the next restart would bring the whole seed back. Retiring
-    a transitional seed entry is therefore a migration shipped with the code that
-    replaces it.
+    truth is versioned and reviewed, and a click must not leave the store disagreeing
+    with it: ``policies/egress-allowlist.txt`` for a fresh store, and a migration
+    shipped with the code for an existing one. It also closes a trap: a boot loads the
+    file whenever the table is empty, so if every rule could be revoked, the next
+    restart would bring the whole seed back.
 
     Deletion, not a tombstone: the audit row is the history, and dead rows would have
     to be filtered by every reader, ``policy._decide`` included. A stale revoke is
@@ -352,7 +359,7 @@ def revoke_rule(rule_id: int, req: RuleRevokeRequest,
             return JSONResponse(
                 {"ok": False,
                  "detail": f"{row['pattern']} came from the policy seed and cannot "
-                           f"be revoked here — edit policies/egress-allowlist.txt"},
+                           f"be revoked here. {_SEED_RULE_CHANGE}"},
                 status_code=403)
         if not conn.execute(f"DELETE FROM rules WHERE {_RULE_AS_CHECKED}",  # noqa: S608
                             _as_checked(rule_id, row)).rowcount:

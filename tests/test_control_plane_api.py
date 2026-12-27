@@ -3,7 +3,7 @@
 (``control-plane/app.py`` and the ``api_*`` surfaces it mounts): the ``authorize``
 handler's allow/deny/hold orchestration (including the timeout-defaults-to-deny path
 and the resolve-wakes-the-waiter handshake), the ``resolve`` handler (persist-writes-a-
-rule, bad-action, and the already-resolved race), and ``_seed_if_empty``.
+rule, bad-action, and the already-resolved race), and the seed's load at boot.
 
 Feasible dependency-free because the FastAPI stub (``tests/_loader.py``) leaves
 the decorated handlers as plain callables, so we invoke ``authorize`` / ``resolve``
@@ -68,6 +68,13 @@ def setUpModule():
 # one place rather than in every fixture.
 CLASS = cp.store.LEGACY_CLIENT_CLASS
 CLASS_IP = "172.30.0.130"
+
+#: The whole of what every refusal of a seed rule tells the operator to do. The page's
+#: copies are held to the same words in tests/test_control_plane_ui_js.py.
+SEED_RULE_CHANGE = (
+    "Editing policies/egress-allowlist.txt and rebuilding changes only a fresh store; "
+    "changing or retiring a seed rule on an existing store takes a migration shipped "
+    "with the code.")
 
 #: Every module that answers a request, as one text: app.py and the ``api_*`` surfaces
 #: it mounts. For the source-reading guards, which must see every handler wherever it
@@ -1294,19 +1301,21 @@ class RevokeRuleTests(_CPTestCase):
     def test_a_seed_rule_is_refused_by_the_backend(self):
         """Refused HERE, not merely hidden in the UI. The UI is a convenience layer
         over a backend that validates every input — and this particular refusal also
-        guards a trap: `_seed_if_empty` re-reads the seed file whenever the rules
-        table is empty, so a store whose every rule could be revoked would resurrect
-        the entire seed allowlist on the next restart."""
+        guards a trap: a boot loads the seed file whenever the rules table is
+        empty, so a store whose every rule could be revoked would resurrect the entire
+        seed allowlist on the next restart."""
         rid = self._rule("pypi.org", "allow", source="seed")
         resp = _revoke_rule(rid, _FakeRequest())
         self.assertEqual(resp.status_code, 403)
         self.assertIn("pypi.org", self._patterns())
 
-    def test_the_refusal_says_where_to_change_it_instead(self):
-        # A refusal with no next step is a dead end; the seed file IS the next step.
+    def test_the_refusal_says_how_it_changes_instead(self):
+        # A refusal with no next step is a dead end; a migration IS the next step.
         rid = self._rule("pypi.org", "allow", source="seed")
-        body = _revoke_rule(rid, _FakeRequest()).body
-        self.assertIn("egress-allowlist.txt", json.dumps(body))
+        self.assertEqual(
+            _revoke_rule(rid, _FakeRequest()).body["detail"],
+            f"pypi.org came from the policy seed and cannot be revoked here. "
+            f"{SEED_RULE_CHANGE}")
 
     def test_the_rules_table_can_never_be_emptied_by_revocation(self):
         """The property that makes the seed refusal load-bearing rather than
@@ -1317,7 +1326,8 @@ class RevokeRuleTests(_CPTestCase):
             _revoke_rule(rid, _FakeRequest())
         self.assertEqual(self._patterns(), {"seeded.example"})
         # And therefore a restart does not re-seed.
-        self.assertEqual(cp.store._seed_if_empty(), 0)
+        self.assertEqual(cp.store._seed_if_empty(["reseeded.example"]), 0)
+        self.assertEqual(self._patterns(), {"seeded.example"})
 
     def test_an_unknown_id_is_a_404_not_a_silent_success(self):
         self.assertEqual(
@@ -1753,7 +1763,7 @@ class CreateRuleTests(_CPTestCase):
     def test_the_source_is_server_set_and_not_caller_supplied(self):
         """'seed' is the value ``revoke_rule`` refuses to delete, so a caller that
         could set it could write an UNREVOCABLE rule — and one that would also stop
-        ``_seed_if_empty`` from ever re-reading the file, since the table is no longer
+        every later boot from loading the seed file, since the table is no longer
         empty. The model has no such field; this asserts the model stays that way."""
         req = cp.api_egress.RuleCreateRequest(pattern="sneaky.example", action="allow",
                                               client_class=CLASS, source="seed")
@@ -1810,18 +1820,21 @@ class CreateRuleTests(_CPTestCase):
     def test_the_conflict_names_the_fix_that_works_for_that_rule(self):
         # The UI shows `detail` verbatim, so it has to be advice the operator can take.
         # An operator rule can be edited or revoked; a seed rule can be neither here
-        # (edit_rule and revoke_rule both refuse it), so its fix is the seed file.
+        # (edit_rule and revoke_rule both refuse it), so its fix is a migration.
         _create("evil.example", "block")
         detail = _create("evil.example", "allow").body["detail"]
-        self.assertIn("Edit it, or revoke it first", detail)
+        self.assertTrue(detail.endswith(
+            " nothing here replaces a rule. Edit it, or revoke it first, or write a "
+            "different pattern."), detail)
         with cp.store._connect() as conn:
             conn.execute("INSERT INTO rules(pattern, action, source, created_at, "
                          "client_class) VALUES ('pypi.org', 'allow', 'seed', 0, ?)",
                          (CLASS,))
             conn.commit()
         detail = _create("pypi.org", "block").body["detail"]
-        self.assertIn("policies/egress-allowlist.txt", detail)
-        self.assertNotIn("Edit it", detail)
+        self.assertTrue(detail.endswith(
+            f" nothing here replaces a rule. {SEED_RULE_CHANGE} Or write a different "
+            f"pattern."), detail)
 
     def test_the_same_rule_twice_reports_a_non_write_rather_than_an_error(self):
         # The policy asked for IS the policy — but the response must not claim a write
@@ -1988,13 +2001,16 @@ class EditRuleTests(_CPTestCase):
 
     def test_a_seed_rule_is_refused_by_the_backend(self):
         """Refused for a STRONGER reason than the revoke case. A revoked seed rule at
-        least leaves, and `_seed_if_empty` re-reads the file on the next empty-table
-        start; an edited one stays, deciding, while the reviewed file under version
+        least leaves, and the next boot on an empty table loads the file again; an
+        edited one stays, deciding, while the reviewed file under version
         control says something else about the same host."""
         rid = self._rule("pypi.org", "allow", source="seed")
         resp = self._edit(rid, "evil.example", "allow")
         self.assertEqual(resp.status_code, 403)
-        self.assertIn("egress-allowlist.txt", json.dumps(resp.body))
+        self.assertEqual(
+            resp.body["detail"],
+            f"pypi.org came from the policy seed and cannot be edited here. "
+            f"{SEED_RULE_CHANGE}")
         with cp.store._connect() as conn:
             self.assertEqual(
                 conn.execute("SELECT pattern FROM rules WHERE id=?",
@@ -12667,10 +12683,10 @@ class CommittedSeedTests(_FreshStoreTestCase):
 
     def test_a_fresh_store_allows_the_agent_no_github_host(self):
         self._use_store("committed-seed.db")
-        self.addCleanup(setattr, cp.store, "SEED_PATH", cp.store.SEED_PATH)
-        cp.store.SEED_PATH = str(ROOT / "policies" / "egress-allowlist.txt")
+        # Also what fails `make test` on a committed line the boot would refuse.
+        seed = cp.policy._seed_patterns(str(ROOT / "policies" / "egress-allowlist.txt"))
         cp.store._init_db()
-        self.assertGreater(cp.store._seed_if_empty(), 0)
+        self.assertGreater(cp.store._seed_if_empty(seed), 0)
         with cp.store._connect() as conn:
             patterns = [r["pattern"] for r in conn.execute("SELECT pattern FROM rules")]
         self.assertEqual([p for p in patterns if "github" in p], [])
@@ -12678,25 +12694,122 @@ class CommittedSeedTests(_FreshStoreTestCase):
         self.assertEqual(cp.policy._decide("api.anthropic.com", CLASS)[0], "allow")
 
 
-class SeedTests(_CPTestCase):
-    def test_seed_loads_lowercased_allow_rules_and_is_idempotent(self):
-        seed = os.path.join(_TMP, "seed.txt")
-        with open(seed, "w") as f:
-            f.write("# a comment\n\n Example.COM \n.pypi.org\n")
-        saved = cp.store.SEED_PATH
-        cp.store.SEED_PATH = seed
-        try:
-            n = cp.store._seed_if_empty()
-            self.assertEqual(n, 2)
-            with cp.store._connect() as conn:
-                rows = {(r["pattern"], r["action"], r["source"]) for r in
-                        conn.execute("SELECT pattern, action, source FROM rules")}
-            self.assertEqual(rows, {("example.com", "allow", "seed"),
-                                    (".pypi.org", "allow", "seed")})
-            # Idempotent: a second call is a no-op once rules exist.
-            self.assertEqual(cp.store._seed_if_empty(), 0)
-        finally:
-            cp.store.SEED_PATH = saved
+class SeedTests(_FreshStoreTestCase):
+    """The seed file's way into the rules table: read and validated at every boot,
+    written into an empty table only."""
+
+    def setUp(self):
+        self.db = self._use_store("seed.db")
+        self.addCleanup(setattr, cp.store, "SEED_PATH", cp.store.SEED_PATH)
+        cp.store.SEED_PATH = self.seed = os.path.join(_TMP, "seed.txt")
+
+    def _write(self, text):
+        Path(self.seed).write_text(text, encoding="utf-8")
+
+    def _boot(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cp._bootstrap()
+        return out.getvalue()
+
+    def _rules(self):
+        with cp.store._connect() as conn:
+            return sorted(tuple(r) for r in conn.execute(
+                "SELECT pattern, action, source, client_class FROM rules"))
+
+    def _refusal(self, *lines):
+        return "\n".join([
+            f"control-plane: the policy seed {self.seed} has lines that cannot be allow "
+            f"rules:",
+            *lines,
+            "Fix them in policies/egress-allowlist.txt and rebuild. Refusing to start "
+            "(fail closed)."])
+
+    def _rejected(self, number, line):
+        return f"  line {number}, {line!r}: {cp.policy._rule_error(line, 'allow')}"
+
+    def test_a_boot_seeds_normalized_allow_rules(self):
+        self._write("# a comment\n\n  # an indented one\n Example.COM. \n.PyPI.org\n")
+        self.assertIn(f"control-plane: seeded 2 allow rules from {self.seed}\n",
+                      self._boot())
+        self.assertEqual(self._rules(), [(".pypi.org", "allow", "seed", CLASS),
+                                         ("example.com", "allow", "seed", CLASS)])
+
+    def test_the_seed_is_written_into_an_empty_table_only(self):
+        cp.store._init_db()
+        self.assertEqual(cp.store._seed_if_empty(["a.example"]), 1)
+        self.assertEqual(cp.store._seed_if_empty(["b.example"]), 0)
+        self.assertEqual([r[0] for r in self._rules()], ["a.example"])
+
+    def test_the_count_is_of_rows_written_not_of_lines(self):
+        self._write("a.com\na.com.\n")
+        patterns = cp.policy._seed_patterns(self.seed)
+        cp.store._init_db()
+        self.assertEqual(cp.store._seed_if_empty(patterns), 1)
+        self.assertEqual([r[0] for r in self._rules()], ["a.com"])
+
+    def test_a_tld_wide_line_refuses_the_boot_before_the_store_exists(self):
+        self._write("# hosts\nexample.com\n.com\n")
+        with self.assertRaises(SystemExit) as refused:
+            self._boot()
+        self.assertEqual(str(refused.exception),
+                         self._refusal(self._rejected(3, ".com")))
+        self.assertIn("a wildcard over a single label", str(refused.exception))
+        self.assertFalse(os.path.exists(self.db))
+
+    def test_every_bad_line_is_named_in_one_refusal(self):
+        self._write(".com\nexample.com\nfoo$.com\n")
+        with self.assertRaises(SystemExit) as refused:
+            cp.policy._seed_patterns(self.seed)
+        self.assertEqual(str(refused.exception),
+                         self._refusal(self._rejected(1, ".com"),
+                                       self._rejected(3, "foo$.com")))
+
+    def test_a_store_holding_rules_still_has_its_seed_checked(self):
+        cp.store._init_db()
+        cp.store._seed_if_empty(["kept.example"])
+        self._write(".com\n")
+        with self.assertRaises(SystemExit):
+            self._boot()
+        self._write("late.example\n")
+        self.assertNotIn("seeded", self._boot())
+        self.assertEqual([r[0] for r in self._rules()], ["kept.example"])
+
+    def test_a_missing_file_is_no_seed(self):
+        cp.store.SEED_PATH = os.path.join(_TMP, "no-such-seed.txt")
+        self.assertEqual(cp.policy._seed_patterns(cp.store.SEED_PATH), [])
+        self.assertNotIn("seeded", self._boot())
+        self.assertEqual(self._rules(), [])
+
+    def _assert_unreadable(self, reason):
+        with self.assertRaises(SystemExit) as refused:
+            self._boot()
+        self.assertEqual(
+            str(refused.exception),
+            f"control-plane: the policy seed {cp.store.SEED_PATH} cannot be read as "
+            f"UTF-8 text: {reason}. Fix policies/egress-allowlist.txt and rebuild. "
+            f"Refusing to start (fail closed).")
+        self.assertFalse(os.path.exists(self.db))
+
+    def test_a_seed_that_cannot_be_read_refuses_the_boot(self):
+        # A directory: the suite may run as root, whom no file mode stops.
+        cp.store.SEED_PATH = _TMP
+        self._assert_unreadable(f"[Errno 21] Is a directory: {_TMP!r}")
+
+    def test_a_seed_that_is_not_utf8_refuses_the_boot(self):
+        Path(self.seed).write_bytes(b"\xff\n")
+        self._assert_unreadable(
+            "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte")
+
+    def test_a_seed_is_read_as_utf8_whatever_the_locale(self):
+        self._write("# caf\u00e9\nexample.com\n")
+        real = open
+
+        def ascii_by_default(*args, **kwargs):
+            return real(*args, **{"encoding": "ascii", **kwargs})
+
+        with mock.patch("builtins.open", ascii_by_default):
+            self.assertEqual(cp.policy._seed_patterns(self.seed), ["example.com"])
 
 
 def _routes(fastapi_app) -> set:

@@ -1457,9 +1457,13 @@ def _init_db() -> None:
 # to be wrong.
 
 
-def _seed_if_empty() -> int:
-    """Load the seed file into an empty rules table. Idempotent: once any rule
-    exists the store is authoritative and the file is never re-read.
+def _seed_if_empty(patterns: list[str]) -> int:
+    """Write the seed's ``patterns`` into an empty rules table and return how many rows
+    that made. Idempotent: once any rule exists the store is authoritative and the
+    seed writes nothing.
+
+    ``patterns`` must come from ``policy._seed_patterns``, which validates them: this
+    module sits below ``policy`` and cannot, so nothing here refuses a bad one.
 
     Every seeded rule is scoped to ``LEGACY_CLIENT_CLASS``, written EXPLICITLY rather
     than left to the column default: the seed file is the agent's allowlist (its API
@@ -1469,19 +1473,13 @@ def _seed_if_empty() -> int:
     with _connect() as conn:
         if conn.execute("SELECT COUNT(*) FROM rules").fetchone()[0] > 0:
             return 0
-        try:
-            with open(SEED_PATH) as f:
-                patterns = [ln.strip().lower() for ln in f
-                            if ln.strip() and not ln.lstrip().startswith("#")]
-        except OSError:
-            return 0
         now = time.time()
-        conn.executemany(
+        inserted = conn.executemany(
             "INSERT OR IGNORE INTO rules(pattern, action, source, created_at, "
             "client_class) VALUES (?, 'allow', 'seed', ?, ?)",
-            [(p, now, LEGACY_CLIENT_CLASS) for p in patterns])
+            [(p, now, LEGACY_CLIENT_CLASS) for p in patterns]).rowcount
         conn.commit()
-        return len(patterns)
+        return inserted
 
 
 def _escaped(text: str) -> str:

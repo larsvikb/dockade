@@ -230,8 +230,8 @@ _LABEL_MAX_LEN = 63
 def _normalize_pattern(pattern: str) -> str:
     """A pattern as the store holds it: trimmed, lowercased, trailing FQDN dot removed.
 
-    One definition, because two paths write rules — a ``*_persist`` approval and
-    direct operator creation — and a pattern normalized differently by one of them
+    One form, because every writer of a rule stores it — an operator's create or edit,
+    a ``*_persist`` approval, and the seed file — and a pattern stored in another form
     silently never matches, while reading in the rules view as policy in force.
 
     A LEADING dot survives: it is the subdomain-wildcard marker (``_match``), which is
@@ -289,6 +289,43 @@ def _rule_error(pattern: str, action: str) -> str | None:
                 f"grants everything under it — that needs at least "
                 f"{_WILDCARD_MIN_LABELS} labels (a block may be this broad)")
     return None
+
+
+def _seed_patterns(path: str) -> list[str]:
+    """The allow patterns in the seed file at ``path``, each held to what
+    ``create_rule`` holds an operator's to. One bad line refuses the boot, and every bad
+    line is named, so one rebuild can fix them all.
+
+    Refused rather than skipped: control-plane/DESIGN.md, "A seed line is validated at
+    every boot". A missing file is no seed; one that exists and cannot be read, or is
+    not UTF-8, refuses the boot too."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [line.strip() for line in f]
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SystemExit(
+            f"control-plane: the policy seed {path} cannot be read as UTF-8 text: {exc}. "
+            f"Fix policies/egress-allowlist.txt and rebuild. Refusing to start "
+            f"(fail closed).") from exc
+    patterns, rejected = [], []
+    for number, line in enumerate(lines, start=1):
+        if not line or line.startswith("#"):
+            continue
+        pattern = _normalize_pattern(line)
+        error = _rule_error(pattern, "allow")
+        if error is None:
+            patterns.append(pattern)
+        else:
+            rejected.append(f"  line {number}, {line!r}: {error}")
+    if rejected:
+        raise SystemExit("\n".join([
+            f"control-plane: the policy seed {path} has lines that cannot be allow rules:",
+            *rejected,
+            "Fix them in policies/egress-allowlist.txt and rebuild. Refusing to start "
+            "(fail closed)."]))
+    return patterns
 
 
 # ── leases: an allow that expires ────────────────────────────────────────────

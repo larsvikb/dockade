@@ -15,6 +15,12 @@ import { renderListStatus } from "./list-status.js";
 import { rulesStatus } from "./status.js";
 import { fmtStamp } from "./time.js";
 
+// How a seed rule changes, in the words of the backend's refusals (api_egress.py).
+const SEED_RULE_CHANGE =
+  "Editing policies/egress-allowlist.txt and rebuilding changes only a fresh store; "
+  + "changing or retiring a seed rule on an existing store takes a migration shipped "
+  + "with the code.";
+
 // What revoking a rule is about to do, for the confirm step — and whether it is the
 // safe direction or the dangerous one.
 //
@@ -43,7 +49,7 @@ export function revokePreview(rule) {
       pattern,
       danger: false,
       text: `${pattern} comes from the policy seed and cannot be revoked here. `
-          + `Edit policies/egress-allowlist.txt and rebuild.`,
+          + SEED_RULE_CHANGE,
     };
   }
   // Unknown action is treated as the dangerous direction: a confirm that
@@ -95,8 +101,8 @@ const UNLESS_BLOCKED = ", unless a block covering them denies them first (a bloc
 //
 //   - the wildcard floor, because it is the one refusal that would otherwise arrive
 //     only after clicking a button labelled with a grant the operator wanted;
-//   - a conflicting rule, because the fix is "revoke that one first" and it is on the
-//     screen already;
+//   - a conflicting rule, because the rule in the way is on the screen already, and how
+//     it changes depends on whether the seed wrote it;
 //   - an identical rule, because the call would change nothing and the backend says so
 //     with a 200 that is easy to misread as a write.
 //
@@ -138,13 +144,16 @@ export function createPreview(pattern, action, clientClass, rules) {
     r => r && r.pattern === p && (r.client_class || "") === clientClass) || null;
   if (existing) {
     const same = existing.action === verb;
+    // A seed rule can be neither revoked nor edited here.
+    const fix = existing.source === "seed"
+      ? `${SEED_RULE_CHANGE} Or write a different pattern.`
+      : "Revoke that one first, edit it in place, or write a different pattern.";
     return { ...base, existing: existing.action, conflict: !same, redundant: same,
              text: same
                ? `${p} is already a standing ${verb.toUpperCase()} rule for `
                  + `${clientClass}. Nothing to add.`
                : `${p} is already a standing ${existing.action.toUpperCase()} rule for `
-                 + `${clientClass}, and nothing ADDED here replaces a rule. Revoke that `
-                 + `one first, edit it in place, or write a different pattern.` };
+                 + `${clientClass}, and nothing ADDED here replaces a rule. ${fix}` };
   }
   // The subtree is spelled out rather than named, because a leading dot is the entire
   // grant and it looks like punctuation — the same reason persistPreview quotes the
@@ -199,7 +208,7 @@ export function editPreview(rule, pattern, action, rules) {
   if (rule.source === "seed") {
     return { ...base,
              text: `${was} comes from the policy seed and cannot be edited here. `
-                 + `Edit policies/egress-allowlist.txt and rebuild.` };
+                 + SEED_RULE_CHANGE };
   }
   if (!p) return { ...base, text: "" };
   if (wild && verb === "allow" && p.slice(1).split(".").length < WILDCARD_MIN_LABELS) {

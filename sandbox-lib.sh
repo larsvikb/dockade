@@ -480,7 +480,7 @@ _sc_ro_mount_reason() {
         echo "it lies inside the MCP secrets store ($secrets_store)."
         return 0
     fi
-    # The git service's read tokens, plaintext, beside them.
+    # The git service's tokens, in clear here when there is no age store.
     if [[ "$git_secrets" == "$real" || "$git_secrets" == "$real"/* ]]; then
         echo "the git service's token directory ($git_secrets) is inside it."
         return 0

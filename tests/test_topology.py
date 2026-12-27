@@ -4114,22 +4114,39 @@ class SecretsDirTests(_MakeRun):
             with self.subTest(target=target, goal="secrets-perm-check"):
                 self.assertTrue(reaches(target, "secrets-perm-check"))
 
-    def test_the_git_token_directory_is_made_with_or_without_an_age_store(self):
-        # secrets-dir makes nothing under an age store; the git service's mount needs
-        # its directory all the same.
+    def test_the_git_token_directory_is_made_without_an_age_store(self):
         git_secrets = self.config / "git-secrets"
-        for store in (False, True):
-            with self.subTest(store=store):
-                if store:
-                    git_secrets.rmdir()
-                    (self.config / "secrets-store").mkdir()
-                run = self.make("git-secrets-dir")
-                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertEqual(git_secrets.stat().st_uid, os.getuid())
-                self.assertEqual(stat.S_IMODE(git_secrets.stat().st_mode), 0o700)
-        print_it = "print-git-secrets: ; @printf '%s\\n' \"$(GIT_SECRETS)\""
-        run = self.make("--eval", print_it, "print-git-secrets")
-        self.assertEqual(run.stdout.strip(), str(git_secrets))
+        run = self.make("git-secrets-dir")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(git_secrets.stat().st_uid, os.getuid())
+        self.assertEqual(stat.S_IMODE(git_secrets.stat().st_mode), 0o700)
+
+    def test_under_a_store_each_directory_is_gated_on_its_own_unlock(self):
+        stub, _ = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        (self.config / "secrets-store").mkdir(parents=True)
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        env = {"XDG_RUNTIME_DIR": str(runtime)}
+        mcp, git = (runtime / "dockade" / name for name in ("secrets", "git-secrets"))
+
+        def unlock(*dirs: Path) -> None:
+            shutil.rmtree(runtime / "dockade", ignore_errors=True)
+            for unlocked in dirs:
+                unlocked.mkdir(parents=True)
+                (unlocked / ".dockade-epoch").write_text("ep\n")
+        for dirs, passes in (((), ()), ((mcp,), ("secrets-dir",)),
+                             ((git,), ("git-secrets-dir",)),
+                             ((mcp, git), ("secrets-dir", "git-secrets-dir"))):
+            unlock(*dirs)
+            for target in ("secrets-dir", "git-secrets-dir"):
+                with self.subTest(unlocked=[d.name for d in dirs], target=target):
+                    run = self.make(target, path=path, env=env)
+                    self.assertEqual(run.returncode == 0, target in passes, run.stderr)
+                    if target not in passes:
+                        self.assertIn("make secrets-unlock", run.stderr)
+                    self.assertEqual([d for d in (mcp, git) if d.exists()], list(dirs))
+                    self.assertFalse((self.config / "git-secrets").exists())
 
     def test_a_git_token_directory_it_cannot_make_fails(self):
         self.config.mkdir(parents=True)
@@ -4150,16 +4167,18 @@ class SecretsDirTests(_MakeRun):
     def test_the_mode_check_warns_on_a_readable_git_token(self):
         git_secrets = self.config / "git-secrets"
         git_secrets.mkdir(parents=True, mode=0o700)
-        token = git_secrets / "acme.read"
-        token.write_text("ghp_x\n")
-        token.chmod(0o600)
-        run = self.make("secrets-perm-check")
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertNotIn(str(token), run.stdout)
-        token.chmod(0o640)
-        run = self.make("secrets-perm-check")
-        self.assertIn(f"WARNING: {token} is group/world-readable", run.stdout)
-        token.chmod(0o600)
+        for name in ("acme.read", "acme.write"):
+            with self.subTest(name=name):
+                token = git_secrets / name
+                token.write_text("invented-token\n")
+                token.chmod(0o600)
+                run = self.make("secrets-perm-check")
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertNotIn(str(token), run.stdout)
+                token.chmod(0o640)
+                run = self.make("secrets-perm-check")
+                self.assertIn(f"WARNING: {token} is group/world-readable", run.stdout)
+                token.chmod(0o600)
         git_secrets.chmod(0o750)
         self.addCleanup(git_secrets.chmod, 0o700)
         run = self.make("secrets-perm-check")
@@ -4232,7 +4251,6 @@ class SecretsDirTests(_MakeRun):
         """Every kind of path the two mode checks read, each at a clean mode, and the
         environment to check them under."""
         self.use(self.tmp / ("store" if store else "plain") / "dockade")
-        git = self.config / "git-secrets"
         if store:
             stub, logs = self._stub_bin()
             runtime = self.tmp / "runtime"
@@ -4244,13 +4262,16 @@ class SecretsDirTests(_MakeRun):
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             kept, secrets = self.config / "secrets-store", runtime / "dockade" / "secrets"
             paths = [secrets, secrets / "acme.json", kept, kept / "recipient",
-                     kept / "identity.age", kept / "acme.json.age"]
+                     kept / "identity.age", kept / "acme.json.age", kept / "git",
+                     kept / "git" / "acme.read.age", kept / "git" / "acme.write.age"]
+            git = runtime / "dockade" / "git-secrets"
         else:
             env, secrets = {}, self.secrets
             secrets.mkdir(parents=True)
             paths = [secrets, secrets / "acme.json"]
-        git.mkdir(parents=True, exist_ok=True)
-        paths += [git, git / "acme.read"]
+            git = self.config / "git-secrets"
+            git.mkdir(parents=True)
+        paths += [git, git / "acme.read", git / "acme.write"]
         for path in paths:
             if not path.is_dir():
                 path.touch()
@@ -4324,7 +4345,7 @@ class SecretsDirTests(_MakeRun):
             with self.subTest(store=store):
                 paths, env = self._secret_paths(store)
                 for path in paths:
-                    if path.suffix in (".json", ".age", ".read"):
+                    if path.suffix in (".json", ".age", ".read", ".write"):
                         path.unlink()
                 stubs = f"{self.tmp / 'stub-bin'}{os.pathsep}{os.environ['PATH']}"
                 self.assertEqual(self._mode_warnings(stubs, env), [])
@@ -4383,29 +4404,32 @@ class SecretsDirTests(_MakeRun):
             f"WARNING: {self.secrets} is not writable by you (owner: root).",
             *advice(self.secrets)]), run.stderr)
 
-    def _print_mcp_secrets(self, **kwargs) -> str:
-        run = self.make(
-            "--eval", "print-mcp-secrets: ; @printf '%s\\n' \"$(MCP_SECRETS)\"",
-            "print-mcp-secrets", **kwargs,
-        )
+    def _print_var(self, name: str, **kwargs) -> str:
+        run = self.make("--eval", f"print-var: ; @printf '%s\\n' \"$({name})\"",
+                        "print-var", **kwargs)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return run.stdout.strip()
 
-    def test_mcp_secrets_defaults_with_and_without_store(self):
-        self.assertEqual(self._print_mcp_secrets(unset=("XDG_RUNTIME_DIR",)),
-                         str(self.secrets))
-        (self.config / "secrets-store").mkdir(parents=True)
+    def test_the_secrets_paths_default_with_and_without_store(self):
         runtime = self.tmp / "run"
-        self.assertEqual(
-            self._print_mcp_secrets(env={"XDG_RUNTIME_DIR": str(runtime)}),
-            str(runtime / "dockade" / "secrets"),
-        )
-        self.secrets.mkdir(parents=True, mode=0o700)
-        locked = self._print_mcp_secrets(unset=("XDG_RUNTIME_DIR",))
-        self.assertTrue(locked.startswith("/"), locked)
-        self.assertNotEqual(locked, str(self.secrets))
-        self.assertFalse(Path(locked).exists())
-        self.assertNotEqual(locked, "")
+        dirs = {"MCP_SECRETS": "secrets", "GIT_SECRETS": "git-secrets"}
+        for name, leaf in dirs.items():
+            with self.subTest(name=name, store=False):
+                self.assertEqual(self._print_var(name, unset=("XDG_RUNTIME_DIR",)),
+                                 str(self.config / leaf))
+                self.assertEqual(
+                    self._print_var(name, env={"XDG_RUNTIME_DIR": str(runtime)}),
+                    str(self.config / leaf))
+        (self.config / "secrets-store").mkdir(parents=True)
+        for name, leaf in dirs.items():
+            with self.subTest(name=name, store=True):
+                self.assertEqual(
+                    self._print_var(name, env={"XDG_RUNTIME_DIR": str(runtime)}),
+                    str(runtime / "dockade" / leaf))
+                # The plaintext directory beside a store is never the answer.
+                (self.config / leaf).mkdir(mode=0o700)
+                locked = self._print_var(name, unset=("XDG_RUNTIME_DIR",))
+                self.assertRegex(locked, r"^/nonexistent/[a-z-]+-locked$")
 
     def test_store_present_secrets_dir_refuses_locked_non_tmpfs_and_missing_marker(self):
         stub, _ = self._stub_bin()
@@ -4456,8 +4480,8 @@ class SecretsDirTests(_MakeRun):
         self.assertTrue(up_calls)
         self.assertEqual(up_calls[-1]["epoch"], epoch)
 
-    def test_compose_labels_gateway_and_tasks_with_secrets_epoch(self):
-        for svc in ("tool-gateway", "tasks"):
+    def test_compose_labels_each_secrets_holder_with_the_epoch(self):
+        for svc in ("tool-gateway", "tasks", "git-service"):
             with self.subTest(service=svc):
                 labels = _key_values(_service(svc).get("labels"), f"{svc}.labels")
                 self.assertEqual(labels.get("dockade.secrets-epoch"),
@@ -4585,6 +4609,37 @@ class SecretsDirTests(_MakeRun):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(json.loads((store / "mcp-acme.expiry").read_text()),
                          {"expires_at": "2099-03-01T00:00:00Z"})
+
+    def test_make_git_token_set_stores_a_piped_token(self):
+        stub, logs = self._stub_bin()
+        path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+        runtime = self.tmp / "runtime"
+        runtime.mkdir()
+        env = {"XDG_RUNTIME_DIR": str(runtime), "STUB_LOG": str(logs)}
+        for target in ("secrets-init", "secrets-unlock"):
+            self.assertEqual(self.make(target, path=path, env=env).returncode, 0)
+        git_store = self.config / "secrets-store" / "git"
+
+        def pipe(*args: str) -> subprocess.CompletedProcess[str]:
+            command, run_env = self.make_command(
+                "git-token-set", *args, path=path, env=env, unset=("OWNER", "KIND"))
+            return subprocess.run(  # noqa: S603 (command from make_command)
+                command, env=run_env, input="invented-token\n", capture_output=True,
+                text=True, timeout=60, check=False)
+        for args in ((), ("OWNER=acme",), ("KIND=read",)):
+            with self.subTest(args=args):
+                res = pipe(*args)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("usage: make git-token-set", res.stdout)
+                self.assertEqual(list(git_store.iterdir()), [])
+        for kind in ("read", "write"):
+            with self.subTest(kind=kind):
+                res = pipe("OWNER=acme", f"KIND={kind}")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertTrue((git_store / f"acme.{kind}.age").read_text()
+                                .endswith("invented-token\n"))
+                self.assertEqual((runtime / "dockade" / "git-secrets" /
+                                  f"acme.{kind}").read_text(), "invented-token\n")
 
 
 #: A recipe that names MAKE directly. GNU make runs such a line even under `make -n`,

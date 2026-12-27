@@ -865,15 +865,18 @@ services:
     volumes:
       # Read tokens, one `<owner>.read` per owner, READ-ONLY and this service's alone.
       # The long form, so a missing directory fails the start rather than being made
-      # by dockerd as root; `make` makes it (git-secrets-dir). The fallback is an
-      # absent ABSOLUTE path, never one in the checkout, which a sandbox working on
-      # dockade can write.
+      # by dockerd as root; `make` makes it, or under an age store refuses until its
+      # tmpfs is unlocked (git-secrets-dir). The fallback is an absent ABSOLUTE path,
+      # never one in the checkout, which a sandbox working on dockade can write.
       - type: bind
         source: ${GIT_SECRETS:-/nonexistent/dockade-git-secrets}
         target: /run/dockade/git-secrets
         read_only: true
         bind:
           create_host_path: false
+    # Which unlocked tmpfs generation this container holds (see tool-gateway above).
+    labels:
+      dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"
     # Writes nothing: its record is stdout and the control plane's audit.
     read_only: true
     tmpfs:

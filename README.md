@@ -39,8 +39,8 @@ commit from inside the sandbox.
 #    Sandboxes route their traffic through it and it audits every connection.
 cd /path/to/dockade && make up   # or by hand, making the secrets directories first,
                                  # as compose will not (with an encrypted store, use
-                                 # `make secrets-unlock up` so MCP_SECRETS and
-                                 # DOCKADE_SECRETS_EPOCH are exported):
+                                 # `make secrets-unlock up` so MCP_SECRETS,
+                                 # GIT_SECRETS and DOCKADE_SECRETS_EPOCH are exported):
 #   d=${XDG_CONFIG_HOME:-$HOME/.config}/dockade; mkdir -p -m 700 "$d/secrets" "$d/git-secrets"
 #   MCP_SECRETS=$d/secrets GIT_SECRETS=$d/git-secrets \
 #     docker compose -f docker-compose.yml -f mcp-servers.yml up -d --build
@@ -535,7 +535,8 @@ is still shared, so:
 | `~/.config/dockade/claude/marketplaces/` | marketplace checkouts (or one checkout directly) |
 | `~/.config/dockade/claude/plugins` | `plugin@marketplace` ids to enable, one per line, `#` comments ok |
 | `~/.config/dockade/secrets/` | MCP client credentials (`MCP_SECRETS`, plaintext default) |
-| `~/.config/dockade/secrets-store/` | opt-in age-encrypted MCP credentials (`make secrets-init`, unlocked to `$XDG_RUNTIME_DIR/dockade/secrets`) |
+| `~/.config/dockade/git-secrets/` | the git service's tokens (`GIT_SECRETS`, plaintext default) |
+| `~/.config/dockade/secrets-store/` | opt-in age-encrypted MCP credentials and, in `git/`, git tokens (`make secrets-init`, unlocked to `$XDG_RUNTIME_DIR/dockade/secrets` and `$XDG_RUNTIME_DIR/dockade/git-secrets`) |
 | `~/.config/dockade/mcp-local/` | a folder per MCP server outside the catalogue, each holding a copy of `mcp-local.example.yml` |
 | `~/.config/dockade/claude/`, `opencode/`, `agy/` | your own additions to that tier: `CLAUDE.md` for claude, `AGENTS.md` for opencode and agy — see *Your own instructions*; `settings.json` for claude and agy, `opencode.json` for opencode — see *Your own settings*; `Dockerfile` — see *Your own tools in the image* |
 
@@ -554,18 +555,21 @@ when set explicitly, a missing directory is a launch failure rather than a shrug
 default `14`, `0` turns off the age check; malformed refuses launch),
 and `SANDBOX_PLUGINS` (the id list, comma- or space-separated).
 
-## Encrypted MCP secrets (opt-in)
+## Encrypted MCP secrets and git tokens (opt-in)
 
 By default, MCP server credentials rest as `0600` JSON files under
-`~/.config/dockade/secrets/`. To keep them passphrase-encrypted at rest with `age`
-and decrypted into a `tmpfs` (`$XDG_RUNTIME_DIR/dockade/secrets`) only while the
-stack runs:
+`~/.config/dockade/secrets/`, and the git service's tokens as `0600` files under
+`~/.config/dockade/git-secrets/`. To keep both passphrase-encrypted at rest with `age`
+and decrypted into a `tmpfs` (`$XDG_RUNTIME_DIR/dockade/secrets` and
+`$XDG_RUNTIME_DIR/dockade/git-secrets`) only while the stack runs:
 
 ```bash
 # 1. Initialize once (needs `age` and `age-keygen` on PATH).
-#    Prompts for a passphrase for identity.age and imports any secrets/*.json and *.expiry:
+#    Prompts for a passphrase for identity.age and imports any secrets/*.json and *.expiry,
+#    and any git-secrets/*.read and *.write (refusing one that is not a single-line token):
 make secrets-init
-#    Verify the imported files, then delete plaintext ~/.config/dockade/secrets/*.json.
+#    Verify the imported files, then delete plaintext ~/.config/dockade/secrets/*.json
+#    and ~/.config/dockade/git-secrets/*.
 
 # 2. Unlock once per boot or login session (requires a tmpfs XDG_RUNTIME_DIR):
 make secrets-unlock
@@ -581,20 +585,32 @@ printf '{"token":"..."}\n' | make secrets-set SERVER=mcp-github IN=55m
 #    plaintext secrets and `type: none` servers that hold their own token):
 make credential-expiry SERVER=mcp-github EXPIRES=2026-12-26T12:00:00Z
 make credential-expiry SERVER=mcp-github CLEAR=1
+
+# 5. Add or rotate a git token, also without the passphrase (OWNER in lowercase), then
+#    delete the file, which holds it in clear:
+make git-token-set OWNER=acme KIND=read < token-file
 ```
 
+- **A store made before it held git tokens:** `make up` refuses until one more
+  `make secrets-unlock`, and `make secrets-perm-check` then names each plaintext token
+  to store with `make git-token-set` and remove. Until a token is stored, fetches of
+  that owner's private repos fail.
 - **Re-unlock:** running `make secrets-unlock` while the stack is already bound to
   the current tmpfs epoch leaves running containers untouched; after a reboot or logout
-  (when `$XDG_RUNTIME_DIR` was wiped), the new epoch recreates `tool-gateway` and
-  `tasks` cleanly (and copies any `<server>.expiry` files into tmpfs).
+  (when `$XDG_RUNTIME_DIR` was wiped), the new epoch recreates `tool-gateway`,
+  `tasks` and `git-service` cleanly (and copies any `<server>.expiry` files into tmpfs).
 - **Remove a secret:** delete `~/.config/dockade/secrets-store/<server>.json.age`
   and `$XDG_RUNTIME_DIR/dockade/secrets/<server>.json`, and clear any recorded expiry
   with `make credential-expiry SERVER=<server> CLEAR=1` (unlock does not remove a
-  tmpfs `.expiry` whose store copy was deleted by hand).
+  tmpfs `.expiry` whose store copy was deleted by hand). A git token is
+  `~/.config/dockade/secrets-store/git/<owner>.read.age` and
+  `$XDG_RUNTIME_DIR/dockade/git-secrets/<owner>.read`.
 - **Back up `identity.age` and `recipient`:** losing `identity.age` or forgetting
   its passphrase loses every encrypted secret.
 - **Opt back out:** restore plaintext `<server>.json` files into
-  `~/.config/dockade/secrets/` (mode `0600`) and remove `~/.config/dockade/secrets-store/`.
+  `~/.config/dockade/secrets/` and `<owner>.read` and
+  `<owner>.write` files into `~/.config/dockade/git-secrets/` (mode `0600`), and remove
+  `~/.config/dockade/secrets-store/`.
 
 ## The git service (fetch)
 
@@ -626,8 +642,13 @@ started after the sandbox goes unused until the sandbox is relaunched.
   `~/.config/dockade/git-secrets/<owner>.read`, the owner in lowercase (`0600`; the directory `0700`, which
   `make up` makes). A fine-grained, read-only token limited to the repos you choose is
   the boundary. It is read on each request, so rotating it needs no restart, and it is
-  mounted into the git service alone. It stays plaintext even with the encrypted
-  store above. Public repos need none.
+  mounted into the git service alone. With the encrypted store above, store it with
+  `make git-token-set OWNER=<owner> KIND=read` instead. Public repos need none.
+- **After a reboot, a locked store stops every fetch,** public repos included: the
+  service's token directory is gone and it does not start until `make secrets-unlock`.
+  The same holds if it is restarted while the store is locked. A logout that removes
+  the directory leaves a running service up, but private fetches can fail until the
+  next unlock.
 
 ## Layout
 
@@ -651,7 +672,7 @@ dockade/
   run-antigravity-sandbox.sh  # tier 1: build + launch an agy (Antigravity CLI) sandbox
   run-opencode-sandbox.sh   # tier 2: build + launch an opencode/local-LLM sandbox
   sandbox-lib.sh            # launcher plumbing shared by every tier
-  secrets-store.sh          # opt-in age store + tmpfs unlock for MCP secrets
+  secrets-store.sh          # opt-in age store + tmpfs unlock for MCP secrets and git tokens
   control-plane/            # governance authority BACKEND (agent cannot reach it)
     Dockerfile              #   FastAPI over SQLite; internal nets only, fully internal
     app.py                  #   the process: the listeners, which surface each

@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import stat
@@ -22,6 +23,7 @@ from _loader import load_control_plane
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "secrets-store.sh"
+GIT_APP = (ROOT / "proxies" / "git" / "app.py").read_text()
 _BASH = shutil.which("bash")
 
 _AGE_STUB = """#!/usr/bin/env python3
@@ -50,6 +52,9 @@ if "-p" in args:
 elif "-r" in args:
     rec = args[args.index("-r") + 1]
     out = args[args.index("-o") + 1]
+    if os.environ.get("STUB_FAIL_ENCRYPT"):
+        pathlib.Path(out).write_text("age-encryption.org/v1\\n-> X2")
+        sys.exit(1)
     pathlib.Path(out).write_text(
         f"age-encryption.org/v1\\n-> X25519 {rec}\\n--- mac\\n" + stdin_data
     )
@@ -115,6 +120,7 @@ args = sys.argv[1:]
     "args": args,
     "epoch": os.environ.get("DOCKADE_SECRETS_EPOCH"),
     "mcp_secrets": os.environ.get("MCP_SECRETS"),
+    "git_secrets": os.environ.get("GIT_SECRETS"),
 }))
 if args and args[0] == "info":
     sys.exit(1 if os.environ.get("STUB_DOCKER_DOWN") else 0)
@@ -135,8 +141,9 @@ def _read_logs(log_dir: Path, prefix: str) -> list[dict]:
     return [json.loads(p.read_text()) for p in sorted(log_dir.glob(f"{prefix}-*.json"))]
 
 
-class SecretsStoreTests(unittest.TestCase):
-    """``secrets-store.sh`` init, set, unlock, check-unlocked and perm-check."""
+class _StoreRun(unittest.TestCase):
+    """Runs ``secrets-store.sh`` under the stubs, in a scratch config home and runtime
+    directory."""
 
     def setUp(self):
         if _BASH is None:
@@ -189,6 +196,10 @@ class SecretsStoreTests(unittest.TestCase):
     def _init_store(self) -> None:
         res = self.run_cmd("init")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class SecretsStoreTests(_StoreRun):
+    """``secrets-store.sh`` init, set, unlock, check-unlocked and perm-check."""
 
     # ── init ────────────────────────────────────────────────────────────────
 
@@ -447,6 +458,395 @@ class SecretsStoreTests(unittest.TestCase):
         self.assertIn("Docker is unreachable", res.stderr)
 
 
+class GitTokenStoreTests(_StoreRun):
+    """The git service's tokens in the same store: ``git/`` at rest, and a tmpfs of
+    their own that no MCP credential enters and no git token leaves."""
+
+    def setUp(self):
+        super().setUp()
+        self.git_store = self.store / "git"
+        self.git_plain = self.config / "git-secrets"
+        self.git_unlocked = self.runtime / "dockade" / "git-secrets"
+
+    def git_set(self, owner="acme", kind="read", line="invented-token\n", **kwargs):
+        return self.run_cmd("git-set", owner, kind, stdin_text=line, **kwargs)
+
+    def ok(self, res):
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        return res
+
+    @staticmethod
+    def names(path: Path) -> list[str]:
+        return sorted(p.name for p in path.iterdir())
+
+    def old_store(self) -> None:
+        """A store as made before it held git tokens."""
+        self._init_store()
+        self.git_store.rmdir()
+
+    # ── init ────────────────────────────────────────────────────────────────
+
+    def test_init_imports_git_tokens_into_their_own_directory(self):
+        self.git_plain.mkdir(parents=True)
+        for name in ("acme.read", "acme.write", "notes.txt", "Bad.json"):
+            (self.git_plain / name).write_text(f"token-of-{name}\n")
+            (self.git_plain / name).chmod(0o644)
+        res = self.ok(self.run_cmd("init"))
+        self.assertEqual(stat.S_IMODE(self.git_store.stat().st_mode), 0o700)
+        self.assertEqual(self.names(self.git_store), ["acme.read.age", "acme.write.age"])
+        for name in ("acme.read", "acme.write"):
+            stored = self.git_store / f"{name}.age"
+            self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
+            self.assertTrue(stored.read_text().endswith(f"--- mac\ntoken-of-{name}\n"))
+        # None at the root, whose files unlock into the gateway's directory.
+        self.assertEqual(self.names(self.store), ["git", "identity.age", "recipient"])
+        self.assertIn(str(self.git_plain), res.stdout.splitlines()[-1])
+
+    def test_init_refuses_a_git_token_of_an_invalid_owner_naming_the_file(self):
+        self.git_plain.mkdir(parents=True)
+        for name in ("Acme.read", "ac_me.write"):
+            with self.subTest(name=name):
+                bad = self.git_plain / name
+                bad.write_text("invented-token\n")
+                res = self.run_cmd("init")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(str(bad), res.stderr)
+                self.assertFalse(self.store.exists())
+                self.assertEqual(self.names(self.config), ["git-secrets"])
+                bad.unlink()
+
+    def test_init_holds_a_git_token_to_the_services_shape(self):
+        self.git_plain.mkdir(parents=True)
+        token = self.git_plain / "acme.read"
+        for label, content in (("empty", b""), ("blank", b" \n\t\n"),
+                               ("two lines", b"invented-one\ninvented-two\n"),
+                               ("inner space", b"invented one\n"),
+                               ("NUL", b"invented\0one\n")):
+            with self.subTest(label):
+                token.write_bytes(content)
+                res = self.run_cmd("init")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(str(token), res.stderr)
+                self.assertNotIn("invented", res.stdout + res.stderr)
+                self.assertNotIn("imported", res.stdout)
+                self.assertEqual(self.names(self.config), ["git-secrets"])
+        # Surrounding whitespace the service strips, so the file works: stored without.
+        token.write_bytes(b"\n \tinvented-token \r\n\n")
+        self.ok(self.run_cmd("init"))
+        self.assertTrue((self.git_store / "acme.read.age").read_text()
+                        .endswith("--- mac\ninvented-token\n"))
+
+    # ── git-set ─────────────────────────────────────────────────────────────
+
+    def test_the_owner_and_token_rules_are_the_git_services(self):
+        script = SCRIPT.read_text()
+        owner = re.search(r'_REPO_OWNER_RE = re\.compile\(r"([^"]+)"\)', GIT_APP).group(1)
+        self.assertIn(f"=~ ^{owner}$ ]]", script)
+        # Read rather than run: no locale whose ranges differ need be installed.
+        for check in ("valid_git_owner", "valid_git_token"):
+            self.assertIn(f"\n{check}() {{\n    local LC_ALL=C\n", script)
+        self._init_store()
+        shape = re.search(r'fullmatch\(r"([^"]+)", token\)', GIT_APP).group(1)
+        # Every byte class at its edges, one per line of the service's own rule.
+        for token in ("!", "~", "a" * 1024, "", " ", "a b", " a", "a\tb", "a\0b", "a\x7f", "\u00e9",
+                      "a\nb", "a" * 1025):
+            with self.subTest(token=token[:8], length=len(token)):
+                res = self.git_set(line=token + "\n", env_over={"LANG": "C.UTF-8"})
+                self.assertEqual(res.returncode == 0,
+                                 re.fullmatch(shape, token) is not None, res.stderr)
+        for name in ("a", "-", "0-9", "a" * 39, "", "a" * 40, "Acme", "a.b", "a_b",
+                     "../x", "a/b", "a\n"):
+            with self.subTest(owner=name):
+                res = self.git_set(owner=name)
+                self.assertEqual(res.returncode == 0,
+                                 re.fullmatch(owner, name) is not None, res.stderr)
+
+    def test_git_set_refusals_write_nothing(self):
+        res = self.git_set()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("make secrets-init", res.stderr)
+        self.assertFalse(self.config.exists())
+        self.old_store()
+        self.ok(self.run_cmd("unlock"))
+        for label, kwargs in (("owner", {"owner": "Acme"}), ("no kind", {"kind": ""}),
+                              ("kind", {"kind": "admin"}), ("token", {"line": "a b\n"})):
+            with self.subTest(label):
+                self.assertNotEqual(self.git_set(**kwargs).returncode, 0)
+                self.assertFalse(self.git_store.exists())
+                self.assertEqual(self.names(self.git_unlocked), [".dockade-epoch"])
+        (self.store / "recipient").write_text("\n")
+        res = self.git_set()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("recipient is empty", res.stderr)
+        self.assertFalse(self.git_store.exists())
+
+    def test_git_set_writes_the_store_when_locked_and_both_when_unlocked(self):
+        self._init_store()
+        # A CRLF file's token is stored as the service would read it.
+        self.ok(self.git_set(line="first\r\n"))
+        stored = self.git_store / "acme.read.age"
+        self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
+        self.assertTrue(stored.read_text().endswith("--- mac\nfirst\n"))
+        self.assertFalse(self.git_unlocked.exists())
+        # On tmpfs but with no epoch is locked still.
+        self.git_unlocked.mkdir(parents=True, mode=0o700)
+        self.ok(self.git_set(line="second\n"))
+        self.assertEqual(self.names(self.git_unlocked), [])
+
+        self.ok(self.run_cmd("unlock"))
+        token = self.git_unlocked / "acme.read"
+        self.assertEqual(token.read_text(), "second\n")
+        inodes = stored.stat().st_ino, token.stat().st_ino
+        # Held open, so a file renamed over them cannot be given their inodes back.
+        with stored.open(), token.open():
+            self.ok(self.git_set(line="third\n"))
+            self.assertNotEqual(stored.stat().st_ino, inodes[0])
+            self.assertNotEqual(token.stat().st_ino, inodes[1])
+        self.assertEqual(token.read_text(), "third\n")
+        self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+        self.ok(self.git_set(kind="write", line="fourth\n"))
+        self.assertEqual((self.git_unlocked / "acme.write").read_text(), "fourth\n")
+        self.assertEqual(self.names(self.git_store), ["acme.read.age", "acme.write.age"])
+        self.assertEqual(self.names(self.git_unlocked),
+                         [".dockade-epoch", "acme.read", "acme.write"])
+        # Never the gateway's directory, nor a passphrase prompt.
+        self.assertEqual(self.names(self.unlocked), [".dockade-epoch"])
+        for call in _read_logs(self.logs, "age"):
+            if "-r" in call["args"]:
+                self.assertNotIn("-p", call["args"])
+
+    def test_a_failed_git_set_leaves_the_old_token_and_no_other_file(self):
+        self._init_store()
+        self.ok(self.git_set(line="old-token\n"))
+        self.ok(self.run_cmd("unlock"))
+        stored = self.git_store / "acme.read.age"
+        token = self.git_unlocked / "acme.read"
+
+        def unchanged() -> None:
+            self.assertEqual(token.read_text(), "old-token\n")
+            self.assertEqual(self.names(self.git_store), ["acme.read.age"])
+            self.assertEqual(self.names(self.git_unlocked), [".dockade-epoch", "acme.read"])
+        before = stored.read_bytes()
+        res = self.git_set(line="new-token\n", env_over={"STUB_FAIL_ENCRYPT": "1"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(stored.read_bytes(), before)
+        unchanged()
+        # Failing at the tmpfs copy, whose leftover would be the token in clear.
+        (self.bin / "mv").write_text(
+            f'#!/bin/sh\n[ "$2" != "{token}" ] || exit 1\nexec {shutil.which("mv")} "$@"\n')
+        (self.bin / "mv").chmod(0o755)
+        self.assertNotEqual(self.git_set(line="new-token\n").returncode, 0)
+        self.assertIn("new-token", stored.read_text())
+        unchanged()
+
+    def test_git_set_writes_to_the_directory_it_is_given(self):
+        self._init_store()
+        self.ok(self.run_cmd("unlock"))
+        given = self.runtime / "given"
+        given.mkdir()
+        (given / ".dockade-epoch").write_text("ep\n")
+        self.ok(self.git_set(env_over={"GIT_SECRETS": str(given)}))
+        self.assertTrue((given / "acme.read").exists())
+        self.assertFalse((self.git_unlocked / "acme.read").exists())
+
+    def test_a_store_without_git_tokens_takes_them(self):
+        self.old_store()
+        self.assertEqual(self.ok(self.run_cmd("unlock")).stderr, "")
+        self.assertEqual(self.names(self.git_unlocked), [".dockade-epoch"])
+        self.ok(self.git_set())
+        self.assertEqual(stat.S_IMODE(self.git_store.stat().st_mode), 0o700)
+        self.assertTrue((self.git_unlocked / "acme.read").exists())
+        res = self.ok(self.run_cmd("perm-check", env_over={
+            "MCP_SECRETS": str(self.unlocked), "GIT_SECRETS": str(self.git_unlocked)}))
+        self.assertEqual(res.stdout + res.stderr, "")
+
+    # ── unlock ──────────────────────────────────────────────────────────────
+
+    def test_unlock_keeps_the_two_directories_apart_under_one_epoch(self):
+        self._init_store()
+        self.ok(self.run_cmd("set", "mcp-github", stdin_text='{"token":"x"}'))
+        for kind in ("read", "write"):
+            self.ok(self.git_set(kind=kind, line=f"{kind}-token\n"))
+        self.ok(self.run_cmd("unlock"))
+        self.assertEqual(self.names(self.unlocked), [".dockade-epoch", "mcp-github.json"])
+        self.assertEqual(self.names(self.git_unlocked),
+                         [".dockade-epoch", "acme.read", "acme.write"])
+        self.assertEqual(stat.S_IMODE(self.git_unlocked.stat().st_mode), 0o700)
+        for kind in ("read", "write"):
+            token = self.git_unlocked / f"acme.{kind}"
+            self.assertEqual(token.read_text(), f"{kind}-token\n")
+            self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+        epoch = self.unlocked / ".dockade-epoch"
+        git_epoch = self.git_unlocked / ".dockade-epoch"
+        self.assertTrue(epoch.read_text().strip())
+        self.assertEqual(git_epoch.read_text(), epoch.read_text())
+        # A differing one is brought to the gateway's; the directory is kept.
+        before, inode = epoch.read_text(), self.git_unlocked.stat().st_ino
+        git_epoch.write_text("another\n")
+        self.git_unlocked.chmod(0o755)
+        self.ok(self.run_cmd("unlock"))
+        self.assertEqual((epoch.read_text(), git_epoch.read_text()), (before, before))
+        self.assertEqual(stat.S_IMODE(git_epoch.stat().st_mode), 0o600)
+        self.assertEqual(self.git_unlocked.stat().st_ino, inode)
+        self.assertEqual(stat.S_IMODE(self.git_unlocked.stat().st_mode), 0o700)
+
+    def test_unlock_refuses_a_planted_git_file_before_any_prompt(self):
+        self._init_store()
+        (self.git_store / "acme.read.age").write_text(
+            "age-encryption.org/v1\n-> scrypt G8/d 18\n--- mac\npayload\n")
+        for log in self.logs.glob("*.json"):
+            log.unlink()
+        res = self.run_cmd("unlock")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("acme.read.age", res.stderr)
+        self.assertEqual(_read_logs(self.logs, "age"), [])
+        self.assertFalse(self.git_unlocked.exists())
+
+    def test_unlock_refuses_a_git_directory_that_is_no_tmpfs_of_its_own(self):
+        self._init_store()
+        self.ok(self.git_set())
+        elsewhere = self.runtime / "elsewhere"
+        elsewhere.mkdir()
+        self.git_unlocked.parent.mkdir(mode=0o700)
+        self.git_unlocked.symlink_to(elsewhere)
+        res = self.run_cmd("unlock")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(f"{self.git_unlocked} is not a tmpfs directory", res.stderr)
+        self.assertEqual(self.names(elsewhere), [])
+        elsewhere.rmdir()
+        res = self.run_cmd("unlock")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(f"{self.git_unlocked} is not a tmpfs directory", res.stderr)
+        self.git_unlocked.unlink()
+        non_tmpfs = {"STUB_NON_TMPFS": str(self.git_unlocked)}
+        for made in (False, True):
+            with self.subTest(made=made):
+                self.assertEqual(self.git_unlocked.exists(), made)
+                res = self.run_cmd("unlock", env_over=non_tmpfs)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(f"{self.git_unlocked} is not", res.stderr)
+                self.assertEqual(self.names(self.git_unlocked), [])
+        self.git_unlocked.rmdir()
+        self.git_unlocked.write_text("")
+        res = self.run_cmd("unlock")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn(f"{self.git_unlocked} is not a tmpfs directory", res.stderr)
+
+    def test_unlock_warns_on_a_stray_git_token_and_leaves_a_bad_one_absent(self):
+        self._init_store()
+        for owner in ("acme", "widgets"):
+            self.ok(self.git_set(owner=owner))
+        self.ok(self.run_cmd("unlock"))
+        for name in ("stray.read", "stray.write"):
+            (self.git_unlocked / name).write_text("by-hand\n")
+        res = self.run_cmd("unlock", env_over={"STUB_FAIL_DECRYPT": "widgets.read.age"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("widgets.read.age", res.stderr)
+        self.assertEqual(self.names(self.git_unlocked),
+                         [".dockade-epoch", "acme.read", "stray.read", "stray.write"])
+        self.assertEqual([line.split()[1] for line in res.stderr.splitlines()
+                          if line.startswith("WARNING")],
+                         [str(self.git_unlocked / n) for n in ("stray.read", "stray.write")])
+        self.assertIn("make git-token-set", res.stderr)
+
+    def test_unlock_reconciles_the_git_service(self):
+        self._init_store()
+        self.ok(self.run_cmd("unlock"))
+        epoch = (self.unlocked / ".dockade-epoch").read_text().strip()
+
+        def ups(status: str, label: str, code: int = 0, **extra: str) -> list[dict]:
+            for log in self.logs.glob("docker-*.json"):
+                log.unlink()
+            res = self.run_cmd("unlock", env_over={"STUB_CONTAINERS": json.dumps(
+                {"git-service": [status, label]}), **extra})
+            self.assertEqual(res.returncode, code, res.stderr)
+            return [c for c in _read_logs(self.logs, "docker") if "up" in c["args"]]
+        self.assertEqual(ups("running", epoch), [])
+        for label, state in (("stopped", ("exited", epoch)), ("stale", ("running", "old")),
+                             ("unlabelled", ("running", ""))):
+            with self.subTest(label):
+                calls = ups(*state)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["args"][-5:], [
+                    "up", "-d", "--no-deps", "--force-recreate", "git-service"])
+                self.assertNotIn("--profile", calls[0]["args"])
+                self.assertEqual(calls[0]["epoch"], epoch)
+                self.assertEqual(calls[0]["git_secrets"], str(self.git_unlocked))
+                self.assertEqual(calls[0]["mcp_secrets"], str(self.unlocked))
+        # A current label on a container whose directory this unlock had to make again.
+        shutil.rmtree(self.git_unlocked)
+        self.assertEqual(len(ups("running", epoch)), 1)
+        self.assertEqual(ups("running", epoch), [])
+        self.assertEqual(len(ups("exited", epoch, 1, STUB_COMPOSE_FAIL="1")), 1)
+
+    def test_a_git_directory_made_again_recreates_no_other_container(self):
+        self._init_store()
+        self.ok(self.run_cmd("unlock"))
+        epoch = (self.unlocked / ".dockade-epoch").read_text().strip()
+        shutil.rmtree(self.git_unlocked)
+        self.ok(self.run_cmd("unlock", env_over={"STUB_CONTAINERS": json.dumps(
+            {"tool-gateway": ["running", epoch], "tasks": ["running", epoch]})}))
+        self.assertEqual([c for c in _read_logs(self.logs, "docker") if "up" in c["args"]],
+                         [])
+
+    # ── check-unlocked, perm-check ──────────────────────────────────────────
+
+    def test_check_unlocked_answers_for_the_directory_given(self):
+        self._init_store()
+        self.ok(self.run_cmd("unlock"))
+        (self.git_unlocked / ".dockade-epoch").unlink()
+        self.ok(self.run_cmd("check-unlocked", str(self.unlocked)))
+        link = self.runtime / "link"
+        link.symlink_to(self.unlocked)
+        for args in ((str(self.git_unlocked),), (str(link),), ("",), ()):
+            with self.subTest(args=args):
+                res = self.run_cmd("check-unlocked", *args,
+                                   env_over={"MCP_SECRETS": str(self.unlocked)})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("make secrets-unlock", res.stderr)
+
+    def test_perm_check_covers_the_git_tokens(self):
+        self._init_store()
+        for kind in ("read", "write"):
+            self.ok(self.git_set(kind=kind))
+        self.ok(self.run_cmd("unlock"))
+        env = {"MCP_SECRETS": str(self.unlocked), "GIT_SECRETS": str(self.git_unlocked)}
+
+        def lines() -> list[str]:
+            res = self.ok(self.run_cmd("perm-check", env_over=env))
+            self.assertEqual(res.stderr, "")
+            return res.stdout.splitlines()
+        self.assertEqual(lines(), [])
+        self.assertEqual(self.ok(self.run_cmd("perm-check")).stdout, "")
+        loose = [self.git_store, self.git_store / "acme.read.age",
+                 self.git_store / "acme.write.age"]
+        for path in loose:
+            path.chmod(path.stat().st_mode | 0o040)
+        self.assertEqual(lines(), [
+            f"WARNING: {path} is group/world-readable — chmod 600 (700 for the dir)."
+            for path in loose])
+        for path in loose:
+            path.chmod(path.stat().st_mode & 0o700)
+        self.git_plain.mkdir()
+        for name in ("acme.read", "acme.write", "widgets.read", "widgets.write", "notes"):
+            (self.git_plain / name).write_text("invented-token\n")
+        for name in ("stray.read", "stray.write"):
+            (self.git_unlocked / name).write_text("by-hand\n")
+        plain = f"WARNING: plaintext git token {self.git_plain}/"
+        store_it = (f" sits beside {self.store}, which does not hold it — store it with "
+                    "'make git-token-set', then remove it.")
+        self.assertEqual(lines(), [
+            f"{plain}acme.read sits beside {self.store} — remove it once verified.",
+            f"{plain}widgets.read{store_it}",
+            f"{plain}acme.write sits beside {self.store} — remove it once verified.",
+            f"{plain}widgets.write{store_it}",
+            *(f"WARNING: {self.git_unlocked}/stray.{kind} in unlocked secrets has no "
+              f"stray.{kind}.age in {self.git_store}." for kind in ("read", "write"))])
+        # With no store the plaintext directory is where they belong.
+        shutil.rmtree(self.store)
+        self.assertEqual(lines(), [])
+
+
 class RealAgeRoundTripTests(unittest.TestCase):
     """Real ``age`` + ``age-keygen`` pty round trip (skips if ``age`` is absent,
     fails under ``DOCKADE_REQUIRE_TOOLS``)."""
@@ -518,6 +918,15 @@ class RealAgeRoundTripTests(unittest.TestCase):
                 env=env, input='{"token":"real-secret"}\n', capture_output=True, text=True, check=False,
             )
             self.assertEqual(set_res.returncode, 0, set_res.stderr)
+            for kind in ("read", "write"):
+                git_res = subprocess.run(  # noqa: S603 (fixed test command)
+                    [_BASH, str(SCRIPT), "git-set", "acme", kind],
+                    env=env, input=f"invented-{kind}\n", capture_output=True, text=True,
+                    check=False,
+                )
+                self.assertEqual(git_res.returncode, 0, git_res.stderr)
+                self.assertNotIn(b"invented", (config / "secrets-store" / "git" /
+                                               f"acme.{kind}.age").read_bytes())
             rc, out = self._run_pty([_BASH, str(SCRIPT), "unlock"], env, ["wrong-pass"])
             self.assertNotEqual(rc, 0)
             self.assertFalse((runtime / "dockade" / "secrets").exists())
@@ -527,6 +936,9 @@ class RealAgeRoundTripTests(unittest.TestCase):
                 json.loads((runtime / "dockade" / "secrets" / "mcp-github.json").read_text()),
                 {"token": "real-secret"},
             )
+            for kind in ("read", "write"):
+                self.assertEqual((runtime / "dockade" / "git-secrets" /
+                                  f"acme.{kind}").read_text(), f"invented-{kind}\n")
             # An scrypt-encrypted .json.age is refused before any prompt.
             plain_in = root / "bad.json"
             plain_in.write_text('{"token":"x"}\n')

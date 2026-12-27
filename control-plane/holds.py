@@ -1393,13 +1393,11 @@ def _stale_pins(ask) -> list[dict]:
     permanent pin) and ``refused``, why pinning those same fields from this card cannot
     rebind it (``_rebind_refusal``). A permanent pin also carries ``revoke_refused``,
     why a timed pin from this card cannot delete it; None on a timed pin, which no
-    click deletes. Empty for an ask with no digest, which pins nothing."""
+    click deletes. Empty for an ask with no digest, which pins nothing, and for one
+    whose arguments do not parse, which meet no pin."""
     if ask["schema_digest"] is None:
         return []
-    try:
-        args = json.loads(ask["args_json"])
-    except (TypeError, ValueError):
-        return []
+    args = policy._parse_args(ask["args_json"])
     with store._connect() as conn:
         met = policy._pins_met(conn, ask["server"], ask["tool"], args, time.time(),
                                ask["sandbox"])
@@ -1689,6 +1687,10 @@ def _list_tool_asks() -> list[dict]:
     for r in rows:
         card = dict(r)
         sandbox = card.pop("sandbox")
+        # A BLOB, which only a store edited by hand or corrupted holds, comes back as
+        # bytes, and one such card would fail the stream's json.dumps for every card.
+        if isinstance(card["args_json"], bytes):
+            card["args_json"] = card["args_json"].decode("utf-8", "backslashreplace")
         held = {key: card.pop(f"result_{key}")
                 for key in ("view", "view_cut", "bytes", "sha256")}
         cards.append(dict(

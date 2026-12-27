@@ -617,7 +617,12 @@ def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
              "detail": f"pins must name one or more of this ask's pinnable fields "
                        f"({', '.join(sorted(offered))}), each once"},
             status_code=400)
-    args = json.loads(ask["args_json"])
+    # Parsed again, so checked again: the depth at which the parser gives up may depend
+    # on where it is called from.
+    args = policy._parse_args(ask["args_json"])
+    if not isinstance(args, dict):
+        return JSONResponse({"ok": False, "detail": policy.NOT_AN_OBJECT},
+                            status_code=400)
     pins_json = policy._canonical_pins({field: args[field] for field in chosen})
 
     answer = holds._resolve_tool_ask_pinned(

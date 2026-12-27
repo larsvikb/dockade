@@ -548,6 +548,17 @@ class PinnedAllowDecisionTests(unittest.TestCase):
 class PinCandidateTests(unittest.TestCase):
     """``_pin_candidates``: what a card may pin, derived from the call it is for."""
 
+    def test_arguments_too_deep_to_parse_are_refused(self):
+        # Raised by a stand-in: the depth at which the real parser gives up is the
+        # interpreter's.
+        with mock.patch.object(
+            cp.policy.json, "loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            c = cp.policy._pin_candidates('{"owner":"acme"}', _SCHEMA)
+        self.assertEqual(c, {"fields": [], "unpinnable": [],
+                             "refused": cp.policy.NOT_AN_OBJECT})
+
     def _candidates(self, args):
         return cp.policy._pin_candidates(json.dumps(args), _SCHEMA)
 
@@ -588,7 +599,7 @@ class PinCandidateTests(unittest.TestCase):
                 self.assertIn("no pin could answer", c["refused"])
 
     def test_a_call_with_nothing_pinnable_is_refused_in_words(self):
-        for raw in ("[]", '"x"', "not json", "{}", '{"reviewers": ["x"]}'):
+        for raw in ("[]", '"x"', "not json", None, "{}", '{"reviewers": ["x"]}'):
             with self.subTest(raw=raw):
                 c = cp.policy._pin_candidates(raw, _SCHEMA)
                 self.assertEqual(c["fields"], [])

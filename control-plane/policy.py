@@ -758,6 +758,22 @@ def _parse_pins(pins_json: str) -> dict | None:
     return pins
 
 
+def _parse_args(args_json: str | bytes) -> object:
+    """A tool ask's stored arguments, or None if they do not parse, which a store edited
+    by hand or corrupted can hold.
+
+    SQLite returns a BLOB as bytes, read as strict UTF-8 only, so a pin is offered from
+    the text the card shows: ``json.loads`` given bytes would guess UTF-16 or UTF-32.
+    That refuses a BLOB with a UTF-8 byte order mark too, which it would have read."""
+    try:
+        return json.loads(args_json.decode("utf-8") if isinstance(args_json, bytes)
+                          else args_json)
+    # RecursionError is a RuntimeError, not a ValueError, and the depth at which the
+    # parser raises it is the interpreter's.
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
 def _unambiguous(args: dict) -> bool:
     """Whether every parser reads the same fields out of ``args``: each key an ASCII
     identifier (``_PIN_FIELD_RE``), and no two keys equal once lower-cased."""
@@ -791,7 +807,11 @@ def _why_unpinnable(value: object) -> str:
             f"a name")
 
 
-def _pin_candidates(args_json: str, schema_digest: str | None) -> dict:
+#: Why arguments that are not an object, or do not parse, make no pin.
+NOT_AN_OBJECT = "the arguments are not an object, so there is no field to pin"
+
+
+def _pin_candidates(args_json: str | bytes, schema_digest: str | None) -> dict:
     """What a pin may be made of for one held call, derived from the call as stored.
 
     ``fields`` are the ones an operator may tick, each with the value a pin would hold
@@ -809,13 +829,9 @@ def _pin_candidates(args_json: str, schema_digest: str | None) -> dict:
                 "refused": "the gateway sent no digest of the tool's arguments with "
                            "this call, and a pin answers only calls made under the "
                            "one it was pinned under"}
-    try:
-        args = json.loads(args_json)
-    except (TypeError, ValueError):
-        args = None
+    args = _parse_args(args_json)
     if not isinstance(args, dict):
-        return {"fields": [], "unpinnable": [],
-                "refused": "the arguments are not an object, so there is no field to pin"}
+        return {"fields": [], "unpinnable": [], "refused": NOT_AN_OBJECT}
     if not _unambiguous(args):
         return {"fields": [], "unpinnable": [],
                 "refused": "a key is not a plain identifier, or two keys differ only in "

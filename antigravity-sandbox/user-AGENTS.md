@@ -97,8 +97,10 @@ is caught and can be skipped, and the item says how.
   commit went through unscanned. Where `pre-commit install` refuses over
   `core.hooksPath`, run `GIT_CONFIG_NOSYSTEM=1 pre-commit install`, and both run.
 - **`gh` is not installed**, deliberately — it will not run without a token, and
-  no write-capable credential lives in this container. Use `curl` for public
-  GitHub reads.
+  no write-capable credential lives in this container. To read a repo, fetch or
+  clone it with git, through the git service. GitHub's own hosts are held like any
+  unknown host: a page, a raw file, the API, a release download, or a package
+  hosted on GitHub (an npm `github:` dependency).
 - **No Docker.** Nothing that builds, runs or probes a container works here:
   `docker build`, `docker compose`, or a build or test that starts one. That needs
   the host, so ask rather than working around it. Lint and tests that need no

@@ -22,12 +22,3 @@ platform.claude.com
 registry.npmjs.org
 pypi.org
 files.pythonhosted.org
-
-# TRANSITIONAL — GitHub (git clone/pull/push, gh, API). Governed by NAME here,
-# where the v1 firewall could only allow GitHub's IP ranges. Moves behind the
-# governed git path in the target design.
-github.com
-.github.com
-codeload.github.com
-objects.githubusercontent.com
-raw.githubusercontent.com

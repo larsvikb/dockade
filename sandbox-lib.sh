@@ -2756,7 +2756,7 @@ sc_wait_healthy() {
 # grants (DESIGN.md, "MCP gateway": firewall grants are mode-gated). A git service
 # found passes GIT_SERVICE_IP/PORT, which init-firewall.sh turns into its grant and
 # the github.com rewrites in /etc/gitconfig; none found passes nothing, and the
-# sandbox's git reaches GitHub as it would without the service.
+# sandbox's git meets the egress proxy, which holds a GitHub host like any unknown one.
 #
 # SC_NO_GATEWAY is "true" only when the proxy is present and the gateway is not,
 # and empty otherwise. SC_TOOLS_DESC states only that fact; what it means for the

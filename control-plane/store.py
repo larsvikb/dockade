@@ -48,7 +48,7 @@ LEGACY_CLIENT_CLASS = "sandbox"
 # The schema this code expects. Every entry in ``_STEPS`` below adds exactly one,
 # and a store records the version it is at (see ``_migrate``), so "what has already
 # run here" is a number to compare rather than a schema to interrogate.
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 # The integers sqlite3 can bind: SQLite's INTEGER is 64-bit signed, and binding a
 # value outside it raises OverflowError, which a route would answer as a 500. A fact
@@ -1085,6 +1085,46 @@ def _step_20_push_surface(conn: sqlite3.Connection) -> None:
         conn.execute(ddl)
 
 
+# What the policy seed allowed the agent's class before the governed git service, as the
+# loader stored it (lower-cased and stripped). Frozen, as a shipped step is.
+_GITHUB_SEED_PATTERNS = ("github.com", ".github.com", "codeload.github.com",
+                         "objects.githubusercontent.com", "raw.githubusercontent.com")
+
+
+def _step_21_github_seed(conn: sqlite3.Connection) -> None:
+    """v21 — the seed's transitional GitHub rules leave the agent's class, whose fetches
+    go through the governed git service. Data only. A migration because the API refuses
+    to revoke a seed rule (control-plane/DESIGN.md, "Seed rules cannot be revoked").
+
+    Each rule removed leaves one `revoke` audit row in this transaction, its class in the
+    reason and this step as its actor. An operator's rule is the operator's to revoke, so
+    one that still names a GitHub host for this class is kept and printed. No other class
+    is read."""
+    removed = [r["pattern"] for r in conn.execute(
+        "SELECT pattern FROM rules WHERE source='seed' AND client_class=? "  # noqa: S608
+        f"AND pattern IN ({','.join('?' * len(_GITHUB_SEED_PATTERNS))}) ORDER BY id",
+        (LEGACY_CLIENT_CLASS, *_GITHUB_SEED_PATTERNS))]
+    for pattern in removed:
+        conn.execute("DELETE FROM rules WHERE pattern=? AND client_class=?",
+                     (pattern, LEGACY_CLIENT_CLASS))
+        conn.execute(
+            "INSERT INTO audit(ts, kind, stage, host, actor, reason) "
+            "VALUES (?, 'revoke', 'policy', ?, 'schema=v21', ?)",
+            (time.time(), pattern,
+             f"allow rule revoked for client class {LEGACY_CLIENT_CLASS}: the policy "
+             f"seed no longer allows {pattern}, and git fetches go through the git "
+             f"service"))
+    print(f"control-plane: removed {len(removed)} seeded GitHub rule(s) from "
+          f"{LEGACY_CLIENT_CLASS!r}, each audited as revoked", flush=True)
+    for rule in conn.execute(
+            "SELECT pattern, action FROM rules WHERE client_class=? ORDER BY id",
+            (LEGACY_CLIENT_CLASS,)):
+        if f".{rule['pattern']}".endswith((".github.com", ".githubusercontent.com")):
+            print(f"control-plane: kept the {rule['action']} rule for "
+                  f"{_printable(rule['pattern'])} ({LEGACY_CLIENT_CLASS!r}); revoke it "
+                  f"in the rules view if it is no longer wanted", flush=True)
+
+
 # Ordered, and the order is the only thing that decides what runs: a step is applied
 # when its version exceeds the store's, so steps must be APPEND-ONLY and never
 # renumbered, reordered or edited once shipped — a store in the field has already run
@@ -1111,6 +1151,7 @@ _STEPS: tuple[tuple[int, str, Callable[[sqlite3.Connection], None]], ...] = (
     (18, "the repo surface", _step_18_repo_surface),
     (19, "run then ask: run_first and the held result", _step_19_run_first),
     (20, "the push surface", _step_20_push_surface),
+    (21, "the seed's GitHub rules removed", _step_21_github_seed),
 )
 
 
@@ -1421,10 +1462,10 @@ def _seed_if_empty() -> int:
     exists the store is authoritative and the file is never re-read.
 
     Every seeded rule is scoped to ``LEGACY_CLIENT_CLASS``, written EXPLICITLY rather
-    than left to the column default: the seed file is the agent's transitional
-    allowlist (package registries and GitHub, pending the cache and git paths), and
-    must not quietly become policy for every client population. A seed entry for
-    another class would need a syntax the file does not have."""
+    than left to the column default: the seed file is the agent's allowlist (its API
+    lifeline, and the package registries pending the cache), and must not quietly become
+    policy for every client population. A seed entry for another class would need a
+    syntax the file does not have."""
     with _connect() as conn:
         if conn.execute("SELECT COUNT(*) FROM rules").fetchone()[0] > 0:
             return 0

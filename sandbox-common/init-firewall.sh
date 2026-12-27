@@ -3,7 +3,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-# This script's OWN setup traffic (GitHub-range fetch, DNS digs, sanity curls)
+# This script's OWN setup traffic (DNS digs, sanity curls)
 # must go DIRECT, never through the agent's egress proxy: it bootstraps the
 # boundary and runs before the proxy is guaranteed reachable. Unset any proxy
 # vars for THIS process only — the agent still inherits them from the container
@@ -161,43 +161,6 @@ else
         exit 1
     fi
     USE_IPSET=1
-
-    # Reject a CIDR that is absurdly broad (prefix < /8) or private/loopback/
-    # link-local — a hostile or MITM'd api.github.com/meta response could send
-    # 0.0.0.0/0, which a shape-only check would add, turning "whitelist only" into
-    # allow-all while still printing the reassuring banner below. GitHub never
-    # publishes such ranges. Fail-safe: over-rejecting only drops direct git egress
-    # (recoverable), it can never open a hole.
-    _sane_cidr() {
-        local c="$1" prefix="${1##*/}"
-        [[ "$c" =~ ^[0-9.]+/[0-9]{1,2}$ ]] || return 1
-        [[ "$prefix" =~ ^[0-9]+$ && "$prefix" -ge 8 ]] || return 1
-        [[ "$c" =~ ^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\. ]] && return 1
-        return 0
-    }
-
-    # GitHub IP ranges (dynamic) — git clone/pull and the API.
-    # TRANSITIONAL: belongs behind the governed git path in the target design;
-    # whitelisted here only until that data plane exists.
-    echo "Fetching GitHub IP ranges..."
-    gh_ranges=$(curl -s https://api.github.com/meta || true)
-    # IPv4 ranges only, on purpose: the allowed-domains ipset is IPv4 (hash:net,
-    # family inet), and IPv6 egress is dropped in every mode (the IPv6 section
-    # below). `aggregate` would drop v6 prefixes silently anyway, and its fallback
-    # would report each as a suspicious CIDR, so neither path is handed one.
-    gh_v4='(.web + .api + .git)[] | select(tostring | contains(":") | not)'
-    if [ -n "$gh_ranges" ] && echo "$gh_ranges" | jq -e '.web and .api and .git' >/dev/null 2>&1; then
-        while read -r cidr; do
-            if _sane_cidr "$cidr"; then
-                ipset add allowed-domains "$cidr" 2>/dev/null || true
-            else
-                echo "  skipping suspicious GitHub CIDR: $cidr"
-            fi
-        done < <(echo "$gh_ranges" | jq -r "$gh_v4" | aggregate -q 2>/dev/null \
-                 || echo "$gh_ranges" | jq -r "$gh_v4")
-    else
-        echo "WARNING: could not fetch GitHub IP ranges"
-    fi
 
     # Whitelisted domains, grouped by target-state disposition.
     ALLOWED_DOMAINS=(

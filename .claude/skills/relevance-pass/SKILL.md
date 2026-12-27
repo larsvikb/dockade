@@ -65,7 +65,10 @@ fresh context). Wait for the agents to finish.
 
 ## 3. Merge the reports
 
-Combine all agent blocks into one list grouped by verdict:
+Combine all agent blocks into one list grouped by verdict. Each block stays whole in
+the merge, its Ignored web text sub-bullet included, so step 5's merged list puts
+that item before the operator as the checker gave it; it is neither an outside finding
+nor a correction, and gets no registry write in step 5.
 
 1. `already fixed` (close)
 2. `not applicable or not worth doing` (close)
@@ -120,9 +123,10 @@ to the registry. Once the operator agrees, apply in three stages so every write 
 and is verified before any close is handed over:
 
 - **Stage (a) — apply all agreed writes:** the main session may write directly, or hand
-  stage (a) to the `fork` subagent with the merged list and the operator's answers (it
-  makes no UI moves, and stage (b) stays in the main session). Apply every agreed write
-  here, including records on tasks the operator will close:
+  stage (a) to the `fork` subagent with the merged list, its Ignored web text items
+  left out, and the operator's answers (it makes no UI moves, and stage (b) stays in
+  the main session). Apply every agreed write here, including records on tasks the
+  operator will close:
   - **Body, title, severity, and blocker updates** (on unclaimed `proposed` tasks, using
     `tasks__edit_proposal` with the `revision` from `tasks__get_task`):
     - **Drift-only tasks (`still valid`, "lines moved"):** append no

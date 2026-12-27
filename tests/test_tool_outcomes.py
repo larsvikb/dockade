@@ -637,18 +637,37 @@ class TornRecordTests(unittest.TestCase):
         def write(self, _):
             raise OSError(28, "No space left on device")
 
+    def test_a_path_that_cannot_be_opened_is_not_called_torn(self):
+        # ``setup`` refuses to start, so no next record can be merged into anything.
+        # A directory, since its parent exists (so the open is what fails) and root
+        # is refused it too.
+        blocked = os.path.join(self.dir.name, "blocked.jsonl")
+        os.mkdir(blocked)
+        for sink in ("GATEWAY_AUDIT_LOG", "GATEWAY_CONTENT_LOG"):
+            with self.subTest(sink=sink):
+                outcomes = load_outcomes({"GATEWAY_AUDIT_LOG": "",
+                                          "GATEWAY_CONTENT_LOG": "", sink: blocked})
+                with _captured() as out, self.assertRaises(IsADirectoryError):
+                    outcomes.setup()
+                self.assertNotIn("merged into it", out.getvalue())
+                self.assertNotIn("ended mid-record", out.getvalue())
+                self.assertNotIn(blocked, out.getvalue())
+
     def test_a_fragment_that_cannot_be_ended_does_not_stop_the_gateway(self):
-        # The volume is still full: not a misconfiguration, so ``setup`` still
-        # attaches the file and says what the next record will cost. ``open`` is
-        # patched in the module's namespace only; the handler opens through logging's.
+        # The handler can append, so ``setup`` still attaches the file and says what
+        # the next record may cost. ``open`` is patched in the module's namespace
+        # only; the handler opens through logging's.
         with open(self.path, "w") as f:
             f.write(self.FRAGMENT)
         refusals = {
-            "at open": OSError(28, "No space left on device"),
-            # Where a full volume actually refuses: everything up to the write works.
-            "at write": lambda *_: self._FullVolume(self.FRAGMENT.encode()),
+            # A write-only file: the handler's "a" opens it, the check's "ab+" cannot.
+            # Patched, since root ignores the mode.
+            "at open": (PermissionError(13, "Permission denied"), "Permission denied"),
+            # Where a full volume refuses: everything up to the write works.
+            "at write": (lambda *_: self._FullVolume(self.FRAGMENT.encode()),
+                         "No space left on device"),
         }
-        for where, refusal in refusals.items():
+        for where, (refusal, errno_text) in refusals.items():
             with self.subTest(where=where):
                 outcomes = load_outcomes({"GATEWAY_AUDIT_LOG": self.path})
                 self.addCleanup(_detach, outcomes)
@@ -656,8 +675,13 @@ class TornRecordTests(unittest.TestCase):
                         mock.patch.object(outcomes, "open", create=True,
                                           side_effect=refusal):
                     outcomes.setup()
+                attached = len(outcomes.logger.handlers)
+                _detach(outcomes)       # the next subtest shares the logger
                 self.assertTrue(outcomes._to_file)
-                self.assertIn("No space left on device", out.getvalue())
+                self.assertEqual(attached, 1)
+                self.assertIn("could not check", out.getvalue())
+                self.assertIn(errno_text, out.getvalue())
+                self.assertNotIn("ended mid-record", out.getvalue())
 
 
 class ToolOutcomesTargetTests(unittest.TestCase):

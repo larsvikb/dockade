@@ -51,6 +51,12 @@ Four structural guards sit in front: three that every UI installs from
   wrote into the workspace is one dev server away from being served on one. Both
   headers absent means no browser is calling, so there is no CSRF to stop and
   refusing would only break scripting. Load-bearing, per the paragraph above.
+  One read is refused the same way, `GET /approvals/stream`: it never ends, so another
+  page, one on another localhost port included, could hold enough of them open to use
+  up the browser's connections to this host and starve the operator's feed. For a read,
+  both headers absent does not mean no browser: a `no-cors` GET or a navigation carries
+  no `Origin`, so without `Sec-Fetch-Site` (an older browser, or this UI on plain HTTP
+  under a name that is not localhost) another page's read looks like curl and passes.
 - **Relay path allowlist** — only the paths the UI actually uses are proxied. The
   backend surface is not uniformly browser-appropriate: reaching `POST /authorize`
   from a page means forged audit rows and consumed hold slots on the governance

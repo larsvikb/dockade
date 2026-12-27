@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +88,51 @@ def _drain_pty(master: int, timeout: float = 5.0) -> bytes:
     return bytes(buf)
 
 
+def _reap_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill and reap a child started with ``start_new_session=True`` if it still runs."""
+    if proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def _close_fd(held: set[int], fd: int) -> None:
+    held.remove(fd)
+    os.close(fd)
+
+
+def _close_held(held: set[int]) -> None:
+    for fd in held:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _pty_gate(
+    argv: list[str], env: dict[str, str], stdout_pipe: bool,
+) -> Iterator[tuple[subprocess.Popen[bytes], int, int | None]]:
+    """Run ``argv`` on a pty, its stdout on a pipe if asked, as ``(proc, master, out_r)``."""
+    held: set[int] = set()
+    proc = None
+    try:
+        master, slave = pty.openpty()
+        held.update((master, slave))
+        out_r, out_w = None, slave
+        if stdout_pipe:
+            out_r, out_w = os.pipe()
+            held.update((out_r, out_w))
+        proc = subprocess.Popen(  # noqa: S603 (test harness with controlled argv)
+            argv, stdin=slave, stdout=out_w, stderr=slave, env=env, start_new_session=True,
+        )
+        for fd in {slave, out_w}:
+            _close_fd(held, fd)
+        yield proc, master, out_r
+    finally:
+        if proc is not None:
+            _reap_group(proc)
+        _close_held(held)
+
+
 def _parse_kv(stdout: str) -> dict[str, str]:
     """Parse NUL-delimited ``KEY=VALUE`` records emitted by the test harness."""
     out: dict[str, str] = {}
@@ -136,21 +182,31 @@ class _OverlayFixture:
         self.df.write_text("FROM alpine:3.20\n", encoding="utf-8")
         self.df.chmod(0o644)
 
+    @staticmethod
+    def _make_removable(root: Path) -> None:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+            os.chmod(dirpath, 0o700)
+            for d in dirnames:
+                dp = Path(dirpath) / d
+                if not dp.is_symlink():
+                    dp.chmod(0o700)
+            for f in filenames:
+                fp = Path(dirpath) / f
+                if not fp.is_symlink():
+                    with contextlib.suppress(OSError):
+                        fp.chmod(0o600)
+
     def cleanup(self) -> None:
         for p in (self.root, self.tmpdir, self.ctx):
             if p.exists():
-                for dirpath, dirnames, filenames in os.walk(p, topdown=True):
-                    os.chmod(dirpath, 0o700)
-                    for d in dirnames:
-                        dp = Path(dirpath) / d
-                        if not dp.is_symlink():
-                            dp.chmod(0o700)
-                    for f in filenames:
-                        fp = Path(dirpath) / f
-                        if not fp.is_symlink():
-                            with contextlib.suppress(OSError):
-                                fp.chmod(0o600)
+                self._make_removable(p)
         self._tmp_obj.cleanup()
+
+    def clear_tmpdir(self) -> None:
+        """Remove what an earlier, failed run left in ``tmpdir``."""
+        self._make_removable(self.tmpdir)
+        shutil.rmtree(self.tmpdir)
+        self.tmpdir.mkdir()
 
     def base_env(self, extra: dict[str, str] | None = None, path_override: str | None = None) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k != "SANDBOX_OVERLAY_ALLOW"}
@@ -197,15 +253,21 @@ class _OverlayFixture:
         timeout: float = 10.0,
     ) -> tuple[int, str, str]:
         """Run ``sc_overlay_gate`` with stdin/stderr on a pty (or selectively redirected)."""
-        master, slave = pty.openpty()
-        out_r, out_w = os.pipe()
-        in_r = in_w = None
-        err_fd = slave
-        if stdin_pipe_data is not None:
-            in_r, in_w = os.pipe()
-        if stderr_file is not None:
-            err_fd = os.open(stderr_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        held: set[int] = set()
+        proc = None
         try:
+            master, slave = pty.openpty()
+            held.update((master, slave))
+            out_r, out_w = os.pipe()
+            held.update((out_r, out_w))
+            in_r = in_w = None
+            if stdin_pipe_data is not None:
+                in_r, in_w = os.pipe()
+                held.update((in_r, in_w))
+            err_fd = slave
+            if stderr_file is not None:
+                err_fd = os.open(stderr_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                held.add(err_fd)
             proc = subprocess.Popen(  # noqa: S603 (test harness with controlled argv)
                 [bash, "-c", _GATE_HARNESS, "_", str(LIB), str(self.ctx),
                  str(self.df), rec_hash, rec_manifest, *left_out],
@@ -216,16 +278,12 @@ class _OverlayFixture:
                 start_new_session=True,
                 close_fds=True,
             )
-            os.close(slave)
-            os.close(out_w)
+            for fd in {slave, out_w, err_fd}:
+                _close_fd(held, fd)
             if in_r is not None and in_w is not None:
-                os.close(in_r)
+                _close_fd(held, in_r)
                 os.write(in_w, stdin_pipe_data)
-                os.close(in_w)
-                in_w = None
-            if stderr_file is not None:
-                os.close(err_fd)
-                err_fd = -1
+                _close_fd(held, in_w)
 
             err_bytes = bytearray()
             if answer is not None or close_eof:
@@ -246,15 +304,9 @@ class _OverlayFixture:
             stderr_text = stderr_file.read_text(encoding="utf-8", errors="replace") if stderr_file else err_bytes.decode("utf-8", errors="replace")
             return rc, stdout_bytes.decode("utf-8", errors="replace"), stderr_text
         finally:
-            for fd in (master, out_r):
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            if in_w is not None:
-                with contextlib.suppress(OSError):
-                    os.close(in_w)
-            if err_fd >= 0 and err_fd != slave:
-                with contextlib.suppress(OSError):
-                    os.close(err_fd)
+            if proc is not None:
+                _reap_group(proc)
+            _close_held(held)
 
     def run_snapshot(
         self,
@@ -387,24 +439,16 @@ class OverlayGateTests(unittest.TestCase):
         path_with_shim = f"{shim_dir}:{os.environ.get('PATH', '')}"
 
         # Record taken from the snapshot where cp dropped the setuid bit.
-        master, slave = pty.openpty()
-        out_r, out_w = os.pipe()
-        proc = subprocess.Popen(  # noqa: S603
+        with _pty_gate(
             [self.bash, "-c", _GATE_HARNESS, "_", str(LIB), str(self.fix.ctx),
              str(self.fix.df), "", ""],
-            stdin=slave, stdout=out_w, stderr=slave,
-            env=self.fix.base_env(path_override=path_with_shim),
-            start_new_session=True,
-        )
-        os.close(slave)
-        os.close(out_w)
-        _read_pty_until(master, b"[y/N] ")
-        os.write(master, b"y\n")
-        self.assertEqual(proc.wait(timeout=10), 0)
-        _drain_pty(master)
-        os.close(master)
-        kv = _parse_kv(os.read(out_r, 65536).decode())
-        os.close(out_r)
+            self.fix.base_env(path_override=path_with_shim), stdout_pipe=True,
+        ) as (proc, master, out_r):
+            _read_pty_until(master, b"[y/N] ")
+            os.write(master, b"y\n")
+            self.assertEqual(proc.wait(timeout=10), 0)
+            _drain_pty(master)
+            kv = _parse_kv(os.read(out_r, 65536).decode())
         shutil.rmtree(Path(kv["SNAP"]))
         self.assertEqual(self.fix.leftover_snapshots(), [])
 
@@ -729,30 +773,22 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
         payload = self.fix.ctx / "payload.txt"
         payload.write_text("shown-version\n", encoding="utf-8")
 
-        master, slave = pty.openpty()
-        out_r, out_w = os.pipe()
-        proc = subprocess.Popen(  # noqa: S603
+        with _pty_gate(
             [self.bash, "-c", _GATE_HARNESS, "_", str(LIB), str(self.fix.ctx),
              str(self.fix.df), "", ""],
-            stdin=slave, stdout=out_w, stderr=slave,
-            env=self.fix.base_env(),
-            start_new_session=True,
-        )
-        os.close(slave)
-        os.close(out_w)
-        prompt_text = _read_pty_until(master, b"[y/N] ").decode("utf-8", errors="replace")
-        self.assertIn("FROM alpine:3.20", prompt_text)
+            self.fix.base_env(), stdout_pipe=True,
+        ) as (proc, master, out_r):
+            prompt_text = _read_pty_until(master, b"[y/N] ").decode("utf-8", errors="replace")
+            self.assertIn("FROM alpine:3.20", prompt_text)
 
-        # Edit both Dockerfile and context file AFTER the prompt appeared.
-        self.fix.df.write_text("FROM alpine:latest\nRUN evil\n", encoding="utf-8")
-        payload.write_text("post-prompt-edit\n", encoding="utf-8")
+            # Edit both Dockerfile and context file AFTER the prompt appeared.
+            self.fix.df.write_text("FROM alpine:latest\nRUN evil\n", encoding="utf-8")
+            payload.write_text("post-prompt-edit\n", encoding="utf-8")
 
-        os.write(master, b"y\n")
-        self.assertEqual(proc.wait(timeout=10), 0)
-        _drain_pty(master)
-        os.close(master)
-        kv = _parse_kv(os.read(out_r, 65536).decode())
-        os.close(out_r)
+            os.write(master, b"y\n")
+            self.assertEqual(proc.wait(timeout=10), 0)
+            _drain_pty(master)
+            kv = _parse_kv(os.read(out_r, 65536).decode())
 
         snap = Path(kv["SNAP"])
         self.assertFalse((snap / "Dockerfile").is_symlink())
@@ -772,25 +808,17 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
         self.fix.df.unlink()
         self.fix.df.symlink_to(ext_df)
 
-        master2, slave2 = pty.openpty()
-        out_r2, out_w2 = os.pipe()
-        proc2 = subprocess.Popen(  # noqa: S603
+        with _pty_gate(
             [self.bash, "-c", _GATE_HARNESS, "_", str(LIB), str(self.fix.ctx),
              str(self.fix.df), "", ""],
-            stdin=slave2, stdout=out_w2, stderr=slave2,
-            env=self.fix.base_env(),
-            start_new_session=True,
-        )
-        os.close(slave2)
-        os.close(out_w2)
-        _read_pty_until(master2, b"[y/N] ")
-        ext_df.write_text("FROM alpine:latest\nRUN evil\n", encoding="utf-8")
-        os.write(master2, b"y\n")
-        self.assertEqual(proc2.wait(timeout=10), 0)
-        _drain_pty(master2)
-        os.close(master2)
-        kv2 = _parse_kv(os.read(out_r2, 65536).decode())
-        os.close(out_r2)
+            self.fix.base_env(), stdout_pipe=True,
+        ) as (proc2, master2, out_r2):
+            _read_pty_until(master2, b"[y/N] ")
+            ext_df.write_text("FROM alpine:latest\nRUN evil\n", encoding="utf-8")
+            os.write(master2, b"y\n")
+            self.assertEqual(proc2.wait(timeout=10), 0)
+            _drain_pty(master2)
+            kv2 = _parse_kv(os.read(out_r2, 65536).decode())
 
         snap2 = Path(kv2["SNAP"])
         self.assertFalse((snap2 / "Dockerfile").is_symlink())
@@ -1045,24 +1073,21 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
             (signal.SIGHUP, 129),
         ):
             with self.subTest(signal=sig.name):
-                master, slave = pty.openpty()
-                proc = subprocess.Popen(  # noqa: S603
+                self.fix.clear_tmpdir()
+                with _pty_gate(
                     [self.bash, "-c", _GATE_HARNESS, "_", str(LIB),
                      str(self.fix.ctx), str(self.fix.df), "", ""],
-                    stdin=slave, stdout=slave, stderr=slave,
-                    env=self.fix.base_env(),
-                    start_new_session=True,
-                )
-                os.close(slave)
-                _read_pty_until(master, b"[y/N] ")
-                os.kill(proc.pid, sig)
-                rc = proc.wait(timeout=10)
-                _drain_pty(master)
-                os.close(master)
+                    self.fix.base_env(), stdout_pipe=False,
+                ) as (proc, master, _):
+                    _read_pty_until(master, b"[y/N] ")
+                    os.killpg(proc.pid, sig)
+                    rc = proc.wait(timeout=10)
+                    _drain_pty(master)
                 self.assertEqual(rc, expected_rc)
                 self.assertEqual(self.fix.leftover_snapshots(), [])
 
         # 2. Failed cp -> exit 1, snapshot removed, caller EXIT trap runs.
+        self.fix.clear_tmpdir()
         fail_dir = self.fix.root / "fail-cp"
         fail_dir.mkdir()
         _make_exec(fail_dir / "cp", "#!/bin/bash\nexit 1\n")
@@ -1094,24 +1119,16 @@ rm -rf -- "$SC_OVERLAY_SNAPSHOT"
 [[ "$before" == "$after" ]] || { echo "TRAPS_CHANGED"; exit 2; }
 printf 'TRAPS_OK\n'
 """
-        master, slave = pty.openpty()
-        out_r, out_w = os.pipe()
-        proc2 = subprocess.Popen(  # noqa: S603
+        with _pty_gate(
             [self.bash, "-c", check_traps_script, "_", str(LIB),
              str(self.fix.ctx), str(self.fix.df)],
-            stdin=slave, stdout=out_w, stderr=slave,
-            env=self.fix.base_env(),
-            start_new_session=True,
-        )
-        os.close(slave)
-        os.close(out_w)
-        _read_pty_until(master, b"[y/N] ")
-        os.write(master, b"y\n")
-        self.assertEqual(proc2.wait(timeout=10), 0)
-        _drain_pty(master)
-        os.close(master)
-        out_text = os.read(out_r, 4096).decode()
-        os.close(out_r)
+            self.fix.base_env(), stdout_pipe=True,
+        ) as (proc2, master, out_r):
+            _read_pty_until(master, b"[y/N] ")
+            os.write(master, b"y\n")
+            self.assertEqual(proc2.wait(timeout=10), 0)
+            _drain_pty(master)
+            out_text = os.read(out_r, 4096).decode()
         self.assertIn("TRAPS_OK", out_text)
         self.assertIn("caller_exit", out_text)
         self.assertEqual(self.fix.leftover_snapshots(), [])
@@ -1124,38 +1141,28 @@ printf 'TRAPS_OK\n'
             f'trap \'printf "EXIT\\n" >> {sig_marker!s}\' EXIT; '
             'sc_overlay_gate "$2" "$3" "" ""'
         )
-        master, slave = pty.openpty()
-        proc3 = subprocess.Popen(  # noqa: S603
+        with _pty_gate(
             [self.bash, "-c", sig_script, "_", str(LIB),
              str(self.fix.ctx), str(self.fix.df)],
-            stdin=slave, stdout=slave, stderr=slave,
-            env=self.fix.base_env(),
-            start_new_session=True,
-        )
-        os.close(slave)
-        _read_pty_until(master, b"[y/N] ")
-        os.kill(proc3.pid, signal.SIGTERM)
-        self.assertEqual(proc3.wait(timeout=10), 143)
-        _drain_pty(master)
-        os.close(master)
+            self.fix.base_env(), stdout_pipe=False,
+        ) as (proc3, master, _):
+            _read_pty_until(master, b"[y/N] ")
+            os.killpg(proc3.pid, signal.SIGTERM)
+            self.assertEqual(proc3.wait(timeout=10), 143)
+            _drain_pty(master)
         self.assertEqual(sig_marker.read_text(), "TERM\nEXIT\n")
         self.assertEqual(self.fix.leftover_snapshots(), [])
 
         sig_marker.unlink()
-        master, slave = pty.openpty()
-        proc4 = subprocess.Popen(  # noqa: S603
+        with _pty_gate(
             [self.bash, "-c", sig_script, "_", str(LIB),
              str(self.fix.ctx), str(self.fix.df)],
-            stdin=slave, stdout=slave, stderr=slave,
-            env=self.fix.base_env(),
-            start_new_session=True,
-        )
-        os.close(slave)
-        _read_pty_until(master, b"[y/N] ")
-        os.write(master, b"n\n")
-        self.assertEqual(proc4.wait(timeout=10), 1)
-        _drain_pty(master)
-        os.close(master)
+            self.fix.base_env(), stdout_pipe=False,
+        ) as (proc4, master, _):
+            _read_pty_until(master, b"[y/N] ")
+            os.write(master, b"n\n")
+            self.assertEqual(proc4.wait(timeout=10), 1)
+            _drain_pty(master)
         self.assertEqual(sig_marker.read_text(), "EXIT\n")
         self.assertEqual(self.fix.leftover_snapshots(), [])
 

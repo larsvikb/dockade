@@ -263,6 +263,20 @@ def edit_mcp_server(server: str, req: ServerEditRequest,
             # the audit trail does not claim the surface moved when it did not.
             conn.rollback()
             return JSONResponse({"ok": True, "changed": False, **before})
+        if enabled and not before["enabled"]:
+            # The inventory's own bound: the gateway pushes an entry for each enabled
+            # server, and ``inventory.record`` refuses the whole push past it.
+            count = conn.execute(
+                "SELECT COUNT(*) FROM mcp_servers WHERE enabled=1").fetchone()[0]
+            if count >= inventory.MAX_SERVERS:
+                conn.rollback()
+                return JSONResponse(
+                    {"ok": False,
+                     "detail": f"server {row['server']!r} was not enabled: {count} "
+                               f"servers are enabled already, and the gateway's "
+                               f"inventory holds at most {inventory.MAX_SERVERS}. "
+                               f"Disable another server first."},
+                    status_code=409)
         conn.execute(
             "UPDATE mcp_servers SET enabled=?, auth_type=?, auth_header=?, "
             "auth_template=?, port=?, path=? WHERE server=?",

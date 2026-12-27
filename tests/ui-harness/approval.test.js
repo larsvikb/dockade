@@ -1025,7 +1025,7 @@ function bothServers() {
 }
 
 // The page loaded at the Tools view on a reset backend, its GETs for the paths in `gets`
-// answered from there, every POST under /api/mcp/rules recorded in `sent`, and every
+// answered from there, every POST under /api/mcp/ recorded in `sent`, and every
 // GET's path in `answered` in the order it was answered. `last` names the GET answered
 // after every other one held.
 async function mcpView(t, { gets = {}, last = null } = {}) {
@@ -1035,7 +1035,7 @@ async function mcpView(t, { gets = {}, last = null } = {}) {
   const run = await openPage(browser, uiDir, {
     respond: (method, path, body, query) => {
       if (method === "GET") answered.push(path);
-      if (method === "POST" && path.startsWith("/api/mcp/rules")) sent.push({ path, body });
+      if (method === "POST" && path.startsWith("/api/mcp/")) sent.push({ path, body });
       if (method === "GET" && path in gets) return { status: 200, json: gets[path] };
       return backend.respond(method, path, body, query);
     },
@@ -1113,6 +1113,76 @@ test("rules that arrive before the servers show once the servers do", TIMEOUT,
             + answered.join(", "));
   assert.deepEqual(await rows(), GITHUB_ROWS);
   assert.equal(await text(page.locator("#toolrulecount")), "· 2 rules of 4");
+});
+
+// ── a server edit refused because the server changed under its confirm ───────
+
+// The fixture's servers with `change` made to the one named, as another tab makes it.
+const serversWith = (name, change) => fixture("/api/mcp/servers").map(s =>
+  (s.server === name ? { ...s, ...change } : s));
+const serverRow = (page, name) => page.locator("#servers tr")
+  .filter({ has: page.locator(`button[data-server="${name}"]`) });
+
+test("a save carries the server its confirm showed, and a 409 keeps the form over the "
+     + "changed server", TIMEOUT, async t => {
+  const { page, helpers, sent } = await mcpView(t);
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  helpers.accept();
+  await page.click('#servers button.edit[data-server="mcp-github"]');
+  await page.fill("#server-port", "9000");
+  // Disabled in another tab after the form opened, so the row the confirm shows is not
+  // the row edit mode was entered on; then moved to port 3000 while the confirm is open.
+  backend.setServers(serversWith("mcp-github", { enabled: false }));
+  backend.refuseServerEdit(serversWith("mcp-github", {
+    enabled: false, endpoint: { port: 3000, path: "/mcp" } }));
+  await page.click("#server-add");
+  await helpers.settle();
+  assert.deepEqual(asked, [
+    "mcp-github: endpoint http://mcp-github:8082/mcp → http://mcp-github:9000/mcp. "
+    + "mcp-github stays disabled.\n\nSave this change to mcp-github?",
+    `Could not save: ${backend.serverChanged("mcp-github")}`]);
+  assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-github/edit", body: {
+    enabled: false, auth_type: "header", auth_header: "Authorization",
+    auth_template: "Bearer {secret}", port: 9000, path: "/mcp",
+    expected_enabled: false, expected_auth_type: "header",
+    expected_auth_header: "Authorization", expected_auth_template: "Bearer {secret}",
+    expected_port: 8082, expected_path: "/mcp" } }]);
+  // Still editing, with what the operator typed.
+  assert.equal(await text(page.locator("#server-add")), "save changes");
+  assert.equal(await page.locator("#server-add").isDisabled(), false);
+  assert.equal(await page.locator("#server-cancel").isVisible(), true);
+  assert.equal(await page.locator("#server-name").inputValue(), "mcp-github");
+  assert.equal(await page.locator("#server-auth").inputValue(), "header");
+  assert.equal(await page.locator("#server-port").inputValue(), "9000");
+  assert.equal(await page.locator("#server-path").inputValue(), "/mcp");
+  // And the row and the preview read against the server as it is now.
+  const cells = await serverRow(page, "mcp-github").locator("td").allTextContents();
+  assert.ok(cells.includes("disabled") && cells.includes(":3000/mcp"), cells.join(" | "));
+  assert.equal(await text(page.locator("#server-preview")),
+               "mcp-github: endpoint http://mcp-github:3000/mcp → "
+               + "http://mcp-github:9000/mcp. mcp-github stays disabled.");
+});
+
+test("a toggle refused with a 409 shows the server as it is now", TIMEOUT, async t => {
+  const { page, helpers, sent } = await mcpView(t);
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  backend.refuseServerEdit(serversWith("mcp-notes", {
+    enabled: true, endpoint: { port: 3000, path: "/mcp" } }));
+  const toggle = serverRow(page, "mcp-notes").locator("button.toggle");
+  assert.equal(await text(toggle), "enable");
+  await toggle.click();
+  await helpers.settle();
+  assert.deepEqual(asked, [`Could not update: ${backend.serverChanged("mcp-notes")}`]);
+  assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-notes/edit", body: {
+    enabled: true, auth_type: "none", auth_header: null, auth_template: null,
+    port: 8082, path: "/mcp",
+    expected_enabled: false, expected_auth_type: "none", expected_auth_header: null,
+    expected_auth_template: null, expected_port: 8082, expected_path: "/mcp" } }]);
+  const cells = await serverRow(page, "mcp-notes").locator("td").allTextContents();
+  assert.ok(cells.includes("enabled") && cells.includes(":3000/mcp"), cells.join(" | "));
+  assert.equal(await text(toggle), "disable");
 });
 
 // ── run then ask in the Tools tab ───────────────────────────────────────────

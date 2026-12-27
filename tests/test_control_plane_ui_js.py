@@ -322,6 +322,7 @@ const owner = {
   "git.js": ["repoRevokePreview", "repoRulePreview", "repoAddedNotice"],
   "mcp.js": ["serverDescriptor", "serverEndpoint", "serverPreset", "serverPreview",
              "serverEditPreview", "serverEditBody", "serverSaveBody",
+             "serverExpected",
              "toolChoices", "toolRulePreview", "toolEditPreview", "toolRevokePreview",
              "pinText", "pinState", "pinReach", "pinExpiry", "pinLapsesDue",
              "toolArgsChanged", "toolPick", "toolPreviewShown", "toolRulesShown",
@@ -438,6 +439,8 @@ console.log(JSON.stringify({
     edit_enable: m.serverEditBody(_row, true),
     edit_disable: m.serverEditBody(_row, false),
     edit_no_auth: m.serverEditBody({server: "s", enabled: true}, false),
+    expected: m.serverExpected(_row),
+    expected_bare: m.serverExpected({server: "s", enabled: true}),
   },
   // The picker's join, and the previews written from it. Three servers, because the
   // states that render identically as an empty tool list are the ones this has to keep
@@ -1876,6 +1879,23 @@ class PageScriptTests(unittest.TestCase):
                          {"auth_type": "header", "auth_header": "X-Api-Key",
                           "auth_template": "{secret}"})
 
+    #: The probe's `_row`, and a row with neither auth nor endpoint, as an edit says it
+    #: saw them.
+    _EXPECTED: ClassVar[dict] = {
+        "expected_enabled": False, "expected_auth_type": "header",
+        "expected_auth_header": "Authorization",
+        "expected_auth_template": "Bearer {secret}",
+        "expected_port": 3000, "expected_path": "/v1/mcp"}
+    _EXPECTED_BARE: ClassVar[dict] = {
+        "expected_enabled": True, "expected_auth_type": "none",
+        "expected_auth_header": None, "expected_auth_template": None,
+        "expected_port": None, "expected_path": None}
+
+    def test_the_expectation_is_the_row_as_served(self):
+        srv = self.probe["server"]
+        self.assertEqual(srv["expected"], self._EXPECTED)
+        self.assertEqual(srv["expected_bare"], self._EXPECTED_BARE)
+
     def test_an_edit_echoes_the_descriptor_back(self):
         # THE trap in this endpoint. `ServerEditRequest` takes the TARGET state and
         # defaults `auth_type` to "none", so a body carrying only `enabled` does not
@@ -1889,7 +1909,8 @@ class PageScriptTests(unittest.TestCase):
                                             "auth_type": "header",
                                             "auth_header": "Authorization",
                                             "auth_template": "Bearer {secret}",
-                                            "port": 3000, "path": "/v1/mcp"})
+                                            "port": 3000, "path": "/v1/mcp",
+                                            **self._EXPECTED})
 
     def test_an_edit_on_a_server_with_no_descriptor_sends_none(self):
         # The other direction: absent auth must produce a well-formed 'none', not
@@ -1897,7 +1918,7 @@ class PageScriptTests(unittest.TestCase):
         self.assertEqual(self.probe["server"]["edit_no_auth"],
                          {"enabled": False, "auth_type": "none",
                           "auth_header": None, "auth_template": None,
-                          "port": None, "path": None})
+                          "port": None, "path": None, **self._EXPECTED_BARE})
 
     def test_the_preview_refuses_a_name_that_is_not_a_dns_label(self):
         # The name becomes a path segment at the relay and a hostname at the gateway.
@@ -1993,7 +2014,8 @@ class PageScriptTests(unittest.TestCase):
         srv = self.probe["server"]
         self.assertEqual(srv["save_disabled"],
                          {"enabled": False, "auth_type": "none", "auth_header": None,
-                          "auth_template": None, "port": 3000, "path": "/v1/mcp"})
+                          "auth_template": None, "port": 3000, "path": "/v1/mcp",
+                          **self._EXPECTED})
         self.assertTrue(srv["save_enabled"])
 
     def test_a_half_filled_custom_descriptor_is_not_ok(self):
@@ -5536,7 +5558,7 @@ class ServerAuthOptionTests(unittest.TestCase):
 class ServerWriteSourceTests(unittest.TestCase):
     """Both writes on a server send its WHOLE configuration — an edit is the target
     state — and the servers list is not polled. So each must fetch the server again
-    before sending, or a change made in another tab is silently undone."""
+    before sending, or it is made against a stale copy and refused."""
 
     def setUp(self):
         self.src = MCP_JS.read_text()
@@ -5568,6 +5590,21 @@ class ServerWriteSourceTests(unittest.TestCase):
         # And what is sent is that fresh row, not the one the click was made on.
         self.assertIn("serverEditBody(row, enable)", handler.group(0))
         self.assertIn("row = await freshServer(", handler.group(0))
+
+    def test_the_save_is_built_from_the_row_the_confirm_showed(self):
+        body = _fn_body(self.src, "submitServerEdit()", "")
+        self.assertIn("const row = await freshServer(server);", body)
+        self.assertIn("serverSaveBody(row, ", body)
+
+    def test_a_refused_write_reads_the_list_again(self):
+        # A 409 says the server is no longer as shown, so both must show what it is.
+        for where, start in (("save", "async function submitServerEdit()"),
+                             ("table", 'serversBody.addEventListener("click"')):
+            with self.subTest(where=where):
+                refused = re.search(r"if \(!res\.ok \|\| !answer\.ok\) \{(.*?)return;",
+                                    self.src[self.src.index(start):], re.S)
+                self.assertIsNotNone(refused, "the failure branch moved")
+                self.assertIn("refreshServers();", refused.group(1))
 
 
 class ServerAndInventoryRefreshSourceTests(unittest.TestCase):

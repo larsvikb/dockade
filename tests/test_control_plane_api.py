@@ -4308,9 +4308,25 @@ def _register(server="mcp-github", request=None, **kw):
         request if request is not None else _FakeRequest())
 
 
-def _edit_request(port=8082, path="/mcp", **kw):
-    """An edit body, the endpoint filled in: the endpoint is required on an edit."""
-    return cp.api_mcp.ServerEditRequest(port=port, path=path, **kw)
+def _server_seen(server="mcp-github"):
+    """``server`` as an edit says it last saw it: its row as it stands, or nothing for
+    a server that is not registered."""
+    row = next((s for s in cp.api_mcp.api_mcp_servers() if s["server"] == server), None)
+    if row is None:
+        return {}
+    return {"expected_enabled": row["enabled"],
+            "expected_auth_type": row["auth"]["type"],
+            "expected_auth_header": row["auth"]["header"],
+            "expected_auth_template": row["auth"]["template"],
+            "expected_port": row["endpoint"]["port"],
+            "expected_path": row["endpoint"]["path"]}
+
+
+def _edit_request(port=8082, path="/mcp", server="mcp-github", **kw):
+    """An edit body from a page showing ``server`` as it stands, the endpoint filled in:
+    both are required on an edit."""
+    return cp.api_mcp.ServerEditRequest(
+        port=port, path=path, **{**_server_seen(server), **kw})
 
 
 def _enable(server="mcp-github", request=None, **kw):
@@ -4320,7 +4336,7 @@ def _enable(server="mcp-github", request=None, **kw):
     needed by every test whose subject is what a rule DECIDES: a rule on a disabled
     server decides nothing (``policy._decide_tool``), which is the switch working."""
     return cp.api_mcp.edit_mcp_server(
-        server, _edit_request(enabled=True, **kw),
+        server, _edit_request(enabled=True, server=server, **kw),
         request if request is not None else _FakeRequest())
 
 
@@ -4713,7 +4729,7 @@ class McpServerEditTests(_CPTestCase):
 
     def test_an_unknown_server_is_a_404(self):
         resp = cp.api_mcp.edit_mcp_server("mcp-nope",
-                                          _edit_request(enabled=True),
+                                          _edit_request(enabled=True, server="mcp-nope"),
                                           _FakeRequest())
         self.assertEqual(resp.status_code, 404)
 
@@ -4728,6 +4744,23 @@ class McpServerEditTests(_CPTestCase):
                          {"port": 8082, "path": "/mcp"})
         self.assertIn(":8082/mcp -> :3000/v1/mcp", audited.call_args[1]["reason"])
 
+    def test_either_half_of_the_endpoint_alone_is_a_change(self):
+        # Everything else as stored, so only that half tells the edit from a no-op.
+        for half, stored, said in (
+                ({"port": 3000}, (3000, "/mcp"), ":8082/mcp -> :3000/mcp"),
+                ({"port": 3000, "path": "/v1/mcp"}, (3000, "/v1/mcp"),
+                 ":3000/mcp -> :3000/v1/mcp")):
+            with self.subTest(said=said), \
+                    mock.patch.object(cp.store, "_audit") as audited:
+                resp = cp.api_mcp.edit_mcp_server(
+                    "mcp-github", _edit_request(enabled=False, **half), _FakeRequest())
+                self.assertTrue(resp.body["changed"])
+                row = self._row()
+                self.assertEqual((row["port"], row["path"]), stored)
+                audited.assert_called_once()
+                self.assertEqual(audited.call_args[0], ("edit",))
+                self.assertIn(said, audited.call_args[1]["reason"])
+
     def test_an_edit_without_an_endpoint_is_refused_not_reset(self):
         # The endpoint is required on an edit where auth defaults, so a caller that
         # leaves it out cannot move a server back to 8082 and /mcp without noticing.
@@ -4735,7 +4768,8 @@ class McpServerEditTests(_CPTestCase):
             "mcp-github", _edit_request(enabled=False, port=3000, path="/v1/mcp"),
             _FakeRequest())
         resp = cp.api_mcp.edit_mcp_server(
-            "mcp-github", cp.api_mcp.ServerEditRequest(enabled=True), _FakeRequest())
+            "mcp-github", cp.api_mcp.ServerEditRequest(enabled=True, **_server_seen()),
+            _FakeRequest())
         self.assertEqual(resp.status_code, 400)
         server = cp.api_mcp.api_mcp_servers()[0]
         self.assertEqual(server["endpoint"], {"port": 3000, "path": "/v1/mcp"})
@@ -4885,9 +4919,151 @@ class McpServerEditTests(_CPTestCase):
 
     def test_an_invalid_edit_of_an_unknown_server_is_a_404(self):
         resp = cp.api_mcp.edit_mcp_server(
-            "mcp-nope", _edit_request(enabled=True, auth_template="Bearer\n{secret}",
+            "mcp-nope", _edit_request(enabled=True, server="mcp-nope",
+                                      auth_template="Bearer\n{secret}",
                                       **self._HEADER), _FakeRequest())
         self.assertEqual(resp.status_code, 404)
+
+
+class McpServerStaleEditTests(_CPTestCase):
+    """An edit writes every field of a server, so one made against a state that has
+    since moved would put the move back. It carries the state it was made against and is
+    refused on a mismatch, and nothing lands between that check and its write."""
+
+    audits = True
+
+    def setUp(self):
+        super().setUp()
+        _register(auth_type="header", auth_header="Authorization",
+                  auth_template="Bearer {secret}")
+        _enable(auth_type="header", auth_header="Authorization",
+                auth_template="Bearer {secret}")
+
+    #: Another tab's change to each field, as a column and its new value.
+    _MOVES: ClassVar[dict] = {
+        "enabled": 0, "auth_type": "none", "auth_header": "X-Token",
+        "auth_template": "token {secret}", "port": 3000, "path": "/v1/mcp"}
+
+    def _row(self):
+        with cp.store._connect() as conn:
+            return dict(conn.execute("SELECT * FROM mcp_servers WHERE server=?",
+                                     ("mcp-github",)).fetchone())
+
+    def _edits(self):
+        with cp.store._connect() as conn:
+            return [r["reason"] for r in conn.execute(
+                "SELECT reason FROM audit WHERE kind='edit' ORDER BY id")]
+
+    def _set(self, column, value):
+        with cp.store._connect() as conn:
+            conn.execute(f"UPDATE mcp_servers SET {column}=?",  # noqa: S608
+                         (value,))
+            conn.commit()
+
+    def _request(self, **kw):
+        """The save of a page showing the server as it stands, moving its path."""
+        return _edit_request(**{
+            "enabled": True, "path": "/new", "auth_type": "header",
+            "auth_header": "Authorization", "auth_template": "Bearer {secret}", **kw})
+
+    def _refused(self, req):
+        row, edits = self._row(), self._edits()
+        resp = cp.api_mcp.edit_mcp_server("mcp-github", req, _FakeRequest())
+        self.assertEqual(resp.status_code, 409)
+        self.assertFalse(resp.body["ok"])
+        self.assertIn("'mcp-github' changed since", resp.body["detail"])
+        self.assertEqual(resp.body["current"], cp.api_mcp._server_view(row))
+        self.assertEqual(self._row(), row)
+        self.assertEqual(self._edits(), edits)
+
+    def test_an_edit_made_before_any_one_field_moved_is_refused(self):
+        for column, value in self._MOVES.items():
+            with self.subTest(moved=column):
+                req, was = self._request(), self._row()[column]
+                self._set(column, value)
+                self._refused(req)
+                self._set(column, was)
+
+    def test_an_edit_that_does_not_say_what_it_saw_is_refused(self):
+        self._refused(cp.api_mcp.ServerEditRequest(enabled=True, port=8082, path="/new"))
+        # Disabled, so an absent `expected_enabled` read as false would match.
+        self._set("enabled", 0)
+        for field in ("enabled", "auth_type", "auth_header", "auth_template", "port",
+                      "path"):
+            with self.subTest(absent=field):
+                req = self._request()
+                delattr(req, f"expected_{field}")
+                self._refused(req)
+
+    def test_every_expected_field_is_required(self):
+        # pydantic answers an absent one with a 422 only while it has no default.
+        model = cp.api_mcp.ServerEditRequest
+        for column in self._MOVES:
+            with self.subTest(field=column):
+                self.assertIn(f"expected_{column}", model.__annotations__)
+                self.assertFalse(hasattr(model, f"expected_{column}"))
+
+    def test_a_target_equal_to_the_other_tabs_change_is_still_stale(self):
+        req = self._request(path="/mcp", port=3000)
+        self._set("port", 3000)
+        self._refused(req)
+
+    def test_null_and_empty_descriptor_fields_are_one_value(self):
+        # A `none` server stores NULL for both; a caller may say either.
+        for stored, sent in ((None, ""), ("", None)):
+            with self.subTest(stored=stored, sent=sent):
+                self._set("auth_type", "none")
+                self._set("auth_header", stored)
+                self._set("auth_template", stored)
+                self._set("path", "/mcp")
+                resp = cp.api_mcp.edit_mcp_server("mcp-github", _edit_request(
+                    enabled=True, path="/new", expected_auth_header=sent,
+                    expected_auth_template=sent), _FakeRequest())
+                self.assertEqual(resp.status_code, 200)
+
+    def test_nothing_lands_between_the_check_and_the_write(self):
+        for name, statement in (
+                ("disable", "UPDATE mcp_servers SET enabled=0"),
+                ("port", "UPDATE mcp_servers SET port=3000"),
+                ("revoke", "DELETE FROM mcp_servers")):
+            with self.subTest(other=name):
+                self._set("path", "/mcp")
+                # Built before the hook opens: its read starts as the handler's does.
+                req, before = self._request(), self._row()
+                with _write_after_the_read("SELECT server, enabled",
+                                           statement) as landed:
+                    resp = cp.api_mcp.edit_mcp_server("mcp-github", req, _FakeRequest())
+                self.assertEqual(landed, [False])
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(self._row(), {**before, "path": "/new"})
+                self.assertIn("enabled True -> True", self._edits()[-1])
+                self.assertIn("endpoint :8082/mcp -> :8082/new", self._edits()[-1])
+
+    def test_a_revoke_right_after_the_commit_leaves_the_answer_whole(self):
+        # The state the edit answers and audits is read before its commit: read after,
+        # this revoke would leave no row to describe.
+        real_connect, opened, revoked = cp.store._connect, [], []
+
+        class RevokedAtTheCommit(_WritesAfterTheRead):
+            def commit(self):
+                self._conn.commit()
+                with real_connect() as other:
+                    revoked.append(other.execute("DELETE FROM mcp_servers").rowcount)
+
+        def connect():
+            # The handler's own connection alone: the audit's, opened after it, commits
+            # too, and a revoke there would come too late to test the handler.
+            opened.append(real_connect())
+            return (RevokedAtTheCommit(opened[0], "no statement", "", (), [])
+                    if len(opened) == 1 else opened[-1])
+
+        req = self._request()
+        with mock.patch.object(cp.store, "_connect", connect):
+            resp = cp.api_mcp.edit_mcp_server("mcp-github", req, _FakeRequest())
+        self.assertEqual(revoked, [1])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.body["endpoint"], {"port": 8082, "path": "/new"})
+        self.assertIn("endpoint :8082/mcp -> :8082/new", self._edits()[-1])
 
 
 class McpServerRevokeTests(_CPTestCase):
@@ -9594,7 +9770,7 @@ class ActorColumnTests(_ToolBridgeTestCase):
         cp.api_mcp.revoke_mcp_rule(tool, op)
         _register("mcp-other", request=op)
         cp.api_mcp.edit_mcp_server("mcp-other",
-                                   _edit_request(enabled=True), op)
+                                   _edit_request(enabled=True, server="mcp-other"), op)
         cp.api_mcp.revoke_mcp_server("mcp-other", op)
 
         rows = self._rows("stage IN ('policy', 'tool-policy', 'mcp-server')")

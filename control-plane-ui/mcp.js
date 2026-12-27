@@ -157,10 +157,26 @@ export function serverEditPreview(row, desc, endpoint) {
                + `${authMoves ? basicNote(desc) : ""}${when}` };
 }
 
+// The server an edit was made against, which the backend refuses (409) if it has moved
+// since. Both bodies below take it from the row they are built on, `freshServer`'s: for
+// the edit form that is the row its confirm described; enable and disable ask nothing,
+// so there it is the row fetched just before the write, and only a change landing in
+// that gap is refused.
+export function serverExpected(row) {
+  const auth = row.auth || {};
+  const endpoint = row.endpoint || {};
+  return { expected_enabled: Boolean(row.enabled),
+           expected_auth_type: auth.type || "none",
+           expected_auth_header: auth.header || null,
+           expected_auth_template: auth.template || null,
+           expected_port: endpoint.port ?? null,
+           expected_path: endpoint.path ?? null };
+}
+
 // The body of saving the edit form: the server's CURRENT enabled state, so editing
 // how it is dialled cannot also switch it.
 export function serverSaveBody(row, desc, endpoint) {
-  return Object.assign({ enabled: Boolean(row && row.enabled) }, desc, endpoint);
+  return { enabled: Boolean(row.enabled), ...desc, ...endpoint, ...serverExpected(row) };
 }
 
 // The body of an enable/disable edit.
@@ -180,7 +196,8 @@ export function serverEditBody(row, enabled) {
            auth_header: auth.header || null,
            auth_template: auth.template || null,
            port: endpoint.port ?? null,
-           path: endpoint.path ?? null };
+           path: endpoint.path ?? null,
+           ...serverExpected(row) };
 }
 
 // ── tool policy: what a server CLAIMS, joined against what a human DECIDED ───
@@ -638,7 +655,8 @@ const endpointFields = () => serverEndpoint(serverPort.value, serverPath.value);
 
 // Looked up on every render rather than captured on entry. The list is not polled,
 // so a save fetches it again first (`submitServerEdit`): that is what notices a
-// change made in another tab rather than writing over it.
+// change made in another tab before the confirm, and the backend refuses one made
+// while it was open (`serverExpected`).
 const currentServerPreview = () => (editingServer === null
   ? serverPreview(serverName.value, authFields(), endpointFields())
   : serverEditPreview(serversByName.get(editingServer), authFields(),
@@ -757,7 +775,7 @@ export async function refreshServers() {
 
 // The current state of one server, fetched rather than remembered: the list is not
 // polled, so what this page holds may predate a change made in another tab, and an
-// edit is the TARGET state — sending the old copy back would undo that change.
+// edit made against the old copy is refused.
 // Null, after an alert, when the list could not be fetched or the server is gone.
 async function freshServer(server) {
   await refreshServers();
@@ -905,6 +923,8 @@ function mountServers() {
         window.alert(`Could not ${revoking ? "revoke" : "update"}: ` +
                      `${answer.detail || res.status}`);
         btn.disabled = false;
+        // The refusal may be that the server moved (409), so show what it is now.
+        refreshServers();
         return;
       }
     } catch (e) {

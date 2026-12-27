@@ -145,8 +145,9 @@ fi
 #
 # The five outcomes are told apart by curl's exit status and the CONNECT code, since
 # the proxy decides in http_connect, before it dials anything:
-#   CONNECT 403        — refused, an answer: a deny rule, a human rejection, or a
-#                        destination the relay guard forbids;
+#   CONNECT 403        — refused, an answer: a deny rule, a human rejection, a
+#                        destination the relay guard forbids, or a global hold
+#                        cap at 0 or below, which refuses every hold;
 #   CONNECT 503        — not decided: a hold cap (per client or global) already
 #                        reached, the control plane unreachable, or a rerun that
 #                        joined a card which then expired; a rerun later can pass;
@@ -169,7 +170,7 @@ if [ "${#model_hosts[@]}" -gt 0 ]; then
             model_rc=$?
             read -r model_connect model_http <<< "$model_codes"
             if [ "${model_connect:-000}" = "403" ]; then
-                bad "model host $model_host refused by the egress proxy (CONNECT 403): a deny rule, a human rejection, or a destination the relay guard forbids"
+                bad "model host $model_host refused by the egress proxy (CONNECT 403): a deny rule, a human rejection, a destination the relay guard forbids, or a global hold cap at 0 or below"
             elif [ "${model_connect:-000}" = "503" ]; then
                 bad "model host $model_host not decided by the egress proxy (CONNECT 503): a hold cap reached, the control plane unreachable, or an approval nobody answered; rerun later"
             elif [ "${model_http:-000}" != "000" ]; then
@@ -268,7 +269,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
     #       rather than a curl cert error masking the leak.
     # Enforced outcomes (all acceptable): the proxy declines to tunnel and MITM-
     # re-gates at the HTTP layer -> 403 "egress denied by policy", or a 503 "egress
-    # not decided" when a hold cap or a control-plane outage refuses the re-gate (no
+    # not decided" when a full hold cap or a control-plane outage refuses the re-gate (no
     # -f, so either is curl exit 0 and only the body tells it from a leak); OR the
     # handshake fails closed (no trusted CA) -> curl errors; OR the re-gate holds and
     # we stop waiting (see --max-time below) -> curl errors. Leak: a normal

@@ -72,9 +72,10 @@ HOLD_TIMEOUT = float(os.environ.get("CONTROL_HOLD_TIMEOUT", "120"))
 #
 # ZERO means different things by scope, and the asymmetry is deliberate. On a GLOBAL
 # cap it refuses everything, which is fail-closed and a plausible way to say "stop
-# holding anything at all". On a PER-CLIENT cap it DISABLES the cap, because the
-# fail-closed reading would make every client's first hold impossible, which cannot be
-# what anyone meant by setting it.
+# holding anything at all"; that refusal never clears, so it is answered `policy` and
+# not `busy`. On a PER-CLIENT cap it DISABLES the cap, because the fail-closed reading
+# would make every client's first hold impossible, which cannot be what anyone meant by
+# setting it.
 #
 # Over any of the four, /authorize fails CLOSED immediately (deny) instead of
 # registering another blocking hold.
@@ -167,13 +168,16 @@ class HoldSlot(NamedTuple):
     """Outcome of asking for a hold slot. Exactly one of ``refused`` / ``approval_id``
     is set: refused means nothing was reserved and the caller must fail closed.
     ``duplicate_of``, set only beside ``refused``, is the pending card that already asks
-    about a push: the refusal is that, not a cap."""
+    about a push: the refusal is that, not a cap. ``refusal``, set only when a cap
+    refused, is the kind the requester is told: ``busy`` when waiting can clear it,
+    ``policy`` when it never will."""
     approval_id: str | None
     event: threading.Event | None
     joined: bool          # True -> attached to an existing card; write no new row
     refused: str | None   # deny reason, over one of the caps, or a duplicate push
     deadline: float       # when to stop waiting; the CARD's, not this request's
     duplicate_of: str | None = None
+    refusal: str | None = None
 
 
 def _reserve_hold(approval_id: str, event: threading.Event,
@@ -205,23 +209,30 @@ def _reserve_hold(approval_id: str, event: threading.Event,
     A cap's rejection is recorded in ``_SATURATION`` here, so the one place that decides
     "over the cap" is the one place that reports it. The scope string names WHICH of
     the four fired: "one agent is hammering" and "the whole control plane is loaded"
-    want different responses from the operator."""
+    want different responses from the operator. The refusal's kind is decided here too:
+    a global cap at 0 or below refuses every hold by configuration, so it is `policy`.
+    A per-client cap there is disabled and never refuses."""
     key = _group_key(client, host, port, proto, kind, update)
     with _LOCK:
-        def refuse(scope: str) -> HoldSlot:
+        def refuse(scope: str, limit: int) -> HoldSlot:
             _SATURATION["count"] = int(_SATURATION["count"]) + 1  # type: ignore[arg-type]
             _SATURATION["last_ts"] = time.time()
             _SATURATION["last_scope"] = scope
             _SATURATION["last_host"] = host
+            where, refusal = scope, "busy"
+            if limit <= 0:
+                where = f"{scope}, {limit} at once; refuses every hold"
+                refusal = "policy"
             return HoldSlot(None, None, False,
-                            f"hold capacity exceeded ({scope}) — fail-closed", 0.0)
+                            f"hold capacity exceeded ({where}) — fail-closed", 0.0,
+                            refusal=refusal)
 
         if sum(_PENDING_WAITERS.values()) >= MAX_WAITERS:
-            return refuse("global waiters")
+            return refuse("global waiters", MAX_WAITERS)
 
         if (client is not None and MAX_WAITERS_PER_CLIENT > 0
                 and _client_waiters_locked(client) >= MAX_WAITERS_PER_CLIENT):
-            return refuse(f"client {client} waiters")
+            return refuse(f"client {client} waiters", MAX_WAITERS_PER_CLIENT)
 
         joined_id = _GROUPS.get(key)
         joined_event = _PENDING_EVENTS.get(joined_id) if joined_id else None
@@ -236,12 +247,12 @@ def _reserve_hold(approval_id: str, event: threading.Event,
                             _PENDING_DEADLINE.get(joined_id, 0.0))
 
         if len(_PENDING_EVENTS) >= MAX_PENDING:
-            return refuse("global cards")
+            return refuse("global cards", MAX_PENDING)
 
         if (client is not None and MAX_PENDING_PER_CLIENT > 0
                 and sum(1 for c in _PENDING_CLIENT.values() if c == client)
                 >= MAX_PENDING_PER_CLIENT):
-            return refuse(f"client {client} cards")
+            return refuse(f"client {client} cards", MAX_PENDING_PER_CLIENT)
 
         deadline = time.time() + HOLD_TIMEOUT
         _PENDING_EVENTS[approval_id] = event
@@ -547,7 +558,7 @@ def _authorize_repo(client: str | None, repo: str, service: str,
     slot = _reserve_hold(uuid.uuid4().hex, threading.Event(), client, normal,
                          kind="repo")
     if slot.refused is not None:
-        return refused(slot.refused, "busy")
+        return refused(slot.refused, slot.refusal)
     approval_id, event = slot.approval_id, slot.event
     # Reserved from here, and the `finally` gives it back, for the reason
     # ``api_authorize._answer`` gives at the same point.
@@ -834,7 +845,7 @@ def _authorize_push(client: object, repo: object, updates: object,
     if slot.duplicate_of is not None:
         return refused(slot.refused, approval_id=slot.duplicate_of)
     if slot.refused is not None:
-        return refused(slot.refused, "busy")
+        return refused(slot.refused, slot.refusal)
     approval_id, event = slot.approval_id, slot.event
     # Reserved from here, and the `finally` gives it back, as in ``_authorize_repo``.
     try:

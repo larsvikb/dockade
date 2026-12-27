@@ -1638,7 +1638,7 @@ approval and **blocks** the request until a human resolves it or
 wait: it sees allow or deny (the hold is internal to the control plane), and with
 a deny whether anyone decided it. **A refusal reaches the client as an answer or
 as a wait**, the tool gateway's refused and held in HTTP: a policy refusal is a
-403, a request nobody decided (an expired hold, a capped one, an unreachable
+403, a request nobody decided (an expired hold, one a full cap refused, an unreachable
 control plane) a 503 that says to retry later. How the proxy shapes them is "Two
 refusal shapes" in `proxies/egress/DESIGN.md`. A human
 resolves holds in a **live SSE UI** served at `/`, and the vocabulary is a ladder
@@ -1653,8 +1653,9 @@ UI's source of truth; stale `pending` rows are expired on startup. **Holds are
 bounded**: since each hold pins a threadpool worker and this control plane is
 **shared across all sandboxes**, an unbounded queue would let one agent exhaust the
 pool and stall every sandbox's governed egress. Over any cap, `/authorize` fails
-**closed** immediately, a deny nobody decided (the proxy's 503), instead of
-registering another blocking hold — the
+**closed** immediately instead of registering another blocking hold: a full cap's
+refusal is a deny nobody decided (the proxy's 503), and that of a global cap at 0 or
+below, which never clears, a policy one (its 403) — the
 worker caps stay comfortably under the pool so fast allow/deny decisions always have
 free workers, and the permanent lifeline is unaffected (it never reaches the control
 plane). There are **four** caps, because there are two things to protect and two
@@ -3154,8 +3155,9 @@ Two things are worth stating because the code shape depends on them. The **hold-
 reservation was extracted** out of the `authorize` handler into `_reserve_hold` /
 `_release_hold` (behaviour-preserving) purely so the cap logic could be asserted without
 the FastAPI machinery. And these are properties `boundary-check.sh` structurally cannot
-reach: it observes reachability from the sandbox's vantage point, so a hold-cap rejection
-shows there only as the proxy's not-decided `503`, and its concurrency behaviour not at all.
+reach: it observes reachability from the sandbox's vantage point, so a full hold
+cap's rejection shows there only as the proxy's not-decided `503`, and its concurrency
+behaviour not at all.
 Deliberately untested surface is the egress addon's two thinnest I/O calls, whose
 output no test asserts: `_post_authorize`'s urllib POST and `_audit`'s one log line.
 

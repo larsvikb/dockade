@@ -957,6 +957,7 @@ let listLoaded = false;
 let searching = "";
 let lastTasks = [];
 let lastTotal = 0;
+let inboxAsks = 0;         // reads of the inbox asked
 let inboxFailed = false;
 let inboxLoaded = false;
 let lastInbox = null;
@@ -1222,13 +1223,20 @@ function resetList() {
   tasksNewest.hidden = true;
 }
 
+// Read the inbox, then the flagged notes. An answer a later read overtook, a failure
+// too, is dropped before it writes the inbox or its flags; the later read reads the
+// notes itself.
 export async function refreshInbox() {
   if (!registryIsRunning()) return;
+  const asked = ++inboxAsks;
   try {
-    lastInbox = await registryJson(await fetch("/api/inbox"));
+    const inbox = await registryJson(await fetch("/api/inbox"));
+    if (asked !== inboxAsks) return;
+    lastInbox = inbox;
     inboxFailed = false;
     inboxLoaded = true;
   } catch (e) {
+    if (asked !== inboxAsks) return;
     inboxFailed = true;
   }
   // Checked again: a 502 clears the count, and drawing the old inbox would set it back.

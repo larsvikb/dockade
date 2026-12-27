@@ -110,8 +110,8 @@ async function tasksPage(t, { viewport = DESKTOP, hash = "", last = () => false 
   }));
   // A task's row in a list, by the cell named: a cell with no control in it.
   const row = (list, id) => `${list} tr:has(button[data-task="${id}"])`;
-  return { page, helpers, reads, writes, dialogs, errors, settle, click, press, go, poll, setHash,
-           scrollTo, state, row };
+  return { page, queue: run.queue, helpers, reads, writes, dialogs, errors, settle, click,
+           press, go, poll, setHash, scrollTo, state, row };
 }
 
 const text = async locator => (await locator.textContent()).trim();
@@ -2113,6 +2113,85 @@ test("a change while an Older read is out hides Older and Newest at once and dra
     emptyText: "",
     olderHidden: true,
     newestHidden: true,
+  });
+  assert.deepEqual(p.errors, []);
+});
+
+// ── overtaken inbox reads ─────────────────────────────────────────────────────
+
+const STALE_INBOX = "Could not refresh — this is the inbox as last loaded and may be out of date.";
+
+async function inboxShown(page) {
+  return {
+    rows: await page.locator("#inbox button[data-task]").evaluateAll(
+      buttons => buttons.map(b => b.dataset.task)),
+    count: await text(page.locator("#inboxcount")),
+    title: await page.title(),
+    emptyHidden: await page.locator("#inbox-empty").isHidden(),
+    emptyText: await text(page.locator("#inbox-empty")),
+  };
+}
+
+// The page with two inbox reads out at once, the first answered last, with `answer`;
+// `change` is what happened in the registry before them.
+async function inboxOvertaken(t, answer, change = () => {}) {
+  let armed = false;
+  const last = (method, path) => {
+    if (!armed || method !== "GET" || path !== "/api/inbox") return false;
+    armed = false;
+    return true;
+  };
+  const p = await tasksPage(t, { last });
+  const older = answer ?? backend.respond("GET", "/api/inbox", null, new URLSearchParams());
+  change();
+  backend.answerInboxRead(2, older);
+  armed = true;
+  const back = () => p.page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  // The second read only once the first is held, so `last` marks the one asked first.
+  await p.helpers.navigate(async () => {
+    await back();
+    await p.queue.allHeld();
+    await back();
+  });
+  await p.settle();
+  assert.equal(armed, false);
+  return p;
+}
+
+const INTERNAL_ERROR = { status: 500,
+                         json: { ok: false, current: null, detail: "internal error" } };
+
+test("an inbox answer a later read overtook is neither drawn nor kept", TIMEOUT, async t => {
+  // Task 3, one of the two waiting, is deferred before the later read; the overtaken
+  // one answers with the inbox that still had it.
+  const p = await inboxOvertaken(t, null, () => backend.deferElsewhere(3));
+  const newer = {
+    rows: ["5", "6", "9", "10", "8", "2", "1"],
+    count: "1",
+    title: "(1) dockade tasks",
+    emptyHidden: true,
+    emptyText: "",
+  };
+  assert.deepEqual(await inboxShown(p.page), newer);
+
+  // A failed poll draws the inbox the page kept: the newer one.
+  backend.answerInboxRead(1, INTERNAL_ERROR);
+  await p.poll();
+  assert.deepEqual(await inboxShown(p.page),
+                   { ...newer, emptyHidden: false, emptyText: STALE_INBOX });
+  assert.deepEqual(p.errors, []);
+});
+
+test("an overtaken failed inbox read does not put up the stale line", TIMEOUT, async t => {
+  const p = await inboxOvertaken(t, INTERNAL_ERROR);
+  assert.deepEqual(await inboxShown(p.page), {
+    rows: ["5", "3", "6", "9", "10", "8", "2", "1"],
+    count: "2",
+    title: "(2) dockade tasks",
+    emptyHidden: true,
+    emptyText: "",
   });
   assert.deepEqual(p.errors, []);
 });

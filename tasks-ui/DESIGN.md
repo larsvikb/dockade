@@ -454,7 +454,7 @@ expected values, beside the approval page's: opening a task, each way back, a ta
 loaded or reloaded, a hash naming no task, leaving with an edit open, agent
 markdown drawn and shown as typed, a search under a state filter, a failed All tasks
 read after a change of selection, overtaken answers and Older paging in the All tasks
-list, the Claims view at a desktop width and a phone's, and
+list, overtaken inbox answers, the Claims view at a desktop width and a phone's, and
 the spec editor:
 its field's height against its mirror's, the mirror drawn as text, the caret kept out
 from under the bands atop the page, and the save row. Unlike the approval page's, these read layout boxes

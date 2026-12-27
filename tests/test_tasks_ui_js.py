@@ -2925,6 +2925,21 @@ class TaskPollingSourceTests(unittest.TestCase):
         self.assertIn("tasksOlder.hidden = true;", reset)
         self.assertIn("tasksNewest.hidden = true;", reset)
 
+    def test_an_overtaken_inbox_read_is_dropped_before_any_write(self):
+        body = self._function(self.TASKS, "refreshInbox")
+        asked = body.index("const asked = ++inboxAsks;")
+        self.assertLess(body.index("if (!registryIsRunning()) return;"), asked)
+        self.assertLess(asked, body.index("await fetch("))
+        try_body = body[body.index("  try {"):body.index("  } catch")]
+        catch_body = body[body.index("  } catch"):body.index("  renderInbox(")]
+        for branch, part, written in (
+                ("try", try_body, ("lastInbox =", "inboxFailed =", "inboxLoaded =")),
+                ("catch", catch_body, ("inboxFailed =",))):
+            with self.subTest(branch=branch):
+                drop = part.index("if (asked !== inboxAsks) return;")
+                for name in written:
+                    self.assertLess(drop, part.index(name), name)
+
     def test_no_poll_reads_the_repo_list_while_the_registry_answers(self):
         # Its rows hold what is typed, so nothing redraws them unasked: the poll's
         # chain never reads the list, and only these do. A poll that finds the registry

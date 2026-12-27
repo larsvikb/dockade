@@ -135,8 +135,29 @@ def _seconds(value: str) -> float:
     governed as "control-plane unreachable". NaN fails the comparison too."""
     seconds = float(value)
     if not 0 < seconds <= threading.TIMEOUT_MAX:
-        raise ValueError(value)
+        raise ValueError('outside that range every /authorize call fails as '
+                         '"control-plane unreachable"')
     return seconds
+
+
+def _integer(low: int, high: int | None, reason: str):
+    """A parser for an integer from ``low`` to ``high`` (None: no upper bound).
+    ``reason`` is what goes wrong outside the range, for the refusal ``_parsed``
+    writes. An upper bound only where a larger value fails in use."""
+    def parse(value: str) -> int:
+        number = int(value)
+        if number < low or (high is not None and number > high):
+            raise ValueError(reason)
+        return number
+    return parse
+
+
+_max_bytes = _integer(0, None, "a negative cap would turn rotation off without "
+                               "saying so; 0 is the setting for that")
+_backups = _integer(1, 1000, "0 or below stops rotation, which is what "
+                             "EGRESS_AUDIT_MAX_BYTES=0 is for; a rollover checks "
+                             "every backup slot, so a huge count stalls all traffic")
+_port = _integer(1, 65535, "no TCP server listens outside that range")
 
 
 AUDIT_PATH = os.environ.get("EGRESS_AUDIT_LOG", "/var/log/egress/audit.jsonl")
@@ -145,11 +166,16 @@ AUDIT_PATH = os.environ.get("EGRESS_AUDIT_LOG", "/var/log/egress/audit.jsonl")
 # on-disk use at roughly (backups + 1) x cap. The control plane's ingest is built
 # for exactly this rename model — it follows a file by inode across the .N shuffle
 # and drains rotated siblings oldest-first, so nothing is lost when we roll over
-# (see ``_drain`` in control-plane/ingest.py). Set the cap to 0 to disable
-# rotation. Keep it comfortably above one drain block so the reader always keeps up.
-AUDIT_MAX_BYTES = _number("EGRESS_AUDIT_MAX_BYTES", str(8 * 1024 * 1024), int,
-                          "an integer")
-AUDIT_BACKUPS = _number("EGRESS_AUDIT_BACKUPS", "5", int, "an integer")
+# (see ``_drain`` in control-plane/ingest.py). A cap of 0 disables rotation and is
+# the only off switch: RotatingFileHandler would also stop rotating on a negative cap
+# or on 0 backups, so both are refused. Otherwise keep the cap comfortably above one
+# drain block so the reader always keeps up. Backups stop at 1000 because each rollover
+# checks every backup slot on the proxy's event loop: a few ms for 1000 slots, seconds
+# for a million.
+AUDIT_MAX_BYTES = _number("EGRESS_AUDIT_MAX_BYTES", str(8 * 1024 * 1024), _max_bytes,
+                          "an integer of 0 or more")
+AUDIT_BACKUPS = _number("EGRESS_AUDIT_BACKUPS", "5", _backups,
+                        "an integer from 1 to 1000")
 
 # Control plane: where policy decisions + audit go. One call per connection.
 # Default port is 8091 — the AUTHORIZE listener on authorize-net (compose sets this
@@ -189,7 +215,7 @@ PERMANENT_HOSTS = _hosts("EGRESS_PERMANENT_HOSTS",
 # the channel well past what "allow example.com" is meant to grant. Override for
 # the rare host that legitimately serves HTTP(S) on a non-standard port.
 def _ports(env: str, default: str) -> frozenset[int]:
-    return frozenset(_parsed(env, p.strip(), int, "a port number")
+    return frozenset(_parsed(env, p.strip(), _port, "a port number from 1 to 65535")
                      for p in os.environ.get(env, default).split(",") if p.strip())
 
 ALLOWED_CONNECT_PORTS = _ports("EGRESS_CONNECT_PORTS", "443")  # HTTPS tunnels
@@ -639,7 +665,7 @@ def _setup_audit_file() -> str | None:
         os.makedirs(os.path.dirname(AUDIT_PATH), exist_ok=True)
         # Size-rotating so the file cannot grow without bound (see AUDIT_MAX_BYTES).
         # maxBytes=0 keeps the old single-file behaviour (RotatingFileHandler never
-        # rolls over then), which is the documented off switch.
+        # rolls over then), the only off switch the settings' ranges leave.
         handler = _LoudFileHandler(
             AUDIT_PATH, maxBytes=AUDIT_MAX_BYTES, backupCount=AUDIT_BACKUPS)
         handler.setFormatter(logging.Formatter("%(message)s"))
@@ -913,6 +939,10 @@ def load(loader) -> None:  # mitmproxy lifecycle hook
     audit_field = (AUDIT_PATH if audit_error is None
                    else f"unavailable ({audit_error})")
     _audit("startup", control_plane=AUTHORIZE_URL, audit=audit_field,
+           control_timeout=CONTROL_TIMEOUT,
+           connect_ports=sorted(ALLOWED_CONNECT_PORTS),
+           http_ports=sorted(ALLOWED_HTTP_PORTS),
+           audit_max_bytes=AUDIT_MAX_BYTES, audit_backups=AUDIT_BACKUPS,
            permanent=list(PERMANENT_HOSTS),
            lifeline_cidrs=[str(n) for n in LIFELINE_CIDRS],
            forbidden_hosts=list(FORBIDDEN_HOSTS),

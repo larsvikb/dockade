@@ -252,10 +252,12 @@ def setup() -> None:
 
 def _attach(to: logging.Logger, path: str, max_bytes: int, backups: int,
             failure: str) -> None:
-    """One rotating file sink on ``to``. Raises if ``path`` cannot be opened."""
+    """One rotating file sink on ``to``. Raises if ``path`` cannot be opened, before
+    anything is said about a torn record: with no sink there is no next record to
+    lose to it."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    _end_torn_record(path)
     handler = _LoudFileHandler(path, failure, maxBytes=max_bytes, backupCount=backups)
+    _end_torn_record(path)
     handler.setFormatter(logging.Formatter("%(message)s"))
     to.addHandler(handler)
     to.setLevel(logging.INFO)

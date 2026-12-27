@@ -1780,6 +1780,34 @@ safe" do nothing here. `loop.add_signal_handler` installs through asyncio's own
 registered before `serve()` never fires. Removing one changed neither the timing
 nor the log — it was inert code that read as load-bearing.
 
+## Starlette's router and a trailing newline
+
+Measured 2026-12-27 on CPython 3.13.5 and uvicorn 0.58.0, raw GETs over a socket to the
+real services on loopback, once with starlette 1.10.0 and fastapi 0.168.3 and once with
+starlette 1.11.2 and fastapi 0.169.1:
+
+| Request | starlette 1.10.0 | starlette 1.11.2 |
+|---|---|---|
+| tasks UI catch-all, `/api/repos` | 200 | 200 |
+| tasks UI catch-all, `/api/repos%0A` | 200, relayed as `/api/repos` | 404 |
+| tasks UI catch-all, `/api/repos%0A%0A` and `/api/re%0Apos` | 404 | 404 |
+| approval UI catch-all, `/api/egress/rules` | 200 | 200 |
+| approval UI catch-all, `/api/egress/rules%0A` | 200, relayed as `/api/egress/rules` | 404 |
+| approval UI catch-all, `/api/egress/rules%0A%0A` and `/api/%0Aegress/rules` | 404 | 404 |
+| control plane, `/healthz%0A` | 200 | 404 |
+| both UIs, `/app.js%0A` | 200, the script | 404 |
+
+Every 404 is the router's own, before any handler runs. The cause is the end of the
+pattern `compile_path` builds: `$`, which also matches before one final newline, became
+`\Z`, which does not. So it reaches every route ending in literal text, not only a
+`{path:path}` catch-all, whose `.*` never matched a newline itself. A route ending in a
+parameter with the default (`str`) converter still takes the newline into the value, on
+both, whatever the parameter's Python annotation: the registry's `/api/tasks/{task}` is
+annotated `int`, and `/api/tasks/1%0A` reaches its handler.
+
+One small app under starlette 1.10.0, 1.11.0, 1.11.1 and 1.11.2, each with fastapi
+0.168.3 and 0.169.1, puts the change in 1.11.1; the fastapi version made no difference.
+
 ## `toLocaleString()` renders one instant six ways
 
 One instant — `2026-08-06T22:30:05Z`, rendered in `Europe/Stockholm`:

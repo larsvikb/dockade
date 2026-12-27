@@ -8,9 +8,9 @@
 # reimplementing it — one definition of "the Python service shape we ship", so a
 # FastAPI upgrade is one decision instead of a drift between two services.
 # starlette is pinned for the reasons control-plane/requirements.txt gives.
-fastapi==0.168.3
+fastapi==0.169.1
 uvicorn==0.58.0
-starlette==1.10.0
+starlette==1.11.2
 
 # Everything else the pins above resolve to, for the Python of this service's
 # Dockerfile FROM. The Dockerfile installs with --no-deps and runs pip check, so

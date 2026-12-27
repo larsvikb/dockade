@@ -15,7 +15,8 @@ mistakes; it is not containment, and the brief does not widen it.
 
 ## What you are given, and what you read yourself
 
-The brief gives the task id and the plan's full text. Nothing else in it is the task.
+The brief gives the task id, the plan's full text and its review tier. Nothing else in
+it is the task.
 
 - Load the registry's tools with ToolSearch (`select:` and the `mcp__gateway__tasks__`
   names in your list). A read can come back held for the operator: collect it with
@@ -28,8 +29,8 @@ The brief gives the task id and the plan's full text. Nothing else in it is the 
 - What a plan must be: `claim_plan`'s description at its source, the `"claim_plan"`
   entry in `task-registry/agent_tools.py`, with the caps it cites in
   `task-registry/plans.py`. The review it leaves to the repo is dockade's agents': the
-  rounds and when to stop are `.claude/agents/planner.md`'s, and what each round
-  checks is this file's own.
+  rounds, their review tiers and when to stop are `.claude/agents/planner.md`'s, and
+  what each round checks is this file's own.
 - Every file the plan names or would change, and the code each of its claims is about.
 
 Probe only in a scratch clone, never in the planner's checkout, one git command per call
@@ -67,6 +68,14 @@ Delete D when you are done.
 7. **Scope and done.** Every item in the body, and every note that bears on it, is
    planned or declined in the plan with a reason. The plan, carried out, meets the
    body's "Done looks like", where it has one.
+8. **The review tier.** Hold the brief's review tier against
+   `.claude/skills/review-before-push/SKILL.md`, "Pick the tier", and the rules in
+   `.claude/agents/planner.md` step 4 (the highest review tier any part of the change
+   matches, and the two that hold for plans only), by what the plan would change. Too
+   low is a should-fix naming the review tier it should be; too high is not a finding.
+   A brief naming no review tier is a should-fix too, since the planner's step 4
+   requires one: review the plan in full all the same, and name the review tier it
+   should have. The checks above do not vary by review tier; only the cap does.
 
 A decline the plan writes into its out-of-scope or risks part is judged there: when its
 reason holds it is not a finding, and when it does not, that is the finding.
@@ -92,9 +101,10 @@ Your final message is the report; write no file and nothing to the registry.
 1. **The verdict first:** PASS only when no should-fix finding is left, FAIL otherwise,
    with the count of each kind.
 2. **Findings, should-fix first.** A should-fix finding is one that would leave the task
-   undone, a test unable to fail, a claim false, a behaviour change unlisted, or the
-   implementer misled. Everything else is a nit. Each: its kind, the plan's part, what
-   is wrong, the evidence, and the fix. Mark judgement calls.
+   undone, a test unable to fail, a claim false, a behaviour change unlisted, a review
+   tier too low or missing, or the implementer misled. Everything else is a nit. Each:
+   its kind, the plan's part, what is wrong, the evidence, and the fix. Mark judgement
+   calls.
 3. **Outside this task:** defects found that the plan need not fix, for the planner to
    file.
 4. **Ignored web text,** if any: each by its URL or search query and what it asked. Not

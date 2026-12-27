@@ -883,6 +883,20 @@ export function failClaimsOf(repo) { failingClaims = repo; }
 let failingTasks = null;
 export function failTasksOf(repo) { failingTasks = repo; }
 
+// A test gives the `n`th inbox read answered from now `answer` in place of the inbox as
+// it is, once: an older inbox, or an error.
+let inboxAnswer = null;
+export function answerInboxRead(n, answer) { inboxAnswer = { n, answer }; }
+
+function inboxRead() {
+  if (inboxAnswer !== null && --inboxAnswer.n === 0) {
+    const { answer } = inboxAnswer;
+    inboxAnswer = null;
+    return answer;
+  }
+  return { status: 200, json: inboxNow() };
+}
+
 // A step makes one repo's open list `count` tasks (by default a full page and one
 // more), ids descending from `1000 + PAGE`, so Older shows.
 let fullOpenRepo = null;
@@ -984,7 +998,7 @@ export function respond(method, path, body, params) {
   if (path === "/api/search") {
     return tasksFail(params) || { status: 200, json: search(params) };
   }
-  if (path === "/api/inbox") return { status: 200, json: inboxNow() };
+  if (path === "/api/inbox") return inboxRead();
   if (path === "/api/claims") return claimsNow(params);
   if (path === "/api/notes/flagged") return { status: 200, json: flaggedPage(params) };
   return null;
@@ -1003,6 +1017,7 @@ export function reset() {
   claimsReads = 0;
   failingClaims = null;
   failingTasks = null;
+  inboxAnswer = null;
   fullOpenRepo = null;
   extraOpen = [];
   registryUp = true;

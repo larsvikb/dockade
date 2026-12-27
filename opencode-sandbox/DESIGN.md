@@ -137,12 +137,13 @@ flag converts one into either a loud failure or a bounded cost. Measurements and
 
 **The service is deliberately uncapped, and `-c`/`-ngl` is its budget.** Every other
 container here carries a memory cap; this one does not, and `tests/test_topology.py`
-treats the absent cap as the choice it is. The two ways a cap misfires — mmap'd
-weights are reclaimable page cache that a tight limit thrashes rather than kills, and
-iGPU "VRAM" is host RAM whose cgroup accounting is not safe to assume — are written
-beside the `llm-intel` service in `docker-compose.yml`, and the other two variants
-point to it. What bounds the service is `-c` and `-ngl` against the shared pool, a
-budget rather than a kill threshold; the pool's size is in `opencode-sandbox/NOTES.md`.
+holds that no `llm-*` service sets `mem_limit` or `memswap_limit` and that every other
+compose service sets `mem_limit`. The two ways a cap misfires — mmap'd weights are
+reclaimable page cache that a tight limit thrashes rather than kills, and iGPU "VRAM" is
+host RAM whose cgroup accounting is not safe to assume — are written beside the
+`llm-intel` service in `docker-compose.yml`, and the other two variants point to it. What
+bounds the service is `-c` and `-ngl` against the shared pool, a budget rather than a
+kill threshold; the pool's size is in `opencode-sandbox/NOTES.md`.
 
 Two properties worth carrying in the reader's head, because they shape task design more
 than model choice does: decode is memory-bandwidth-bound while prefill is compute-bound

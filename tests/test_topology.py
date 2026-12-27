@@ -782,7 +782,7 @@ class McpServerPlacementTests(unittest.TestCase):
             body = _service(svc)
             mem = _scalar(body, "mem_limit")
             if mem is None:
-                continue            # uncapped on purpose — see the llm-* services
+                continue            # llm-* only: MemoryCapPlacementTests holds that
             with self.subTest(service=svc):
                 self.assertEqual(_scalar(body, "memswap_limit"), mem,
                                  f"{svc}: mem_limit {mem} without a matching "
@@ -2228,6 +2228,30 @@ class GatewayMemoryCapTests(unittest.TestCase):
         for key in ("mem_limit", "memswap_limit"):
             with self.subTest(key=key):
                 self.assertEqual(_scalar(body, key), self.EXPRESSION)
+
+
+class MemoryCapPlacementTests(unittest.TestCase):
+    """Every compose service carries a memory cap, except the llm-* ones, which are
+    uncapped by choice and carry none. The blast-radius argument needs every
+    infra cap, and a cap on an llm-* service misfires as the comment beside llm-intel
+    says. Neither failure shows in review: a lost cap is a missing line, and an added one
+    looks like every other service's. The name prefix is the split, so a service
+    added to either compose file is held to one side unlisted."""
+
+    def test_only_the_llm_services_are_uncapped(self):
+        for svc in _service_names():
+            body = _service(svc)
+            with self.subTest(service=svc):
+                if svc.startswith("llm-"):
+                    self.assertEqual(
+                        [k for k in ("mem_limit", "memswap_limit") if k in body], [],
+                        f"{svc} is uncapped by choice: "
+                        'opencode-sandbox/DESIGN.md, "The service is deliberately uncapped"')
+                else:
+                    self.assertIsNotNone(
+                        _scalar(body, "mem_limit"),
+                        f"{svc} has no memory cap: "
+                        'DESIGN.md, "Resource limits — blast radius, not boundary"')
 
 
 class RelayGuardAgreesWithComposeTests(unittest.TestCase):

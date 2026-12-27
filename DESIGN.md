@@ -2912,26 +2912,27 @@ chooses: those are the residual paths.
 
 Every direction of failure here is fail-safe: lose the control plane and the addon
 denies; lose the proxy and `sandbox-net` (internal) leaves no egress at all. The
-caps are therefore sized to *never fire* in normal operation, because an OOM-killed
-control plane writes denials to the audit log — the same pollution the readiness
-gating exists to prevent. The `llm-*` services are the one deliberate exception,
-uncapped for reasons that are the inference service's own (see "The service is
+infra caps are therefore sized to *never fire* in normal operation, because an
+OOM-killed control plane writes denials to the audit log — the same pollution the
+readiness gating exists to prevent. The `llm-*` services carry no cap at all, by
+choice, for reasons that are the inference service's own (see "The service is
 deliberately uncapped" in `opencode-sandbox/DESIGN.md`).
 
-The infra caps are fixed in compose, except the tool gateway's: `GATEWAY_MEM_LIMIT`
-sets both its keys, default `256m`. Its servers' replies, not dockade, decide what it
-holds, and a reply under the size cap can cost several times its size to parse
-depending on its shape (figures in `NOTES.md`), so "sized to never fire" is a promise
-no default keeps for every reply, and the operator whose servers send large ones
-raises it in `.env`. When it fires during a call, the call may have run and its
-outcome row is lost (registry task 459).
+That promise has two exceptions: the tool gateway's cap and a catalogue MCP server's.
+The gateway's is the first exception to never firing, and the one infra cap not fixed
+in compose: `GATEWAY_MEM_LIMIT` sets both its keys, default `256m`. Its servers'
+replies, not dockade, decide what it holds, and a reply under the size cap can cost
+several times its size to parse depending on its shape (figures in `NOTES.md`), so
+"sized to never fire" is a promise no default keeps for every reply, and the operator
+whose servers send large ones raises it in `.env`. When it fires during a call, the
+call may have run and its outcome row is lost (registry task 459).
 
-A catalogue MCP server's cap is a second exception: an upstream can serve a response
-larger than the gateway will pass, so a fixed server cap may fire on an oversized
-reply (for `mcp-github`, measured in `NOTES.md`, "What mcp-github costs in memory, by
-response shape"). That OOM is accepted rather than chasing an unbounded upstream
-ceiling: the gateway would refuse the reply anyway, and under `unless-stopped` the
-container restarts once per offending call.
+A catalogue MCP server's cap is the second exception to never firing: an upstream can
+serve a response larger than the gateway will pass, so a fixed server cap may fire on
+an oversized reply (for `mcp-github`, measured in `NOTES.md`, "What mcp-github costs
+in memory, by response shape"). That OOM is accepted rather than chasing an unbounded
+upstream ceiling: the gateway would refuse the reply anyway, and under
+`unless-stopped` the container restarts once per offending call.
 
 ## Local inference — an ungoverned LLM tool
 

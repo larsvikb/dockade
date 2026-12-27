@@ -156,14 +156,18 @@ class EnvParsingTests(unittest.TestCase):
         # One bad entry among good ones: dropping it would run the proxy on a list
         # the operator did not write, and in an overridden EGRESS_PRIVATE_CIDRS
         # that un-blocks the range the typo was meant to cover.
-        for parse, default in ((addon._parse_cidrs, "172.31.0.0/24, 172.29.0.O/24"),
-                               (addon._parse_cidrs, "172.31.0.0/24, 172.30.0.0/2"),
-                               (addon._ports, "443, 44x")):
+        # The refusal carries the parser's own reason.
+        for parse, default, reason in (
+                (addon._parse_cidrs, "172.31.0.0/24, 172.29.0.O/24",
+                 "does not appear to be an IPv4 or IPv6 network"),
+                (addon._parse_cidrs, "172.31.0.0/24, 172.30.0.0/2", "has host bits set"),
+                (addon._ports, "443, 44x", "invalid literal for int()")):
             with self.subTest(default=default):
                 with self.assertRaises(SystemExit) as caught:
                     parse("DOCKADE_UNSET_SETTING", default)
                 self.assertIn("DOCKADE_UNSET_SETTING", str(caught.exception))
                 self.assertIn(default.split(", ")[1], str(caught.exception))
+                self.assertIn(reason, str(caught.exception))
 
     def test_a_number_that_does_not_parse_refuses_to_start(self):
         self.assertEqual(addon._number("DOCKADE_UNSET_SETTING", "1.5", float, "x"), 1.5)
@@ -173,17 +177,67 @@ class EnvParsingTests(unittest.TestCase):
                       str(caught.exception))
 
     def test_a_timeout_that_cannot_time_anything_refuses_to_start(self):
-        # Each of these parses as a float and then fails every /authorize call.
         for value in ("0.5", str(threading.TIMEOUT_MAX)):
             self.assertEqual(addon._number("DOCKADE_UNSET_SETTING", value,
                                            addon._seconds, "x"), float(value))
+        # Each of these parses as a float and then fails every /authorize call.
         for value in ("nan", "inf", "-inf", "0", "-5", "1e10"):
             with self.subTest(value=value):
                 with self.assertRaises(SystemExit) as caught:
                     addon._number("DOCKADE_UNSET_SETTING", value, addon._seconds,
                                   "a number of seconds")
-                self.assertIn(f"DOCKADE_UNSET_SETTING: {value!r} is not a number",
-                              str(caught.exception))
+                self.assertEqual(
+                    str(caught.exception),
+                    f"DOCKADE_UNSET_SETTING: {value!r} is not a number of seconds "
+                    '(outside that range every /authorize call fails as '
+                    '"control-plane unreachable"). Refusing to start (fail closed).')
+
+    def test_an_integer_setting_takes_its_range_edges(self):
+        for parse, values in ((addon._max_bytes, (0, 1, 10**12)),
+                              (addon._backups, (1, 1000)),
+                              (addon._port, (1, 65535))):
+            for value in values:
+                with self.subTest(value=value):
+                    self.assertEqual(parse(str(value)), value)
+
+    def test_an_integer_setting_outside_its_range_refuses_to_start(self):
+        # Read as the module reads each setting, so the refusal is the one the
+        # operator sees: the setting, the value, the range and the reason.
+        max_bytes = ("an integer of 0 or more (a negative cap would turn rotation off "
+                     "without saying so; 0 is the setting for that)")
+        backups = ("an integer from 1 to 1000 (0 or below stops rotation, which is what "
+                   "EGRESS_AUDIT_MAX_BYTES=0 is for; a rollover checks every backup "
+                   "slot, so a huge count stalls all traffic)")
+        port = ("a port number from 1 to 65535 (no TCP server listens outside that "
+                "range)")
+        for env, values, expected in (
+                ("EGRESS_AUDIT_MAX_BYTES", ("-1",), max_bytes),
+                ("EGRESS_AUDIT_BACKUPS", ("0", "-1", "1001"), backups),
+                ("EGRESS_CONNECT_PORTS", ("0", "-1", "65536", "70000"), port),
+                ("EGRESS_HTTP_PORTS", ("0", "-1", "65536", "70000"), port)):
+            for value in values:
+                with self.subTest(env=env, value=value):
+                    self.assertEqual(
+                        self._refusal_at_import(env, value),
+                        f"{env}: {value!r} is not {expected}. "
+                        "Refusing to start (fail closed).")
+
+    def test_the_timeout_refusal_names_the_range_its_reason_points_at(self):
+        # "outside that range" means something only beside the range, which the
+        # setting's own call supplies.
+        self.assertEqual(
+            self._refusal_at_import("EGRESS_CONTROL_TIMEOUT", "0"),
+            "EGRESS_CONTROL_TIMEOUT: '0' is not a number of seconds above 0 and at most "
+            f"{threading.TIMEOUT_MAX:.0f} (outside that range every /authorize call "
+            'fails as "control-plane unreachable"). Refusing to start (fail closed).')
+
+    def _refusal_at_import(self, env: str, value: str) -> str:
+        spec = importlib.util.spec_from_file_location(
+            "dockade_egress_addon_typo", ROOT / "proxies/egress/addon.py")
+        with mock.patch.dict(os.environ, {env: value}), \
+                self.assertRaises(SystemExit) as caught:
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        return str(caught.exception)
 
     def test_every_parsed_setting_refuses_a_bad_value_at_import(self):
         # The helpers above are only half of it: each module-level setting has to
@@ -195,13 +249,8 @@ class EnvParsingTests(unittest.TestCase):
             "EGRESS_PRIVATE_CIDRS", "EGRESS_LIFELINE_CIDRS")]
         bad.append(("EGRESS_CONTROL_TIMEOUT", "0"))
         for env, value in bad:
-            spec = importlib.util.spec_from_file_location(
-                "dockade_egress_addon_typo", ROOT / "proxies/egress/addon.py")
-            with self.subTest(env=env, value=value), \
-                    mock.patch.dict(os.environ, {env: value}):
-                with self.assertRaises(SystemExit) as caught:
-                    spec.loader.exec_module(importlib.util.module_from_spec(spec))
-                self.assertIn(env, str(caught.exception))
+            with self.subTest(env=env, value=value):
+                self.assertIn(env, self._refusal_at_import(env, value))
 
 
 class ForbiddenGuardTests(unittest.TestCase):
@@ -467,7 +516,30 @@ class AuditFileRotationTests(unittest.TestCase):
 
 class StartupAuditFieldTests(unittest.TestCase):
     """``load()``'s ``startup`` row names ``AUDIT_PATH`` only when the file sink
-    attached; when ``_setup_audit_file`` fails, it says so with the error."""
+    attached; when ``_setup_audit_file`` fails, it says so with the error. It also
+    carries the numeric settings in effect."""
+
+    def test_startup_reports_the_numeric_settings_in_effect(self):
+        # Non-defaults, so a field written from a literal default fails. The ports
+        # iterate unsorted, so the row's order is the sort's.
+        audit = mock.Mock()
+        with mock.patch.object(addon, "_assert_guard_configured"), \
+                mock.patch.object(addon, "METADATA_CHECK", False), \
+                mock.patch.object(addon, "_setup_audit_file", return_value=None), \
+                mock.patch.object(addon, "_audit", audit), \
+                mock.patch.multiple(addon, CONTROL_TIMEOUT=45.5,
+                                    ALLOWED_CONNECT_PORTS=(8443, 443),
+                                    ALLOWED_HTTP_PORTS=(8080, 80),
+                                    AUDIT_MAX_BYTES=4096, AUDIT_BACKUPS=3):
+            addon.load(None)
+        audit.assert_called_once()
+        args, kwargs = audit.call_args
+        self.assertEqual(args, ("startup",))
+        self.assertEqual(
+            {k: kwargs.get(k) for k in ("control_timeout", "connect_ports", "http_ports",
+                                        "audit_max_bytes", "audit_backups")},
+            {"control_timeout": 45.5, "connect_ports": [443, 8443],
+             "http_ports": [80, 8080], "audit_max_bytes": 4096, "audit_backups": 3})
 
     def test_startup_reports_unavailable_with_error_when_audit_file_fails(self):
         audit = mock.Mock()

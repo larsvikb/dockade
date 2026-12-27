@@ -944,7 +944,7 @@ before P1–P9, idle `memory.peak` ranged from **7,979,008 B** (`7.61 MiB`) to
 | P9 | `pull_request_read` `get_diff`, PR diff past 16 MiB cap (~16.4 MB raw, ~17+ MB JSON-escaped on wire; cut at `16,777,216 B`) | `tool_error` (gateway `too-large`) | 248 B / 159 B | **167,677,952 B** (159.91 MiB, 62.5%) |
 
 **Slope and firing ceiling (extrapolated).** Every probe stayed under 75% of the `256m`
-cap (`192 MiB`), so `256m` stays unchanged. Above the ~8–9 MiB idle baseline, diff
+cap (`192 MiB`), so `256m` was kept for v1.12.2. Above the ~8–9 MiB idle baseline, diff
 handling adds roughly **8–9.5x** the diff's byte size (`+108.8 MiB` for the `14.2 MB` /
 `13.57 MiB` diff in P8, where JSON escaping grew the wire reply from `14,227,955 B` to
 `15,068,084 B`; `+151.7 MiB` in P9 while streaming a ~`16.4 MB` raw diff whose
@@ -960,6 +960,124 @@ HTTP 406, while a 41-file PR has been observed serving a 93.7 MB diff. Under
 `GITHUB_LOCKDOWN_MODE=1`, public-repo PR content passes for trusted bots, authors with
 push access, private repos, and the viewer, and **errors** for third-party authors
 outside those cases (the permission lookup returns 403 before the viewer check).
+
+**v2.4.1, measured 2026-12-28: the same probes peaked 1.3 to 2.3 times as high, and `256m`
+fired.** Same machine, method and targets, with `GITHUB_READ_ONLY=0`,
+`GITHUB_LOCKDOWN_MODE=1` and
+`GITHUB_TOOLSETS=context,repos,issues,pull_requests,actions`, against
+`ghcr.io/github/github-mcp-server:v2.4.1`
+(`sha256:7eae7f2c66ead4304e5695676cdcb17469fbf3eaa557c1fcb664adb934af7bf6`) at
+`memory.max` 268,435,456 B and `memory.swap.max=0`. Idle `memory.peak` before the nine
+probes ranged from **23,113,728 B** (22.04 MiB) to **28,516,352 B** (27.20 MiB), about
+three times v1.12.2's. `tool-gateway` did not restart.
+
+| Probe | Outcome | Gateway reply (wire / text) | `memory.peak` |
+| --- | --- | --- | --- |
+| P1 | `ok` | 1,005,381 B / 81 B | **47,931,392 B** (45.71 MiB, 17.9%) |
+| P2 | `tool_error` (`failed to inspect repository file`; see below) | 186 B / 98 B | **24,928,256 B** (23.77 MiB, 9.3%) |
+| P3 | `tool_error` (not found) | 210 B / 122 B | **97,386,496 B** (92.88 MiB, 36.3%) |
+| P4 | `ok` | 648,237 B / 614,364 B | **37,093,376 B** (35.38 MiB, 13.8%) |
+| P5 | `ok` | 3,426,049 B / 3,194,959 B | **57,987,072 B** (55.30 MiB, 21.6%) |
+| P6 | `ok` | 84,164 B / 76,539 B | **25,878,528 B** (24.68 MiB, 9.6%) |
+| P7 | `ok` | 164,007 B / 159,227 B | **26,378,240 B** (25.16 MiB, 9.8%) |
+| P8 | `ok` | 15,068,083 B / 14,227,955 B | **250,806,272 B** (239.19 MiB, 93.4%) |
+| P9 | OOM-killed (1 `oom` event); the gateway lost the connection | 267 B / 179 B | none: `mcp-github` restarted, so its readings were discarded |
+
+**Why the cap rose.** The rule both runs were read by is that every probe whose reply is
+within the gateway's 16 MiB limit stays under 75% of the cap, and the cap otherwise rises
+to the smallest 128m step where that holds. P8 broke it at `256m`, at 93%. P9 is outside
+the rule by that size: its raw diff is under 16 MiB, but its JSON-escaped reply is over,
+and the gateway refuses it. Its OOM is recorded, not counted. The next step is `384m`,
+whose 75% is 301,989,888 B.
+
+**At `384m`, measured the same day: P1, P2, P8 and P9 all stayed under 75%, the highest at
+67%.** P3 to P7 were not repeated: they had peaked at 36% or less of `256m`. Same
+image digest and environment, `memory.max` 402,653,184 B and `memory.swap.max=0`, a fresh
+container per probe, `oom_kill` 0 and no restart. Idle `memory.peak` was 23,154,688 B to
+27,131,904 B. P8 and P9 ran twice:
+
+| Probe | Outcome | `memory.peak` |
+| --- | --- | --- |
+| P1 | `ok` | **43,151,360 B** (41.15 MiB, 10.7%) |
+| P2, by commit rather than tag | `ok`, a `resource_link` | **26,406,912 B** (25.18 MiB, 6.6%) |
+| P8 | `ok` | **270,426,112 B** (257.90 MiB, 67.2%), then **187,895,808 B** (179.19 MiB, 46.7%) |
+| P9 | `tool_error` (gateway `too-large`) | **259,940,352 B** (247.90 MiB, 64.6%), then **243,798,016 B** (232.50 MiB, 60.5%) |
+
+**One reading of a large diff is weak evidence.** The same P8 diff peaked at 251 MB in the
+`256m` container, and at 270 MB and 188 MB in two fresh `384m` ones, and the larger P9
+diff peaked below P8's highest. So a slope per diff byte taken from one reading (P8's
+`256m` reading gives 15.9x) does not predict the next. The two `384m` readings of P8 lie
+82.5 MB apart, more than the 31.6 MB left between the highest and the 75% line, so a later
+run could cross that line. No diff of exactly 16 MiB was measured: P9's is about 16.4 MB
+raw, and its reply passes 16 MiB once JSON-escaped. The v1.12.2 figures above, slope
+included, are single readings too.
+
+**Where the extra memory probably goes, read from source at both tags and not
+profiled.** v2.x's diff handler returns the diff twice, as the text block and as typed
+output. The Go SDK marshals the typed copy into structured content, and the server
+then drops it for a client on a protocol older than 2026-07-28, which the gateway is.
+v1.12.2 returned the text alone.
+
+**The v1.12.2 run's environment line above contradicts its own surface.** It records
+`GITHUB_READ_ONLY=1` and four toolsets, but `create_pull_request` and `actions_get` were
+on the surface, which that environment would not list. On 2026-12-28 the live
+v1.12.2 container had the environment given for v2.4.1 here, so that is most likely what
+the 2026-12-19 run had too.
+
+## `mcp-github` v1.12.2 → v2.4.1: what moved, and what still holds
+
+Measured 2026-12-28 on the reference machine through a script run from the host, against
+`ghcr.io/github/github-mcp-server:v2.4.1`
+(`sha256:7eae7f2c66ead4304e5695676cdcb17469fbf3eaa557c1fcb664adb934af7bf6`), with v1.12.2
+read first as the control. "Live settings" are `GITHUB_READ_ONLY=0`,
+`GITHUB_LOCKDOWN_MODE=1` and
+`GITHUB_TOOLSETS=context,repos,issues,pull_requests,actions`. What was read from upstream
+instead says so. Memory is in the section above.
+
+- **Read-only still filters.** With the catalogue's defaults, 26 tools, every one
+  `readOnlyHint: true`.
+- **Lockdown still filters.** A public PR by `github-actions[bot]` passed on both
+  versions. One by an author without push access errored on both, on the collaborator
+  permission lookup (403).
+- **The surface grew by two.** Under the live settings, 46 tools became 48, 19 of them
+  not read-only, and none went. New are `ui_get` (read-only) and `update_issue_status`
+  (a write). Neither has a rule, so the gateway denies both.
+- **Two schemas moved,** `issue_write` and `pull_request_review_write`, and no
+  `readOnlyHint` did. By the upstream snapshots, the first gains an optional `status` and
+  the second an optional `resolutionReason`. Neither tool has a rule here.
+- **The gateway's report** named no rule for a tool the server lacks. The live store held
+  9 rules for this server, all for listed tools, and its one pin, on
+  `create_pull_request`, had not moved.
+- **Header annotations and calls.** `x-mcp-header` is on all 82 `owner` and `repo` fields.
+  The gateway sends no `Mcp-Param-*` header, and `get_file_contents` and `list_commits`
+  succeeded through it. So v2.0.2's check that such headers equal the body
+  (github/github-mcp-server#3454, read) does not refuse a call without them. That check
+  also bears on whether a header can override the body, which was not measured.
+- **The server issues no session and serves the gateway no output schema.** It answered
+  `tools/list` sessionless, with `outputSchema` on none of the 48 tools. v2.0.0
+  advertises them only to clients on protocol 2026-07-28 or later (read).
+
+**A file over 1 MiB now comes back as a link, but not through an annotated tag.** Given
+the commit in `sha`, `get_file_contents` returned "too large to display", a download URL
+and a `resource_link` block, where v1.12.2 gave a tool error. The gateway serves no
+`resources/*`, so a session cannot follow the link itself, only the URL. Given an
+annotated tag's name in `ref`, the same file failed: "failed to inspect repository file:
+Invalid object requested. SHA must identify a commit or a tree." All through the gateway;
+the link came back again in the `384m` run, with the commit given in `ref`. A file under
+1 MiB read fine at the same tag. Read from source at v2.4.1: the server resolves the name
+to the tag object's own SHA, does not follow it to the commit, and hands it to the Git
+Trees API, which it asks only when the contents reply carries no content. A lightweight
+tag points at the commit itself, so it should not fail; that was not tried.
+
+**Also changed upstream, read and not measured:** `owner` and `repo` holding URL
+delimiters, escapes, whitespace or dot segments are refused before any API call (v2.4.1,
+#4126). `get_secret_scanning_alert` and `list_secret_scanning_alerts` gain an optional
+`hide_secret`, and new alert, auto-merge and automation write tools exist.
+
+**Not measured:** any toolset outside the live ones, so neither those tools nor their
+schemas; `get_commit` and `list_releases`, which are off the gateway's surface; and
+whether a pin on `get_job_logs` survives the bump, since the live store has none. That
+tool's schema digest did not move.
 
 ## What a sandbox session and a cold build actually cost
 

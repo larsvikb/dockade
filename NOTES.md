@@ -13,6 +13,21 @@ dated and cannot drift.
 Nothing here is load-bearing for a change to this repo. It is here so a number never has
 to be re-measured and a dead end never has to be re-explored.
 
+## `json` gives up on nesting at one fixed depth on Python 3.13
+
+Measured 2026-12-27 on CPython 3.13.5 in the tier-1 container: `json.loads` of nested
+lists and `json.dumps` of the same value both work at 9998 levels and raise
+`RecursionError` at 9999. The depth is the same under 300 extra Python frames and in a
+second thread.
+
+A tool ask is stored only if its canonical arguments fit in `holds.TOOL_ARGS_MAX`
+characters, and a level costs at least two, so a stored call nests to at most half that
+number, well under the limit above. A stored ask that will not parse for depth is
+therefore a store edited by hand or corrupted.
+
+Not measured: Python 3.14, which the control-plane image runs and whose guard goes by
+the C stack in use rather than a count, so its depth may depend on the thread.
+
 ## SQLite: `INSERT OR IGNORE … ON CONFLICT DO UPDATE` still updates
 
 The `OR IGNORE` is inert when an `ON CONFLICT` clause names the same constraint — the

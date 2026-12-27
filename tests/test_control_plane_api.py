@@ -7340,6 +7340,134 @@ class PinFromCardTests(_ToolBridgeTestCase):
             self.assertNotIn("acme", row["reason"])
 
 
+def _loads_recursing_on(marker, after=0, real=json.loads):
+    """``json.loads`` that raises RecursionError on text holding ``marker``, once it has
+    parsed ``after`` such texts, and parses every other: the patch is module-wide, so
+    the bridge's own parses go through it. The depth at which the real parser gives up
+    is the interpreter's, so a test proving a catch raises the error."""
+    seen = 0
+
+    def loads(s, *a, **kw):
+        nonlocal seen
+        if marker in (s.decode("utf-8", "replace") if isinstance(s, bytes) else s):
+            seen += 1
+            if seen > after:
+                raise RecursionError("maximum recursion depth exceeded")
+        return real(s, *a, **kw)
+    return loads
+
+
+class UnparseableArgsCardTests(_ToolBridgeTestCase):
+    """A pending ask whose stored ``args_json`` was edited by hand or corrupted costs its
+    own card's pin options, never the queue, its stream or the other cards."""
+
+    MARKED = '{"owner":"too-deep"}'
+
+    def setUp(self):
+        super().setUp()
+        _tool_rule("create_pull_request", "ask")
+        self.good = _ask_id(_tool_call(tool="create_pull_request", args=_PR_ARGS))
+        self.bad = _ask_id(_tool_call(tool="create_pull_request",
+                                      args={**_PR_ARGS, "repo": "widgets"}))
+
+    def _store(self, value):
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET args_json=? WHERE id=?",
+                         (value, self.bad))
+            conn.commit()
+
+    def _recursing(self, **kw):
+        return mock.patch.object(cp.policy.json, "loads",
+                                 _loads_recursing_on("too-deep", **kw))
+
+    def _cards(self):
+        """The queue's cards by id, once it has serialised as the stream sends it."""
+        payload = cp.holds._pending_payload()
+        json.dumps(payload)
+        return {card["id"]: card for card in payload["holds"]}
+
+    def _pin_rows(self):
+        with cp.store._connect() as conn:
+            return conn.execute("SELECT COUNT(*) FROM tool_pins").fetchone()[0]
+
+    def _assert_only_the_bad_card_loses_its_pins(self, cards):
+        self.assertEqual(set(cards), {self.good, self.bad})
+        good = cards[self.good]["pin_options"]
+        self.assertIsNone(good["refused"])
+        self.assertEqual({o["field"] for o in good["fields"]}, set(_PR_ARGS))
+        bad = cards[self.bad]["pin_options"]
+        self.assertEqual((bad["fields"], bad["unpinnable"], bad["stale"]), ([], [], []))
+        self.assertEqual(bad["refused"], cp.policy.NOT_AN_OBJECT)
+
+    def _assert_pinning_the_bad_card_is_refused(self):
+        resp = _resolve(self.bad, "allow_pinned", pins=["owner"])
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.body["detail"], cp.policy.NOT_AN_OBJECT)
+        self.assertEqual(cp.holds._get_tool_ask(self.bad)["status"], "pending")
+        self.assertEqual(self._pin_rows(), 0)
+
+    def test_arguments_too_deep_to_parse_cost_one_card(self):
+        for value in (self.MARKED, self.MARKED.encode()):
+            with self.subTest(type=type(value).__name__):
+                self._store(value)
+                with self._recursing():
+                    cards = self._cards()
+                    self._assert_pinning_the_bad_card_is_refused()
+                self._assert_only_the_bad_card_loses_its_pins(cards)
+                self.assertEqual(cards[self.bad]["args_json"], self.MARKED)
+
+    def test_really_deep_arguments_cost_one_card(self):
+        deep = "[" * 200000
+        for value in (deep, deep.encode()):
+            with self.subTest(type=type(value).__name__):
+                self._store(value)
+                self._assert_only_the_bad_card_loses_its_pins(self._cards())
+                self._assert_pinning_the_bad_card_is_refused()
+
+    def test_arguments_too_deep_to_parse_meet_no_stale_pin(self):
+        _pin({"owner": "acme"}, schema_digest=_MOVED)
+        self._store('{"owner":"acme","title":"too-deep"}')
+        row = {**cp.holds._get_tool_ask(self.bad), "sandbox": None}
+        # The pin is one these arguments meet when they parse.
+        self.assertEqual(len(cp.holds._stale_pins(row)), 1)
+        with self._recursing():
+            self.assertEqual(cp.holds._stale_pins(row), [])
+
+    def test_the_resolves_own_parse_is_guarded(self):
+        # The first parse, _pin_candidates', goes through and offers the field.
+        self._store(self.MARKED)
+        with self._recursing(after=1):
+            self._assert_pinning_the_bad_card_is_refused()
+
+    def test_a_utf8_blob_is_shown_as_its_text_and_stays_pinnable(self):
+        text = '{"owner":"caf\u00e9"}'
+        self._store(text.encode())
+        card = self._cards()[self.bad]
+        self.assertEqual(card["args_json"], text)
+        self.assertIsNone(card["pin_options"]["refused"])
+        self.assertEqual([o["field"] for o in card["pin_options"]["fields"]], ["owner"])
+        self.assertEqual(
+            _resolve(self.bad, "allow_pinned", pins=["owner"]).status_code, 200)
+
+    def test_a_blob_that_is_not_utf8_is_shown_escaped_and_refused_a_pin(self):
+        # An object under a lenient decode, so only a strict one refuses it.
+        self._store(b'{"owner":"\xff"}')
+        cards = self._cards()
+        self.assertEqual(cards[self.bad]["args_json"], '{"owner":"\\xff"}')
+        self._assert_only_the_bad_card_loses_its_pins(cards)
+        self._assert_pinning_the_bad_card_is_refused()
+
+    def test_a_blob_json_loads_would_guess_the_encoding_of_is_refused_a_pin(self):
+        text = '{"owner":"acme"}'
+        for encoding in ("utf-16", "utf-16-le", "utf-8-sig"):
+            with self.subTest(encoding=encoding):
+                raw = text.encode(encoding)
+                self.assertEqual(json.loads(raw), {"owner": "acme"})
+                self._store(raw)
+                self._assert_only_the_bad_card_loses_its_pins(self._cards())
+                self._assert_pinning_the_bad_card_is_refused()
+
+
 class TimedPinFromCardTests(_ToolBridgeTestCase):
     """``allow_pinned_lease``: a pin from a card that answers for
     ``policy.PIN_LEASE_SECONDS``, and what a second grant of the same values does to

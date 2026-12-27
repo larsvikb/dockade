@@ -33,6 +33,7 @@ import itertools
 import json
 import os
 import posixpath
+import pwd
 import re
 import shlex
 import shutil
@@ -3968,6 +3969,176 @@ class SecretsDirTests(_MakeRun):
         for name in ("stat", "age", "age-keygen", "docker"):
             (stub / name).chmod(0o755)
         return stub, logs
+
+    def _shim(self, name: str, script: str) -> str:
+        """A PATH whose ``name`` is ``script``, in ``_stub_bin``'s directory."""
+        stub = self.tmp / "stub-bin"
+        stub.mkdir(exist_ok=True)
+        (stub / name).write_text(f"#!/bin/sh\n{script}")
+        (stub / name).chmod(0o755)
+        return f"{stub}{os.pathsep}{os.environ['PATH']}"
+
+    def _posix_find(self) -> str:
+        """No BSD userland is here, so a ``find`` that refuses GNU's ``-perm /mode``."""
+        return self._shim("find", (
+            'prev=\nfor a in "$@"; do\n  case "$prev $a" in "-perm /"*)\n'
+            '    echo "find: -perm: $a: illegal mode string" >&2; exit 1;; esac\n'
+            f'  prev=$a\ndone\nexec {shutil.which("find")} "$@"\n'))
+
+    def _secret_paths(self, store: bool) -> tuple[list[Path], dict[str, str]]:
+        """Every kind of path the two mode checks read, each at a clean mode, and the
+        environment to check them under."""
+        self.use(self.tmp / ("store" if store else "plain") / "dockade")
+        git = self.config / "git-secrets"
+        if store:
+            stub, logs = self._stub_bin()
+            runtime = self.tmp / "runtime"
+            runtime.mkdir()
+            env = {"XDG_RUNTIME_DIR": str(runtime), "STUB_LOG": str(logs)}
+            path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+            for target in ("secrets-init", "secrets-unlock"):
+                run = self.make(target, path=path, env=env)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            kept, secrets = self.config / "secrets-store", runtime / "dockade" / "secrets"
+            paths = [secrets, secrets / "acme.json", kept, kept / "recipient",
+                     kept / "identity.age", kept / "acme.json.age"]
+        else:
+            env, secrets = {}, self.secrets
+            secrets.mkdir(parents=True)
+            paths = [secrets, secrets / "acme.json"]
+        git.mkdir(parents=True, exist_ok=True)
+        paths += [git, git / "acme.read"]
+        for path in paths:
+            if not path.is_dir():
+                path.touch()
+            path.chmod(self._clean_mode(path))
+        return paths, env
+
+    @staticmethod
+    def _clean_mode(path: Path) -> int:
+        return 0o700 if path.is_dir() else 0o600
+
+    def _mode_warnings(self, path: str | None, env: dict[str, str],
+                       stderr: str = "") -> list[str]:
+        run = self.make("secrets-perm-check", path=path, env=env)
+        self.assertEqual((run.returncode, run.stderr), (0, stderr), run.stdout)
+        return sorted(run.stdout.splitlines())
+
+    @staticmethod
+    def _loose(*paths: Path) -> list[str]:
+        return sorted(f"WARNING: {path} is group/world-readable — chmod 600 (700 for the "
+                      "dir)." for path in paths)
+
+    def test_the_mode_check_warns_on_each_group_or_other_bit_without_gnu_find(self):
+        # With a store, so both checks run: the recipe's and secrets-store.sh's.
+        paths, env = self._secret_paths(store=True)
+        posix = self._posix_find()
+        for bit in (0o040, 0o020, 0o010, 0o004, 0o002, 0o001):
+            for path in paths:
+                path.chmod(self._clean_mode(path) | bit)
+            with self.subTest(bit=oct(bit)):
+                self.assertEqual(self._mode_warnings(posix, env), self._loose(*paths))
+
+    def test_the_mode_check_warns_on_the_loose_path_alone(self):
+        # A loose file in a clean directory is not the directory's warning, and clean
+        # modes are nobody's.
+        for store in (False, True):
+            with self.subTest(store=store):
+                paths, env = self._secret_paths(store)
+                stubs = f"{self.tmp / 'stub-bin'}{os.pathsep}{os.environ['PATH']}"
+                if store:
+                    # Its target's mode counts, not the link's own.
+                    recipient = self.config / "secrets-store" / "recipient"
+                    recipient.rename(self.tmp / "recipient")
+                    recipient.symlink_to(self.tmp / "recipient")
+                (self.tmp / "stub-bin" / "find").unlink(missing_ok=True)
+                files = [path for path in paths if not path.is_dir()]
+                for shim in (False, True):
+                    with self.subTest(shim=shim):
+                        path = self._posix_find() if shim else stubs
+                        self.assertEqual(self._mode_warnings(path, env), [])
+                        for file in files:
+                            file.chmod(0o640)
+                        self.assertEqual(self._mode_warnings(path, env),
+                                         self._loose(*files))
+                        for file in files:
+                            file.chmod(0o600)
+
+    def test_a_mode_find_cannot_check_is_said(self):
+        for store in (False, True):
+            with self.subTest(store=store):
+                paths, env = self._secret_paths(store)
+                failing = self._shim("find", 'echo "find: refused" >&2\nexit 1\n')
+                self.assertEqual(
+                    self._mode_warnings(failing, env, "find: refused\n" * len(paths)),
+                    sorted(f"WARNING: the mode of {path} was not checked — find failed "
+                           "on it." for path in paths))
+                (self.tmp / "stub-bin" / "find").unlink()
+
+    def test_the_mode_check_is_silent_where_no_file_matches(self):
+        # An unmatched glob stays literal, a path find would fail on.
+        for store in (False, True):
+            with self.subTest(store=store):
+                paths, env = self._secret_paths(store)
+                for path in paths:
+                    if path.suffix in (".json", ".age", ".read"):
+                        path.unlink()
+                stubs = f"{self.tmp / 'stub-bin'}{os.pathsep}{os.environ['PATH']}"
+                self.assertEqual(self._mode_warnings(stubs, env), [])
+
+    def _bsd_stat(self) -> str:
+        return self._shim("stat", (
+            'case " $* " in *" -c "*) echo "stat: illegal option -- c" >&2; exit 1;; esac\n'
+            f'exec {shutil.which("stat")} "$@"\n'))
+
+    def test_the_ownership_advice_needs_no_gnu_stat(self):
+        me = pwd.getpwuid(os.getuid()).pw_name
+        path = self._bsd_stat()
+        self.secrets.mkdir(parents=True)
+        self.unwritable(self.secrets)
+        run = self.make(path=path)
+        self.assertEqual((run.returncode, run.stdout.splitlines()), (0, [
+            f"WARNING: {self.secrets} is not writable by you (owner: {me}).",
+            f'  It is yours but not writable: chmod u+w "{self.secrets}" (700 for secrets/).',
+        ]), run.stderr)
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        self.use(locked / "absent" / "dockade")
+        self.unwritable(locked)
+        run = self.make(path=path)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(run.stdout.splitlines(), [
+            f"ERROR: cannot make {self.secrets}: {locked} is not writable by you "
+            f"(owner: {me}).",
+            f'  It is yours but not writable: chmod u+w "{locked}" (700 for secrets/).'])
+
+    def test_another_owners_directory_is_named_without_gnu_stat(self):
+        usr = Path("/usr")
+        if os.geteuid() == 0 or usr.stat().st_uid != 0 or os.access(usr, os.W_OK):
+            self.skipTest("needs a root-owned directory this user cannot write")
+        path = self._bsd_stat()
+
+        def advice(at: Path) -> list[str]:
+            return ["  It is owned by root: have it chowned to you, mode 700",
+                    f'  (sudo chown {os.getuid()}:{os.getgid()} "{at}").']
+        self.use(usr / f"dockade-test-{os.getpid()}" / "dockade")
+        run = self.make(path=path)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(run.stdout.splitlines(), [
+            f"ERROR: cannot make {self.secrets}: {usr} is not writable by you "
+            "(owner: root).", *advice(usr)])
+        # The user's own link to one: the directory's owner decides, not the link's. One
+        # whose group is not root's too, where there is one, so the owner is what is read.
+        other = next((d for d in map(Path, ("/var/local", "/var/mail"))
+                      if d.is_dir() and d.stat().st_uid == 0 and d.stat().st_gid != 0
+                      and not os.access(d, os.W_OK)), usr)
+        self.use(self.tmp / "linked")
+        self.config.mkdir()
+        self.secrets.symlink_to(other)
+        run = self.make(path=path)
+        self.assertEqual((run.returncode, run.stdout.splitlines()), (0, [
+            f"WARNING: {self.secrets} is not writable by you (owner: root).",
+            *advice(self.secrets)]), run.stderr)
 
     def _print_mcp_secrets(self, **kwargs) -> str:
         run = self.make(

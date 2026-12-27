@@ -508,14 +508,23 @@ cmd_check_unlocked() {
     fi
 }
 
+# As warn_mode in the Makefile's secrets-perm-check, which says why it is spelled so.
+warn_mode() {
+    local found
+    if ! found="$(find -H "$1" -maxdepth 0 \( -perm -040 -o -perm -020 -o -perm -010 \
+        -o -perm -004 -o -perm -002 -o -perm -001 \))"; then
+        echo "WARNING: the mode of $1 was not checked — find failed on it."
+    elif [[ -n "$found" ]]; then
+        echo "WARNING: $1 is group/world-readable — chmod 600 (700 for the dir)."
+    fi
+}
+
 cmd_perm_check() {
     local f base
     if [[ -d "$STORE" ]]; then
         for f in "$STORE" "$STORE/recipient" "$STORE/identity.age" "$STORE"/*.json.age; do
             [[ -e "$f" ]] || continue
-            if [[ -n "$(find -H "$f" -maxdepth 0 -perm /077 2>/dev/null)" ]]; then
-                echo "WARNING: $f is group/world-readable — chmod 600 (700 for the dir)."
-            fi
+            warn_mode "$f"
         done
         if [[ -d "$PLAIN" ]]; then
             for f in "$PLAIN"/*.json; do

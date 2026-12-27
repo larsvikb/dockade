@@ -921,19 +921,26 @@ verify-build: ## Assert every default image still builds (skipped if docker unav
 # After `secrets-dir` in the graph rather than in a recipe, so `make -j` cannot check a
 # directory not yet made and `make -n` stays a dry run. So `mcp-up` makes it too.
 secrets-perm-check: secrets-dir git-secrets-dir
-	@if [ -d "$(MCP_SECRETS)" ]; then
+	@# Any group or other bit, one -perm test each: GNU find's shorthand, -perm /077, is
+	# not POSIX, and a find that refuses the test must not pass for a clean mode.
+	warn_mode() {
+	  local found
+	  if ! found="$$(find "$$1" -maxdepth 0 \( -perm -040 -o -perm -020 -o -perm -010 \
+	      -o -perm -004 -o -perm -002 -o -perm -001 \))"; then
+	    echo "WARNING: the mode of $$1 was not checked — find failed on it."
+	  elif [ -n "$$found" ]; then
+	    echo "WARNING: $$1 is group/world-readable — chmod 600 (700 for the dir)."
+	  fi
+	}
+	if [ -d "$(MCP_SECRETS)" ]; then
 	  for f in "$(MCP_SECRETS)" "$(MCP_SECRETS)"/*.json; do
 	    [ -e "$$f" ] || continue
-	    if [ -n "$$(find "$$f" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
-	      echo "WARNING: $$f is group/world-readable — chmod 600 (700 for the dir)."
-	    fi
+	    warn_mode "$$f"
 	  done
 	fi
 	for f in "$(GIT_SECRETS)" "$(GIT_SECRETS)"/*.read; do
 	  [ -e "$$f" ] || continue
-	  if [ -n "$$(find "$$f" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
-	    echo "WARNING: $$f is group/world-readable — chmod 600 (700 for the dir)."
-	  fi
+	  warn_mode "$$f"
 	done
 	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh perm-check
 
@@ -954,13 +961,16 @@ secrets-dir:
 	  DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh check-unlocked
 	  exit $$?
 	fi
+	# ls -ld, as stat's options differ between GNU and BSD. -L, as -O below follows a
+	# symlink too.
+	owner() { ls -ldL "$$1" | awk '{print $$3}'; }
 	# How to make a path writable again, by who owns it: chown needs that owner's (or
 	# root's) hand, while a directory that is merely read-only to its owner needs chmod.
 	advise() {
-	  if [ "$$(stat -c %u "$$1")" = "$$(id -u)" ]; then
+	  if [ -O "$$1" ]; then
 	    echo "  It is yours but not writable: chmod u+w \"$$1\" (700 for secrets/)."
 	  else
-	    echo "  It is owned by $$(stat -c %U "$$1"): have it chowned to you, mode 700"
+	    echo "  It is owned by $$(owner "$$1"): have it chowned to you, mode 700"
 	    echo "  (sudo chown $$(id -u):$$(id -g) \"$$1\")."
 	  fi
 	}
@@ -970,13 +980,13 @@ secrets-dir:
 	  if [ ! -d "$$at" ]; then
 	    echo "ERROR: cannot make $(MCP_SECRETS): $$at is not a directory."
 	  else
-	    echo "ERROR: cannot make $(MCP_SECRETS): $$at is not writable by you (owner: $$(stat -c %U "$$at"))."
+	    echo "ERROR: cannot make $(MCP_SECRETS): $$at is not writable by you (owner: $$(owner "$$at"))."
 	    advise "$$at"
 	  fi
 	  exit 1
 	fi
 	if [ ! -w "$(MCP_SECRETS)" ]; then
-	  echo "WARNING: $(MCP_SECRETS) is not writable by you (owner: $$(stat -c %U "$(MCP_SECRETS)"))."
+	  echo "WARNING: $(MCP_SECRETS) is not writable by you (owner: $$(owner "$(MCP_SECRETS)"))."
 	  advise "$(MCP_SECRETS)"
 	fi
 

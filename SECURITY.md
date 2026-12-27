@@ -175,6 +175,18 @@ report.
   checks, since they go to the registry's own listener. See `DESIGN.md`, "The ceiling on
   host-local forgery", and "Browser-facing guards on the frontend (and their honest
   limit)" in `control-plane-ui/DESIGN.md`.
+- **A process on the host running as the operator reading the secrets directory the
+  tool gateway mounts.** That directory holds the MCP servers' credentials the gateway
+  injects, the write-capable ones included, and the task registry's secret. No sandbox
+  mounts it: it is mounted read-only into `tool-gateway`, and the registry's secret
+  alone into `tasks`. Such a process reaches the files two ways: they are 0600 under the
+  operator's own uid, plaintext or, while an encrypted store is unlocked, decrypted on
+  a tmpfs, so it reads them with no Docker access at all; and through the operator's
+  Docker access it reads any container's mounts, `tool-gateway`'s among them. A locked
+  store only delays it: the same process can wait for, or alter, the next
+  `make secrets-unlock`. See `DESIGN.md`, "The ceiling on host-local forgery", for why code
+  running as the operator counts as the operator, and `DESIGN.md`, "Where the material
+  lives", for where the files are and what the encrypted store protects.
 - **The read-write workspace bind mount as a delayed path to host execution.**
   Anything the agent writes there — a git hook, a build script, `.envrc`, an editor
   task file, Claude Code project config such as a skill or `settings.local.json` —

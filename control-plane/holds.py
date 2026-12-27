@@ -322,10 +322,11 @@ def _saturation() -> dict:
         }
 
 
-def _release_hold(approval_id: str) -> None:
-    """Symmetric to ``_reserve_hold``: drop ONE waiter's slot. Under ``_LOCK`` so it is
-    consistent with reservation. The human's decision is read from the durable
-    approvals row by the waiter, not carried back through here.
+def _release_hold(approval_id: str) -> bool:
+    """Symmetric to ``_reserve_hold``: drop ONE waiter's slot, and return whether that
+    was the last one, which unregisters the card. Under ``_LOCK`` so it is consistent
+    with reservation. The human's decision is read from the durable approvals row by
+    the waiter, not carried back through here.
 
     Per-waiter, not per-card: N grouped workers each release their own slot as they
     wake. The card is unregistered only when the last has gone — until then
@@ -335,12 +336,34 @@ def _release_hold(approval_id: str) -> None:
         remaining = _PENDING_WAITERS.get(approval_id, 0) - 1
         if remaining > 0:
             _PENDING_WAITERS[approval_id] = remaining
-            return
+            return False
         _PENDING_WAITERS.pop(approval_id, None)
         _PENDING_EVENTS.pop(approval_id, None)
         _PENDING_CLIENT.pop(approval_id, None)
         _PENDING_DEADLINE.pop(approval_id, None)
         _close_group_locked(approval_id)
+        return True
+
+
+def _retire_abandoned_card(table: str, approval_id: str, **fields) -> None:
+    """Expire a card whose last waiter is leaving on an exception, and audit that as a
+    deny with ``fields``, the failing request's own. Left pending, the card would sit on
+    the page with no event for ``api_approvals.resolve`` to find, and every answer to it
+    would be a 409.
+
+    For the last waiter alone: while another remains, the card is still a live question.
+    ``table`` is the caller's literal. Audited only if this UPDATE retired the row: the
+    INSERT may be what failed, or a ``resolve`` already under way may have won."""
+    with store._connect() as conn:
+        retired = conn.execute(
+            f"UPDATE {table} SET status='expired', resolved_at=? "  # noqa: S608
+            "WHERE id=? AND status='pending'",
+            (time.time(), approval_id)).rowcount
+        conn.commit()
+    if retired:
+        store._audit("deny", **fields, approval_id=approval_id,
+                     reason="the control plane failed while this hold was open — "
+                            "default-deny; no request is left waiting on its card")
 
 
 def _expire_orphaned_holds() -> int:
@@ -428,8 +451,9 @@ def _list_pending() -> list[dict]:
     #   ``requests``  how many blocked requests one click decides: with duplicates
     #       grouped, "allow once" can grant several. At least 1 — a pending row always
     #       has a waiter in this process (``_expire_orphaned_holds`` retires any left
-    #       by a previous one), and "0 requests" would read as a card that decides
-    #       nothing.
+    #       by a previous one, ``_retire_abandoned_card`` one whose last waiter
+    #       failed, unless that write fails too: then the next boot does), and "0
+    #       requests" would read as a card that decides nothing.
     #   ``existing``  the action of a standing rule already holding a pattern, so the
     #       confirm panel can warn before ``api_approvals.resolve`` refuses to replace
     #       it. The rule can still appear between render and click; resolve covers that.
@@ -562,6 +586,7 @@ def _authorize_repo(client: str | None, repo: str, service: str,
     approval_id, event = slot.approval_id, slot.event
     # Reserved from here, and the `finally` gives it back, for the reason
     # ``api_authorize._answer`` gives at the same point.
+    settled = False
     try:
         if not slot.joined:
             with store._connect() as conn:
@@ -588,8 +613,11 @@ def _authorize_repo(client: str | None, repo: str, service: str,
             conn.commit()
         if expired:
             _close_group(approval_id)
+        settled = True
     finally:
-        _release_hold(approval_id)
+        last = _release_hold(approval_id)
+        if last and not settled:
+            _retire_abandoned_card("repo_approvals", approval_id, **where)
 
     status = "expired" if row is None else row["status"]
     if status == "expired":

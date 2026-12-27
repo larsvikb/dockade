@@ -126,8 +126,11 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
     # them exhaust MAX_WAITERS and fail every sandbox's holds closed. The store write
     # below is the reachable trigger (a full disk, a lock past the busy timeout).
     #
-    # That path audits nothing here: the 500 makes the proxy's `_authorize` fail
-    # closed, and the proxy records the denial in its own stream, which is ingested.
+    # A failed INSERT audits nothing here: the 500 makes the proxy's `_authorize` fail
+    # closed, and the proxy records the denial in its own stream, which is ingested. A
+    # failure after it has also left a card, so the last waiter to go retires that with
+    # a deny row of its own.
+    settled = False
     try:
         if not slot.joined:
             now = time.time()
@@ -172,8 +175,14 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
             # before releasing its slot: the card is now decided, so nothing may still
             # join it.
             holds._close_group(approval_id)
+        settled = True
     finally:
-        holds._release_hold(approval_id)
+        last = holds._release_hold(approval_id)
+        if last and not settled:
+            holds._retire_abandoned_card(
+                "approvals", approval_id, stage=req.stage, host=req.host, port=req.port,
+                proto=req.proto, client=req.client, client_class=client_class,
+                method=req.method, url=req.url)
 
     # The resolver's provenance (`control-plane/provenance.py`): `peer=` tells a
     # request through the relay from a direct API call, and `via-ui=` is the relay's

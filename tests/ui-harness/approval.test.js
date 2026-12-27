@@ -821,8 +821,8 @@ for (const [why, wait, granted] of [["names no grant for it", true, []],
       await page.evaluate(g => window.__harnessPush({ holds: [], granted: g }), granted);
       left = await outcome(tool);
     });
-    assert.deepEqual(left, ["no longer pending — resolved elsewhere, or the control "
-                            + "plane restarted", "cardmsg bad", []]);
+    assert.deepEqual(left, ["no longer pending — resolved elsewhere, or its request "
+                            + "failed, or the control plane restarted", "cardmsg bad", []]);
   });
 }
 

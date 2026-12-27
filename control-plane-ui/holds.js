@@ -387,10 +387,10 @@ export function countdownState(remainingS, holdTimeout) {
 // the message and how long it dwells (DWELL_MS above) cannot disagree about what
 // happened. Worth distinguishing rather than covering both cases with one hedge: an
 // EXPIRY is a governance outcome — the agent was denied because nobody looked in time —
-// whereas a card vanishing with time still on the clock was resolved elsewhere, or the
-// control plane restarted. Falls back to the hedge when the window is unknown
-// (/api/config unreachable), because then we genuinely cannot tell, and a card we
-// cannot classify must not claim the expiry wording.
+// whereas a card vanishing with time still on the clock was resolved elsewhere, or its
+// request failed, or the control plane restarted. Falls back to the hedge when the
+// window is unknown (/api/config unreachable), because then we genuinely cannot tell,
+// and a card we cannot classify must not claim the expiry wording.
 //
 // `withdrawn` is the backend saying the agent took the ask back, so it is checked
 // before either clock reading: the backend's status outranks the browser's arithmetic.
@@ -407,7 +407,8 @@ export function departure(remainingS, holdTimeout, withdrawn = false) {
                    "so the request was default-denied" };
   }
   return { kind: "gone", dwellMs: DWELL_MS.gone,
-           text: "no longer pending — resolved elsewhere, or the control plane restarted" };
+           text: "no longer pending — resolved elsewhere, or its request failed, or " +
+                 "the control plane restarted" };
 }
 
 // Informational like any resolve-elsewhere, so it dwells as long as one.

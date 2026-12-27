@@ -770,6 +770,145 @@ class HoldAuditApprovalIdTests(_HoldAuditCase):
                          [1, 1])
 
 
+class _FailsOneExpiry(_FailsTheApprovalsInsert):
+    """A real connection that refuses the first UPDATE to ``table``'s expired status,
+    after running ``first`` on it. One refusal across every connection sharing
+    ``failed``, since retiring an abandoned card is the same statement."""
+
+    def __init__(self, conn, table, failed, first):
+        super().__init__(conn)
+        self._expiry = f"UPDATE {table} SET status='expired'"  # noqa: S608
+        self._failed, self._first = failed, first
+
+    def execute(self, sql, *args, **kwargs):
+        if sql.startswith(self._expiry) and not self._failed:
+            self._failed.append(True)
+            if self._first is not None:
+                self._conn.execute(self._first)
+                self._conn.commit()
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._conn.execute(sql, *args, **kwargs)
+
+
+def _one_expiry_fails(table, first=None):
+    real, failed = cp.store._connect, []
+    return mock.patch.object(cp.store, "_connect",
+                             lambda: _FailsOneExpiry(real(), table, failed, first))
+
+
+def _hold_audit_fails(opening=""):
+    """While open, a hold row whose reason starts with ``opening`` cannot be audited;
+    every other row is written."""
+    real = cp.store._audit
+
+    def audit(kind, **fields):
+        if kind == "hold" and fields["reason"].startswith(opening):
+            raise sqlite3.OperationalError("database is locked")
+        real(kind, **fields)
+
+    return mock.patch.object(cp.store, "_audit", audit)
+
+
+#: What the audit says of a card whose last waiter failed: not the timeout's reason, not
+#: a rejection's, not the boot sweep's.
+ABANDONED = ("the control plane failed while this hold was open — default-deny; "
+             "no request is left waiting on its card")
+
+
+class AbandonedEgressCardTests(_HoldAuditCase):
+    """A request that fails after its card was raised leaves no pending card without a
+    waiter: the last waiter to go retires it, and says so in the audit."""
+
+    def setUp(self):
+        super().setUp()
+        self.request = {"port": 443, "proto": "https", "client": CLASS_IP,
+                        "method": "GET", "url": "https://held.example/x",
+                        "stage": "http"}
+
+    def _fail(self):
+        with self.assertRaises(sqlite3.OperationalError):
+            cp.api_authorize.authorize(_auth_req("held.example", **self.request))
+
+    def _card_rows(self):
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT id, status, resolved_at FROM approvals "
+                "WHERE host='held.example'")]
+
+    def _denies(self):
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT host, port, proto, client, client_class, method, url, stage, "
+                "actor, approval_id, reason FROM audit WHERE kind='deny'")]
+
+    def _assert_retired(self):
+        [row] = self._card_rows()
+        self.assertEqual(row["status"], "expired")
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual(self._denies(), [
+            {**self.request, "host": "held.example", "client_class": CLASS,
+             "actor": None, "approval_id": row["id"], "reason": ABANDONED}])
+
+    def test_a_failed_hold_audit_retires_the_card(self):
+        # Another client's card, still waited on, is not this failure's to retire.
+        _hold("other.example", "other")
+        with _hold_audit_fails():
+            self._fail()
+        self._assert_retired()
+        self.assertEqual([c["id"] for c in cp.holds._list_pending()], ["other"])
+        for registry in (cp.holds._PENDING_EVENTS, cp.holds._PENDING_WAITERS,
+                         cp.holds._PENDING_CLIENT, cp.holds._PENDING_DEADLINE):
+            self.assertEqual(list(registry), ["other"])
+        self.assertEqual(list(cp.holds._GROUPS.values()), ["other"])
+
+    def test_a_failed_expiry_retires_the_card(self):
+        with mock.patch.object(cp.holds, "HOLD_TIMEOUT", 0.05), \
+                _one_expiry_fails("approvals"):
+            self._fail()
+        self._assert_retired()
+
+    def test_a_card_answered_before_the_failure_keeps_its_answer(self):
+        with mock.patch.object(cp.holds, "HOLD_TIMEOUT", 0.05), \
+                _one_expiry_fails("approvals", "UPDATE approvals SET status='allowed'"):
+            self._fail()
+        self.assertEqual([r["status"] for r in self._card_rows()], ["allowed"])
+        self.assertEqual(self._denies(), [])
+
+    def test_a_card_that_was_never_written_is_not_audited_as_retired(self):
+        real = cp.store._connect
+        with mock.patch.object(cp.store, "_connect",
+                               lambda: _FailsTheApprovalsInsert(real())):
+            self._fail()
+        self.assertEqual(self._card_rows(), [])
+        self.assertEqual(self._denies(), [])
+
+    def test_a_joiner_that_fails_leaves_the_card_to_the_request_still_waiting(self):
+        threads, results = self._hold_many(1, "held.example", 10)
+        card = self._card(1)
+        with _hold_audit_fails("joined hold"), \
+                self.assertRaises(sqlite3.OperationalError):
+            cp.api_authorize.authorize(_auth_req("held.example"))
+        self.assertEqual(self._card(1), card)
+        self.assertEqual(_resolve(card, "allow_once").status_code, 200)
+        for t in threads:
+            t.join(5)
+        self.assertEqual(results[0].decision, "allow")
+        self.assertEqual(self._denies(), [])
+
+    def test_a_hold_that_ends_normally_retires_nothing(self):
+        with mock.patch.object(cp.holds, "_retire_abandoned_card") as retire:
+            threads, _ = self._hold_many(1, "held.example", 0.05)
+            for t in threads:
+                t.join(5)
+            threads, _ = self._hold_many(1, "held.example", 10)
+            _resolve(self._card(1), "deny_once")
+            for t in threads:
+                t.join(5)
+        self.assertEqual([r["status"] for r in self._card_rows()],
+                         ["expired", "denied"])
+        retire.assert_not_called()
+
+
 class LeaseAuditApprovalIdTests(_HoldAuditCase):
     """What rode a lease, and the lease's revoke, carry the card the lease was granted
     from, so searching that card's id finds them beside the hold that raised it."""
@@ -14398,6 +14537,51 @@ class RepoHoldTests(_RepoHoldCase):
         self.assertEqual(row["status"], "expired")
         self.assertEqual([r["kind"] for r in self._audit()], ["hold", "deny"])
         self.assertEqual(cp.holds._PENDING_EVENTS, {})
+
+    def _assert_retired(self):
+        [row] = _repo_rows_by_ts()
+        self.assertEqual(row["status"], "expired")
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual([r for r in self._audit() if r["kind"] == "deny"], [
+            {"kind": "deny", "stage": "git-advertise", "host": "github.com",
+             "repo": REPO, "client": CLASS_IP, "client_class": CLASS, "actor": None,
+             "approval_id": row["id"], "reason": ABANDONED}])
+        self.assertEqual(_repo_cards(), [])
+        self.assertEqual(cp.holds._PENDING_EVENTS, {})
+
+    def test_a_failed_hold_audit_retires_the_card(self):
+        with _hold_audit_fails(), self.assertRaises(sqlite3.OperationalError):
+            self._fetch()
+        self._assert_retired()
+
+    def test_a_failed_expiry_retires_the_card(self):
+        cp.holds.HOLD_TIMEOUT = 0.05
+        with _one_expiry_fails("repo_approvals"), \
+                self.assertRaises(sqlite3.OperationalError):
+            self._fetch()
+        self._assert_retired()
+
+    def test_a_joiner_that_fails_leaves_the_card_to_the_fetch_still_waiting(self):
+        threads, results = self._held(CLASS_IP)
+        [card] = self._await_cards(1, 1)
+        with _hold_audit_fails("joined hold"), \
+                self.assertRaises(sqlite3.OperationalError):
+            self._fetch()
+        self.assertEqual([c["id"] for c in self._await_cards(1, 1)], [card["id"]])
+        self.assertEqual(_resolve(card["id"], "allow_lease").status_code, 200)
+        self._join(threads)
+        self.assertEqual(results[0].decision, "allow")
+        self.assertNotIn(ABANDONED, [r["reason"] for r in self._audit()])
+
+    def test_a_hold_that_ends_normally_retires_nothing(self):
+        with mock.patch.object(cp.holds, "_retire_abandoned_card") as retire:
+            threads, _ = self._held(CLASS_IP)
+            [card] = self._await_cards(1, 1)
+            _resolve(card["id"], "deny_once")
+            self._join(threads)
+            cp.holds.HOLD_TIMEOUT = 0.05
+            self.assertEqual(self._fetch().refusal, "unanswered")
+        retire.assert_not_called()
 
     def test_over_a_cap_it_is_refused_as_busy_with_no_card(self):
         cp.holds.MAX_PENDING = 0

@@ -2728,8 +2728,10 @@ class PageScriptTests(unittest.TestCase):
         # resolving the hold.
         self.assertIn("default-denied", gone["expired"]["text"])
         self.assertIn("120s", gone["expired"]["text"])
-        self.assertNotIn("default-denied", gone["time_left"]["text"])
-        self.assertIn("resolved elsewhere", gone["time_left"]["text"])
+        # With time left, every cause is named: none of the three can be ruled out.
+        self.assertEqual(gone["time_left"]["text"],
+                         "no longer pending — resolved elsewhere, or its request "
+                         "failed, or the control plane restarted")
         # With the window unknown we genuinely cannot tell, and say so.
         self.assertIn("or was resolved elsewhere", gone["window_unknown"]["text"])
 

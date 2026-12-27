@@ -370,8 +370,10 @@ def _unsendable(status: str, why: str,
     """What the agent gets, and the record's reason, in place of a result the gateway
     cannot send: one that ``protocol.encode`` refuses (``_unencodable`` names why), or
     one whose content the agent's client cannot take (``MISSHAPEN``). ``said`` is the
-    reason the row would have carried, a tool-error's first text, and follows ours
-    when it says anything.
+    reason the row would have carried, a tool-error's first text or an rpc-error's
+    rejection text, and follows ours when it says anything. It may be the very text
+    that failed to encode: it goes only into the record's reason, which
+    ``outcomes.record`` escapes, never into the substitute.
 
     Fixed sentences that never quote the result, so the substitute is encodable by
     construction. Not repaired and delivered instead: escaping or nulling the bad
@@ -450,14 +452,15 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
             try:
                 wire = protocol.encode(result)
             except Exception as exc:  # noqa: BLE001 — must reach the record below
-                result, reason = _unsendable(status, _unencodable(exc))
+                result, reason = _unsendable(status, _unencodable(exc), reason)
                 status = "transport-error"
         if wire is None:
             # `_unsendable` returns fixed ASCII text, encodable by construction.
             wire = protocol.encode(result)
         # A held line carries no reason: on a failure it is the server's text, a
         # result no human has approved, and the line reaches the store for good. The
-        # release line carries it, as an allowed call's does.
+        # release line carries the held result's text, which for a result replaced
+        # above is the substitute's, without what the server said.
         outcomes.record(status, server, tool,
                         reason=None if disposition == "held" else reason,
                         resume_token=resume_token,

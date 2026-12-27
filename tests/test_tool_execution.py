@@ -1702,18 +1702,44 @@ class OutcomeRecordTests(ExecutionTestCase):
                     self._fresh()
                     self.reply = self._reply(result_text)
                     self._assert_substituted(run(), why, "ok")
+                    # An ok reply's text is content, so it stays off the row.
+                    self.assertNotIn("The server said", self.rows[0]["reason"])
 
     def test_a_tool_error_the_reply_cannot_carry_is_replaced_the_same_way(self):
         self.reply = self._reply('{"content": [], "isError": true, "n": NaN}')
         self._assert_substituted(self.allow(), self.NON_FINITE, "tool-error")
 
-    def test_an_unencodable_tool_errors_text_stays_off_its_row(self):
-        # Unlike a misshapen one's: the text may be the very thing that failed to
-        # encode, so the row keeps only the gateway's sentence.
+    def test_an_unencodable_tool_errors_text_is_kept_on_its_row(self):
+        # The text may be the very thing that failed to encode. The row takes it as it
+        # is, since `outcomes.record` escapes it; the agent's substitute never quotes it.
         self.reply = self._reply(
             '{"content": [{"type": "text", "text": "denied \\ud800"}], "isError": true}')
-        self._assert_substituted(self.allow(), self.SURROGATE, "tool-error")
-        self.assertNotIn("denied", self.rows[0]["reason"])
+        returned = self.allow()
+        self._assert_substituted(returned, self.SURROGATE, "tool-error")
+        reason = self.rows[0]["reason"]
+        self.assertTrue(reason.endswith("The server said: denied \ud800"), ascii(reason))
+        self.assertNotIn("denied", self.text(returned))
+
+    def test_a_tool_error_unencodable_elsewhere_keeps_its_text_on_its_row(self):
+        self.reply = self._reply(
+            f'{{"content": [{{"type": "text", "text": "{self.SAID}"}}], '
+            f'"isError": true, "n": NaN}}')
+        for path, run, token in (("allow", self.allow, None),
+                                 ("resume", self.granted, TOKEN)):
+            with self.subTest(path=path):
+                self.rows.clear()
+                returned = run()
+                self._assert_substituted(returned, self.NON_FINITE, "tool-error")
+                reason = self.rows[0]["reason"]
+                self.assertTrue(reason.endswith(f"The server said: {self.SAID}"), reason)
+                self.assertEqual(self.rows[0]["resume_token"], token)
+                self.assertNotIn(self.SAID, self.text(returned))
+
+    def test_an_unencodable_tool_errors_empty_text_adds_nothing_to_its_reason(self):
+        self.reply = self._reply(
+            '{"content": [{"type": "text", "text": ""}], "isError": true, "n": NaN}')
+        self._assert_substituted(self.allow(), self.NON_FINITE, "tool-error")
+        self.assertNotIn("The server said", self.rows[0]["reason"])
 
     def test_an_rpc_error_quoting_an_unsendable_string_is_replaced_without_ran(self):
         # The rejection's text quotes the server's string error, so it can fail to
@@ -1725,8 +1751,12 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.assertEqual(row["status"], "transport-error")
         self.assertIn("the rpc-error result", row["reason"])
         self.assertIn(self.SURROGATE, row["reason"])
+        self.assertTrue(row["reason"].endswith(
+            "The server said: the server rejected the call: x\ud800"),
+            ascii(row["reason"]))
         self.assertNotIn("ran on the server", row["reason"])
         self.assertNotIn("ran on the server", self.text(returned))
+        self.assertNotIn("rejected", self.text(returned))
         self.assertIsInstance(returned, self.execute.protocol.EncodedResult)
         self.assertIs(row["wire"], returned.wire)
         self.assertEqual(self.execute.protocol.encode(returned.result), returned.wire)

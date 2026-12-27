@@ -12090,6 +12090,9 @@ class ApiSurfaceSplitTests(unittest.TestCase):
     #: puts a card in front of a human, and the inventory records a server's claim
     #: about itself, in memory, that `_decide_tool` never reads. A tool that arrives
     #: on it is denied exactly as it was before, until a human writes a rule naming it.
+    #: Nor does any of them carry the policy export, whole or cut, toward the agent:
+    #: the roster is the gateway's own configuration and never reaches it (`DESIGN.md`
+    #: → "The agent gets no read on the policy export").
     TOOL_ROUTES: ClassVar[set] = {("POST", "/tool/authorize"),
                                   ("GET", "/tool/roster"),
                                   ("POST", "/tool/asks/{resume_token}/claim"),

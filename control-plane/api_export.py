@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Whole-policy JSON export across every governed surface: MCP servers, tool rules,
 permanent tool pins, standing egress rules, and standing repo rules. On the management
-listener only, like everything that reads standing policy.
+listener only, like the store's other views: no enforcer bridge serves it, and the agent
+gets no read on it (`DESIGN.md` → "The agent gets no read on the policy export").
 
 Moved out of ``api_mcp`` once the file spanned egress and repo policy too; reads tables
 by SQL inside one snapshot transaction and imports no ``api_*`` module.

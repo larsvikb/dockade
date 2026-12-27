@@ -223,7 +223,10 @@ authorize_app = FastAPI(title="dockade control plane (authorize)",
 # The MCP gateway's bridge (``api_tool``), and nothing else, ever. The question for
 # any new route is the one above with a different enforcer: "would I let a
 # compromised MCP gateway call it". Nothing on this app may GRANT; `resolve` stays on
-# the management app (asserted by tests/test_control_plane_api.py).
+# the management app (asserted by tests/test_control_plane_api.py). Nor may anything on
+# it carry the policy export, whole or cut, toward the agent: the roster is the
+# gateway's own configuration and never reaches it (`DESIGN.md` → "The agent gets no
+# read on the policy export").
 tool_app = FastAPI(title="dockade control plane (tool)",
                    openapi_url=None, docs_url=None, redoc_url=None)
 # POST /git/authorize and GET /healthz, and nothing else, ever. The question for any

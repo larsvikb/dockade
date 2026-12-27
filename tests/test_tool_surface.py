@@ -411,7 +411,10 @@ class NativeToolTests(unittest.TestCase):
     A native tool is outside the per-tool policy governing everything else on the
     surface, which is exactly why it needs one: a native tool must not cause an
     ungoverned side effect. Resumption sits on that line and is admissible only because
-    its effect is bound to an id a human approved, with arguments they read."""
+    its effect is bound to an id a human approved, with arguments they read. Meeting the
+    rule is necessary, not sufficient: a native tool can still be refused for what it
+    returns, which is prose (``tool-gateway/DESIGN.md``, "Gateway-native tools are a
+    category") and no test here."""
 
     def setUp(self):
         self.surface = load_surface()

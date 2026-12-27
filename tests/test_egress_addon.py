@@ -77,7 +77,11 @@ class LifelineScopeTests(unittest.TestCase):
     policy authority."""
 
     SANDBOX = "172.30.0.130"
-    MCP = "172.28.0.2"
+    # A catalogue server's pin (mcp-github's today, under its service in
+    # mcp-servers.yml): a real server's address, so it reads right beside the
+    # compose files. Not 172.28.0.2, the tool gateway's leg, which never dials the
+    # proxy.
+    MCP = "172.28.0.11"
 
     def test_the_sandbox_gets_the_lifeline(self):
         self.assertTrue(addon._is_lifeline("api.anthropic.com", self.SANDBOX))

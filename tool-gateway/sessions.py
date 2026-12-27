@@ -20,11 +20,12 @@ twice, "HTTP 400 ...; then initialize failed: HTTP 400 ...".
 Discovery's session with a server is kept across rounds, so none is opened per round.
 A session ends with a DELETE, queued to one daemon ender thread (off the caller's
 thread), when its server leaves the roster, when its ``endpoint`` or ``auth`` changes,
-when its credential rotates, or at shutdown (``end_all``, in parallel). A session the
-server already refused (4xx) or one on a server that answered without a session is
-dropped with no DELETE; a failed or timed-out DELETE is logged and left to the server
-to expire. The id is never printed, pushed or written anywhere: the log carries a
-short hash of it (``_hash``).
+when its credential rotates, when the handshake that issued it fails (``_open``), or at
+shutdown (``end_all``, in parallel). A session the server already refused (4xx) or one
+on a server that answered without a session is dropped with no DELETE, except that an id
+refused at `notifications/initialized`, with a 4xx too, is still ended. A failed or
+timed-out DELETE is logged and left to the server to expire. The id is never printed,
+pushed or written anywhere: the log carries a short hash of it (``_hash``).
 
 No network: the caller hands ``request`` the ways it dials and ends a session, and
 the exception they raise, so this module imports none."""
@@ -43,7 +44,8 @@ import outcomes
 import protocol
 
 #: What the spec allows in a session id: visible ASCII, 0x21 to 0x7E. Anything else
-#: refuses the handshake, since the id is sent back in a header on every request.
+#: refuses the handshake, since the id is sent back in a header on every request. Such
+#: an id is still sent back once, as issued, in the DELETE that ends it.
 _SESSION_ID_RE = re.compile(r"[!-~]+")
 
 #: Who the gateway says it is in `initialize`, which the spec requires of a client.
@@ -144,9 +146,14 @@ def _enqueue_locked(server: str, session: _Session, reason: str) -> None:
         return
     _QUEUE.append((server, session, reason))
     if _ENDER is None:
-        # Named only once it runs: a start that raises lets the next end try again.
         ender = threading.Thread(target=_ender_loop, name="session-ender", daemon=True)
-        ender.start()
+        # No thread to be had is not the caller's failure, whose own error may be on its
+        # way. The item stays queued and `_ENDER` None, so the next end tries again, or
+        # `end_all` sends it.
+        try:
+            ender.start()
+        except RuntimeError:
+            return
         _ENDER = ender
     _COND.notify()
 
@@ -162,7 +169,10 @@ def _run_end(server: str, session: _Session, reason: str,
     try:
         session.ender(entry, _headers(session), budget)
     except Exception as exc:  # noqa: BLE001 — one failed end must not stop the rest
-        why = outcomes.printable(str(exc).replace(session.session_id, sid))[:_REASON_SHOWN]
+        text = str(exc)
+        if session.session_id:  # replacing "" would put the hash between every character
+            text = text.replace(session.session_id, sid)
+        why = outcomes.printable(text)[:_REASON_SHOWN]
         line = (f"tool-gateway: {outcomes.printable(server)}: "
                 f"could not end discovery session {sid} (a hash of its id) "
                 f"after {reason}: {why}; left to the server to expire")
@@ -379,6 +389,16 @@ def _send(server: str, session: _Session, message: dict, exchange, error,
     return response
 
 
+def _end_failed(server: str, session: _Session, which: str) -> None:
+    """Queue the DELETE of a session whose handshake failed at ``which``, a fixed phrase
+    with no server text. It was never kept, so there is nothing to pop. An empty id is
+    none issued: there is nothing to name in a DELETE."""
+    if not session.session_id:
+        return
+    with _LOCK:
+        _enqueue_locked(server, session, f"a failed handshake: {which}")
+
+
 def _open(server: str, entry: dict, exchange, ender, error, first,
           reason: str | None = None) -> _Session:
     """A new session with ``server``: `initialize`, offering no client capabilities
@@ -389,7 +409,8 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     An `initialize` answered with no session id says the server needs none: it is
     unmarked with no DELETE, nothing more is sent, and the round fails with ``first``,
     the 400. Any other way the handshake fails refuses it, with the reason and never
-    the id, and leaves the mark as it was."""
+    the id, and leaves the mark as it was; an id `initialize` had issued by then is
+    ended (``_end_failed``), under the offered version until the server's is checked."""
     params = {"protocolVersion": protocol.PROTOCOL_VERSIONS[0], "capabilities": {},
               "clientInfo": dict(CLIENT_INFO)}
     try:
@@ -398,7 +419,16 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
             None)
     except error as exc:
         raise error(f"initialize failed: {exc}") from exc
+    session = _Session(
+        session_id=session_id or "",
+        version=protocol.PROTOCOL_VERSIONS[0],
+        endpoint=copy.deepcopy(entry.get("endpoint")),
+        auth=copy.deepcopy(_auth_of(entry)),
+        auth_tag=auth_tag,
+        ender=ender,
+    )
     if "error" in response:
+        _end_failed(server, session, "initialize answered with an error")
         raise error(f"initialize was answered with an error: {response['error']}")
     if session_id is None:
         _unmark(server)
@@ -406,22 +436,18 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     result = response.get("result")
     version = result.get("protocolVersion") if isinstance(result, dict) else None
     if version not in protocol.PROTOCOL_VERSIONS:
+        _end_failed(server, session, "an unsupported protocol version")
         raise error(f"initialize offered protocol version "
                     f"{version!r:.{_VERSION_SHOWN}}, which the gateway does not speak")
+    session = session._replace(version=version)
     if not _SESSION_ID_RE.fullmatch(session_id):
+        _end_failed(server, session, "an id not visible ASCII")
         raise error("initialize issued a session id that is not visible ASCII")
-    session = _Session(
-        session_id=session_id,
-        version=version,
-        endpoint=copy.deepcopy(entry.get("endpoint")),
-        auth=copy.deepcopy(_auth_of(entry)),
-        auth_tag=auth_tag,
-        ender=ender,
-    )
     try:
         exchange({"jsonrpc": "2.0", "method": "notifications/initialized"},
                  _headers(session), True, None)
     except error as exc:
+        _end_failed(server, session, "notifications/initialized failed")
         raise error(f"notifications/initialized was not accepted: {exc}") from exc
     with _LOCK:
         if not _CLOSED:

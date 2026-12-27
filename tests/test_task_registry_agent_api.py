@@ -17,6 +17,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 import _surface
@@ -606,7 +607,11 @@ class PlanAgentToolTests(unittest.TestCase):
     ``planner`` and ``implementer`` do). The planner is denied the moves that are not
     a planner's but keeps Agent, which it launches its reviewers with. Mistake
     prevention, not containment (AGENTS.md, "`settings.json` is mistake-prevention"):
-    Bash stays with them."""
+    Bash stays with them.
+
+    A new registry tool fails here until somebody decides who takes it: a read, for
+    each of ``READ_ONLY_AGENTS``; a write, for each agent in ``WRITES_KEPT``, the
+    planner and the implementer. No other agent is asked about."""
 
     AGENTS = ROOT / ".claude" / "agents"
     GATEWAY = "mcp__gateway__"
@@ -618,6 +623,16 @@ class PlanAgentToolTests(unittest.TestCase):
     WRITER = re.compile(r"(?:Edit|Write|NotebookEdit)(?:\(.*)?")
     SKILL = re.compile(r"Skill(?:\(.*)?")
     READ_ONLY_AGENTS = ("plan-reviewer", "relevance-checker")
+    #: The reads those agents do not take. `lapsed_claims` is for a session about to
+    #: claim a task, and they claim none.
+    READS_NOT_TAKEN = frozenset({"lapsed_claims"})
+    #: The writes each writing agent keeps: the planner's own moves on its claim, the
+    #: implementer's progress on the briefing session's, and both agents' filing.
+    WRITES_KEPT: ClassVar[dict[str, frozenset[str]]] = {
+        "planner": frozenset({"claim_plan", "update", "submit_plan", "release",
+                              "propose", "add_note"}),
+        "implementer": frozenset({"update", "propose", "add_note"}),
+    }
 
     def _frontmatter(self, name: str) -> dict[str, list[str]]:
         """Each frontmatter key's comma-separated values."""
@@ -670,6 +685,28 @@ class PlanAgentToolTests(unittest.TestCase):
             self.assertIn(move, denied)
         self.assertEqual([e for e in denied if self.AGENT.fullmatch(e)], [],
                          "the planner launches its reviewers")
+
+    # Both compare for equality, so a set here also fails when it names a tool that is
+    # gone or renamed, of the other sort, or that the agent's file answers too.
+
+    def test_every_read_is_allowed_or_named_as_not_taken(self):
+        reading = {self.TASKS + name for name, tool in tools.TOOLS.items() if tool.read_only}
+        not_taken = {self.TASKS + name for name in self.READS_NOT_TAKEN}
+        for agent in self.READ_ONLY_AGENTS:
+            with self.subTest(agent=agent):
+                self.assertEqual(
+                    reading - set(self._frontmatter(agent)["tools"]), not_taken,
+                    f"list each read either in {agent}.md's `tools:` or in READS_NOT_TAKEN")
+
+    def test_every_write_is_denied_or_named_as_kept(self):
+        writing = {self.TASKS + name for name, tool in tools.TOOLS.items() if not tool.read_only}
+        for agent, kept in self.WRITES_KEPT.items():
+            with self.subTest(agent=agent):
+                self.assertEqual(
+                    writing - set(self._frontmatter(agent)["disallowedTools"]),
+                    {self.TASKS + name for name in kept},
+                    f"list each write either in {agent}.md's `disallowedTools` or in "
+                    f"WRITES_KEPT[{agent!r}]")
 
 
 class ImplementerAgentToolTests(unittest.TestCase):

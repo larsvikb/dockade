@@ -683,7 +683,9 @@ class InstructionFileTests(_NeedsGit):
     Adding one is fine; this makes it a decision rather than an accident."""
 
     NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
-    INTENDED: ClassVar[set] = {"AGENTS.md", "CLAUDE.md", "control-plane/CLAUDE.md"}
+    INTENDED: ClassVar[set] = {"AGENTS.md", "CLAUDE.md", "control-plane/CLAUDE.md",
+                               "control-plane-ui/CLAUDE.md", "task-registry/CLAUDE.md",
+                               "tasks-ui/CLAUDE.md", "tool-gateway/CLAUDE.md"}
 
     def test_every_instruction_file_is_meant_as_instructions(self):
         found = {f for f in _tracked() if f.rsplit("/", 1)[-1] in self.NAMES}

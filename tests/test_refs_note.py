@@ -157,10 +157,13 @@ class RefsReadAllowTests(unittest.TestCase):
                  if f and not f.startswith("tests/") and not _is_doc(f)]
         self.assertIn("claude-sandbox/user-settings.json", files)
         instructions = {"AGENTS.md", "CLAUDE.md", "control-plane/CLAUDE.md",
+                        "control-plane-ui/CLAUDE.md", "task-registry/CLAUDE.md",
+                        "tasks-ui/CLAUDE.md", "tool-gateway/CLAUDE.md",
                         "claude-sandbox/user-CLAUDE.md", "opencode-sandbox/user-AGENTS.md",
                         ".claude/skills/review-before-push/SKILL.md",
                         ".claude/agents/commit-reviewer.md", ".claude/agents/planner.md",
                         ".claude/agents/plan-reviewer.md", ".claude/agents/implementer.md",
+                        ".claude/agents/relevance-checker.md",
                         "claude-sandbox/instructions.md", "opencode-sandbox/instructions.md",
                         "antigravity-sandbox/user-AGENTS.md",
                         "antigravity-sandbox/instructions.md"}

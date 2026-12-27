@@ -1835,6 +1835,23 @@ class GitServicePlacementTests(unittest.TestCase):
         self.assertGreater(float(_git_default("GIT_CONTROL_TIMEOUT")), hold)
         self.assertGreater(float(_git_default("GIT_UPSTREAM_TIMEOUT")), proxy)
 
+    def test_boundary_check_probes_the_service_where_compose_deploys_it(self):
+        # The defaults it probes when the launcher passed no GIT_SERVICE_IP/PORT; a
+        # drift makes the gate SKIP or FAIL on a correct deployment.
+        env = _environment_of("git-service")
+        self.assertIn(f'git_host="${{GIT_SERVICE_IP:-{_pin("git-service", "sandbox-net")}}}"',
+                      BOUNDARY)
+        self.assertIn(f'git_port="${{GIT_SERVICE_PORT:-{env["GIT_PORT"]}}}"', BOUNDARY)
+
+    def test_boundary_check_probes_its_other_legs_and_the_proxys_git_leg(self):
+        # A leg added to compose and not here is the one left unasserted. The proxy's
+        # leg is the routing probe: a sandbox reaching it would be class `git`.
+        port = _environment_of("git-service")["GIT_PORT"]
+        for net in ("git-egress-net", "git-authorize-net"):
+            with self.subTest(network=net):
+                self.assertIn(f"{_pin('git-service', net)}:{port}", BOUNDARY)
+        self.assertIn(f"http://{_pin('egress-proxy', 'git-egress-net')}:8080", BOUNDARY)
+
     def test_every_module_beside_app_py_is_shipped(self):
         context = posixpath.normpath(_build_of("git-service")["context"])
         dockerfile = posixpath.join(context, "Dockerfile")
@@ -5971,6 +5988,24 @@ class DefaultSandboxBuildEnvTests(_MakeRun):
                     else:
                         self.assertNotIn("--no-cache", args, args)
                 self.assertCountEqual(built_tags, expected_tags)
+
+
+
+class BoundaryRecipeTests(_MakeRun):
+    """`make boundary GIT_REPO=<owner/repo>` hands boundary-check.sh the repo its
+    allowed-fetch probe lists; without it the probe SKIPs, so nothing is passed."""
+
+    def _recipe(self, *args: str) -> str:
+        run = self.make("-n", "boundary", *args, unset=("GIT_REPO",))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return run.stdout
+
+    def test_a_named_repo_reaches_the_check(self):
+        self.assertIn('-e BOUNDARY_GIT_REPO="acme/widgets" ',
+                      self._recipe("GIT_REPO=acme/widgets"))
+
+    def test_no_repo_passes_nothing(self):
+        self.assertNotIn("BOUNDARY_GIT_REPO", self._recipe())
 
 
 if __name__ == "__main__":

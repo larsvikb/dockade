@@ -196,7 +196,7 @@ open egress is exactly the state this sandbox exists to prevent.
 
 | Layer | Mechanism |
 |-------|-----------|
-| **Network egress** | With the infra up, `sandbox-net` is `internal: true` — the sandbox has **no route to the internet at all**; the only path off-box is the **egress proxy**, which reaches the internet on a separate `egress-net`. The proxy enforces a **domain**-level allowlist with per-connection audit (closing the shared-CDN/fronting gap that an IP-level rule can't). The in-container firewall (`init-firewall.sh`) is now **defense-in-depth**: in governed mode it permits only the proxy, the tool gateway and embedded DNS, so even if it failed there's no route out. IPv6 fully denied. Without the infra, the launcher falls back to **standalone** mode (non-internal net, direct `ipset` IP-allowlist) for proxy-less use. |
+| **Network egress** | With the infra up, `sandbox-net` is `internal: true` — the sandbox has **no route to the internet at all**; the only path off-box is the **egress proxy**, which reaches the internet on a separate `egress-net`. The proxy enforces a **domain**-level allowlist with per-connection audit (closing the shared-CDN/fronting gap that an IP-level rule can't). The in-container firewall (`init-firewall.sh`) is now **defense-in-depth**: in governed mode it permits only the proxy, the tool gateway, the git service and embedded DNS, so even if it failed there's no route out. IPv6 fully denied. Without the infra, the launcher falls back to **standalone** mode (non-internal net, direct `ipset` IP-allowlist) for proxy-less use. |
 | **Privilege** | Non-root `sandbox` user; `--cap-drop=ALL` + minimal adds; `no-new-privileges`; no host Docker socket. |
 | **Filesystem** | Only the bind-mounted `/workspace/<folder-name>` and the `/config` volume are *persistent* writable state (the rest of the container filesystem is writable but ephemeral). |
 | **Config** | `CLAUDE_CONFIG_DIR=/config`; user settings are re-materialized from a baked template on every boot, with your own from `~/.config/dockade/claude/settings.json` merged over it, so config always matches the repo and your config home, and volume wipes lose only credentials/runtime state. |
@@ -229,7 +229,12 @@ reaches, and its own model hosts are reachable *via the proxy*, a model host sti
 held for approval failing until it is approved with a persisted rule; local mode
 asserts Anthropic is unreachable and that the inference service is the one destination
 that answers. It exits non-zero on any violation, so it doubles as a regression baseline
-to run before and after changes — `make boundary` runs it in a live sandbox. This is
+to run before and after changes — `make boundary` runs it in a live sandbox, and
+`make boundary GIT_REPO=<owner/repo>` also fetches that repo through the git service,
+which needs a repo rule allowing it. When the service accepts a connection, it also
+tries a github.com push, which the service must refuse, and checks the service is
+silent off `sandbox-net`; when it does not, those probes are skipped, or fail if the
+launcher found the service. This is
 separate from the boot-time checks in `sandbox-common/entrypoint.sh` and
 `sandbox-common/init-firewall.sh`, which run as root before the privilege drop and
 fail closed: a failed step that sets up the boundary stops the container before the
@@ -460,8 +465,9 @@ default images. Removing `Dockerfile` switches back to the base image.
 
 ## Plugins and marketplaces
 
-The sandbox has no governed git path, so it cannot clone a marketplace itself.
-Instead **you** clone marketplace repos on the host and the sandbox reads them:
+The sandbox does not clone a marketplace itself; in governed mode every clone would
+wait on a repo's approval. Instead **you** clone marketplace repos on the host and the
+sandbox reads them:
 
 ```bash
 mkdir -p ~/.config/dockade/claude/marketplaces
@@ -593,9 +599,17 @@ plane about the repo, which raises a card on the approval page unless a rule or 
 already decides it, and the service fetches from GitHub through the egress proxy as a
 client class of its own, `git`. Push and every host but github.com are refused with a
 message git prints; Git LFS is refused too, and git-lfs prints its own generic
-authorization error instead of the reason. The sandbox is not pointed at it yet, so a sandbox
-still fetches straight through the proxy; until then it is reached from a container
-on `sandbox-net`.
+authorization error instead of the reason. A governed sandbox launched while it runs
+is pointed at it: its boot rewrites every `https://github.com/`, `git@github.com:` and
+`ssh://git@github.com/` remote to the service in `/etc/gitconfig`, so `git fetch` on an
+SSH-remote checkout works there. The rewrite is a convenience, not the boundary: a
+fetch that steps around it reaches GitHub through the proxy's own rules. A service
+started after the sandbox goes unused until the sandbox is relaunched.
+
+- **Allow your own repos ahead** with a repo rule. Claude Code fetches the default
+  branch when it creates a worktree, giving up after a few seconds for the cached ref,
+  so a repo with no rule is left with a card nobody asked for, and every allowed fetch
+  into the workspace moves your host checkout's remote-tracking refs at once.
 
 - **The first fetch waits on two cards in turn:** the repo card, then an egress card
   for `github.com` from client class `git`. Together they can outlast the agent's

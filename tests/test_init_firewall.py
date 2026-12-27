@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Four blocks of ``init-firewall.sh``: the :53 allow rules, the GitHub ranges, the
-allowed-domains loop and the host gateway allow.
+"""Five blocks of ``init-firewall.sh``: the :53 allow rules, the GitHub ranges, the
+allowed-domains loop, the host gateway allow and the git service's grant with its
+github.com rewrites.
 
 Only the blocks run, lifted out of the script: the rest arms a firewall as root.
-bash and jq run for real (the GitHub block's jq filter is under test); iptables,
-ipset, curl, aggregate, dig and ip are stubbed as shell functions that log what
-they are given or answer per domain or per case. The CI image has no
-``aggregate``, so it is stubbed both as a passthrough and as failing, which covers
-both arms of the script's ``||`` fallback.
+bash and jq run for real (the GitHub block's jq filter is under test), and so does
+git, writing a temporary file in place of ``/etc/gitconfig``; iptables, ipset, curl,
+aggregate, dig and ip are stubbed as shell functions that log what they are given or
+answer per domain or per case. The CI image has no ``aggregate``, so it is stubbed
+both as a passthrough and as failing, which covers both arms of the script's ``||``
+fallback.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ SCRIPT = (ROOT / "sandbox-common" / "init-firewall.sh").read_text()
 
 _BASH = shutil.which("bash")
 _JQ = shutil.which("jq")
+_GIT = shutil.which("git")
 # Missing tools SKIP on a dev machine and FAIL under DOCKADE_REQUIRE_TOOLS, which CI
 # sets — as in tests/test_launcher_lib.py.
 _STRICT = bool(os.environ.get("DOCKADE_REQUIRE_TOOLS"))
@@ -63,6 +66,11 @@ def _domain_loop() -> str:
 def _gateway_block() -> str:
     return _lift(r'^if \[ "\$DIRECT_EGRESS" -eq 1 \]; then\n.*?^fi\n',
                  "host gateway block")
+
+
+def _git_service_block() -> str:
+    return _lift(r'^if \[\[ "\$MODE" = "governed" && "\$\{GIT_SERVICE_IP:-\}" .*?^fi\n',
+                 "git service block")
 
 
 def _run(script: str, env: dict[str, str], cwd: str) -> subprocess.CompletedProcess:
@@ -260,6 +268,143 @@ class HostGatewayTests(unittest.TestCase):
     def test_without_direct_egress_the_route_is_never_looked_up(self):
         calls, out, ran = self._run_block([_DEFAULT_ROW], 0, direct_egress=0)
         self.assertEqual((calls, out, ran), ([], "", False))
+
+
+_GS_IP, _GS_PORT = "192.0.2.12", "8120"
+_GS_URL = f"http://{_GS_IP}:{_GS_PORT}/github.com/acme/widgets"
+_HOOKS = "[core]\n\thooksPath = /usr/local/lib/acme/git-hooks\n"
+
+
+@unittest.skipUnless((_BASH and _GIT) or _STRICT, "bash or git is not installed")
+class GitServiceRewriteTests(unittest.TestCase):
+    """The git service's grant and the rewrites that point git at it: one branch, so
+    neither exists without the other. Real git reads back what the block wrote, from a
+    temporary system config, with the machine's own global config kept out."""
+
+    def _env(self, tmp: str, system: Path, **extra: str) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(HOME=tmp, GIT_CONFIG_SYSTEM=str(system), GIT_CONFIG_GLOBAL="/dev/null",
+                   **extra)
+        return env
+
+    def _block(self, tmp: str, system: Path, *, mode: str = "governed",
+               ip: str | None = _GS_IP, port: str | None = _GS_PORT,
+               cwd: str | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:
+        log = Path(tmp) / "iptables.log"
+        stub = f'iptables() {{ local IFS=" "; echo "$*" >> {log}; }}\n'
+        extra = {"MODE": mode}
+        if ip is not None:
+            extra["GIT_SERVICE_IP"] = ip
+        if port is not None:
+            extra["GIT_SERVICE_PORT"] = port
+        script = stub + _git_service_block()
+        proc = _run(script, self._env(tmp, system, **extra), cwd or tmp)
+        calls = log.read_text().splitlines() if log.exists() else []
+        return proc, calls
+
+    def _url(self, tmp: str, system: Path, remote: str, *push: str, **extra: str) -> str:
+        """What ``git remote get-url`` makes of ``remote`` in a fresh repo."""
+        repo = Path(tmp) / "repo"
+        env = self._env(tmp, system, **extra)
+        if not repo.exists():
+            subprocess.run([_GIT, "init", "-q", str(repo)], env=env, check=True)  # noqa: S603
+        subprocess.run([_GIT, "-C", str(repo), "remote", "remove", "origin"],  # noqa: S603
+                       env=env, capture_output=True)
+        subprocess.run([_GIT, "-C", str(repo), "remote", "add", "origin", remote],  # noqa: S603
+                       env=env, check=True)
+        return subprocess.run(  # noqa: S603
+            [_GIT, "-C", str(repo), "remote", "get-url", *push, "origin"],
+            env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_the_grant_is_the_services_slash_32_on_its_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, calls = self._block(tmp, Path(tmp) / "gitconfig")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [f"-A OUTPUT -p tcp -d {_GS_IP} --dport {_GS_PORT} -j ACCEPT"])
+
+    def test_the_port_defaults_to_the_services(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            system = Path(tmp) / "gitconfig"
+            proc, calls = self._block(tmp, system, port=None)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(calls, [f"-A OUTPUT -p tcp -d {_GS_IP} --dport 8120 -j ACCEPT"])
+            self.assertEqual(self._url(tmp, system, "git@github.com:acme/widgets"),
+                             f"http://{_GS_IP}:8120/github.com/acme/widgets")
+
+    def test_each_github_form_is_rewritten_for_fetch_and_push(self):
+        forms = {"git@github.com:acme/widgets.git": f"{_GS_URL}.git",
+                 "git@github.com:acme/widgets": _GS_URL,
+                 "ssh://git@github.com/acme/widgets": _GS_URL,
+                 "https://github.com/acme/widgets": _GS_URL}
+        with tempfile.TemporaryDirectory() as tmp:
+            system = Path(tmp) / "gitconfig"
+            proc, _ = self._block(tmp, system)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for remote, want in forms.items():
+                for push in ((), ("--push",)):
+                    with self.subTest(remote=remote, push=push):
+                        self.assertEqual(self._url(tmp, system, remote, *push), want)
+
+    def test_no_push_rewrite_is_written(self):
+        # A push follows insteadOf and is refused by the service, readably.
+        with tempfile.TemporaryDirectory() as tmp:
+            system = Path(tmp) / "gitconfig"
+            proc, _ = self._block(tmp, system)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            text = system.read_text()
+        self.assertNotIn("pushinsteadof", text.lower())
+        self.assertEqual(text.lower().count("insteadof"), 3)
+
+    def test_another_spelling_and_nosystem_are_not_rewritten(self):
+        # Mistake-prevention, not a boundary: both step around it (DESIGN.md).
+        with tempfile.TemporaryDirectory() as tmp:
+            system = Path(tmp) / "gitconfig"
+            proc, _ = self._block(tmp, system)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(self._url(tmp, system, "https://GitHub.com/acme/widgets"),
+                             "https://GitHub.com/acme/widgets")
+            self.assertEqual(self._url(tmp, system, "git@github.com:acme/widgets",
+                                       GIT_CONFIG_NOSYSTEM="1"),
+                             "git@github.com:acme/widgets")
+
+    def test_a_line_already_in_the_system_config_survives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            system = Path(tmp) / "gitconfig"
+            system.write_text(_HOOKS)
+            proc, _ = self._block(tmp, system)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            got = subprocess.run(  # noqa: S603
+                [_GIT, "config", "--system", "core.hooksPath"],
+                env=self._env(tmp, system), capture_output=True, text=True, cwd=tmp)
+        self.assertEqual(got.stdout.strip(), "/usr/local/lib/acme/git-hooks")
+
+    def test_it_writes_from_a_directory_whose_git_file_names_a_missing_path(self):
+        # A host-made worktree's .git names a host path; from there git dies unless
+        # the block runs it from /.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "workspace"
+            work.mkdir()
+            (work / ".git").write_text("gitdir: /nonexistent/acme/.git/worktrees/widgets\n")
+            system = Path(tmp) / "gitconfig"
+            proc, _ = self._block(tmp, system, cwd=str(work))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(system.read_text().lower().count("insteadof"), 3)
+
+    def test_a_failed_write_fails_the_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, _ = self._block(tmp, Path(tmp) / "missing" / "gitconfig")
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_nothing_happens_outside_governed_mode_or_without_an_address(self):
+        cases = {"local": {"mode": "local"}, "standalone": {"mode": "standalone"},
+                 "unset": {"ip": None}, "empty": {"ip": ""},
+                 "not an address": {"ip": "git-service"}}
+        for name, kwargs in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                system = Path(tmp) / "gitconfig"
+                proc, calls = self._block(tmp, system, **kwargs)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((calls, proc.stdout, system.exists()), ([], "", False))
 
 
 if __name__ == "__main__":

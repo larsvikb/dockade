@@ -274,7 +274,9 @@ if [ "$1" = "inspect" ]; then
             var="STUB_IP_${name//-/_}"
             printf '%s' "${!var}"
             ;;
-        *Health*) printf 'healthy\n' ;;
+        *Health*)
+            if [ "$name" = "$STUB_UNHEALTHY" ]; then printf 'unhealthy\n'; else printf 'healthy\n'; fi
+            ;;
     esac
 fi
 if [ "$1" = "ps" ]; then
@@ -342,11 +344,15 @@ def _governed_egress(*, ips: dict[str, str], internal: bool,
         stub = Path(tmp) / "docker"
         stub.write_text(_EGRESS_STUB)
         stub.chmod(0o755)
+        # sc_wait_healthy polls every 2 s; a health wait that runs out would take 3 min.
+        nap = Path(tmp) / "sleep"
+        nap.write_text("#!/bin/sh\nexit 0\n")
+        nap.chmod(0o755)
         log = Path(tmp) / "calls.log"
         log.touch()
 
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "STUB_"))}
+               if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "GIT_SERVICE_", "STUB_"))}
         env.update(
             PATH=f"{tmp}{os.pathsep}{env['PATH']}",
             STUB_LOG=str(log),
@@ -362,7 +368,7 @@ def _governed_egress(*, ips: dict[str, str], internal: bool,
                           log.read_text().splitlines())
 
 
-_PROXY, _GATEWAY = "172.30.0.2", "172.30.0.5"
+_PROXY, _GATEWAY, _GIT_SERVICE = "172.30.0.2", "172.30.0.5", "172.30.0.7"
 
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
@@ -474,6 +480,74 @@ class GovernedEgressTests(unittest.TestCase):
                     self.assertIn(f"model host '{bad}' is not a plain DNS name", run.stderr)
                     self.assertEqual(run.docker_calls, [])
 
+    def test_a_git_service_found_is_waited_on_exempted_and_passed(self):
+        run = _governed_egress(
+            ips={"egress-proxy": _PROXY, "tool-gateway": _GATEWAY,
+                 "git-service": _GIT_SERVICE}, internal=True)
+        self.assertEqual(run.status, 0, run.stderr)
+        env = run.env()
+        no_proxy = (f"localhost,127.0.0.1,::1,egress-proxy,tool-gateway,{_GATEWAY},"
+                    f"git-service,{_GIT_SERVICE}")
+        self.assertEqual(env["NO_PROXY"], no_proxy)
+        self.assertEqual(env["no_proxy"], no_proxy)
+        self.assertEqual(env["GIT_SERVICE_IP"], _GIT_SERVICE)
+        self.assertEqual(env["GIT_SERVICE_PORT"], "8120")
+        self.assertTrue(run.health_checked("git-service"))
+        # It changes nothing the launcher prints: the body asks for no banner line.
+        self.assertEqual(run.line("TOOLS"), f"governed via tool-gateway ({_GATEWAY}:8100)")
+
+    def test_a_git_service_with_no_gateway_is_still_passed(self):
+        run = _governed_egress(ips={"egress-proxy": _PROXY, "git-service": _GIT_SERVICE},
+                               internal=True)
+        self.assertEqual(run.status, 0, run.stderr)
+        env = run.env()
+        self.assertEqual(env["NO_PROXY"],
+                         f"localhost,127.0.0.1,::1,egress-proxy,git-service,{_GIT_SERVICE}")
+        self.assertEqual(env["GIT_SERVICE_IP"], _GIT_SERVICE)
+        self.assertEqual(run.line("NOGW"), "true")
+
+    def test_no_git_service_passes_nothing_and_the_launch_goes_on(self):
+        run = _governed_egress(ips={"egress-proxy": _PROXY, "tool-gateway": _GATEWAY},
+                               internal=True)
+        self.assertEqual(run.status, 0, run.stderr)
+        env = run.env()
+        self.assertNotIn("git-service", env["NO_PROXY"])
+        self.assertNotIn("GIT_SERVICE_IP", env)
+        self.assertNotIn("GIT_SERVICE_PORT", env)
+        self.assertTrue(run.inspected("git-service"))
+        self.assertFalse(run.health_checked("git-service"))
+
+    def test_standalone_never_looks_up_the_git_service(self):
+        run = _governed_egress(ips={"git-service": _GIT_SERVICE}, internal=False)
+        self.assertEqual(run.status, 0, run.stderr)
+        self.assertEqual(
+            [ln for ln in run.stdout.splitlines() if ln.startswith("ARG ")], [])
+        self.assertFalse(run.inspected("git-service"))
+
+    def test_an_unhealthy_git_service_stops_the_launch(self):
+        # As a sick gateway does: a broken stack shows at launch, not at the first fetch.
+        run = _governed_egress(
+            ips={"egress-proxy": _PROXY, "git-service": _GIT_SERVICE}, internal=True,
+            overrides={"STUB_UNHEALTHY": "git-service", "STUB_NO_SLEEP": "1"})
+        self.assertEqual(run.status, 1, run.stderr)
+        self.assertIn("'git-service' is still 'unhealthy'", run.stderr)
+        self.assertIn("github.com fetches", run.stderr)
+        # The way out for working without it: a stopped service is not found.
+        self.assertIn("docker stop git-service", run.stderr)
+
+    def test_the_git_service_name_and_port_overrides_are_honoured(self):
+        run = _governed_egress(
+            ips={"egress-proxy": _PROXY, "gs2": _GIT_SERVICE}, internal=True,
+            overrides={"GIT_SERVICE_NAME": "gs2", "GIT_SERVICE_PORT": "9120"})
+        self.assertEqual(run.status, 0, run.stderr)
+        env = run.env()
+        self.assertEqual(env["NO_PROXY"],
+                         f"localhost,127.0.0.1,::1,egress-proxy,gs2,{_GIT_SERVICE}")
+        self.assertEqual(env["GIT_SERVICE_IP"], _GIT_SERVICE)
+        self.assertEqual(env["GIT_SERVICE_PORT"], "9120")
+        self.assertTrue(run.health_checked("gs2"))
+        self.assertFalse(run.inspected("git-service"))
+
     def test_the_name_and_port_overrides_are_honoured(self):
         run = _governed_egress(
             ips={"ep2": _PROXY, "tg2": _GATEWAY}, internal=True,
@@ -503,7 +577,7 @@ def _dual_homed(listing: str, *, overrides: dict[str, str] | None = None,
         log = Path(tmp) / "calls.log"
         log.touch()
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "STUB_"))}
+               if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "GIT_SERVICE_", "STUB_"))}
         env.update(PATH=f"{tmp}{os.pathsep}{env['PATH']}", STUB_LOG=str(log),
                    STUB_NET=_NET, STUB_PS_MCP=listing)
         if fail:
@@ -680,7 +754,7 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
         log_file.touch()
         argv_file = root / "run.argv"
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "STUB_",
+               if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "GIT_SERVICE_", "STUB_",
                                     "SANDBOX_", "SC_", "XDG_", "DOCKADE_"))
                and k != "ALLOW_UNSAFE_WORKSPACE"}
         env.update(
@@ -775,6 +849,18 @@ class LauncherProxyEnvTests(unittest.TestCase):
         self.assertIn(f"Egress:    governed via egress-proxy ({_PROXY}:8080)", stdout)
         self.assertEqual(self._tools_line(stdout),
                          f"Tools:     governed via tool-gateway ({_GATEWAY}:8100)")
+
+    def test_a_git_service_reaches_docker_run(self):
+        _, argv = self._launch(
+            ips={"egress-proxy": _PROXY, "tool-gateway": _GATEWAY,
+                 "git-service": _GIT_SERVICE}, internal=True)
+        passed = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
+        no_proxy = (f"localhost,127.0.0.1,::1,egress-proxy,tool-gateway,{_GATEWAY},"
+                    f"git-service,{_GIT_SERVICE}")
+        for pair in (f"NO_PROXY={no_proxy}", f"no_proxy={no_proxy}",
+                     f"GIT_SERVICE_IP={_GIT_SERVICE}", "GIT_SERVICE_PORT=8120"):
+            with self.subTest(pair=pair):
+                self.assertIn(pair, passed)
 
 
 
@@ -996,7 +1082,7 @@ class ClaudePluginLauncherWiringTests(unittest.TestCase):
             tar_file = root / "bin.tar"
             tar_file.write_bytes(tar_bytes)
             env = {k: v for k, v in os.environ.items()
-                   if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "STUB_",
+                   if not k.startswith(("EGRESS_PROXY_", "TOOL_GATEWAY_", "GIT_SERVICE_", "STUB_",
                                         "SANDBOX_", "SC_", "XDG_", "DOCKADE_"))
                    and k != "ALLOW_UNSAFE_WORKSPACE"}
             env.update(

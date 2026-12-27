@@ -550,8 +550,8 @@ _sc_ro_workspace_reason() {
 # Claude Code can take a marketplace from a local DIRECTORY, and a directory
 # source is referenced in place — no clone, no copy, no egress, no credential
 # (measured; see NOTES.md). That is what makes this the right shape for a
-# container with no governed git path: the human clones marketplace repos on the
-# host, and the sandbox reads them.
+# container whose git fetches, where governed, each wait on a repo's approval: the
+# human clones marketplace repos on the host, and the sandbox reads them.
 #
 # Mounted READ-ONLY, and that is the load-bearing part. A writable plugin tree is
 # a cross-session channel: the agent edits a skill or a hook now, and it lands in
@@ -2584,6 +2584,11 @@ SC_EGRESS_PROXY_DEFAULT=egress-proxy
 SC_TOOL_GATEWAY_DEFAULT=tool-gateway
 SC_MCP_NET=mcp-net
 
+# The git service's container_name in docker-compose.yml. Apart from the pair above:
+# it is on the sandbox network and never on mcp-net, so sc_refuse_dual_homed has no
+# reason to exempt it. GIT_SERVICE_NAME overrides it.
+SC_GIT_SERVICE_DEFAULT=git-service
+
 # sc_refuse_dual_homed <net>
 #
 # Refuse to launch while any container other than the egress proxy and the tool
@@ -2725,7 +2730,7 @@ sc_wait_healthy() {
 # sc_governed_egress <net> [model-host ...]
 #
 # How a governed tier reaches the data plane on <net>: the egress proxy, and in
-# governed mode the tool gateway. Run it after sc_ensure_network, which decides
+# governed mode the tool gateway and the git service. Run it after sc_ensure_network, which decides
 # whether <net> may be the standalone fallback; whether a tier calls this at all
 # stays in its launcher.
 #
@@ -2746,16 +2751,20 @@ sc_wait_healthy() {
 # the firewall (EGRESS_PROXY_IP). Absent -> direct egress via the firewall only;
 # SC_EGRESS_DESC says so.
 #
-# The gateway is discovered only on the governed branch, so no caller can ask for
-# it without the proxy: that branch is what mode-gates the grant (DESIGN.md, "MCP
-# gateway": firewall grants are mode-gated).
+# The gateway and the git service are discovered only on the governed branch, so no
+# caller can ask for either without the proxy: that branch is what mode-gates their
+# grants (DESIGN.md, "MCP gateway": firewall grants are mode-gated). A git service
+# found passes GIT_SERVICE_IP/PORT, which init-firewall.sh turns into its grant and
+# the github.com rewrites in /etc/gitconfig; none found passes nothing, and the
+# sandbox's git reaches GitHub as it would without the service.
 #
 # SC_NO_GATEWAY is "true" only when the proxy is present and the gateway is not,
 # and empty otherwise. SC_TOOLS_DESC states only that fact; what it means for the
 # tier's tool surface is the launcher's to say, since it depends on how its CLI
 # loads MCP servers.
 #
-# EGRESS_PROXY_NAME/PORT and TOOL_GATEWAY_NAME/PORT are environment overrides.
+# EGRESS_PROXY_NAME/PORT, TOOL_GATEWAY_NAME/PORT and GIT_SERVICE_NAME/PORT are
+# environment overrides.
 # shellcheck disable=SC2034  # the descriptions are consumed by the sourcing launcher
 sc_governed_egress() {
     local net="$1"
@@ -2763,6 +2772,7 @@ sc_governed_egress() {
     local proxy_name="${EGRESS_PROXY_NAME:-$SC_EGRESS_PROXY_DEFAULT}"
     local proxy_port="${EGRESS_PROXY_PORT:-8080}"
     local proxy_ip gateway_name gateway_port gateway_ip proxy_url no_proxy_list
+    local git_name git_port git_ip
     local label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' model_host model_hosts=""
     for model_host in "$@"; do
         # The second test refuses a dotted quad, which the first reads as labels:
@@ -2798,6 +2808,11 @@ sc_governed_egress() {
         gateway_name="${TOOL_GATEWAY_NAME:-$SC_TOOL_GATEWAY_DEFAULT}"
         gateway_port="${TOOL_GATEWAY_PORT:-8100}"
         gateway_ip="$(sc_service_ip "$gateway_name" "$net")"
+        # By address for the same reason: the grant is a /32, and the rewrite in
+        # /etc/gitconfig names the address the grant opens.
+        git_name="${GIT_SERVICE_NAME:-$SC_GIT_SERVICE_DEFAULT}"
+        git_port="${GIT_SERVICE_PORT:-8120}"
+        git_ip="$(sc_service_ip "$git_name" "$net")"
 
         proxy_url="http://${proxy_name}:${proxy_port}"
         no_proxy_list="localhost,127.0.0.1,::1,${proxy_name}"
@@ -2813,6 +2828,11 @@ sc_governed_egress() {
             # Both spellings, because the URL is built from the address and a client that
             # resolved the name would otherwise miss the exemption.
             no_proxy_list="${no_proxy_list},${gateway_name},${gateway_ip}"
+        fi
+        if [[ "$git_ip" =~ ^[0-9.]+$ ]]; then
+            # The git service likewise: git's libcurl honours the proxy variables, and
+            # the proxy refuses the private address with "egress denied by policy".
+            no_proxy_list="${no_proxy_list},${git_name},${git_ip}"
         fi
         # BOTH CASES of each, and the lowercase ones are not redundant styling.
         #
@@ -2870,6 +2890,17 @@ sc_governed_egress() {
             # NOT a failure, and the sandbox still launches.
             SC_TOOLS_DESC="NONE (no $gateway_name on $net)"
             SC_NO_GATEWAY="true"
+        fi
+
+        if [[ "$git_ip" =~ ^[0-9.]+$ ]]; then
+            # Fatal on timeout, as the gateway's wait is: a broken stack shows at
+            # launch rather than at the first fetch. Absent, the launch goes on.
+            sc_wait_healthy "$git_name" \
+                "github.com fetches from this sandbox would go to a git service that cannot serve them. To launch without it, stop it (docker stop $git_name): the next launch goes ahead with no rewrite."
+            SC_PROXY_ENV_ARGS+=(
+                -e "GIT_SERVICE_IP=$git_ip"
+                -e "GIT_SERVICE_PORT=$git_port"
+            )
         fi
     else
         # No proxy found. If <net> is internal (the compose infra defines sandbox-net

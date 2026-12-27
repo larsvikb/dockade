@@ -15,8 +15,10 @@ unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NO_PROXY no_proxy
 #   GOVERNED   — tier 1 with the compose infra (EGRESS_PROXY_IP set). The proxy is
 #                the sandbox's egress path for ALL external domains, so the
 #                firewall drops to the bare minimum: DNS to the embedded resolver
-#                only, the proxy /32, loopback, established. No direct IP
-#                allowlist (hence no ipset), no upstream DNS forward, no gateway.
+#                only, the proxy /32, the tool gateway's and the git service's
+#                /32s when the launcher found them, loopback, established. No
+#                direct IP allowlist (hence no ipset), no upstream DNS forward, no
+#                host gateway.
 #   LOCAL      — tier 2, the local-LLM agent (SANDBOX_MODE=local). NO egress
 #                whatsoever and no proxy: the ONLY permitted destination is the
 #                local inference service (LLM_IP), plus loopback / embedded DNS /
@@ -275,10 +277,10 @@ if [[ "$MODE" != "local" && "${EGRESS_PROXY_IP:-}" =~ ^[0-9.]+$ ]]; then
     echo "  egress proxy allowed -> $EGRESS_PROXY_IP:${EGRESS_PROXY_PORT:-8080}"
 fi
 
-# Sanctioned data-plane service: the MCP gateway, GOVERNED mode only. The one
-# service on sandbox-net the agent is supposed to dial directly rather than
-# through a proxy — it speaks MCP, not HTTP-to-the-internet, and it is the choke
-# point for tool capability the way the proxy is for network capability.
+# Sanctioned data-plane service: the MCP gateway, GOVERNED mode only. A service on
+# sandbox-net the agent dials directly rather than through a proxy — it speaks
+# MCP, not HTTP-to-the-internet, and it is the choke point for tool capability the
+# way the proxy is for network capability.
 #
 # Mode-gated for the reason the inference grant is, running the other way: tier 2
 # has no governed tool path and must not acquire one by being on the same network.
@@ -293,6 +295,32 @@ if [[ "$MODE" = "governed" && "${TOOL_GATEWAY_IP:-}" =~ ^[0-9.]+$ ]]; then
     iptables -A OUTPUT -p tcp -d "$TOOL_GATEWAY_IP" \
         --dport "${TOOL_GATEWAY_PORT:-8100}" -j ACCEPT
     echo "  tool gateway allowed -> $TOOL_GATEWAY_IP:${TOOL_GATEWAY_PORT:-8100}"
+fi
+
+# Sanctioned data-plane service: the git service, GOVERNED mode only, for the
+# gateway's reason. Its grant and the rewrite that points git at it are one branch,
+# so neither exists without the other: a rewrite with no grant would send every
+# github.com fetch into the REJECT below, and a grant with no rewrite is a route
+# nothing uses.
+#
+# The rewrite is mistake-prevention, not a boundary (DESIGN.md, "Git service — the
+# governed git path"): `GitHub.com`, `-c`, GIT_CONFIG_NOSYSTEM or a repo's own
+# config each step around it. A push follows it too, with no push-only rewrite, and
+# the service refuses it with a message git prints.
+#
+# By address, as the grant is. `-C /`, as in entrypoint.sh: from the working
+# directory a host-made worktree's .git names a host path, which is fatal, and
+# root has no business reading a workspace's config. --add, so a line already in
+# /etc/gitconfig stays; under set -e a failed write fails the boot.
+if [[ "$MODE" = "governed" && "${GIT_SERVICE_IP:-}" =~ ^[0-9.]+$ ]]; then
+    iptables -A OUTPUT -p tcp -d "$GIT_SERVICE_IP" \
+        --dport "${GIT_SERVICE_PORT:-8120}" -j ACCEPT
+    echo "  git service allowed -> $GIT_SERVICE_IP:${GIT_SERVICE_PORT:-8120}"
+    git_service_url="http://$GIT_SERVICE_IP:${GIT_SERVICE_PORT:-8120}/github.com/"
+    for github_form in "https://github.com/" "git@github.com:" "ssh://git@github.com/"; do
+        git -C / config --system --add "url.$git_service_url.insteadOf" "$github_form"
+    done
+    echo "  github.com remotes rewritten to the git service (/etc/gitconfig)"
 fi
 
 # Sanctioned data-plane service: local LLM inference, for LOCAL mode only. This is
@@ -310,9 +338,10 @@ fi
 # NOTE (multi-container phase): sibling containers are NOT reachable by default —
 # they hit the REJECT below. That is intended, and it is the default that every
 # new data-plane service starts from: reachability is granted per service, as an
-# explicit /32 above, never as a blanket subnet allow. The two grants that exist
-# today are the egress proxy (governed mode) and the inference service (local
-# mode); a package cache or test runner would each get their own.
+# explicit /32 above, never as a blanket subnet allow. The grants that exist today
+# are the egress proxy, the tool gateway and the git service (governed mode) and
+# the inference service (local mode); a package cache or test runner would each
+# get their own.
 #
 # Scope every such allow to sandbox-net ONLY — never control-net, or the agent
 # regains a path to the control plane. DNS for sibling names still resolves via

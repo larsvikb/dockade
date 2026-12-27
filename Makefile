@@ -1692,8 +1692,8 @@ opencode: ## Launch a tier-2 (opencode + local LLM, no egress) sandbox (WORKSPAC
 agy: ## Launch a tier-1 (Antigravity agy, governed egress) sandbox (WORKSPACE=/path)
 	./run-antigravity-sandbox.sh "$(WORKSPACE)"
 
-boundary: ## Run boundary-check.sh in a running sandbox (SANDBOX=<container name>, default claude-sandbox)
-	docker exec -it --user sandbox "$(SANDBOX)" /usr/local/bin/boundary-check.sh
+boundary: ## Run boundary-check.sh in a running sandbox (SANDBOX=<container name>, default claude-sandbox; GIT_REPO=<owner/repo> a rule allows, to probe a fetch through the git service)
+	docker exec -it --user sandbox $(if $(GIT_REPO),-e BOUNDARY_GIT_REPO="$(GIT_REPO)") "$(SANDBOX)" /usr/local/bin/boundary-check.sh
 
 check-boundary: up ## Stand the infra up and assert containment from inside a throwaway tier-1 sandbox (what CI runs)
 	# The repo's only AUTOMATED evidence that the containment boundary holds.

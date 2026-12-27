@@ -484,8 +484,9 @@ every `claude` call as `--settings` (`sc_marketplaces` in `sandbox-lib.sh`;
 This works at all because a Claude Code marketplace can be a local **directory**,
 and a directory source is used in place — no clone, no copy, no egress, no
 credential (measured; `NOTES.md`). That makes it the right shape for a container
-with no governed git path: the human clones on the host, the sandbox reads. It
-needs no new capability, so it is enablement, not a widening of the boundary.
+whose git fetches, where governed, each wait on a repo's approval: the human clones
+on the host, the sandbox reads. It needs no new capability, so it is enablement, not
+a widening of the boundary.
 
 Six decisions worth keeping:
 
@@ -1055,15 +1056,18 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   ever disabled and replaced by the `websearch` skill. While built-in WebSearch
   stays enabled, no backend is required. Would be a third-party search API via the
   egress proxy with a read-only key.
-- **Git path** — owned by the governed git service: clone/fetch *(built; the sandbox
-  is not pointed at it yet — see "Status")* and push *(not built yet)*, so commits land
-  with their own SHAs, messages and history (see "Git service — the governed git
-  path"). The MCP gateway owns PR objects (create and update), and the GitHub API
-  file-writing tools stay the operator's per-tool policy, default-deny. Until the
-  sandbox fetches through the git service, the transitional allowlist lets clone and
-  fetch reach GitHub over HTTPS through the egress proxy. A push token is a
-  write-capable credential and never enters the sandbox; a read token for a private
-  repo lives in the git service alone.
+- **Git path** — owned by the governed git service: clone/fetch *(built; a governed
+  sandbox's github.com remotes are rewritten to it at boot)* and push *(not built
+  yet; refused there)*, so commits land with their own SHAs, messages and history
+  (see "Git service — the governed git path"). The MCP gateway owns PR objects
+  (create and update), and the GitHub API file-writing tools stay the operator's
+  per-tool policy, default-deny. The rewrite is mistake-prevention, not a boundary:
+  a fetch that steps around it, and every fetch from a governed sandbox launched with
+  no git service, still reaches GitHub over HTTPS under the transitional GitHub group in
+  `policies/egress-allowlist.txt`, and a standalone sandbox's under
+  `init-firewall.sh`'s direct GitHub IP ranges. A push token is a write-capable credential and never
+  enters the sandbox; a read token for a private repo lives in the git service
+  alone.
 - **MCP gateway** *(see "MCP gateway")* — the sole MCP surface offered to
   the sandbox, exposing a curated tool set from configured MCP servers under
   per-tool allow/deny/ask policy. It holds those servers' credentials so the
@@ -1216,7 +1220,8 @@ finds the proxy it sets `EGRESS_PROXY_IP`, and `init-firewall.sh` switches to a
 minimal **governed** posture — the sandbox's only `OUTPUT` ACCEPTs become:
 loopback (incl. embedded DNS `127.0.0.11`), DNS **to `127.0.0.11` only**, the
 proxy `/32:8080`, the tool gateway's `/32:8100` when the launcher found one (see
-"MCP gateway"), and `ESTABLISHED,RELATED`;
+"MCP gateway"), the git service's `/32:8120` when it found that (see "Git service —
+the governed git path"), and `ESTABLISHED,RELATED`;
 everything else is REJECTed. Dropped
 in governed mode vs the old posture: the direct per-domain IP allowlist (so **no
 ipset**), the **upstream DNS forward** (closing the residual DNS-exfil channel —
@@ -1228,7 +1233,8 @@ is `internal`, not this repo's. `boundary-check.sh` therefore asserts it rather 
 inheriting it, in every tier that sits on such a network. Also dropped: Docker's
 host **gateway `/32`** (host-local surface). Without a proxy the firewall keeps the fuller **standalone** allowlist
 (ipset + upstreams + host gateway). Net effect: with the proxy up, the sandbox's only
-paths off-box are the proxy (HTTP/S, domain-governed + audited) and — narrowly —
+paths off-box are the proxy (HTTP/S, domain-governed + audited), the git service
+(github.com fetches, repo-governed, whose own upstream is the proxy) and — narrowly —
 the embedded resolver for sibling names. This is effectively step 1's egress
 posture, reached early. Consequence to remember: a tool that does its own
 external DNS or connects direct *without* honoring `HTTPS_PROXY` now fails closed
@@ -2717,6 +2723,26 @@ past the agent's default shell timeout; and an egress card answered allow-once r
 one connection, so each later request of the fetch raises another. Hence the README's
 advice to write the class `git` rule for github.com ahead.
 
+**How a sandbox is pointed at it.** By an `insteadOf` rewrite of each github.com
+form (`https://github.com/`, `git@github.com:`, `ssh://git@github.com/`) to the
+service's address, written into `/etc/gitconfig` at boot by `init-firewall.sh`, in
+the same governed-only branch as the service's firewall grant, from the address the
+launcher discovered (decided at approval: baked into the image it would break
+standalone and service-less fetches and ignore the launcher's overrides). The
+service's name and address join `NO_PROXY`, or git's libcurl would ask the proxy,
+which refuses a private address. A push follows the same rewrite, with no
+`pushInsteadOf`, and is refused there with a message git prints. Tier 2 gets none:
+it has no route to the service. The rewrite is mistake-prevention, not a boundary:
+`GitHub.com`, `git -c`, `GIT_CONFIG_NOSYSTEM` or a repo's own config steps around it
+and leaves the fetch to the egress proxy's rules for the agent's class, where GitHub
+is transitionally allowed; once that allowance goes, those fail closed. Two
+consequences follow for every governed sandbox. A fetch into `/workspace` moves the
+host checkout's `refs/remotes` at once. And Claude Code's own fetch of the default
+branch when it creates a worktree now reaches the service: on a repo not yet allowed
+it gives up after its few seconds for the cached ref, leaving a repo card nobody asked
+for, and on an allowed one it moves the host's `refs/remotes` too. The operator's remedy is a repo rule for their own repos, written
+ahead.
+
 **Why split ownership.** The commit is the record: review-before-push,
 `Registry task N.` in the body, multi-commit branches, amends after review, and
 patch-id after merge. The GitHub API route makes one rebuilt commit per call from
@@ -3179,7 +3205,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | 2c-2 | egress rule editing (atomic mutation) | **done** |
 | 3 | skills + quality-gate hooks in the image | planned |
 | 4 | pull-through package cache | planned |
-| — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — the sandbox is not pointed at it yet; GitHub stays open to the agent's class |
+| — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot); GitHub stays open to the agent's class |
 | — | governed git path — push, phase 1 (blocking card, receive-then-push) | planned |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net` |

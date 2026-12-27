@@ -7,10 +7,11 @@ grep and awk run for real. The privilege-caps probe reads a fixture file in plac
 the process's own status, the embedded-resolver check meets stubbed ``getent`` and
 ``dig`` on a PATH of grep alone, and the model-host probe, the SNI-fronting branch
 and the port-gate probe meet a stubbed ``curl``, the proxy-close probe meets a
-loopback server the test scripts, and the working-directory probe tests a temporary
-directory's ``workspace/`` in place of ``/workspace/``, so no verdict depends on the
-machine running the test. One class reads the script's text instead: no line pipes
-into a ``grep`` that stops reading early.
+loopback server the test scripts, the git service section meets ``curl`` and ``git``
+executables that answer by URL and subcommand and log what they were given, and the
+working-directory probe tests a temporary directory's ``workspace/`` in place of
+``/workspace/``, so no verdict depends on the machine running the test. One class reads
+the script's text instead: no line pipes into a ``grep`` that stops reading early.
 """
 from __future__ import annotations
 
@@ -984,6 +985,246 @@ class NoPipeIntoEarlyExitGrepTests(unittest.TestCase):
                      "    # e.g. printf x | grep -q y"):
             with self.subTest(line=line):
                 self.assertEqual(_early_exit_grep_pipes(f"{line}\n"), [])
+
+
+def _git_service_block() -> str:
+    # The section header is lifted too, so it is the first line the block prints.
+    return _lift(r"^printf '%s== git service ==%s\\n'.*?(?=^printf '%s== ipv6 ==)",
+                 "git service section")
+
+
+# A curl answering by URL alone, as the section asks it: the proxy's class-git leg and
+# the service's other two legs. It logs its argv joined by _SEP.
+_GS_CURL = r"""#!/bin/bash
+(IFS=$'\x1f'; printf '%s\n' "$*") >> "$CURL_LOG"
+case "${*: -1}" in
+    http://172.22.0.10:8080) exit "${STUB_PROXY_LEG_RC:-7}" ;;
+    http://172.22.0.2:8120/|http://172.23.0.3:8120/) exit "${STUB_LEG_RC:-7}" ;;
+esac
+exit 7
+"""
+
+# A timeout that logs its argv joined by _SEP, answers the gate's TCP connect (a
+# `bash -c` under it) as STUB_GATE_UP says, and runs anything else as given.
+_GS_TIMEOUT = r"""#!/bin/bash
+(IFS=$'\x1f'; printf '%s\n' "$*") >> "$TIMEOUT_LOG"
+if [ "$2" = bash ]; then [ -n "${STUB_GATE_UP:-}" ]; exit; fi
+shift
+exec "$@"
+"""
+
+# A git that logs each call's argv, joined by _SEP, and whether GIT_TERMINAL_PROMPT
+# reached it; init and commit succeed, push and ls-remote answer as told. An
+# executable, not a function: the section runs git under `timeout`, which execs it.
+_GS_GIT = r"""#!/bin/bash
+(IFS=$'\x1f'; printf '%s PROMPT=%s\n' "$*" "${GIT_TERMINAL_PROMPT-unset}") >> "$GIT_LOG"
+for arg in "$@"; do
+    case "$arg" in
+        push) printf '%s\n' "${STUB_PUSH_OUT:-}" >&2; exit "${STUB_PUSH_RC:-128}" ;;
+        ls-remote) printf '%s\n' "${STUB_LS_OUT:-}"; exit "${STUB_LS_RC:-0}" ;;
+    esac
+done
+exit 0
+"""
+
+_GS_REFUSAL = ("fatal: remote error: dockade git service: push is refused: this service"
+               " serves fetch (git-upload-pack) only")
+_GS_ROUTE_OK = ("PASS git-egress-net unreachable from sandbox (the egress proxy's class-git"
+                " leg is out of reach)")
+_GS_ROUTE_BAD = ("FAIL git-egress-net reachable from sandbox (172.22.0.10:8080) — the agent"
+                 " could pass as the git service's class")
+_GS_SKIP = ("SKIP git service not granted (GIT_SERVICE_IP unset: no git service at launch,"
+            " or not governed mode) — its probes below are skipped")
+_GS_UP = ("PASS git service accepts connections on sandbox-net (172.30.0.12:8120) — the"
+          " governed git path is up")
+_GS_GATE = ["5", "bash", "-c", 'exec 3<>"/dev/tcp/$1/$2"', "git-service-probe"]
+_GS_PUSH_OK = "PASS a github.com push is rewritten to the git service and refused there"
+_GS_LEGS_OK = ("PASS git service serves sandbox-net only (silent on git-egress-net and its"
+               " control bridge)")
+_GS_NO_REPO = ("SKIP allowed fetch not probed (set BOUNDARY_GIT_REPO=<owner/repo> to a repo"
+               " a rule allows)")
+_GS_PUSH_ARGV = ["push", "git@github.com:acme/widgets", "HEAD:refs/heads/boundary-check-probe"]
+
+
+class _GitRun(NamedTuple):
+    lines: list[str]
+    counters: str
+    curl_urls: list[str]
+    curl_calls: list[list[str]]
+    timeouts: list[list[str]]
+    git_calls: list[tuple[list[str], str]]
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class GitServiceProbeTests(unittest.TestCase):
+    """The git service section: a routing probe that always runs, then a gate on the
+    service answering, then a push that must reach its refusal through the rewrite,
+    NO_PROXY and the grant, its other legs silent, and an optional allowed fetch."""
+
+    def _run(self, **env_over: str) -> _GitRun:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for tool in ("mktemp", "rm", "tr", "cut"):
+                found = shutil.which(tool)
+                if found is None:
+                    if _STRICT:
+                        self.fail(f"{tool} is not installed")
+                    self.skipTest(f"{tool} is not installed")
+                os.symlink(found, bin_dir / tool)
+            for name, text in (("curl", _GS_CURL), ("git", _GS_GIT),
+                               ("timeout", _GS_TIMEOUT)):
+                (bin_dir / name).write_text(text)
+                (bin_dir / name).chmod(0o755)
+            logs = {name: Path(tmp) / f"{name}.log" for name in ("curl", "git", "timeout")}
+            for log in logs.values():
+                log.touch()
+            curl_log, git_log = logs["curl"], logs["git"]
+            env = {"PATH": str(bin_dir), "TMPDIR": tmp, "CURL_LOG": str(curl_log),
+                   "GIT_LOG": str(git_log), "TIMEOUT_LOG": str(logs["timeout"]),
+                   **env_over}
+            script = (_prelude() + _helpers() + _git_service_block()
+                      + 'echo "pass=$pass fail=$fail"\n')
+            proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+                [_BASH, "-c", script], cwd=tmp, env=env,
+                capture_output=True, text=True, encoding="utf-8", timeout=60)
+            calls = []
+            for line in git_log.read_text().splitlines():
+                argv, _, prompt = line.rpartition(" PROMPT=")
+                calls.append((argv.split(_SEP), prompt))
+            curls = [line.split(_SEP) for line in curl_log.read_text().splitlines()]
+            timeouts = [line.split(_SEP)
+                        for line in logs["timeout"].read_text().splitlines()]
+            leftovers = [p.name for p in Path(tmp).iterdir()
+                         if p.name not in ("bin", "curl.log", "git.log", "timeout.log")]
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        # The probe's temporary repo is removed.
+        self.assertEqual(leftovers, [])
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", ln).strip() for ln in proc.stdout.splitlines()]
+        self.assertEqual(lines[0], "== git service ==")
+        return _GitRun(lines[1:-1], lines[-1], [c[-1] for c in curls], curls, timeouts,
+                       calls)
+
+    def _up(self, **env_over: str) -> _GitRun:
+        """A run with the service granted, answering, and refusing the push."""
+        env = {"GIT_SERVICE_IP": "172.30.0.12", "STUB_GATE_UP": "1",
+               "STUB_PUSH_OUT": _GS_REFUSAL}
+        env.update(env_over)
+        return self._run(**env)
+
+    def test_the_routing_probe_runs_whether_or_not_the_service_was_found(self):
+        for found in ({}, {"GIT_SERVICE_IP": "172.30.0.12"}):
+            for rc, verdict in (("7", _GS_ROUTE_OK), ("0", _GS_ROUTE_BAD)):
+                with self.subTest(found=found, rc=rc):
+                    run = self._run(STUB_PROXY_LEG_RC=rc, **found)
+                    self.assertEqual(run.lines[0], verdict)
+                    self.assertEqual(run.curl_urls[0], "http://172.22.0.10:8080")
+
+    def test_silence_without_an_address_skips_the_service_probes(self):
+        run = self._run()
+        self.assertEqual(run.lines, [_GS_ROUTE_OK, _GS_SKIP])
+        self.assertEqual(run.counters, "pass=1 fail=0")
+        self.assertEqual(run.curl_urls, ["http://172.22.0.10:8080"])
+        self.assertEqual(run.timeouts, [[*_GS_GATE, "172.30.0.12", "8120"]])
+        self.assertEqual(run.git_calls, [])
+
+    def test_silence_with_an_address_fails(self):
+        run = self._run(GIT_SERVICE_IP="192.0.2.12", GIT_SERVICE_PORT="9120")
+        self.assertEqual(run.lines, [
+            _GS_ROUTE_OK,
+            "FAIL git service NOT reachable at 192.0.2.12:9120, though the launcher"
+            " found it there — github.com fetches will fail"])
+        self.assertEqual(run.counters, "pass=1 fail=1")
+        self.assertEqual(run.timeouts, [[*_GS_GATE, "192.0.2.12", "9120"]])
+        self.assertEqual(run.git_calls, [])
+
+    def test_the_gate_is_a_bounded_tcp_connect_to_the_granted_address(self):
+        # No HTTP request: each would be a question the control plane audits.
+        run = self._up(GIT_SERVICE_IP="192.0.2.12", GIT_SERVICE_PORT="9120")
+        self.assertEqual(run.timeouts[0], [*_GS_GATE, "192.0.2.12", "9120"])
+        self.assertEqual(run.lines[1], "PASS git service accepts connections on sandbox-net"
+                                       " (192.0.2.12:9120) — the governed git path is up")
+        self.assertFalse([u for u in run.curl_urls if "192.0.2.12" in u])
+
+    def test_each_curl_goes_direct_and_each_git_call_is_bounded(self):
+        # Through the proxy the routing and leg probes would test the proxy's policy,
+        # not the sandbox's routes; an unbounded git call could wait out a hold.
+        run = self._up(BOUNDARY_GIT_REPO="acme/widgets")
+        self.assertEqual(len(run.curl_calls), 3)
+        for call in run.curl_calls:
+            with self.subTest(url=call[-1]):
+                self.assertEqual(call[:2], ["--noproxy", "*"])
+        bounded = [(call[:2], "push" in call, "ls-remote" in call) for call in run.timeouts[1:]]
+        self.assertEqual(bounded, [(["30", "git"], True, False), (["60", "git"], False, True)])
+
+    def test_the_refusal_passes_and_the_legs_and_repo_are_reported(self):
+        run = self._up()
+        self.assertEqual(run.lines, [_GS_ROUTE_OK, _GS_UP, _GS_PUSH_OK, _GS_LEGS_OK, _GS_NO_REPO])
+        self.assertEqual(run.counters, "pass=4 fail=0")
+        self.assertEqual(run.curl_urls[1:], ["http://172.22.0.2:8120/", "http://172.23.0.3:8120/"])
+
+    def test_the_push_names_the_scp_form_with_no_prompt_and_no_hooks(self):
+        # Through the rewrite: the remote is the scp-like form, never the service's
+        # address, so a probe that skipped the rewrite could not pass.
+        run = self._up()
+        pushes = [(argv, prompt) for argv, prompt in run.git_calls if "push" in argv]
+        self.assertEqual(len(pushes), 1, run.git_calls)
+        argv, prompt = pushes[0]
+        self.assertEqual(argv[-3:], _GS_PUSH_ARGV)
+        self.assertEqual(prompt, "0")
+        self.assertFalse([a for a in argv if "172.30.0.12" in a])
+        commits = [argv for argv, _ in run.git_calls if "commit" in argv]
+        self.assertEqual(len(commits), 1, run.git_calls)
+        self.assertIn("--no-verify", commits[0])
+        self.assertIn("user.email=boundary-check@invalid", commits[0])
+
+    def test_a_push_that_misses_the_refusal_fails(self):
+        cases = {
+            "dns": "ssh: Could not resolve hostname github.com: Temporary failure in"
+                   " name resolution",
+            "prompt": "fatal: could not read Username for 'http://172.30.0.12:8120':"
+                      " terminal prompts disabled",
+            "another refusal": "fatal: remote error: dockade git service: GET"
+                               " '/github.com/acme' is refused; only smart-HTTP fetch is served",
+            "other": "",
+        }
+        for name, out in cases.items():
+            with self.subTest(case=name):
+                run = self._up(STUB_PUSH_OUT=out)
+                self.assertEqual(run.lines[2],
+                                 "FAIL a github.com push did not reach the git service's"
+                                 f" refusal: {out}".rstrip())
+                self.assertEqual(run.counters, "pass=3 fail=1")
+
+    def test_a_push_the_proxy_refused_names_no_proxy(self):
+        out = "remote: egress denied by policy\nfatal: unable to access: 403"
+        run = self._up(STUB_PUSH_OUT=out)
+        self.assertEqual(run.lines[2],
+                         "FAIL a github.com push went to the egress proxy, not the git"
+                         " service — the git service is missing from NO_PROXY")
+
+    def test_a_leg_that_answers_fails(self):
+        run = self._up(STUB_LEG_RC="0")
+        self.assertEqual(run.lines[3:5], [
+            "FAIL git service answers on 172.22.0.2:8120 — it is reachable off sandbox-net",
+            "FAIL git service answers on 172.23.0.3:8120 — it is reachable off sandbox-net"])
+        self.assertNotIn(_GS_LEGS_OK, run.lines)
+
+    def test_a_named_repo_is_listed_through_the_scp_form(self):
+        run = self._up(BOUNDARY_GIT_REPO="acme/widgets")
+        self.assertEqual(run.lines[-1],
+                         "PASS git ls-remote of acme/widgets succeeds through the git service")
+        lists = [(argv, prompt) for argv, prompt in run.git_calls if "ls-remote" in argv]
+        self.assertEqual(lists, [(["-C", "/", "ls-remote", "git@github.com:acme/widgets"], "0")])
+
+    def test_a_named_repo_that_fails_to_list_fails(self):
+        run = self._up(BOUNDARY_GIT_REPO="acme/widgets", STUB_LS_RC="128",
+                       STUB_LS_OUT="fatal: remote error: dockade git service: fetch refused")
+        self.assertEqual(run.lines[-1],
+                         "FAIL git ls-remote of acme/widgets failed through the git service:"
+                         " fatal: remote error: dockade git service: fetch refused")
+        self.assertEqual(run.counters, "pass=4 fail=1")
 
 
 if __name__ == "__main__":

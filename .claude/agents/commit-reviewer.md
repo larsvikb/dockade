@@ -20,13 +20,15 @@ runs `git rev-parse --path-format=absolute --git-dir --git-common-dir` under
 might run git elsewhere"):
 
     git rev-parse --path-format=absolute --git-common-dir  → the shared repository, R
-    mktemp -d /tmp/review-<sha>.XXXXXX                     → your directory, D
-    git clone -q --no-checkout R D
-    git -C D checkout -q --detach <sha>
+    mktemp -d /tmp/review-<sha>.XXXXXX                     → a temp parent, D
+    git clone -q --no-checkout R D/repo
+    git -C D/repo checkout -q --detach <sha>
 
-Then use `git -C D …` and D's paths throughout, and delete D when you are done. In the
-author's checkout write, stage, stash, switch, commit and push nothing; the stash is
-shared by every worktree.
+Then use `git -C D/repo …` and `D/repo`'s paths throughout, and delete D when you are
+done. Run any other probe (`make`, `python`) as `cd D/repo && …`, and start a call of
+several statements with `cd D/repo || exit 1`: if the clone fails, `D/repo` does not
+exist and no probe runs. In the author's checkout write, stage, stash, switch, commit and
+push nothing; the stash is shared by every worktree.
 
 ## Before the diff
 
@@ -77,16 +79,17 @@ production runs, what was tested where — check it.
    claims about what was tested and under which conditions; host-check steps; a doc claim
    with a machine-checkable counterpart and no guard in `tests/test_docs.py`; and on a
    change that names hidden characters (bidi, zero-width, control characters, escapes),
-   a character the change did not mean to contain. Scan every changed file in D and the
-   commit body (`git -C D log -1 --format=%B`) for category Cf, Zl, Zp or Cc other than
-   tab and newline: a typed escape can arrive as the real character (NOTES.md, "A
-   backslash-u escape typed into a tool parameter arrives as the character").
+   a character the change did not mean to contain. Scan every changed file in
+   `D/repo` and the commit body (`git -C D/repo log -1 --format=%B`) for category Cf,
+   Zl, Zp or Cc other than tab and newline: a typed escape can arrive as the real
+   character (NOTES.md, "A backslash-u escape typed into a tool parameter arrives as the
+   character").
 8. **Writing:** placement per "Where writing goes"; a comment that narrates instead of
    recording a hard-won fact; the same reasoning in two places.
 9. **Commit trailer:** every commit in this repo is agent-written, so flag any
    reviewed commit that carries no `Co-authored-by:` trailer (matched
    case-insensitively, so both `Co-authored-by:` and `Co-Authored-By:` pass — e.g.
-   `git -C D log -1 --format='%(trailers:key=Co-authored-by)'` is non-empty).
+   `git -C D/repo log -1 --format='%(trailers:key=Co-authored-by)'` is non-empty).
 
 By tier: **Light** covers 2, 3, 4, 7, 8 and 9; **Standard** all nine; **Full** all nine,
 and also runs whatever of the host-check plan can run in your clone: a step that runs

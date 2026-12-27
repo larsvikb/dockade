@@ -51,24 +51,30 @@
 # agy sends no .rate_limits; it sends a .quota object in their place (NOTES.md,
 # "agy 1.5.17's status line, before and after a turn"), from about 2 s after it
 # starts ("agy 1.5.21's quota, from startup"), whose buckets show when .rate_limits
-# is absent or null: `3p 5h`, `3p wk` and `gem wk`. A wrong-typed or out-of-range
-# rate-limit field drops only its segment (or, for resets_at, only the countdown).
+# is absent or not an object: `3p 5h`, `3p wk` and `gem wk`. A wrong-typed or
+# out-of-range rate-limit field drops only its segment (or, for resets_at, only the
+# countdown).
 set -euo pipefail
 
 input="$(cat)"
+# Input jq cannot parse renders as a non-object payload does. Empty input parses, as
+# no value at all.
+printf '%s' "$input" | jq empty 2>/dev/null || input=null
 
 # Run a jq filter under `try ... catch empty` so a wrong-typed object step (or a
 # non-object top-level payload) yields nothing instead of failing the script.
-# Compile errors are not caught by `try`.
+# `try` catches neither a parse error of the input, which the check above rules out,
+# nor a compile error of the filter.
 field() { printf '%s' "$input" | jq -r "try ($1) catch empty"; }
 
-# Guard each alternative so a non-object .workspace or non-string current_dir
-# falls through to .cwd, and a non-string cwd falls to the placeholder directory.
-cwd="$(field '(.workspace | objects | .current_dir | strings) // (.cwd | strings) // ""')"
+# Guard each alternative so a non-object .workspace or a non-string or empty
+# current_dir falls through to .cwd, and a non-string or empty cwd to the placeholder
+# directory.
+cwd="$(field '(.workspace | objects | .current_dir | strings | select(. != "")) // (.cwd | strings) // ""')"
 # Only the characters an agent id may hold (taskdb's pattern), so nothing else reaches
 # the terminal.
 session="${DOCKADE_SESSION_ID:-}"
-[ -n "$session" ] || session="$(field '.session_id // ""')"
+[ -n "$session" ] || session="$(field '.session_id | strings')"
 session="${session//[^0-9A-Za-z_-]/}"
 
 # Only a whole dotted-quad IPv4 address counts, so an IPv6 first entry, fragment,
@@ -82,7 +88,7 @@ fi
 [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || addr=""
 
 dir="workspace"
-[ -n "$cwd" ] && dir="$(basename "$cwd")"
+[ -n "$cwd" ] && dir="$(basename -- "$cwd")"
 # A directory name can carry escape sequences (a terminal title, the clipboard), and
 # whoever made the directory chose it: no control character reaches the terminal.
 dir="${dir//[[:cntrl:]]/}"
@@ -99,17 +105,18 @@ lim5h_reset="$(field '.rate_limits.five_hour.resets_at | numbers | floor | selec
 lim7d="$(field '.rate_limits.seven_day.used_percentage | numbers | floor | select(. >= 0 and . <= 1e6)')"
 lim7d_reset="$(field '.rate_limits.seven_day.resets_at | numbers | floor | select(. > 0 and . <= 1e11)')"
 
-# agy's quota buckets, read only without .rate_limits so a Claude payload renders as
-# it always has. Only the three measured keys, in this order, each under a label of
-# the script's own, so no text agy chose reaches the terminal. One tab-separated line
-# per bucket: the label, the percent used, and the seconds to its reset or nothing.
+# agy's quota buckets, read only without a .rate_limits object so a Claude payload
+# renders as it always has. Only the three measured keys, in this order, each under a
+# label of the script's own, so no text agy chose reaches the terminal. One
+# tab-separated line per bucket: the label, the percent used, and the seconds to its
+# reset or nothing.
 # remaining_fraction must be a number in [0,1], or the bucket is skipped; the percent
 # is rounded to six decimals before it is truncated, so 0.9 shows 10, not 9, and 79.5
 # shows 79, as limseg truncates Claude's used_percentage. reset_in_seconds counts
 # only above 0 and up to a year: a number jq would print in exponent form never
 # reaches bash arithmetic. objects and numbers keep any other shape from failing jq.
 # shellcheck disable=SC2016  # jq's variables, not the shell's
-quota="$(field 'if .rate_limits == null then
+quota="$(field 'if (.rate_limits | type) != "object" then
     (.quota | objects) as $q
     | (["3p-5h", "3p 5h"], ["3p-weekly", "3p wk"], ["gemini-weekly", "gem wk"])
     | . as [$key, $label]
@@ -129,14 +136,15 @@ fi
 # Tokens in context (input + cache reads + cache writes) and the window's size.
 # There is no current figure before the first API response (current_usage is
 # null) or after /compact until the next one (Claude Code 2.1.283 sends a total
-# of 0), so the segment is skipped in both. agy before its first turn sends both
-# figures as 0 and current_usage as null, so it is skipped there too; after one,
+# of 0), so the segment is skipped in both, as it is for a current_usage that is
+# not an object. agy before its first turn sends both figures as 0 and
+# current_usage as null, so it is skipped there too; after one,
 # total_input_tokens is agy's own context figure, the one its used_percentage is
 # taken from. `numbers` keeps anything but a JSON number out of the arithmetic,
 # `floor` runs before the bound so a fraction like 0.5 becomes 0 and drops the
 # segment rather than reaching bash as a divisor of 0 (and floats never fail
 # `$(( ))`), and the 1e15 cap keeps values in plain-integer form.
-used="$(field '.context_window | select(.current_usage != null) | .total_input_tokens | numbers | floor | select(. > 0 and . <= 1e15)')"
+used="$(field '.context_window | select(.current_usage | type == "object") | .total_input_tokens | numbers | floor | select(. > 0 and . <= 1e15)')"
 ctx_limit="$(field '.context_window.context_window_size | numbers | floor | select(. > 0 and . <= 1e15)')"
 
 # ANSI colors — status lines render with color.

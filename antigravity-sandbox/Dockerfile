@@ -60,9 +60,9 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 
 # hadolint, as claude-sandbox/Dockerfile fetches it. The three ARGs are copies of
 # that file's, which CI reads, and tests/test_topology.py holds them equal.
-ARG HADOLINT_VERSION=v2.16.1
-ARG HADOLINT_SHA256_X86_64=a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
-ARG HADOLINT_SHA256_ARM64=1456de767eff1cdd566a4a2f73d600f98d9f7af7e010212de98b40a02e02802e
+ARG HADOLINT_VERSION=v2.17.0
+ARG HADOLINT_SHA256_X86_64=f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3
+ARG HADOLINT_SHA256_ARM64=10253e832d05a2a0abeae267260d2b046517b7e6249340f55672b6eb300f6ecf
 RUN arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
          amd64) hadolint_arch=x86_64; sha="$HADOLINT_SHA256_X86_64" ;; \

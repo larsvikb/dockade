@@ -4,8 +4,9 @@ allowed egress, a held push into an allowed one, and a tool ask into an approved
 
 The UI reads the queue from /approvals/stream and answers with POST
 /approvals/{id}/resolve, both relayed by control-plane-ui. GET /approvals is the same
-list without streaming, kept for `docker exec` debugging; the relay does not forward
-it (``_RELAY_ROUTES`` in control-plane-ui/app.py).
+list without streaming, kept for debugging by `docker exec control-plane`, whose
+address the listener admits; the relay does not forward it (``_RELAY_ROUTES`` in
+control-plane-ui/app.py).
 
 An egress card is answered for this request, for this host a while (a lease), or
 with a standing rule: ``EGRESS_ACTIONS``. A persisted rule is how trust accrues

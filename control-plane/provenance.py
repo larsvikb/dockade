@@ -14,8 +14,9 @@ from __future__ import annotations
 
 # The header the control-plane-ui relay sets to the BROWSER's address. The relay
 # strips any client-supplied copy first (control-plane-ui/app.py), so a caller through
-# it cannot self-report it; a process on the host, which reaches the API directly, can
-# (SECURITY.md, "Out of scope"). It is only as trustworthy as whoever set it: hence
+# it cannot self-report it, and the management listener answers no one else but its own
+# address (``OnlyFrom`` in app.py). A caller inside the relay's or the backend's
+# container still can. It is only as trustworthy as whoever set it: hence
 # ``via-ui=``, asserted rather than observed. A test pins the name against the relay's.
 ACTOR_HEADER = "x-dockade-actor"
 # Bound each recorded self-reported header (User-Agent, Origin) so a hostile one
@@ -46,14 +47,15 @@ def _actor(request) -> str:
     ``origin``, and both sides change together. Among the containers only the relay
     sets ``ACTOR_HEADER``: the management API is reached through the relay, which
     strips a caller's copy, and the tool gateway, which reaches the tool listener
-    directly, sets none. Through either, neither value holds a space. A process on the
-    host can set the header too (SECURITY.md, "Out of scope"), and its value is then
-    free text, which the cell cuts at the first whitespace.
+    directly, sets none. Through either, neither value holds a space. ``via-ui`` is
+    free text, which the cell cuts at the first whitespace, only in a row from a caller
+    inside the relay's or the backend's container, or in one written before the
+    management listener refused other peers, when a host process could set the header.
 
     The format is what Python's ``shlex.split`` parses: space-separated
     ``label=value`` tokens, each self-reported value double-quoted with ``\\`` and
     ``"`` escaped, as in ``origin="http://127.0.0.1:28090"``. It holds while
-    ``via-ui`` is as the relay sets it, an address; a host-set one holding a ``"``
+    ``via-ui`` is as the relay sets it, an address; a free-text one holding a ``"``
     can break the parse. Not a string to paste into a shell, which expands ``$(...)``
     and backticks inside double quotes. Rows written
     before that rule hold an unquoted ``origin`` and an unescaped ``ua``, so a reader

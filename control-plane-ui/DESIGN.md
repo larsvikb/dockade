@@ -11,8 +11,10 @@ surface that can grant egress".
 ## The browser boundary
 
 **Browser-facing guards on the frontend (and their honest limit).** The frontend
-publishes the only API that can GRANT egress — `POST /approvals/{id}/resolve` is
-self-approval if reached — on host loopback, with no auth. Loopback binding is not a
+publishes the API that GRANTS — `POST /approvals/{id}/resolve` is self-approval if
+reached, and so are the policy writes it relays (writing an egress, repo or MCP tool
+rule, revoking an egress or repo block, enabling an MCP server that has allow rules) —
+on host loopback, with no auth. Loopback binding is not a
 defense against **DNS rebinding**: a page the operator visits can point its own name
 at `127.0.0.1`, at which point it is *same-origin* with the frontend, so there is no
 preflight and responses are readable — it can list the pending approvals (obtaining

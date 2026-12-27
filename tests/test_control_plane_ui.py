@@ -10,14 +10,15 @@ httpx resolves against the base URL as a DIFFERENT authority (``http://evil.com/
 — a caller-controlled host override / SSRF. The fix collapses leading slashes so the
 upstream host always stays the backend.
 
-**Browser-facing guards.** This app publishes the only API that can grant egress
-(``POST /approvals/{id}/resolve`` is self-approval if reached), on host loopback,
-with no auth. The Host allowlist (against DNS rebinding), the refusals of a
-cross-origin state change and of being embedded, and the security headers are
-``ui-common/guards.py``'s, tested in ``tests/test_ui_guards.py``. Here: that this app
-installs them under its own name and allowlist, relays only an allowlist of backend
-paths (so ``POST /authorize`` is unreachable from a page), and replaces
-client-supplied provenance headers with the peer address it actually observed.
+**Browser-facing guards.** This app publishes the API that grants
+(``POST /approvals/{id}/resolve`` is self-approval if reached, and so are the policy
+writes it relays), on host loopback, with no auth. The Host allowlist (against DNS
+rebinding), the refusals of a cross-origin state change and of being embedded, and
+the security headers are ``ui-common/guards.py``'s, tested in
+``tests/test_ui_guards.py``. Here: that this app installs them under its own name
+and allowlist, relays only an allowlist of backend paths (so ``POST /authorize`` is
+unreachable from a page), and replaces client-supplied provenance headers with the
+peer address it actually observed.
 
 Dependency-free: like ``tests/_loader.py`` we stub the third-party imports
 (``httpx``, the ``fastapi``/``starlette`` bits) before loading the module by path.

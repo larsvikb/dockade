@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Guards over the three things that point a sandbox at the gateway, and the two
-that point it at the git service.
+"""Guards over the three things that point a sandbox at the gateway, the two that
+point it at the git service, and the mode gate on each grant the firewall makes.
 
 The wiring is deliberately spread across three files that cannot see each other, so
 this is where they are held together:
@@ -82,7 +82,34 @@ def _bash_parsed(src: str) -> str:
 
 
 class FirewallGrantTests(unittest.TestCase):
-    """The route to the gateway, and the tier that must not have it."""
+    """The route to each data-plane service, and the mode that must not have it."""
+
+    #: Each grant's address variable, with the gate its rule must sit directly under.
+    GATES: ClassVar[dict[str, str]] = {
+        "EGRESS_PROXY_IP":
+            'if [[ "$MODE" != "local" && "${EGRESS_PROXY_IP:-}" =~ ^[0-9.]+$ ]]; then',
+        "TOOL_GATEWAY_IP":
+            'if [[ "$MODE" = "governed" && "${TOOL_GATEWAY_IP:-}" =~ ^[0-9.]+$ ]]; then',
+        "GIT_SERVICE_IP":
+            'if [[ "$MODE" = "governed" && "${GIT_SERVICE_IP:-}" =~ ^[0-9.]+$ ]]; then',
+        "LLM_IP": 'if [ "$MODE" = "local" ]; then',
+    }
+
+    #: Every rule that lets a packet out, in the script's order: the grants above, and
+    #: loopback, DNS, standalone's host gateway and allowlist, and replies.
+    OUTPUT_ACCEPTS: ClassVar[list[str]] = [
+        '-A OUTPUT -o lo -j ACCEPT',
+        '-A OUTPUT -p udp --dport 53 -d "$ns" -j ACCEPT',
+        '-A OUTPUT -p tcp --dport 53 -d "$ns" -j ACCEPT',
+        '-A OUTPUT -d "$HOST_IP" -j ACCEPT',
+        '-A OUTPUT -p tcp -d "$EGRESS_PROXY_IP" --dport "${EGRESS_PROXY_PORT:-8080}" -j ACCEPT',
+        '-A OUTPUT -p tcp -d "$TOOL_GATEWAY_IP" --dport "${TOOL_GATEWAY_PORT:-8100}" -j ACCEPT',
+        '-A OUTPUT -p tcp -d "$GIT_SERVICE_IP" --dport "${GIT_SERVICE_PORT:-8120}" -j ACCEPT',
+        '-A OUTPUT -p tcp -d "$LLM_IP" --dport "${LLM_PORT:-8080}" -j ACCEPT',
+        '-A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT',
+        '-A OUTPUT -p tcp --dport 443 -m set --match-set allowed-domains dst -j ACCEPT',
+        '-A OUTPUT -p tcp --dport 80 -m set --match-set allowed-domains dst -j ACCEPT',
+    ]
 
     def test_the_gateway_is_granted_as_a_slash_32_on_its_port(self):
         # Per service, never as a subnet allow — the rule init-firewall.sh states for
@@ -92,15 +119,24 @@ class FirewallGrantTests(unittest.TestCase):
             r'iptables -A OUTPUT -p tcp -d "\$TOOL_GATEWAY_IP" \\\n'
             r'\s*--dport "\$\{TOOL_GATEWAY_PORT:-8100\}" -j ACCEPT')
 
-    def test_the_grant_is_governed_mode_only(self):
-        # A tier with no governed egress (opencode's) has no governed tool path and
-        # must not acquire one by sharing a network. Asserted on the guard rather than
-        # on the launcher never regressing, which is the same belt-and-braces the
-        # egress-proxy allow carries.
-        guard = re.search(r'if \[\[ "\$MODE" = "governed" && "\$\{TOOL_GATEWAY_IP:-\}"',
-                          FIREWALL)
-        self.assertIsNotNone(
-            guard, "the tool-gateway grant is not gated on governed mode")
+    def test_the_script_lets_out_exactly_the_listed_rules(self):
+        # The whole set, so a second grant fails here however it spells its destination:
+        # another quoting, a subnet, or none.
+        code = "\n".join(ln for ln in FIREWALL.replace("\\\n", " ").splitlines()
+                         if not ln.lstrip().startswith("#"))
+        rules = [" ".join(rule.split())
+                 for rule in re.findall(r"\biptables\s([^\n;&|]*\bACCEPT)\b", code)]
+        self.assertEqual([rule for rule in rules if "OUTPUT" in rule], self.OUTPUT_ACCEPTS)
+
+    def test_each_grant_sits_directly_under_its_mode_gate(self):
+        # No launcher passes a mode another mode's address, so a lost gate opens nothing
+        # until one regresses, and nothing at runtime shows it. The gate and its rule
+        # together: `if [ "$MODE" = "local" ]` opens other branches too. An ungated copy
+        # elsewhere fails the test above.
+        for var, gate in self.GATES.items():
+            with self.subTest(grant=var):
+                self.assertIn(f'\n{gate}\n    iptables -A OUTPUT -p tcp -d "${var}" \\\n',
+                              FIREWALL, f"the {var} grant is not directly under its gate")
 
     def test_the_grant_needs_an_address_to_have_been_passed(self):
         # An unset variable must not become an `iptables -d ""`, which would either

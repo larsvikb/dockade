@@ -207,6 +207,9 @@ and no Docker socket. This is the strongest containment evidence the repo has: a
 agent that can reach precisely one thing, holds nothing, and proves both from its own
 capability-less security context.
 
+In LOCAL mode the script also asserts that the egress proxy, the tool gateway and the git
+service are unreachable, each only while that service runs.
+
 **Runtime deps are baked at build time**, since the firewall only arms at container
 *start* — so the image installs opencode and the `@ai-sdk/openai-compatible`
 provider SDK while egress still exists (though opencode bundles that SDK in

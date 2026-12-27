@@ -56,24 +56,40 @@ import os
 import re
 import time
 
+import gateway_settings
+
 #: Where the JSONL lands, on a volume the control plane mounts read-only. Set to the
 #: EMPTY STRING to run with no file at all; anything else is a path that has to work.
 #: See ``setup`` for why those are the only two options.
 AUDIT_PATH = os.environ.get("GATEWAY_AUDIT_LOG", "/var/log/tool-gateway/audit.jsonl")
 
-#: Rotation, mirroring the egress proxy's: bounded total bytes, oldest dropped. The
+#: The most backups a file keeps. A rollover checks every slot under the writer's lock,
+#: so a huge count stalls whatever is recording.
+_BACKUPS_MAX = 1000
+_MAX_BYTES_WHY = "It is the size a log file rotates at; at 0 the file would grow unbounded."
+_BACKUPS_WHY = ("It is how many rotated files are kept; at 0 the log would not rotate and "
+                "would grow unbounded, and a rollover checks every slot, so a huge count "
+                "stalls whatever is recording.")
+
+#: Rotation: bounded total bytes, oldest dropped, and never off. The
 #: control plane's ingest follows files by INODE and drains oldest-first precisely so
 #: this cannot strand records — see ``_drain``.
-AUDIT_MAX_BYTES = int(os.environ.get("GATEWAY_AUDIT_MAX_BYTES", str(8 << 20)))
-AUDIT_BACKUPS = int(os.environ.get("GATEWAY_AUDIT_BACKUPS", "3"))
+AUDIT_MAX_BYTES = gateway_settings.count("GATEWAY_AUDIT_MAX_BYTES", 8 << 20, _MAX_BYTES_WHY,
+                                         low=1)
+AUDIT_BACKUPS = gateway_settings.count("GATEWAY_AUDIT_BACKUPS", 3, _BACKUPS_WHY,
+                                       low=1, high=_BACKUPS_MAX)
 
-#: Cap on any single string in a record. These fields are third-party text — an error
-#: message a server wrote — and this is a trust boundary: a server that answers with a
+#: Cap on each string in a record that is not this module's own: the names, the tokens,
+#: the client and the reason. The reason is third-party text — an error message a
+#: server wrote — and this is a trust boundary: a server that answers with a
 #: megabyte-long error must not be able to write a megabyte per call into the volume,
 #: nor push that through ingest into the crown-jewel store. The control plane caps
 #: again on its side (``store.DRAIN_MAX_FIELD``); this one keeps the FILE bounded,
 #: which the other cannot do.
-FIELD_MAX = int(os.environ.get("GATEWAY_AUDIT_FIELD_MAX", "512"))
+FIELD_MAX = gateway_settings.count(
+    "GATEWAY_AUDIT_FIELD_MAX", 512,
+    "It caps the names, tokens, client and reason in an outcome record; 0 would blank "
+    "them all, and the cap has no off.", low=1)
 
 #: Where the RESPONSE BODIES land: a volume of its own that the control plane never
 #: mounts, and deliberately outside ``AUDIT_PATH``'s directory, so no mount of that
@@ -83,14 +99,19 @@ CONTENT_PATH = os.environ.get("GATEWAY_CONTENT_LOG",
 
 #: Its bounds, which are its retention: 16 MiB x 4 files, the operator's choice for
 #: task 163. A record past the file bound is written whole, alone in its file.
-CONTENT_MAX_BYTES = int(os.environ.get("GATEWAY_CONTENT_MAX_BYTES", str(16 << 20)))
-CONTENT_BACKUPS = int(os.environ.get("GATEWAY_CONTENT_BACKUPS", "3"))
+CONTENT_MAX_BYTES = gateway_settings.count("GATEWAY_CONTENT_MAX_BYTES", 16 << 20,
+                                           _MAX_BYTES_WHY, low=1)
+CONTENT_BACKUPS = gateway_settings.count("GATEWAY_CONTENT_BACKUPS", 3, _BACKUPS_WHY,
+                                         low=1, high=_BACKUPS_MAX)
 
 #: The most of one body a record keeps, in CHARACTERS of its text. The size and hash
 #: are always of the whole. The line is written ASCII-escaped, so a character takes
 #: up to 12 bytes on disk (an astral one as two ``\uXXXX`` escapes), and a record at
 #: the default cap up to 3 MiB.
-CONTENT_RECORD_MAX = int(os.environ.get("GATEWAY_CONTENT_RECORD_MAX", str(256 << 10)))
+CONTENT_RECORD_MAX = gateway_settings.count(
+    "GATEWAY_CONTENT_RECORD_MAX", 256 << 10,
+    "It caps the text kept of each response; 0 would keep none of it. To keep no "
+    "responses, set GATEWAY_CONTENT_LOG to the empty string.", low=1)
 
 #: The vocabulary of ``status``, and the whole reason this module reads the reply
 #: rather than just catching exceptions. MCP fails at three layers and only two of them

@@ -230,6 +230,7 @@ REFFILES := $(SCRIPTS) \
             control-plane/api_views.py \
             control-plane/requirements.txt \
             tool-gateway/app.py \
+            tool-gateway/gateway_settings.py \
             tool-gateway/outcomes.py \
             tool-gateway/discovery.py \
             tool-gateway/execute.py \

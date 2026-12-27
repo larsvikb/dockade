@@ -751,6 +751,7 @@ dockade/
   tool-gateway/             # MCP GATEWAY — governed tool capability; Claude's `--mcp-config` points at it
     Dockerfile              #   FastAPI + uvicorn; triple-homed, no egress leg
     app.py                  #   the bind guard, liveness, and the agent's MCP endpoint
+    gateway_settings.py     #   the numeric settings, each checked against its range at start
     protocol.py             #   the MCP wire: JSON-RPC in, JSON-RPC out, no I/O
     surface.py              #   which tools the agent is shown, and under what name
     execute.py              #   authorize, then run tool calls

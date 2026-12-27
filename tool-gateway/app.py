@@ -61,6 +61,7 @@ import time
 
 import discovery
 import execute
+import gateway_settings
 import outcomes
 import protocol
 import surface
@@ -71,7 +72,10 @@ from fastapi.responses import JSONResponse, Response
 #: The agent-facing MCP listener. Bound to ONE address — see the module docstring
 #: for why a wildcard here is a lateral edge rather than a convenience.
 AGENT_BIND = os.environ.get("GATEWAY_AGENT_BIND", "")
-AGENT_PORT = int(os.environ.get("GATEWAY_AGENT_PORT", "8100"))
+AGENT_PORT = gateway_settings.count(
+    "GATEWAY_AGENT_PORT", 8100,
+    "The sandbox dials this port, and 0 would bind one it cannot know.",
+    low=1, high=65535)
 
 #: Spellings of "every interface" that uvicorn treats as one. Listed rather than
 #: substring-matched, for the reason control-plane/app.py lists them: a substring
@@ -234,7 +238,9 @@ MCP_PATH = os.environ.get("GATEWAY_MCP_SERVE_PATH", "/mcp")
 #: governing and far below the control plane's memory limit. Fail-closed, so an env
 #: var rather than a config surface (control-plane/DESIGN.md, "Hold bounds are
 #: fail-closed").
-BODY_MAX = int(os.environ.get("GATEWAY_BODY_MAX", str(1024 * 1024)))
+BODY_MAX = gateway_settings.count(
+    "GATEWAY_BODY_MAX", 1024 * 1024,
+    "It caps the bytes read of one request; at 0 every request would be refused.", low=1)
 
 #: The header a sandbox names itself in, and the one shape forwarded: each cloud
 #: tier's tier-setup.sh mints 32 lowercase hex per boot. Anything else is
@@ -339,7 +345,10 @@ async def mcp(request: Request) -> Response:
 #: outage that has not lifted — still surfaces. Long because dialling every container
 #: holding a credential is the expensive half, and nothing here is a control: an
 #: unconfigured tool is denied whether or not this report has run.
-DISCOVERY_INTERVAL = float(os.environ.get("GATEWAY_DISCOVERY_INTERVAL", "300"))
+DISCOVERY_INTERVAL = gateway_settings.seconds(
+    "GATEWAY_DISCOVERY_INTERVAL", 300,
+    "It bounds how long the gateway stays silent about an outage, which NaN or an "
+    "infinity would make forever; 0 reports on every roster poll.", zero_ok=True)
 
 #: How often the ROSTER is re-read. Short, because it is one request to a sibling
 #: answering two indexed selects — cheaper than the three four-second polls this
@@ -351,7 +360,10 @@ DISCOVERY_INTERVAL = float(os.environ.get("GATEWAY_DISCOVERY_INTERVAL", "300"))
 #: authority is up) and the control plane's healthcheck probes its authorize listener
 #: rather than the tool bridge, so nothing in compose orders the two: the first poll
 #: races a cold start and loses. At this cadence it simply wins the next one.
-ROSTER_INTERVAL = float(os.environ.get("GATEWAY_ROSTER_INTERVAL", "10"))
+ROSTER_INTERVAL = gateway_settings.seconds(
+    "GATEWAY_ROSTER_INTERVAL", 10,
+    "It is the wait between roster polls: at 0 the polls run back to back, and one "
+    "too long to wait for ends the thread that refreshes the tool list.")
 
 
 def _reconcile_forever(stop: threading.Event) -> None:

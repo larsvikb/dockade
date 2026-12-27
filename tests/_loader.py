@@ -443,6 +443,32 @@ def load_outcomes(env: dict[str, str] | None = None) -> types.ModuleType:
                 os.environ[key] = was
 
 
+def load_gateway_settings() -> types.ModuleType:
+    """The gateway's checked readers for numeric settings. They read the environment when
+    called, so a test sets it around the call."""
+    return _load(f"dockade_gateway_settings_{len(sys.modules)}",
+                 "tool-gateway/gateway_settings.py")
+
+
+def load_held(env: dict[str, str] | None = None) -> types.ModuleType:
+    """The gateway's held results, fresh per call, with ``env`` applied at import for the
+    reason ``load_discovery`` takes one. ``load_execute``'s own ``held`` is the cached
+    plain-name import, which would keep the first load's bounds."""
+    pkg_dir = str(ROOT / "tool-gateway")
+    if pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
+    previous = {k: os.environ.get(k) for k in (env or {})}
+    os.environ.update(env or {})
+    try:
+        return _load(f"dockade_held_{len(sys.modules)}", "tool-gateway/held.py")
+    finally:
+        for key, was in previous.items():
+            if was is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = was
+
+
 def load_protocol() -> types.ModuleType:
     """The gateway's MCP wire. Stateless, so one instance is reusable — loaded through
     here anyway so no test has to know where the file lives."""

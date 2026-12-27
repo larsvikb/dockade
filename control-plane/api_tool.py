@@ -69,8 +69,8 @@ class ToolCallRequest(BaseModel):
     sandbox: str | None = None
 
 
-class ToolResumeRequest(BaseModel):
-    """Resumption or withdrawal: the agent has come back for an ask it raised."""
+class ToolAskRequest(BaseModel):
+    """A claim or a withdrawal: the agent has come back for an ask it raised."""
     client: str | None = None
 
 
@@ -370,7 +370,7 @@ def _own_ask(resume_token: str, client: str | None, verb: str,
 
 
 @router.post("/tool/asks/{resume_token}/claim")
-def tool_claim(resume_token: str, req: ToolResumeRequest) -> JSONResponse:
+def tool_claim(resume_token: str, req: ToolAskRequest) -> JSONResponse:
     """Take single-use ownership of an approved ask, and hand back what to run, or,
     for a call run first, the hash of the held result to release.
 
@@ -516,7 +516,7 @@ def _not_claimable(approval_id: str, current: dict) -> JSONResponse:
 
 
 @router.post("/tool/asks/{resume_token}/withdraw")
-def tool_withdraw(resume_token: str, req: ToolResumeRequest) -> JSONResponse:
+def tool_withdraw(resume_token: str, req: ToolAskRequest) -> JSONResponse:
     """Drop an ask the agent no longer wants, so it stops costing a human attention.
 
     The one write on this bridge an AGENT asks for, and it keeps the bridge's criterion
@@ -531,7 +531,8 @@ def tool_withdraw(resume_token: str, req: ToolResumeRequest) -> JSONResponse:
     if isinstance(ask, JSONResponse):
         return ask
     approval_id = ask["id"]
-    if not holds._withdraw_tool_ask(approval_id):
+    retired = holds._withdraw_tool_ask(approval_id)
+    if retired is None:
         current = holds._get_tool_ask(approval_id) or ask
         spent = current["status"] == "allowed" and current["claimed_at"] is not None
         return JSONResponse(
@@ -543,21 +544,25 @@ def tool_withdraw(resume_token: str, req: ToolResumeRequest) -> JSONResponse:
              "run_first": _ask_is_run_first(current)},
             status_code=409)
     # Its own word rather than `revoke`, which takes back a standing rule: this is the
-    # agent taking back its own question.
-    run_first = _ask_is_run_first(ask)
-    store._audit("withdraw", stage="tool-withdraw", client=ask["client"],
-                 client_class=policy._client_class(ask["client"]),
-                 server=ask["server"], tool=ask["tool"], approval_id=approval_id,
-                 result_bytes=ask["result_bytes"], result_sha256=ask["result_sha256"],
-                 reason=f"tool ask {approval_id} withdrawn by the agent while "
-                        f"{ask['status']}; "
-                        + (f"the result of the call to {ask['tool']} on "
-                           f"{ask['server']} it ran first will not be released"
+    # agent taking back its own question. Worded from ``retired``, never from ``ask``:
+    # an approval or a held result may have landed since ``_own_ask`` read that.
+    run_first = _ask_is_run_first(retired)
+    when = ("after approval, before it was claimed" if retired["status"] == "allowed"
+            else f"while {retired['status']}")
+    store._audit("withdraw", stage="tool-withdraw", client=retired["client"],
+                 client_class=policy._client_class(retired["client"]),
+                 server=retired["server"], tool=retired["tool"],
+                 approval_id=approval_id, result_bytes=retired["result_bytes"],
+                 result_sha256=retired["result_sha256"],
+                 reason=f"tool ask {approval_id} withdrawn by the agent {when}; "
+                        + (f"the result of the call to {retired['tool']} on "
+                           f"{retired['server']} it ran first will not be released"
                            if run_first else
-                           f"{ask['tool']} on {ask['server']} will not run under it"))
-    # ``was`` is the status the audit row above prints, so the agent and the operator
+                           f"{retired['tool']} on {retired['server']} will not run "
+                           f"under it"))
+    # ``was`` is the status the audit row above words, so the agent and the operator
     # are told the same thing: whether a human had already approved what was dropped.
-    return JSONResponse({"ok": True, "status": "withdrawn", "was": ask["status"],
+    return JSONResponse({"ok": True, "status": "withdrawn", "was": retired["status"],
                          "spent": False, "terminal": True, "run_first": run_first})
 
 

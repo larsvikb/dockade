@@ -6691,12 +6691,31 @@ def _token(approval_id):
 
 def _claim_with(handle, client=CLASS_IP):
     return cp.api_tool.tool_claim(handle,
-                                  cp.api_tool.ToolResumeRequest(client=client))
+                                  cp.api_tool.ToolAskRequest(client=client))
 
 
 def _withdraw_with(handle, client=CLASS_IP):
     return cp.api_tool.tool_withdraw(handle,
-                                     cp.api_tool.ToolResumeRequest(client=client))
+                                     cp.api_tool.ToolAskRequest(client=client))
+
+
+@contextlib.contextmanager
+def _after_the_ask_is_read(act):
+    """While open, ``act`` runs once, as soon as ``holds._ask_by_token`` has returned:
+    another request landing between a route's ownership read and its write. Once,
+    because ``act`` may be a route that reads the ask itself. Yields the list the hook
+    appends ``act``'s answer to: empty if it never fired."""
+    answers, fired = [], []
+    real = cp.holds._ask_by_token
+
+    def read_then_act(token):
+        ask = real(token)
+        if not fired:
+            fired.append(True)
+            answers.append(act())
+        return ask
+    with mock.patch.object(cp.holds, "_ask_by_token", read_then_act):
+        yield answers
 
 
 def _claim(approval_id, client=CLASS_IP):
@@ -9016,7 +9035,7 @@ class ToolWithdrawTests(_ToolBridgeTestCase):
                 "ask")
 
     def test_withdrawing_says_whether_a_human_had_approved(self):
-        # The audit row prints the status it withdrew from; the agent is told the
+        # The audit row words the status it withdrew from; the agent is told the
         # same, so a dropped approval is not described as a question still asked.
         approved = self._ask(args={"n": 1})
         _resolve(approved, "allow")
@@ -9547,6 +9566,12 @@ class WithdrawAuditTests(_ToolBridgeTestCase):
                 "WHERE stage='tool-withdraw' AND approval_id=?",
                 (approval_id,)).fetchall()
 
+    @staticmethod
+    def _after_approval(approval_id):
+        return (f"tool ask {approval_id} withdrawn by the agent after approval, before "
+                f"it was claimed; create_pull_request on mcp-github will not run under "
+                f"it")
+
     def test_a_withdrawal_is_one_row_against_the_ask(self):
         ask = self._ask()
         _withdraw(ask)
@@ -9554,6 +9579,38 @@ class WithdrawAuditTests(_ToolBridgeTestCase):
         self.assertEqual((kind, stage, client), ("withdraw", "tool-withdraw", CLASS_IP))
         self.assertEqual((server, tool), ("mcp-github", "create_pull_request"))
         self.assertIn("pending", reason)
+
+    def test_withdrawing_an_approved_ask_says_after_approval(self):
+        ask = self._ask()
+        _resolve(ask, "allow")
+        _withdraw(ask)
+        [row] = self._rows(ask)
+        self.assertEqual(row["reason"], self._after_approval(ask))
+
+    def test_an_approval_landing_after_the_read_is_what_was_withdrawn(self):
+        # The route reads the ask to check its owner, then retires it. The approval in
+        # between is what gets dropped, so the row and the agent must both say so.
+        ask = self._ask()
+        with _after_the_ask_is_read(lambda: _resolve(ask, "allow")) as answers:
+            resp = _withdraw(ask)
+        self.assertEqual([a.status_code for a in answers], [200])
+        self.assertEqual((resp.status_code, resp.body["was"]), (200, "allowed"))
+        [row] = self._rows(ask)
+        self.assertEqual(row["reason"], self._after_approval(ask))
+        self.assertEqual(cp.holds._get_tool_ask(ask)["status"], "withdrawn")
+
+    def test_no_write_lands_between_reading_the_ask_and_retiring_it(self):
+        # Called directly: through the route, the ownership read starts with the same
+        # columns and the hook would fire there.
+        ask = self._ask()
+        with _write_after_the_read(
+                "SELECT id, ts, server, tool, args_json",
+                "UPDATE tool_approvals SET status='allowed', resolved_at=? WHERE id=?",
+                (time.time(), ask)) as landed:
+            retired = cp.holds._withdraw_tool_ask(ask)
+        self.assertEqual(landed, [False], "the approval must be refused by the lock")
+        self.assertEqual((retired["id"], retired["status"]), (ask, "pending"))
+        self.assertEqual(cp.holds._get_tool_ask(ask)["status"], "withdrawn")
 
     def test_a_foreign_withdrawal_is_audited_as_a_leaked_id(self):
         ask = self._ask()
@@ -13833,6 +13890,21 @@ class PreparingAskTests(_RunFirstCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.body["status"], "withdrawn")
         self.assertIsNone(_ask_row(self.ask)["result_sha256"])
+
+    def test_a_result_reported_after_the_read_is_what_was_withdrawn(self):
+        # The report lands between the route's read of the ask and its write: the row
+        # retired is the pending one, holding a result.
+        with _after_the_ask_is_read(lambda: _report(self.token)) as answers:
+            body = _withdraw_with(self.token).body
+        self.assertEqual([a.status_code for a in answers], [200])
+        self.assertEqual((body["ok"], body["was"], body["run_first"]),
+                         (True, "pending", True))
+        [row] = self.rows("tool-withdraw")
+        self.assertEqual((row["result_bytes"], row["result_sha256"]), (321, _HELD_SHA))
+        self.assertEqual(row["reason"],
+                         f"tool ask {self.ask} withdrawn by the agent while pending; "
+                         f"the result of the call to get_message on mcp-github it ran "
+                         f"first will not be released")
 
     def test_a_claim_under_a_rule_that_now_denies_retires_it(self):
         _edit_run_first(cp.api_mcp.api_mcp_rules()[0]["id"], False, action="deny")

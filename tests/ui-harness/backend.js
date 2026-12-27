@@ -364,10 +364,16 @@ function resolved(id, body) {
 }
 
 // The Tools tab's writes. Each answers as the backend does when the write lands; the
-// lists it would change stay as they were, since every read above is fixed.
+// lists it would change stay as they were, since every read above is fixed until a
+// switch below changes it. `refuseServerEdit` makes a server edit the one exception.
 const MCP_WRITES = [
   [/^\/api\/mcp\/servers$/, () => ({ ok: true })],
-  [/^\/api\/mcp\/servers\/[^/]+\/(edit|revoke)$/, () => ({ ok: true })],
+  [/^\/api\/mcp\/servers\/([^/]+)\/edit$/, (_, [, server]) => {
+    if (!serversAfterEdit) return { ok: true };
+    GETS["/api/mcp/servers"] = serversAfterEdit;
+    return { status: 409, json: { ok: false, detail: serverChanged(server) } };
+  }],
+  [/^\/api\/mcp\/servers\/[^/]+\/revoke$/, () => ({ ok: true })],
   [/^\/api\/mcp\/rules$/, body => ({ ok: true, created: true, ...body })],
   [/^\/api\/mcp\/rules\/[^/]+\/(edit|revoke)$/, () => ({ ok: true })],
   [/^\/api\/mcp\/pins\/[^/]+\/revoke$/, () => ({ ok: true })],
@@ -432,6 +438,16 @@ export function answerToolRulesLast() { toolRulesLast = true; }
 let exportAnswer = "ok";
 export function answerExport(how) { exportAnswer = how; }
 
+// The servers read answering a new list, and a server edit refused because the server
+// changed while its confirm was open: the edit answers 409 and the servers read `rows`
+// from then on, never before, so a page showing them has read the list again since the
+// refusal. The tests' only.
+let serversAfterEdit = null;
+export function setServers(rows) { GETS["/api/mcp/servers"] = rows; }
+export function refuseServerEdit(rows) { serversAfterEdit = rows; }
+export const serverChanged = server => `server '${server}' changed since this page `
+  + "showed it. Nothing was changed; check how it is configured now and try again.";
+
 // Whether the config read serves `tool_outcome_wait`, without which an allowed tool
 // card reads as it did before the card followed its call, and leaves after a
 // resolve's dwell. Off until a step or a test turns it on: the scenario's earlier
@@ -460,6 +476,8 @@ export function reset() {
   GETS["/api/git/rules"] = [];
   GETS["/api/git/leases"] = [];
   GETS["/api/mcp/inventory"] = INVENTORY;
+  GETS["/api/mcp/servers"] = SERVERS;
+  serversAfterEdit = null;
   rulesFailing = configAborted = toolRulesLast = outcomeWait = false;
   exportAnswer = "ok";
   answered.length = 0;

@@ -52,6 +52,15 @@ class ServerEditRequest(BaseModel):
     # refused rather than moved back to the default endpoint without noticing.
     port: int
     path: str
+    # The server as the caller last saw it, required like ``api_egress.RuleExpectation``
+    # (``_stale_server``). Every field, because the edit writes every field: whichever
+    # one another tab moved, a stale save would put back.
+    expected_enabled: bool
+    expected_auth_type: str
+    expected_auth_header: str | None
+    expected_auth_template: str | None
+    expected_port: int
+    expected_path: str
 
 
 class ToolRuleCreateRequest(BaseModel):
@@ -100,6 +109,27 @@ def _descriptor(req) -> tuple[str, str, str]:
 def _endpoint(req) -> tuple[int, str]:
     """The endpoint off a request, the path stripped as the descriptor's fields are."""
     return getattr(req, "port", None), (getattr(req, "path", "") or "").strip()
+
+
+def _stale_server(row, req: ServerEditRequest) -> JSONResponse | None:
+    """A 409 when ``row`` is not the server the caller saw, else None. Asked under the
+    edit's write lock, so what it passes is what the UPDATE replaces."""
+    current = (bool(row["enabled"]), row["auth_type"], row["auth_header"] or "",
+               row["auth_template"] or "", row["port"], row["path"])
+    if current == (getattr(req, "expected_enabled", None),
+                   getattr(req, "expected_auth_type", None),
+                   getattr(req, "expected_auth_header", None) or "",
+                   getattr(req, "expected_auth_template", None) or "",
+                   getattr(req, "expected_port", None),
+                   getattr(req, "expected_path", None)):
+        return None
+    return JSONResponse(
+        {"ok": False,
+         "detail": f"server {row['server']!r} changed since this page showed it. "
+                   f"Nothing was changed; check how it is configured now and try "
+                   f"again.",
+         "current": _server_view(row)},
+        status_code=409)
 
 
 @router.get("/api/mcp/servers")
@@ -183,7 +213,11 @@ def edit_mcp_server(server: str, req: ServerEditRequest,
     does not resolve, a server fails as though policy refused it, and two calls would
     leave that window open in either order. Disabling is the blunt way back: the
     gateway stops dialling the server, after one DELETE that ends a discovery
-    session it kept, where revoking a tool rule returns one tool to deny."""
+    session it kept, where revoking a tool rule returns one tool to deny.
+
+    A stale edit is refused (``_stale_server``), before the no-op answer: a target that
+    happens to match another tab's change was still confirmed against a state that is
+    gone."""
     actor = provenance._actor(request)
     server = (server or "").strip().lower()
     enabled = bool(getattr(req, "enabled", False))
@@ -191,13 +225,22 @@ def edit_mcp_server(server: str, req: ServerEditRequest,
     port, path = _endpoint(req)
 
     with store._connect() as conn:
+        # One write transaction from the first read to the re-read of `after`, so the
+        # states the audit names are the row replaced and the row written, and a
+        # revoke cannot take the row from under either read.
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT server, enabled, auth_type, auth_header, auth_template, "
             "created_at, port, path FROM mcp_servers WHERE server=?",
             (server,)).fetchone()
         if row is None:
+            conn.rollback()
             return JSONResponse({"ok": False, "detail": "unknown server"},
                                 status_code=404)
+        stale = _stale_server(row, req)
+        if stale is not None:
+            conn.rollback()
+            return stale
         same_descriptor = (row["auth_type"] == auth_type
                            and (row["auth_header"] or "") == header
                            and (row["auth_template"] or "") == template)
@@ -211,23 +254,25 @@ def edit_mcp_server(server: str, req: ServerEditRequest,
         if error is None:
             error = policy._endpoint_error(port, path)
         if error is not None:
+            conn.rollback()
             return JSONResponse({"ok": False, "detail": error}, status_code=400)
         before = _server_view(row)
         if (before["enabled"] == enabled and same_descriptor
                 and row["port"] == port and row["path"] == path):
             # Asked for what is already configured — a non-write, reported as one, so
             # the audit trail does not claim the surface moved when it did not.
+            conn.rollback()
             return JSONResponse({"ok": True, "changed": False, **before})
         conn.execute(
             "UPDATE mcp_servers SET enabled=?, auth_type=?, auth_header=?, "
             "auth_template=?, port=?, path=? WHERE server=?",
             (1 if enabled else 0, auth_type, header or None, template or None,
              port, path, server))
-        conn.commit()
         after = _server_view(conn.execute(
             "SELECT server, enabled, auth_type, auth_header, auth_template, "
             "created_at, port, path FROM mcp_servers WHERE server=?",
             (server,)).fetchone())
+        conn.commit()
 
     # ONE row carrying both states, as ``api_egress.edit_rule`` writes. The header
     # name and template are recorded as changed or not, never as text: a token pasted

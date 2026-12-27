@@ -721,6 +721,11 @@ mismatch; why each can widen is in `api_egress._stale`. The check holds only bec
 each page sends the row its confirm described, which for the egress form is the row
 captured on entering edit mode (`editingExpected` in
 `control-plane-ui/egress-rules.js`), not the one its preview re-reads at save.
+The MCP server edit writes every field of the server, so it carries every field as the
+page last read it (`serverExpected` in `control-plane-ui/mcp.js`). For the edit form
+that is the row its confirm described, fetched again just before it. Enable and disable
+ask no confirm: they send the row fetched just before the write, so only a change
+landing in that gap is refused.
 
 `audit.KINDS` gains `edit`, and the row carries **both** states. That is the whole
 difference from what it replaces: the record now says what a rule was, not only what it

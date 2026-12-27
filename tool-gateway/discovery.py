@@ -581,7 +581,8 @@ def _is_request_id(value) -> bool:
                                       and not isinstance(value, bool))
 
 
-def _response(bodies: Iterable[str], request_id: int, on_request) -> dict:
+def _response(bodies: Iterable[str], request_id: int, on_request,
+              session_id: str | None = None) -> dict:
     """The JSON-RPC response to request ``request_id`` among ``bodies``, one message
     each, handing each request a server sends to ``on_request`` as it comes, before the
     next body is read. It returns at the response and reads no further.
@@ -592,7 +593,10 @@ def _response(bodies: Iterable[str], request_id: int, on_request) -> dict:
     a request it could not parse). Taking the first event read a notification as the
     reply, and recorded a call that ran as one with no result. A request has a
     ``method`` and an id that is a string or an integer; anything else, a response to
-    another id included, is passed over."""
+    another id included, is passed over.
+
+    A body that is no message is quoted in the error, with ``session_id``, if given, as
+    its hash (``_redact_session``)."""
     problem = None
     for body in bodies:
         if not body.strip():
@@ -603,7 +607,8 @@ def _response(bodies: Iterable[str], request_id: int, on_request) -> dict:
             # The failure mode worth naming: a bad bearer comes back as a bare line of
             # prose with no JSON at all, so the parse error is the symptom and the
             # prose is the diagnosis. Carry the prose.
-            problem = problem or f"not an MCP reply — the server said: {body[:200]!r}"
+            problem = problem or (f"not an MCP reply — the server said: "
+                                  f"{_redact_session(body, session_id)[:200]!r}")
             continue
         if not isinstance(message, dict):
             # Valid JSON, wrong shape — a bare string, a list, null. Everything
@@ -612,7 +617,8 @@ def _response(bodies: Iterable[str], request_id: int, on_request) -> dict:
             # thread with its healthcheck still green, and once escaped `_run` past the
             # outcome record, so an approved call that answered oddly left no row.
             problem = problem or (f"not an MCP reply — expected a JSON object, the "
-                                  f"server sent {type(message).__name__}: {body[:200]!r}")
+                                  f"server sent {type(message).__name__}: "
+                                  f"{_redact_session(body, session_id)[:200]!r}")
             continue
         ident = message.get("id")
         if "method" not in message:
@@ -628,7 +634,8 @@ def _unanswered(_request: dict) -> None:
     was read, so there is nothing left to answer it for."""
 
 
-def read_reply(stream, content_type: str | None, request_id: int, on_request) -> dict:
+def read_reply(stream, content_type: str | None, request_id: int, on_request, *,
+               session_id: str | None = None) -> dict:
     """The JSON-RPC response to request ``request_id`` out of a server's reply, given
     as a binary stream and its Content-Type. No network of its own: ``on_request`` is
     handed each request the server sends ahead of the response, and answers it.
@@ -639,18 +646,22 @@ def read_reply(stream, content_type: str | None, request_id: int, on_request) ->
     stream open after the response (NOTES.md, "A stateful MCP server talks back on a
     call's stream"). Any other type is read whole (``response_message``).
 
+    ``session_id`` is the session the reply belongs to: an error quoting the reply
+    shows its hash instead (``_response``).
+
     Bounds are the stream's, not this reader's: ``_exchange`` hands it a ``_Reply``,
     whose reads stop at ``REPLY_MAX`` bytes and at the request's deadline, so each
     event before the cap is still parsed as it arrives."""
     media = (content_type or "").partition(";")[0].strip().lower()
     if media == "text/event-stream":
-        return _response(_events(stream), request_id, on_request)
-    return response_message(stream.read(), request_id)
+        return _response(_events(stream), request_id, on_request, session_id)
+    return response_message(stream.read(), request_id, session_id=session_id)
 
 
-def response_message(raw: bytes, request_id: int) -> dict:
+def response_message(raw: bytes, request_id: int, *,
+                     session_id: str | None = None) -> dict:
     """The JSON-RPC response to request ``request_id`` out of a reply read whole, SSE
-    or plain JSON, by ``_response``'s rules.
+    or plain JSON, by ``_response``'s rules, ``session_id`` among them.
 
     Both shapes are accepted because a reply not labelled `text/event-stream` may still
     be framed as SSE, and a bare JSON body is legal for this transport: a reader that
@@ -661,13 +672,13 @@ def response_message(raw: bytes, request_id: int) -> dict:
     after decoding and before ``strip`` and parsing, so only the decoded text and the
     parsed message overlap (``read_reply`` keeps no reference of its own)."""
     if _SSE_DATA_LINE.search(raw):
-        return _response(_events(io.BytesIO(raw)), request_id, _unanswered)
+        return _response(_events(io.BytesIO(raw)), request_id, _unanswered, session_id)
     body = raw.decode("utf-8", "replace")
     del raw
     body = body.strip()
     if not body:
         raise DiscoveryError("empty reply — not an MCP response")
-    return _response([body], request_id, _unanswered)
+    return _response([body], request_id, _unanswered, session_id)
 
 
 def parse_tools(message: dict) -> list[dict]:
@@ -1015,11 +1026,13 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
 
     The id is stamped here, on a copy of ``message``, and is new for every request
     (``_IDS``), so no caller can send a constant or a reused one; the response is the
-    one that carries it (``read_reply``). A ``notification`` is sent without it and
-    has no response: any 2xx accepts it, its body unread. A request the server sends on
-    the call's stream is answered as it arrives (``_answer``), at the address and with
-    the headers the call went with, ``extra`` included, and at most
-    ``_REFUSALS_LOGGED`` lines are logged of them (``_capped_log``).
+    one that carries it (``read_reply``). An error quoting the reply shows the hash of
+    the session id sent, or of the one the reply issues if none was. A ``notification``
+    is sent without it and has no response: any 2xx accepts it, its body unread. A
+    request the server sends on the call's stream is answered as it arrives
+    (``_answer``), at the address and with the headers the call went with, ``extra``
+    included, and at most ``_REFUSALS_LOGGED`` lines are logged of them
+    (``_capped_log``).
 
     The URL is built from what is checked here and from nothing else (``_dial``).
     ``check_name`` and ``check_endpoint`` run on every call, so neither the name nor
@@ -1045,8 +1058,8 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
             return None, session, tag
         return read_reply(
             response, response.headers.get("Content-Type"), request_id,
-            lambda request: _answer(server, target, headers, request, deadline,
-                                    log)), session, tag
+            lambda request: _answer(server, target, headers, request, deadline, log),
+            session_id=headers.get("Mcp-Session-Id") or session), session, tag
 
 
 def _capped_log(server: str):
@@ -1116,10 +1129,9 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
 
 def _redact_session(text: str, session_id: str | None) -> str:
     """Replace ``session_id`` with its short hash before slicing or ``repr`` so
-    neither escaping nor truncation leaves a fragment or escaped copy behind."""
-    if not session_id:
-        return text
-    return text.replace(session_id, sessions._hash(session_id))
+    neither escaping nor truncation leaves a fragment or escaped copy behind
+    (``sessions._redact_text``)."""
+    return sessions._redact_text(text, session_id)
 
 
 @contextlib.contextmanager
@@ -1192,9 +1204,11 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
                     code, reason = exc.code, exc.reason
                     location = (exc.headers.get("Location")
                                 if 300 <= code < 400 else None)
+                    # The session sent, or the one a refused `initialize` issues.
+                    session_id = (headers.get("Mcp-Session-Id")
+                                  or exc.headers.get("Mcp-Session-Id"))
                 finally:
                     exc.close()
-                session_id = headers.get("Mcp-Session-Id")
                 if 300 <= code < 400:
                     where = (f"to {_redact_session(location, session_id)[:120]!r}"
                              if location is not None else "with no Location")
@@ -1222,7 +1236,11 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
             # send (the one pre-connect `HTTPException`, `InvalidURL`, cannot occur on
             # a URL `check_endpoint` and `_placed` built), so the request was sent and
             # may have run; `RemoteDisconnected` is an `OSError` too and is handled
-            # above. The server's text is last and capped.
+            # above. The server's text is last and capped. It is redacted in `args`, not
+            # in a repr rebuilt from them: `IncompleteRead`'s own repr leaves out the
+            # partial body its `args` hold.
+            exc.args = tuple(_redact_session(arg, headers.get("Mcp-Session-Id"))
+                             if isinstance(arg, str) else arg for arg in exc.args)
             raise DiscoveryError(
                 f"not an HTTP reply from {server}; the request was sent and may have "
                 f"run: {exc!r:.120}") from exc

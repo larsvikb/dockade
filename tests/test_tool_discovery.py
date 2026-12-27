@@ -1715,8 +1715,8 @@ class DeadlineTests(_LoopbackCase):
                                          + _json_of(100)(ident)))
         real = self.discovery.read_reply
 
-        def read_then_wait(*args):
-            response = real(*args)
+        def read_then_wait(*args, **kwargs):
+            response = real(*args, **kwargs)
             time.sleep(0.4)
             return response
 
@@ -3174,6 +3174,39 @@ class EndSessionTests(unittest.TestCase):
                 self.assertIn(sid_hash, message)
                 self.assertNotIn("sid-a", message)
                 self.assertNotIn("z" * 10, message)
+
+    def test_an_error_reply_naming_another_session_shows_the_sent_ones_hash(self):
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_DELETE(self):
+                self.send_response(500, "no sid-sent")
+                self.send_header("Mcp-Session-Id", "sid-other")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        port = self._listen(Answer)
+        discovery = self._load()
+        entry = {**ENTRY, "endpoint": {"port": port, "path": "/mcp"}}
+        with mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")), \
+                self.assertRaises(discovery.DiscoveryError) as caught:
+            discovery.end_session(entry, {"Mcp-Session-Id": "sid-sent"})
+        self.assertEqual(
+            str(caught.exception),
+            f"HTTP 500 from {entry['server']} — 'no {self._hash('sid-sent')}'")
+
+    def test_redact_session_replaces_the_id_as_sent_and_as_json_escapes_it(self):
+        redact = self._load()._redact_session
+        sid = "sid-a\\b\"c"
+        digest = self._hash(sid)
+        self.assertEqual(redact(f"no {sid}, no {sid}", sid), f"no {digest}, no {digest}")
+        self.assertEqual(redact(json.dumps({"id": sid}), sid), f'{{"id": "{digest}"}}')
+        # Replaced once, though the hash of this id holds the id.
+        self.assertIn("a", self._hash("a"))
+        self.assertEqual(redact("<a>", "a"), f"<{self._hash('a')}>")
+        for none in (None, ""):
+            self.assertEqual(redact("unknown session", none), "unknown session")
 
     @staticmethod
     def _hash(sid: str) -> str:

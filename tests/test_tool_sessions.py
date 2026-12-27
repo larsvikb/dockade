@@ -26,14 +26,19 @@ from _loader import load_discovery
 TOOLS = [{"name": "get_widget", "inputSchema": {"type": "object"},
           "annotations": {"readOnlyHint": True}}]
 
-#: What the knobs ``test_a_refused_handshake_keeps_nothing_and_leaves_the_mark`` turns
-#: are set back to.
 #: ``init_result``'s default: the result built from ``offer``.
 _BUILT = object()
 
+#: What the knobs a test turns case by case are set back to.
 DEFAULTS = {"offer": None, "issue": "sid-0123456789abcdef", "init_error": False,
             "init_error_id": False, "init_status": None, "initialized_status": 202,
-            "init_result": _BUILT}
+            "init_result": _BUILT, "init_reason": None, "init_body": None,
+            "session_list_error": None, "session_list_body": None,
+            "session_list_raw": None}
+
+#: An id ``repr`` and JSON both escape, long enough for a cut to fall inside it.
+AWKWARD = "sid-a\\b'c\"d-" + "z" * 60
+AWKWARD_HASH = hashlib.sha256(AWKWARD.encode()).hexdigest()[:12]
 
 #: The 400 a stateful server answers a sessionless request with, as the status reads.
 REFUSED = "HTTP 400 from mcp-acme — 'Bad Request'"
@@ -45,18 +50,23 @@ class _Server:
     method (None for an answer to a request the server sent), its session headers and
     its parsed body.
 
-    Knobs, read per request: ``issue`` (a session id, or None to issue none),
-    ``offer`` (the version ``initialize`` counter-offers; None echoes the request's),
+    Knobs, read per request: ``issue`` (a session id, or None to issue none), ``offer``
+    (the version ``initialize`` counter-offers; None echoes the request's),
     ``init_result`` (what ``initialize`` returns as its result, in place of one built
-    from ``offer``), ``init_error``, ``init_error_id`` (that error reply issues
-    ``issue`` too), ``init_status`` (an HTTP status ``initialize`` is
-    refused with), ``initialized_status``, ``session_list_status`` (answered once to a
-    ``tools/list`` under a known session), ``session_list_error`` (a JSON-RPC error
-    answering it, every time), ``expire_after_init`` (every session
-    forgotten once ``initialized`` lands), ``ping`` (a ping sent on the stream of a
-    ``tools/list`` under a session, held until answered), ``stall`` (seconds to wait
-    before answering, keyed by step: ``list``, ``session-list``, ``initialize``,
-    ``initialized``, ``answer``) and ``delay`` (the same for every step)."""
+    from ``offer``), ``init_error`` (True, or the JSON-RPC error itself),
+    ``init_error_id`` (that error reply issues ``issue`` too), ``init_status`` (an HTTP
+    status ``initialize`` is refused with), ``init_reason`` (that refusal's reason
+    phrase, the refusal issuing ``issue`` too), ``init_body`` (what ``initialize``
+    answers in place of a message, issuing ``issue``: a Content-Type and the bytes),
+    ``initialized_status``, ``session_list_status`` (answered once to a ``tools/list``
+    under a known session), ``session_list_error`` (a JSON-RPC error answering it, every
+    time), ``session_list_body`` (what answers it in place of a message: a Content-Type,
+    the bytes and any headers), ``session_list_raw`` (bytes that answer it in place of
+    an HTTP reply), ``expire_after_init`` (every session forgotten once ``initialized``
+    lands), ``ping`` (a ping sent on the stream of a ``tools/list`` under a session,
+    held until answered), ``stall`` (seconds to wait before answering, keyed by step:
+    ``list``, ``session-list``, ``initialize``, ``initialized``, ``answer``) and
+    ``delay`` (the same for every step)."""
 
     WAIT = 5
 
@@ -71,7 +81,11 @@ class _Server:
         self.init_error = False
         self.init_error_id = False
         self.init_status = None
+        self.init_reason = None
+        self.init_body = None
         self.session_list_error = None
+        self.session_list_body = None
+        self.session_list_raw = None
         self.initialized_status = 202
         self.session_list_status = None
         self.delete_status = 200
@@ -149,6 +163,15 @@ class _Server:
                 self.wfile.write(body)
                 self.wfile.flush()
 
+            def answer(self, content_type, body, headers=()):
+                self.send_response(200)
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def log_message(self, *_args):
                 pass
 
@@ -170,6 +193,15 @@ class _Server:
             return
         if method == "initialize":
             self.wait("initialize")
+            if self.init_reason is not None:
+                handler.send_response(self.init_status, self.init_reason)
+                handler.send_header("Mcp-Session-Id", self.issue)
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return
+            if self.init_body is not None:
+                handler.answer(*self.init_body, [("Mcp-Session-Id", self.issue)])
+                return
             if self.init_status is not None:
                 handler.reply(self.init_status)
                 return
@@ -181,8 +213,10 @@ class _Server:
                 headers.append(("Mcp-Session-Id", self.issue))
             if self.init_error or not isinstance(params.get("clientInfo"), dict):
                 handler.reply(200, {"jsonrpc": "2.0", "id": message["id"],
-                                    "error": {"code": -32602,
-                                              "message": "bad initialize"}}, headers)
+                                    "error": self.init_error
+                                    if isinstance(self.init_error, dict)
+                                    else {"code": -32602,
+                                          "message": "bad initialize"}}, headers)
                 return
             result = {"protocolVersion": self.offer or params["protocolVersion"],
                       "capabilities": {"tools": {}},
@@ -223,6 +257,12 @@ class _Server:
             if self.session_list_error is not None:
                 handler.reply(200, {"jsonrpc": "2.0", "id": message["id"],
                                     "error": self.session_list_error})
+                return
+            if self.session_list_body is not None:
+                handler.answer(*self.session_list_body)
+                return
+            if self.session_list_raw is not None:
+                handler.wfile.write(self.session_list_raw)
                 return
             if self.ping:
                 self.stream_with_ping(handler, message)
@@ -423,6 +463,161 @@ class SessionTests(unittest.TestCase):
                                  f"{REFUSED}; then server returned an error: "
                                  f"{{'code': -32603, 'message': 'boom'}}")
                 self.assertTrue(self.marked())
+
+    def _quoted(self, premarked: bool = False, **knobs) -> dict:
+        """The result of a round against a server issuing ``AWKWARD``, ``knobs`` turned
+        for that round only; ``premarked``, under a session kept from an earlier one.
+        No line of it, printed in the round or by the ender, holds any of the id."""
+        self.load(timeout="3")
+        self.upstream.sessions.clear()
+        self.upstream.issue = AWKWARD
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                if premarked:
+                    self.discovery.reconcile(self.entry)
+                for knob, value in knobs.items():
+                    setattr(self.upstream, knob, value)
+                since = len(self.upstream.requests)
+                result = self.discovery.reconcile(self.entry)
+                self.assertTrue(self.discovery.sessions._drain(5.0))
+        finally:
+            for knob in ("issue", *knobs):
+                setattr(self.upstream, knob, DEFAULTS[knob])
+        self.assertEqual("initialize" in self.upstream.methods(since), not premarked)
+        self._assert_no_part_of_the_id(out.getvalue())
+        return result
+
+    def _assert_no_part_of_the_id(self, text: str) -> None:
+        self.assertNotIn("sid-a", text)
+        self.assertNotIn("z" * 10, text)
+
+    def test_a_json_rpc_error_naming_the_id_shows_its_hash_everywhere(self):
+        error = {"code": -32603, "message": f"unknown session {AWKWARD}",
+                 "data": {AWKWARD: ["was", {"id": AWKWARD, "live": False}]}}
+        pushed = []
+
+        def urlopen(request, timeout):
+            pushed.append(json.loads(request.data))
+            return contextlib.nullcontext(io.BytesIO(b'{"ok": true}'))
+
+        status = (f"{REFUSED}; then server returned an error: {{'code': -32603, "
+                  f"'message': 'unknown session {AWKWARD_HASH}', 'data': "
+                  f"{{'{AWKWARD_HASH}': ['was', {{'id': '{AWKWARD_HASH}', "
+                  f"'live': False}}]}}}}")
+        for premarked in (False, True):
+            with self.subTest(premarked=premarked):
+                result = self._quoted(premarked, session_list_error=error)
+                self.assertEqual(result["status"], status)
+                self.assertTrue(self.marked())
+                self.assertEqual(self.discovery.format_report([result]), [
+                    f"tool-gateway: mcp-acme: NOT ENUMERATED — {status}"])
+                with mock.patch.object(self.discovery.urllib.request, "urlopen", urlopen):
+                    self.assertEqual(self.discovery.push_inventory([result]), "")
+                self._assert_no_part_of_the_id(json.dumps(pushed.pop()))
+
+    def test_a_json_rpc_error_whose_message_is_json_naming_the_id_shows_its_hash(self):
+        inner = json.dumps({"detail": f"no {AWKWARD}"})
+        self.assertNotIn(AWKWARD, inner)  # only its escaped form is there
+        result = self._quoted(session_list_error={"code": -32603, "message": inner})
+        self.assertEqual(
+            result["status"],
+            f"{REFUSED}; then server returned an error: {{'code': -32603, 'message': "
+            f"'{{\"detail\": \"no {AWKWARD_HASH}\"}}'}}")
+
+    def test_a_reply_that_is_no_message_shows_the_hash_of_the_id_it_names(self):
+        # The 200-character cut falls inside each id, and after the hash in its place.
+        prose = "p" * 185 + AWKWARD + " is gone"
+        said = "not an MCP reply — the server said: "
+        shown = f"{said}'{'p' * 185}{AWKWARD_HASH} is'"
+        plain, sse = "application/json", "text/event-stream"
+        broken = '{"pad": "' + "p" * 170 + '", "' + json.dumps(AWKWARD)[1:-1] + '" oops'
+        cases = {
+            "prose": ((plain, prose.encode()), shown),
+            "prose on a stream": ((sse, f"data: {prose}\n\n".encode()), shown),
+            "prose framed as a stream, not labelled one": (
+                (plain, f"data: {prose}\n\n".encode()), shown),
+            "broken JSON": ((plain, broken.encode()),
+                            f"{said}'{{\"pad\": \"{'p' * 170}\", \"{AWKWARD_HASH}\" oop'"),
+            "a JSON string": (
+                (plain, json.dumps("p" * 180 + AWKWARD).encode()),
+                f"not an MCP reply — expected a JSON object, the server sent str: "
+                f"'\"{'p' * 180}{AWKWARD_HASH}\"'"),
+            "prose, another id in the reply's header": (
+                (plain, prose.encode(), [("Mcp-Session-Id", "sid-other")]), shown),
+        }
+        for name, (body, reason) in cases.items():
+            with self.subTest(name):
+                result = self._quoted(session_list_body=body)
+                self.assertEqual(result["status"], f"{REFUSED}; then {reason}")
+        with self.subTest("initialize"):
+            result = self._quoted(init_body=(plain, prose.encode()))
+            self.assertEqual(result["status"],
+                             f"{REFUSED}; then initialize failed: {shown}")
+
+    def test_a_reply_that_is_not_http_shows_the_hash_of_the_id_it_names(self):
+        result = self._quoted(
+            session_list_raw=f"{'p' * 85} {AWKWARD}\r\n\r\n".encode())
+        self.assertEqual(
+            result["status"],
+            f"{REFUSED}; then not an HTTP reply from mcp-acme; the request was sent and "
+            f"may have run: BadStatusLine('{'p' * 85} {AWKWARD_HASH}\\r\\n')")
+
+    def test_a_reply_cut_short_under_a_session_is_counted_and_not_quoted(self):
+        body = f"no {AWKWARD}".encode()
+        result = self._quoted(session_list_raw=(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Content-Length: %d\r\n\r\n%s" % (len(body) + 7, body)))
+        self.assertEqual(
+            result["status"],
+            f"{REFUSED}; then not an HTTP reply from mcp-acme; the request was sent and "
+            f"may have run: IncompleteRead({len(body)} bytes read, 7 more expected)")
+
+    def test_a_failed_initialize_naming_the_id_it_issues_shows_its_hash(self):
+        named = {"code": -32602, "message": f"no {AWKWARD}"}
+        offered = "initialize offered protocol version {}, which the gateway does not speak"
+        cases = {
+            "HTTP error": (
+                {"init_status": 500, "init_reason": f"no {AWKWARD}"},
+                f"initialize failed: HTTP 500 from mcp-acme — 'no {AWKWARD_HASH}'"),
+            "JSON-RPC error": (
+                {"init_error": named, "init_error_id": True},
+                f"initialize was answered with an error: "
+                f"{{'code': -32602, 'message': 'no {AWKWARD_HASH}'}}"),
+            "version": ({"offer": f"v-{AWKWARD}"}, offered.format(f"'v-{AWKWARD_HASH}'")),
+            "version, a list": ({"offer": [f"v-{AWKWARD}"]},
+                                offered.format(f"['v-{AWKWARD_HASH}']")),
+        }
+        for name, (knobs, reason) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._quoted(**knobs)["status"],
+                                 f"{REFUSED}; then {reason}")
+
+    def test_an_error_nested_past_the_recursion_limit_is_quoted_to_a_fixed_depth(self):
+        deep = sys.getrecursionlimit() + 100
+        body = (b'{"jsonrpc": "2.0", "id": null, "error": {"code": -32603, "data": '
+                + b"[" * deep + json.dumps(AWKWARD).encode() + b"]" * deep + b"}}")
+        result = self._quoted(session_list_body=("application/json", body))
+        self.assertEqual(
+            result["status"],
+            f"{REFUSED}; then server returned an error: {{'code': -32603, 'data': "
+            f"{'[' * 19}'(nested too deeply to show)'{']' * 19}}}")
+
+    def test_redacted_copies_a_value_with_the_id_replaced_in_every_string(self):
+        redacted = self.discovery.sessions._redacted
+        value = {f"k-{AWKWARD}": [AWKWARD, 1, 1.5, True, None, {"n": f"<{AWKWARD}>"}],
+                 "other": "text"}
+        before = copy.deepcopy(value)
+        self.assertEqual(redacted(value, AWKWARD), {
+            f"k-{AWKWARD_HASH}": [AWKWARD_HASH, 1, 1.5, True, None,
+                                  {"n": f"<{AWKWARD_HASH}>"}],
+            "other": "text"})
+        self.assertEqual(value, before)
+        self.assertEqual(redacted(value, ""), value)
+        # With no id there is nothing to replace, and nothing is cut either.
+        self.assertEqual(redacted([[["x"]]], "", 1), [[["x"]]])
+        self.assertEqual(redacted([{"a": {}}, "x", 1], AWKWARD, 2),
+                         [{"a": "(nested too deeply to show)"}, "x", 1])
 
     def test_a_failure_under_a_session_keeps_its_kind(self):
         self.load(timeout="1")
@@ -1181,6 +1376,28 @@ class SessionEndingTests(unittest.TestCase):
         self.assertIn(sid_hash, lines[0])
         self.assertNotIn("sid-a", lines[0])
         self.assertNotIn("z" * 10, lines[0])
+
+    def test_a_delete_answered_with_no_http_shows_the_ids_hash_in_the_log(self):
+        # `repr` escapes the one and the 120-character cut falls inside the other, so
+        # `_run_end`'s own replacement, which comes after both, would find neither.
+        def echo(handler, sid):
+            handler.wfile.write(f"no session {sid}\r\n\r\n".encode("latin-1"))
+
+        self.upstream.delete_hook = echo
+        long, unspoken = "sid-" + "z" * 150, "sid\x85SECRET part"
+        self._open(sid=long)
+        logged = {long: ("left the roster", self._retire_and_drain([]))}
+        self.upstream.issue = unspoken
+        logged[unspoken] = ("a failed handshake: an id not visible ASCII",
+                            self._failed_handshake()[2])
+        for sid, (why, lines) in logged.items():
+            with self.subTest(sid):
+                digest = self._digest(sid)
+                self.assertEqual(lines, [
+                    f"tool-gateway: mcp-acme: could not end discovery session {digest} "
+                    f"(a hash of its id) after {why}: not an HTTP reply from mcp-acme; "
+                    f"the request was sent and may have run: BadStatusLine('no session "
+                    f"{digest}\\r\\n'); left to the server to expire"])
 
 
 if __name__ == "__main__":

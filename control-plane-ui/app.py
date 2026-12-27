@@ -30,8 +30,9 @@ policy writes it relays (an egress, repo or MCP tool rule, revoking an egress or
 block, enabling an MCP server that has allow rules). It therefore enforces four
 cheap, structural guards: the three every UI here installs from `guards.py` (a Host
 allowlist against DNS rebinding, the refusal of a cross-origin state change against
-CSRF, the refusal to be embedded against clickjacking; each is explained there),
-plus the relay allowlist:
+CSRF, and here a cross-origin read of the approvals stream too (`_SAME_ORIGIN_READS`),
+the refusal to be embedded against clickjacking; each is explained there), plus the
+relay allowlist:
 
   4. **Relay path allowlist** — the backend surface is NOT all equally suitable for
      a browser. `POST /authorize` is the proxy's decision endpoint; reaching it from
@@ -241,6 +242,12 @@ _RELAY_ROUTES = (
     ("POST", re.compile(r"^/api/saturation/ack$")),
 )
 
+# Relayed GETs refused cross-origin, as `guards.request_guard` refuses a state change.
+# The stream alone, because it never ends: a few held open by another page use up the
+# browser's connections to this host, and the operator's own page can no longer open
+# its feed. Every other relayed GET ends at once, so it holds nothing.
+_SAME_ORIGIN_READS = frozenset({"/approvals/stream"})
+
 # Provenance headers a CLIENT must never be able to set, because the backend reads
 # ACTOR_HEADER as this relay's own assertion about the browser. Stripped from every
 # inbound request before ACTOR_HEADER is re-added with the real peer address —
@@ -380,6 +387,12 @@ async def proxy(path: str, request: Request) -> Response:
     method = request.method.upper()
     if not _relay_allowed(method, upstream_path):
         return guards.refuse(NAME, f"{method} {upstream_path} is not a relayed path")
+    # Here and not in middleware, so it judges the path that is sent: `//approvals/stream`
+    # relays to the stream too.
+    if upstream_path in _SAME_ORIGIN_READS:
+        foreign = guards.cross_origin(request)
+        if foreign:
+            return guards.refuse(NAME, f"cross-origin read of {upstream_path} ({foreign})")
     peer = getattr(request.client, "host", None) or "unknown"
     req = _client.build_request(
         method, upstream_path,

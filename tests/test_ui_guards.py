@@ -182,10 +182,41 @@ class CrossOriginGuardTests(unittest.TestCase):
 
     def test_cross_site_GET_is_not_refused_by_the_origin_guard(self):
         # A cross-origin GET's response is unreadable without CORS headers (never
-        # sent), and the readable case is rebinding — already refused by Host.
+        # sent), and the readable case is rebinding — already refused by Host. The one
+        # GET refused is the approvals stream, by its route in control-plane-ui/app.py.
         self.assertEqual(
             self._guard(ok_host(headers={"sec-fetch-site": "cross-site"})),
             "REACHED-THE-APP")
+
+
+class CrossOriginAnswerTests(unittest.TestCase):
+    """``cross_origin`` itself, which a route may ask about a read: the header that
+    gives another origin away, or None. It judges no method."""
+
+    def test_its_own_page_and_no_browser_are_none(self):
+        for headers in ({}, {"sec-fetch-site": "same-origin"},
+                        {"sec-fetch-site": "Same-Origin"},
+                        {"origin": "http://127.0.0.1:28090"},
+                        # Sec-Fetch-Site decides when both are sent.
+                        {"sec-fetch-site": "same-origin", "origin": "null"}):
+            with self.subTest(headers=headers):
+                self.assertIsNone(guards.cross_origin(ok_host(headers=headers)))
+
+    def test_another_origin_is_the_header_that_shows_it(self):
+        own = "http://127.0.0.1:28090"
+        for headers, detail in (
+                ({"sec-fetch-site": "cross-site"}, "Sec-Fetch-Site: cross-site"),
+                ({"sec-fetch-site": "same-site", "origin": own},
+                 "Sec-Fetch-Site: same-site"),
+                ({"origin": "http://127.0.0.1:3000"}, "Origin: http://127.0.0.1:3000")):
+            with self.subTest(headers=headers):
+                self.assertEqual(guards.cross_origin(ok_host(headers=headers)), detail)
+
+    def test_the_guards_refusal_names_it(self):
+        resp = asyncio.run(GUARD(ok_host(
+            method="POST", headers={"sec-fetch-site": "same-site"}), passthrough))
+        self.assertEqual(resp.body, "refused by some-ui: cross-origin state change "
+                                    "(Sec-Fetch-Site: same-site)\n")
 
 
 class FramingGuardTests(unittest.TestCase):

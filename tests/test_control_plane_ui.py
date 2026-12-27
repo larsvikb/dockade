@@ -17,8 +17,8 @@ rebinding), the refusals of a cross-origin state change and of being embedded, a
 the security headers are ``ui-common/guards.py``'s, tested in
 ``tests/test_ui_guards.py``. Here: that this app installs them under its own name
 and allowlist, relays only an allowlist of backend paths (so ``POST /authorize`` is
-unreachable from a page), and replaces client-supplied provenance headers with the
-peer address it actually observed.
+unreachable from a page), refuses a cross-origin read of the approvals stream, and
+replaces client-supplied provenance headers with the peer address it actually observed.
 
 Dependency-free: like ``tests/_loader.py`` we stub the third-party imports
 (``httpx``, the ``fastapi``/``starlette`` bits) before loading the module by path.
@@ -428,6 +428,55 @@ class BackendUnreachableTests(unittest.TestCase):
         resp = self._proxy_with_dead_backend("authorize", "POST")
         self.assertEqual(resp.status_code, 403)
         self.assertEqual(_sent, {}, "must not reach the backend at all")
+
+
+class StreamCrossOriginTests(unittest.TestCase):
+    """The approvals stream never ends, so another page could hold enough of them open
+    to use up the browser's connections to this host, and the operator's page could not
+    open its own. It is refused cross-origin, as a state change is."""
+
+    def _proxy(self, headers, path="approvals/stream"):
+        _sent.clear()
+        return asyncio.run(ui.proxy(path, ok_host(headers=headers)))
+
+    def _assert_refused(self, resp, detail):
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(resp.body, "refused by control-plane-ui: cross-origin read of "
+                                    f"/approvals/stream ({detail})\n")
+        self.assertEqual(_sent, {}, "must not open a backend stream")
+
+    def test_another_origin_is_refused_via_sec_fetch_site(self):
+        for site in ("cross-site", "same-site", "none"):
+            with self.subTest(site=site):
+                self._assert_refused(self._proxy({"sec-fetch-site": site}),
+                                     f"Sec-Fetch-Site: {site}")
+
+    def test_another_origin_is_refused_via_the_origin_header(self):
+        self._assert_refused(self._proxy({"origin": "http://127.0.0.1:3000"}),
+                             "Origin: http://127.0.0.1:3000")
+
+    def test_the_page_itself_and_a_caller_that_is_no_browser_are_relayed(self):
+        for headers in ({"sec-fetch-site": "same-origin"},
+                        {"origin": "http://127.0.0.1:28090"}, {}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self._proxy(headers).status_code, 200)
+                self.assertEqual(_sent["url"],
+                                 "http://control-plane:8090/approvals/stream")
+
+    def test_a_doubled_slash_does_not_get_past_it(self):
+        # Captured with its second slash, and relayed to the stream all the same.
+        self._assert_refused(
+            self._proxy({"sec-fetch-site": "cross-site"}, "/approvals/stream"),
+            "Sec-Fetch-Site: cross-site")
+
+    def test_every_other_relayed_read_is_left_alone(self):
+        # Each ends at once, so it holds no connection, and its answer is unreadable
+        # from another origin.
+        for path in ("api/audit", "api/config"):
+            with self.subTest(path=path):
+                resp = self._proxy({"sec-fetch-site": "cross-site"}, path)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(_sent["url"], f"http://control-plane:8090/{path}")
 
 
 class RelayHostPinningTests(unittest.TestCase):

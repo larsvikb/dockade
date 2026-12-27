@@ -82,7 +82,9 @@ def allowed_hostnames(variable: str, default: str) -> frozenset[str]:
 # Methods that CHANGE STATE, so cross-origin callers must be refused. GET is left
 # to the Host guard alone: a cross-origin GET's response is unreadable without CORS
 # headers (which no UI here sends), and the readable case IS rebinding, which
-# guard 1 already blocks.
+# guard 1 already blocks. A GET that never ends does harm unread, by holding its
+# connection; the one relayed is refused by its own route (`_SAME_ORIGIN_READS` in
+# control-plane-ui/app.py).
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # Fetch destinations that mean "this response is being EMBEDDED in another page".
@@ -178,6 +180,33 @@ def refuse(name: str, detail: str) -> PlainTextResponse:
                              status_code=403)
 
 
+def cross_origin(request: Request) -> str | None:
+    """The header that shows ``request`` comes from another origin, as a refusal's
+    detail, or None when it is this UI's own page or no browser at all.
+
+    Prefers Sec-Fetch-Site when the browser sends it: it states the relationship
+    directly and, like Host and Origin, JS cannot forge it. Absent (older browser, or a
+    non-browser client) it falls back to Origin. BOTH absent is taken as no browser
+    making this request, so it passes, which is also what keeps curl/scripting
+    usable. That holds for a state change, not for a GET: browsers send no Origin on a
+    `no-cors` GET or a navigation, so without Sec-Fetch-Site (an older browser, or a UI
+    served over plain HTTP under a name that is not localhost) a foreign read looks like
+    curl and passes."""
+    site = (request.headers.get("sec-fetch-site") or "").lower()
+    if site:
+        return None if site == "same-origin" else f"Sec-Fetch-Site: {site}"
+    # The FULL authority, not the hostname: `localhost:3000` is on the allowlist's
+    # hostname and is a different origin, and a page the agent wrote into the workspace
+    # is one dev-server away from being served there. Compared against the request's own
+    # Host rather than the allowlist, so the question is "is this page us" and not "is
+    # this page on a name we answer to". Scheme is not compared: a UI serves one scheme
+    # on the port, so nothing else can share the authority.
+    origin = request.headers.get("origin")
+    if origin and _authority_of(origin) != _authority_of(request.headers.get("host")):
+        return f"Origin: {origin}"
+    return None
+
+
 def request_guard(name: str, allowed: frozenset[str]):
     """Host + framing + cross-origin guards for the UI ``name``, answering to the
     hostnames in ``allowed``: the middleware `install` registers."""
@@ -195,28 +224,9 @@ def request_guard(name: str, allowed: frozenset[str]):
             return refuse(name, f"refusing to be embedded (Sec-Fetch-Dest: {dest}) — "
                                 f"clickjacking of this page's buttons")
         if request.method.upper() in _UNSAFE_METHODS:
-            # Prefer Sec-Fetch-Site when the browser sends it: it states the
-            # relationship directly and, like Host and Origin, JS cannot forge it.
-            # Absent (older browser, or a non-browser client) fall back to Origin. BOTH
-            # absent means no browser is making this request, so there is no CSRF to
-            # prevent — let it through, which is also what keeps curl/scripting usable.
-            site = (request.headers.get("sec-fetch-site") or "").lower()
-            if site:
-                if site != "same-origin":
-                    return refuse(name,
-                                  f"cross-origin state change (Sec-Fetch-Site: {site})")
-            else:
-                # The FULL authority, not the hostname: `localhost:3000` is on the
-                # allowlist's hostname and is a different origin, and a page the agent
-                # wrote into the workspace is one dev-server away from being served
-                # there. Compared against the request's own Host rather than the
-                # allowlist, so the question is "is this page us" and not "is this page
-                # on a name we answer to". Scheme is not compared: a UI serves one
-                # scheme on the port, so nothing else can share the authority.
-                origin = request.headers.get("origin")
-                if origin and (_authority_of(origin)
-                               != _authority_of(request.headers.get("host"))):
-                    return refuse(name, f"cross-origin state change (Origin: {origin})")
+            foreign = cross_origin(request)
+            if foreign:
+                return refuse(name, f"cross-origin state change ({foreign})")
         return await call_next(request)
 
     return _guard

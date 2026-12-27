@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """The approval queue and ``resolve`` — the endpoint that turns a held request into
-allowed egress, and a tool ask into an approved call.
+allowed egress, a held push into an allowed one, and a tool ask into an approved call.
 
 The UI reads the queue from /approvals/stream and answers with POST
 /approvals/{id}/resolve, both relayed by control-plane-ui. GET /approvals is the same
@@ -20,6 +20,8 @@ pinned values (for good, or for ``policy.PIN_LEASE_SECONDS``), or refused:
 
 A repo card, a held git fetch, is answered as an egress card is but with no
 allow-once: ``REPO_ACTIONS``, over the repo's ``policy._repo_candidates``.
+
+A push card, a held git push, is answered for this push alone: ``PUSH_ACTIONS``.
 """
 from __future__ import annotations
 
@@ -40,17 +42,18 @@ router = APIRouter()
 
 
 class ResolveRequest(BaseModel):
-    # EGRESS_ACTIONS, REPO_ACTIONS on a repo card, or TOOL_ACTIONS on a tool ask.
+    # EGRESS_ACTIONS, REPO_ACTIONS on a repo card, PUSH_ACTIONS on a push card, or
+    # TOOL_ACTIONS on a tool ask.
     action: str
     # Which pattern a `*_persist` action writes: one of the approval's
     # ``policy._persist_candidates``, or a repo card's ``policy._repo_candidates``, the
     # narrowest (the exact host or repo) if omitted. Ignored by every other egress or
-    # repo action; refused on a tool ask.
+    # repo action; refused on a tool ask and on a push card.
     pattern: str | None = None
     # Which fields a pinning action (``PIN_ACTIONS``) pins: NAMES only, each one of
     # the ask's ``policy._pin_candidates``. The values are copied from the stored ask,
-    # never taken from here. Refused on a tool ask's other actions and on a repo card;
-    # an egress card has none.
+    # never taken from here. Refused on a tool ask's other actions and on a repo or push
+    # card; an egress card has none.
     pins: list[str] | None = None
 
 
@@ -80,9 +83,13 @@ def approvals() -> dict:
 #: plan: one fetch is an advertisement and one or more POSTs, so a one-request allow
 #: does not fit it, and the shortest allow is a repo lease. `deny_once` stays, since
 #: refusing one fetch fits it whole (control-plane/DESIGN.md, "The repo surface").
+#:
+#: The push set is this push or not: nothing standing grants one, so no lease and no
+#: rule (control-plane/DESIGN.md, "The push surface").
 EGRESS_ACTIONS = ("allow_once", "allow_lease", "allow_persist",
                   "deny_once", "deny_persist")
 REPO_ACTIONS = ("allow_lease", "allow_persist", "deny_once", "deny_persist")
+PUSH_ACTIONS = ("allow_once", "deny_once")
 TOOL_ACTIONS = ("allow", "allow_pinned", "allow_pinned_lease", "deny")
 PIN_ACTIONS = ("allow_pinned", "allow_pinned_lease")
 
@@ -121,20 +128,24 @@ _STREAM_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 
 @router.post("/approvals/{approval_id}/resolve")
 def resolve(approval_id: str, req: ResolveRequest, request: Request) -> JSONResponse:
-    """One endpoint, three surfaces, dispatched on which table holds the id.
+    """One endpoint, four surfaces, dispatched on which table holds the id.
 
     The queue is merged (``holds._pending_payload``), so the id is all the client
     sends back, and it is enough: an id belongs to exactly one table, so nothing in
     the body is trusted to say which kind of card this is. The tool half is
-    ``_resolve_tool_ask_request`` and the repo half ``_resolve_repo_request``, so the
-    egress path below reads straight through."""
+    ``_resolve_tool_ask_request``, the repo half ``_resolve_repo_request`` and the push
+    half ``_resolve_push_request``, so the egress path below reads straight through."""
     if holds._get_tool_ask(approval_id) is not None:
         return _resolve_tool_ask_request(approval_id, req, request)
     with store._connect() as conn:
         repo_card = conn.execute("SELECT 1 FROM repo_approvals WHERE id=?",
                                  (approval_id,)).fetchone()
+        push_card = conn.execute("SELECT 1 FROM push_approvals WHERE id=?",
+                                 (approval_id,)).fetchone()
     if repo_card is not None:
         return _resolve_repo_request(approval_id, req, request)
+    if push_card is not None:
+        return _resolve_push_request(approval_id, req, request)
     # Normalised the way the tool path normalises its action, so a client that sends
     # `Allow_Once ` is refused for being unknown rather than for its spelling.
     action = (req.action or "").strip().lower()
@@ -438,6 +449,56 @@ def _resolve_repo_request(approval_id: str, req: ResolveRequest,
                          "leased": lease_expires_at is not None,
                          "lease_expires_at": lease_expires_at,
                          "client_class": client_class if persist or lease else None})
+
+
+def _resolve_push_request(approval_id: str, req: ResolveRequest,
+                          request: Request) -> JSONResponse:
+    """Answer a push card: this push, or not. As on the repo half, this writes the
+    durable row and wakes the waiter, which writes the audit row
+    (``holds._authorize_push``), and a refusal leaves the card pending.
+
+    An allow mints the push's result token in the same write, so a card has one exactly
+    when it was allowed."""
+    action = (req.action or "").strip().lower()
+    if action not in PUSH_ACTIONS:
+        return JSONResponse(
+            {"ok": False,
+             "detail": f"action must be one of {', '.join(PUSH_ACTIONS)} for a push "
+                       f"card, not {action!r}; nothing standing grants a push",
+             "actions": list(PUSH_ACTIONS)}, status_code=400)
+    if (getattr(req, "pattern", None) or "").strip() or getattr(req, "pins", None):
+        # Refused, not ignored: it means a caller that thinks it is writing policy.
+        return JSONResponse(
+            {"ok": False, "detail": "a push card takes no pattern and no pins; its "
+                                    "answer covers this push alone"}, status_code=400)
+    allowed = action == "allow_once"
+    actor = provenance._actor(request)
+
+    with holds._LOCK:
+        event = holds._PENDING_EVENTS.get(approval_id)
+    if event is None:
+        return JSONResponse(
+            {"ok": False, "detail": "not pending (expired or already resolved)"},
+            status_code=409)
+    with store._connect() as conn:
+        updated = conn.execute(
+            "UPDATE push_approvals SET status=?, resolved_at=?, resolved_by=?, "
+            "result_token=? WHERE id=? AND status='pending'",
+            ("allowed" if allowed else "denied", time.time(), actor,
+             store._new_resume_token() if allowed else None, approval_id)).rowcount
+        row = conn.execute("SELECT repo, ref FROM push_approvals WHERE id=?",
+                           (approval_id,)).fetchone()
+        conn.commit()
+    if not updated:
+        return JSONResponse(
+            {"ok": False, "detail": "raced — no longer pending"}, status_code=409)
+    with holds._LOCK:
+        holds._close_group_locked(approval_id)
+        if approval_id in holds._PENDING_EVENTS:
+            event.set()
+    return JSONResponse({"ok": True, "kind": "push",
+                         "outcome": "allow" if allowed else "deny",
+                         "repo": row["repo"], "ref": row["ref"]})
 
 
 def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,

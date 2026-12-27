@@ -101,6 +101,7 @@ def _clear_all():
         conn.execute("DELETE FROM repo_rules")
         conn.execute("DELETE FROM repo_leases")
         conn.execute("DELETE FROM repo_approvals")
+        conn.execute("DELETE FROM push_approvals")
         conn.execute("DELETE FROM audit")
         conn.commit()
     cp.holds._PENDING_EVENTS.clear()
@@ -12078,8 +12079,11 @@ class ApiSurfaceSplitTests(unittest.TestCase):
     AUTHORIZE_ROUTES: ClassVar[set] = {("POST", "/authorize"),
                                        ("GET", "/healthz")}
     #: Everything the git service's bridge may serve. /git/authorize answers a
-    #: fetch policy question; /healthz is the shared probe.
+    #: fetch policy question and /git/push raises a push's card, granting nothing
+    #: itself; /healthz is the shared probe. How a push ended is no route: ingest
+    #: drains it from the service's own file.
     GIT_ROUTES: ClassVar[set] = {("POST", "/git/authorize"),
+                                 ("POST", "/git/push"),
                                  ("GET", "/healthz")}
     #: Everything the gateway-facing listener may serve: decide a call, read the
     #: roster, claim an ask a human approved, withdraw one the agent no longer wants,
@@ -12107,7 +12111,7 @@ class ApiSurfaceSplitTests(unittest.TestCase):
     def test_the_tool_listener_serves_exactly_its_six_routes(self):
         self.assertEqual(_routes(cp.tool_app), self.TOOL_ROUTES)
 
-    def test_the_git_listener_serves_exactly_two_routes(self):
+    def test_the_git_listener_serves_exactly_three_routes(self):
         self.assertEqual(_routes(cp.git_app), self.GIT_ROUTES)
 
     def test_the_enforcer_bridges_share_nothing_but_healthz(self):
@@ -13577,9 +13581,8 @@ class RunFirstMigrationTests(_FreshStoreTestCase):
                                 f"PRAGMA index_list({table})")))
                     for table in ("tool_rules", "tool_approvals")}
 
-    def test_v19_is_the_current_step(self):
-        self.assertEqual(cp.store.SCHEMA_VERSION, 19)
-        self.assertEqual(cp.store._STEPS[-1][:2],
+    def test_v19_is_the_nineteenth_step(self):
+        self.assertEqual(cp.store._STEPS[18][:2],
                          (19, "run then ask: run_first and the held result"))
 
     def test_the_flag_is_off_and_the_columns_null_and_the_rows_kept(self):
@@ -13594,7 +13597,8 @@ class RunFirstMigrationTests(_FreshStoreTestCase):
             version = conn.execute("PRAGMA user_version").fetchone()[0]
         self.assertEqual((rule, ask, version),
                          (("get_me", "ask", 0),
-                          ("a1", "pending", None, None, None, None), 19))
+                          ("a1", "pending", None, None, None, None),
+                          cp.store.SCHEMA_VERSION))
 
     def test_a_migrated_and_a_fresh_store_agree(self):
         self._v18_store("run-first-agree-migrated.db")
@@ -14387,6 +14391,676 @@ class RepoSurfaceMigrationTests(_FreshStoreTestCase):
             conn.execute("INSERT INTO repo_leases(repo, client_class, approval_id, "
                          "created_at, expires_at, granted_by) VALUES "
                          "('github.com/a/b', 'sandbox', 'c', 0, 'soon', 'g')")
+
+
+# ── the push surface ─────────────────────────────────────────────────────────
+
+BRANCH = "refs/heads/task-1-widgets"
+OLD, NEW, NEWER, ZERO = "a" * 40, "b" * 40, "c" * 40, "0" * 40
+#: Two code units no UTF-8 string has, and a character that costs JSON the most.
+LONE, ASTRAL = "\ud800", "\U0001f600"
+
+
+def _push(**over):
+    """The body of a well-formed ``POST /git/push``, as the git service would send it;
+    ``ref``, ``old`` and ``new`` go on its one update."""
+    update = {"ref": BRANCH, "old": OLD, "new": NEW}
+    update.update({k: over.pop(k) for k in ("ref", "old", "new") if k in over})
+    return {"client": CLASS_IP, "repo": REPO, "updates": [update],
+            "default_branch": "trunk", "force": False, "commits": 3,
+            "subjects": ["Add the widget", "Test it"],
+            "diffstat": {"files": 4, "insertions": 10, "deletions": 2,
+                         "paths": [{"path": "widget.py", "insertions": 9,
+                                    "deletions": 2},
+                                   {"path": "logo.png", "insertions": None,
+                                    "deletions": None}]},
+            **over}
+
+
+def _push_rows():
+    with cp.store._connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM push_approvals ORDER BY ts")]
+
+
+def _push_cards():
+    return [c for c in cp.holds._pending_payload()["holds"] if c["kind"] == "push"]
+
+
+class _PushCase(_CPTestCase):
+    audits = True
+
+    def setUp(self):
+        super().setUp()
+        saved = cp.holds.HOLD_TIMEOUT
+        self.addCleanup(setattr, cp.holds, "HOLD_TIMEOUT", saved)
+        for cap in ("MAX_PENDING", "MAX_WAITERS", "MAX_PENDING_PER_CLIENT"):
+            self.addCleanup(setattr, cp.holds, cap, getattr(cp.holds, cap))
+        cp.holds.HOLD_TIMEOUT = 5.0
+        name = cp.ingest.GIT_PUSH_STREAM.name
+        cp.ingest._owed.pop(name, None)
+        self.addCleanup(cp.ingest._owed.pop, name, None)
+
+    @staticmethod
+    def _ask(**over):
+        return cp.api_git.git_push(cp.api_git.GitPushRequest(**_push(**over)))
+
+    @staticmethod
+    def _owed():
+        return cp.ingest._owed.get(cp.ingest.GIT_PUSH_STREAM.name, 0)
+
+    @contextlib.contextmanager
+    def _held(self, **over):
+        """A push waiting on its card: yields (card, answers), once its hold row, which
+        follows the card, is written too; ``answers`` fills once it returns. Whatever is
+        still pending at the end is denied."""
+        before = {c["id"] for c in _push_cards()}
+        answers = []
+        thread = threading.Thread(target=lambda: answers.append(self._ask(**over)))
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            new = []
+            while not new and time.monotonic() < deadline and thread.is_alive():
+                audited = {r["approval_id"] for r in self._audit()}
+                new = [c for c in _push_cards()
+                       if c["id"] not in before and c["id"] in audited]
+                time.sleep(0.01)
+            self.assertEqual(len(new), 1, answers)
+            yield new[0], answers
+        finally:
+            for card in _push_cards():
+                if card["id"] not in before:
+                    _resolve(card["id"], "deny_once")
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+
+    @staticmethod
+    def _audit():
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT kind, stage, host, repo, client, client_class, actor, "
+                "approval_id, reason FROM audit ORDER BY id")]
+
+    def _refused(self, why, **over):
+        """Ask, and hold the answer to a refusal at once: no card, no owed line, and
+        one audited deny whose reason is the answer's. Returns the row."""
+        before = len(self._audit())
+        started = time.monotonic()
+        answer = self._ask(**over)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual((answer.decision, answer.refusal, answer.result_token),
+                         ("deny", "policy", None))
+        self.assertIn(why, answer.reason)
+        self.assertEqual(self._owed(), 0)
+        rows = self._audit()[before:]
+        self.assertEqual([(r["kind"], r["stage"], r["host"], r["reason"])
+                          for r in rows],
+                         [("deny", "git-push", "github.com", answer.reason)])
+        return rows[0]
+
+
+class PushHoldTests(_PushCase):
+    """``POST /git/push``: every push held, for one answer that covers it alone."""
+
+    WORDS = f"{BRANCH} {OLD}..{NEW} (fast-forward)"
+
+    def test_each_answer_releases_the_push_and_is_audited(self):
+        for action, decision, refusal, why in (
+                ("allow_once", "allow", None, "human approval (this push only)"),
+                ("deny_once", "deny", "policy", "human rejection (this push only)")):
+            with self.subTest(action=action):
+                _clear_all()
+                with self._held() as (card, answers):
+                    self.assertEqual(answers, [])
+                    self.assertEqual(_resolve(card["id"], action).body,
+                                     {"ok": True, "kind": "push", "outcome": decision,
+                                      "repo": REPO, "ref": BRANCH})
+                [answer] = answers
+                self.assertEqual((answer.decision, answer.refusal, answer.id,
+                                  answer.reason),
+                                 (decision, refusal, card["id"], f"{self.WORDS}: {why}"))
+                where = {"stage": "git-push", "host": "github.com", "repo": REPO,
+                         "client": CLASS_IP, "client_class": CLASS,
+                         "approval_id": card["id"]}
+                self.assertEqual(self._audit(), [
+                    {**where, "kind": "hold", "actor": None,
+                     "reason": f"{self.WORDS}: held for approval"},
+                    {**where, "kind": decision, "reason": answer.reason,
+                     "actor": cp.provenance._actor(_FakeRequest())}])
+                self.assertEqual(cp.holds._PENDING_EVENTS, {})
+                self.assertEqual(cp.holds._GROUPS, {})
+                self.assertEqual(_push_cards(), [])
+                [row] = _push_rows()
+                # Minted by the allow and handed over with it; a deny mints none.
+                if decision == "allow":
+                    self.assertRegex(answer.result_token, r"^[0-9a-f]{32}$")
+                self.assertEqual(row["result_token"], answer.result_token)
+                self.assertEqual(answer.result_token is not None, decision == "allow")
+
+    def test_only_an_allow_owes_a_result_line(self):
+        for action, owed in (("deny_once", 0), ("allow_once", 1)):
+            with self.subTest(action=action):
+                with self._held() as (card, _):
+                    _resolve(card["id"], action)
+                self.assertEqual(self._owed(), owed)
+
+    def test_an_unanswered_push_default_denies(self):
+        cp.holds.HOLD_TIMEOUT = 0.05
+        answer = self._ask()
+        self.assertEqual((answer.decision, answer.refusal, answer.result_token),
+                         ("deny", "unanswered", None))
+        [row] = _push_rows()
+        self.assertEqual((row["status"], row["id"]), ("expired", answer.id))
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual(_push_cards(), [])
+        self.assertEqual([(r["kind"], r["approval_id"], r["reason"])
+                          for r in self._audit()],
+                         [("hold", row["id"], f"{self.WORDS}: held for approval"),
+                          ("deny", row["id"], f"{self.WORDS}: no decision within hold "
+                                              f"timeout — default-deny")])
+        self.assertEqual(cp.holds._PENDING_EVENTS, {})
+        self.assertEqual(self._owed(), 0)
+
+    def test_the_waiter_that_wins_the_expiry_closes_the_card(self):
+        # Before its slot is given back, so an identical push meanwhile raises a card of
+        # its own rather than being refused by one already decided.
+        cp.holds.HOLD_TIMEOUT = 0.05
+        with mock.patch.object(cp.holds, "_release_hold"):
+            self._ask()
+        self.assertEqual(cp.holds._GROUPS, {})
+
+    def test_the_answer_closes_the_card_before_its_waiter_wakes(self):
+        for action in cp.api_approvals.PUSH_ACTIONS:
+            with (self.subTest(action=action),
+                  mock.patch.object(cp.holds, "_release_hold"),
+                  self._held() as (card, _)):
+                self.assertIn(card["id"], cp.holds._GROUPS.values())
+                _resolve(card["id"], action)
+                self.assertNotIn(card["id"], cp.holds._GROUPS.values())
+
+    def test_the_glance_splits_answered_pushes_and_folds_retried_ones(self):
+        # Two allows of one update are two grants, and so are their results. The holds
+        # and denies fold: a retrying agent raises a card per try.
+        allowed = []
+        for action in ("allow_once", "allow_once", "deny_once", "deny_once"):
+            with self._held() as (card, _):
+                _resolve(card["id"], action)
+            if action == "allow_once":
+                allowed.append(card["id"])
+        with cp.store._connect() as conn:
+            for card_id in (*allowed, None, None):
+                conn.execute(
+                    "INSERT INTO audit(ts, kind, stage, host, status, approval_id) "
+                    "VALUES (?, 'outcome', 'git-push-result', 'github.com', 'pushed', ?)",
+                    (time.time(), card_id))
+                # A fetch allowed under a card of its own is no push, and folds.
+                conn.execute(
+                    "INSERT INTO audit(ts, kind, stage, host, repo, approval_id) "
+                    "VALUES (?, 'allow', 'git-advertise', 'github.com', ?, ?)",
+                    (time.time(), REPO, card_id))
+            conn.commit()
+            rows = cp.audit.grouped(conn, 50, cp.audit.parse(), 500)
+        fetches = [r["n"] for r in rows if r["stage"] == "git-advertise"]
+        self.assertEqual(fetches, [4])
+        self.assertEqual(sorted((r["kind"], r["n"]) for r in rows
+                                if r["stage"] != "git-advertise"),
+                         [("allow", 1), ("allow", 1), ("deny", 2), ("hold", 4),
+                          ("outcome", 1), ("outcome", 1), ("outcome", 2)])
+
+    def test_every_kind_of_update_gets_a_card(self):
+        for name, over, words in (
+                ("new branch", {"old": ZERO}, f"{BRANCH} {ZERO}..{NEW} (new branch)"),
+                ("forced", {"force": True}, f"{BRANCH} {OLD}..{NEW} (force)"),
+                ("sha256", {"old": "a" * 64, "new": "b" * 64},
+                 f"{BRANCH} {'a' * 64}..{'b' * 64} (fast-forward)"),
+                ("sha256, new branch", {"old": "0" * 64, "new": "b" * 64},
+                 f"{BRANCH} {'0' * 64}..{'b' * 64} (new branch)"),
+                ("near main", {"ref": "refs/heads/maintenance"}, "refs/heads/maintenance"),
+                ("main as a last part", {"ref": "refs/heads/x/main"}, "refs/heads/x/main"),
+                ("near the default", {"ref": "refs/heads/task-1-trunk"},
+                 "refs/heads/task-1-trunk")):
+            with self.subTest(name), self._held(**over) as (card, _):
+                self.assertTrue(self._audit()[-1]["reason"].startswith(words))
+                self.assertEqual((card["force"], card["new_branch"]),
+                                 (name == "forced", "new branch" in name))
+
+    def test_an_unclassified_client_gets_a_card_it_can_be_allowed_on(self):
+        # Unlike a fetch's: allow-once needs no class to scope a grant to.
+        for client in ("10.9.9.9", None):
+            with self.subTest(client=client):
+                with self._held(client=client) as (card, answers):
+                    self.assertEqual((card["client"], card["client_class"]),
+                                     (client, cp.policy.UNCLASSIFIED))
+                    _resolve(card["id"], "allow_once")
+                self.assertEqual(answers[0].decision, "allow")
+
+    def test_a_push_already_waiting_is_refused_naming_its_card(self):
+        # One card, one result: the second waiter of a joined card would push the same
+        # commit again.
+        with self._held() as (card, answers):
+            row = self._refused(card["id"])
+            self.assertEqual(row["approval_id"], card["id"])
+            self.assertTrue(row["reason"].startswith(f"{self.WORDS}: "))
+            self.assertEqual(self._ask().id, card["id"])
+            # It took no worker, is no cap's refusal, and left the first one waiting.
+            self.assertEqual(cp.holds._PENDING_WAITERS, {card["id"]: 1})
+            self.assertEqual(cp.holds._SATURATION["count"], 0)
+            self.assertEqual(answers, [])
+            self.assertEqual(len(_push_rows()), 1)
+        # Answered, the card no longer stands in the way.
+        with self._held() as (again, _):
+            self.assertNotEqual(again["id"], card["id"])
+
+    def test_any_other_push_gets_a_card_of_its_own(self):
+        others = ({"new": NEWER}, {"old": NEWER},
+                  {"ref": "refs/heads/Task-1-widgets"}, {"repo": f"{REPO}-2"},
+                  {"client": OTHER_IP})
+        cp.holds.MAX_PENDING_PER_CLIENT = 0
+        with self._held() as (first, _):
+            for over in others:
+                with self.subTest(over), self._held(**over) as (card, _):
+                    self.assertNotEqual(card["id"], first["id"])
+
+    def test_over_a_cap_it_is_busy_and_audited_with_no_card(self):
+        cp.holds.MAX_PENDING = 0
+        answer = self._ask()
+        self.assertEqual((answer.decision, answer.refusal, answer.id),
+                         ("deny", "busy", None))
+        self.assertEqual(_push_rows(), [])
+        [row] = self._audit()
+        self.assertEqual((row["kind"], row["stage"], row["approval_id"], row["reason"]),
+                         ("deny", "git-push", None, answer.reason))
+        self.assertTrue(row["reason"].startswith(
+            f"{self.WORDS}: hold capacity exceeded (global cards)"))
+        self.assertEqual(cp.holds._SATURATION["last_host"], REPO)
+
+    def test_a_repo_card_on_the_same_repo_is_never_met(self):
+        _repo_hold()
+        with self._held() as (card, _):
+            self.assertNotEqual(card["id"], "repo-1")
+
+
+class PushNoWideningTests(_PushCase):
+    """No grant to fetch is one to push, and a push card grants nothing standing."""
+
+    def test_an_allow_rule_and_a_live_lease_leave_a_push_held(self):
+        _set_repo_rules([(REPO, "allow"), ("github.com/acme/*", "allow")])
+        _set_repo_lease()
+        with self._held() as (card, answers):
+            time.sleep(0.05)
+            self.assertEqual(answers, [])
+            self.assertEqual([c["id"] for c in _push_cards()], [card["id"]])
+
+    def test_no_other_answer_is_taken_and_the_card_stays_pending(self):
+        with self._held() as (card, _):
+            for action, fields in (
+                    ("allow_lease", {}), ("allow_persist", {}), ("deny_persist", {}),
+                    ("allow", {}), ("deny", {}), ("allow_pinned", {"pins": ["ref"]}),
+                    ("", {}), (None, {}),
+                    ("allow_once", {"pattern": REPO}), ("allow_once", {"pins": ["ref"]}),
+                    ("deny_once", {"pattern": REPO})):
+                with self.subTest(action=action, **fields):
+                    resp = _resolve(card["id"], action, **fields)
+                    self.assertEqual(resp.status_code, 400)
+                    if not fields:
+                        self.assertEqual(resp.body["actions"],
+                                         ["allow_once", "deny_once"])
+                    self.assertEqual(_push_rows()[0]["status"], "pending")
+        self.assertEqual((_repo_rows("repo_rules"), _repo_rows("repo_leases")), ([], []))
+
+    def test_an_answer_writes_no_rule_and_no_lease(self):
+        with self._held() as (card, _):
+            self.assertTrue(_resolve(card["id"], " Allow_Once ").body["ok"])
+        self.assertEqual((_repo_rows("repo_rules"), _repo_rows("repo_leases")), ([], []))
+        self.assertEqual(cp.holds._authorize_repo(
+            CLASS_IP, REPO, "git-upload-pack", "upload").decision, "deny")
+
+    def test_a_card_is_answered_once(self):
+        with self._held() as (card, _):
+            _resolve(card["id"], "allow_once")
+        [before] = _push_rows()
+        self.assertEqual(_resolve(card["id"], "deny_once").status_code, 409)
+        self.assertEqual(_push_rows(), [before])
+
+    def test_an_answer_that_loses_the_race_changes_nothing(self):
+        # The waiter's expiry committed between the event lookup and the write.
+        with self._held() as (card, _):
+            with cp.store._connect() as conn:
+                conn.execute("UPDATE push_approvals SET status='expired'")
+                conn.commit()
+            resp = _resolve(card["id"], "allow_once")
+            self.assertEqual((resp.status_code, resp.body["detail"]),
+                             (409, "raced — no longer pending"))
+            [row] = _push_rows()
+            self.assertEqual((row["status"], row["result_token"]), ("expired", None))
+            cp.holds._PENDING_EVENTS[card["id"]].set()
+
+
+class PushRefusalTests(_PushCase):
+    """What is refused whatever the push claims about itself, with no card."""
+
+    def tearDown(self):
+        self.assertEqual(_push_rows(), [])
+        self.assertEqual(cp.holds._PENDING_EVENTS, {})
+        super().tearDown()
+
+    def test_a_protected_ref_is_never_held(self):
+        protected = "main and the default branch are never pushed to"
+        for ref, default in (("refs/heads/main", "trunk"), ("refs/heads/MAIN", "trunk"),
+                             ("refs/heads/trunk", "trunk"), ("refs/heads/Trunk", "trunk"),
+                             ("refs/heads/trunk", "Trunk"), ("refs/heads/main", "main"),
+                             # KELVIN SIGN, which case-folds to `k`.
+                             ("refs/heads/trun\u212a", "trunk")):
+            with self.subTest(ref=ref, default=default):
+                row = self._refused(protected, ref=ref, default_branch=default)
+                self.assertTrue(row["reason"].startswith(f"{ref} {OLD}..{NEW} (fast-"))
+                self.assertIsNone(row["approval_id"])
+
+    def test_anything_but_a_branch_is_refused(self):
+        for ref in ("refs/tags/v1", "refs/notes/x", "refs/head/x", "HEAD", "main",
+                    "Refs/Heads/x", "", " refs/heads/x"):
+            with self.subTest(ref=ref):
+                self._refused("only a branch", ref=ref)
+
+    def test_a_deletion_is_refused(self):
+        for new in (ZERO, "0" * 64):
+            with self.subTest(new=new):
+                self._refused("may not delete a branch", new=new)
+        self._refused("may not delete a branch", old=ZERO, new=ZERO)
+
+    def test_one_update_and_only_one(self):
+        one = {"ref": BRANCH, "old": OLD, "new": NEW}
+        two = [one, {**one, "ref": "refs/heads/other"}]
+        row = self._refused("one ref update, not 2", updates=two)
+        self.assertTrue(row["reason"].startswith(
+            f"{BRANCH} {OLD}..{NEW} (fast-forward) and 1 more: "))
+        self._refused("one ref update, not 0", updates=[])
+        for updates in (None, one, "x", [one, "x"], ["x"], 5):
+            with self.subTest(updates=updates):
+                self._refused("not a list of objects", updates=updates)
+        for update in ({"ref": BRANCH, "old": OLD}, {**one, "extra": 1}, {}):
+            with self.subTest(update=update):
+                self._refused("exactly ref, old and new", updates=[update])
+
+    def test_a_name_git_would_not_take_is_refused(self):
+        for name in ("", "a b", "a..b", "a~1", "a^", "a:b", "a?", "a*", "a[b", "a\\b",
+                     "a@{b", "/a", "a/", "a//b", ".a", "a/.b", "a.", "a.lock",
+                     "a.lock/b", "-a", "a\tb", "a\x7f", "a\u202eb", "a\u2028b"):
+            with self.subTest(name=name):
+                self._refused("not a well-formed branch name", ref=f"refs/heads/{name}")
+                if name:
+                    self._refused("default branch is missing or is not",
+                                  default_branch=name)
+
+    def test_a_name_git_takes_is_not(self):
+        for name in ("a", "a.b", "a-b", "a/b.c", "@", "a@b", "a{b", "a.locks", "caf\u00e9"):
+            with self.subTest(name=name):
+                self.assertTrue(cp.holds._is_branch(name))
+
+    def test_without_a_usable_default_branch_nothing_is_held(self):
+        for default in (None, "", "refs/heads/trunk", "REFS/heads/trunk", 5, ["trunk"],
+                        "t" * 256):
+            with self.subTest(default=default):
+                self._refused("default branch is missing or is not a short",
+                              default_branch=default)
+
+    def test_a_malformed_sha_is_refused(self):
+        for bad in ("A" * 40, "a" * 39, "a" * 41, "a" * 63, "g" * 40, "", "a" * 40 + "\n"):
+            for end in ("old", "new"):
+                with self.subTest(end=end, bad=bad):
+                    self._refused("the SHAs are not two of 40", **{end: bad})
+                    # Both ends alike, so no difference in length gives it away.
+                    self._refused("the SHAs are not two of 40", old=bad, new=bad)
+        # A SHA-1 with a tail that is not hex, as long as the SHA-256 beside it.
+        for end, other in (("old", "new"), ("new", "old")):
+            with self.subTest(end=end):
+                self._refused("the SHAs are not two of 40",
+                              **{end: "a" * 40 + "z" * 24, other: "b" * 64})
+        # One repo has one hash.
+        self._refused("the SHAs are not two of 40", old="a" * 64)
+        self._refused("the SHAs are not two of 40", old=ZERO, new="b" * 64)
+        for bad in (None, 5, [NEW]):
+            for end in ("old", "new"):
+                with self.subTest(end=end, bad=bad):
+                    self._refused("a SHA is not a string", **{end: bad})
+
+    def test_a_wrongly_typed_field_is_an_audited_deny(self):
+        for bad in ("yes", None, 1, 0):
+            with self.subTest(force=bad):
+                self._refused("force is not true or false", force=bad)
+        for bad in (True, "3", None, -1, 1.0, 1 << 63):
+            with self.subTest(commits=bad):
+                self._refused("the commit count is not", commits=bad)
+        for bad in (None, "Add", "", {"a": 1}, {}, [5], [None], ["Add", 5]):
+            with self.subTest(subjects=bad):
+                self._refused("the subjects are not", subjects=bad)
+        for bad in (5, ["x"], {}):
+            with self.subTest(client=bad):
+                self.assertIsNone(self._refused("the client is not", client=bad)["client"])
+        for bad in (None, 5, "gitlab.com/acme/widgets", "github.com/acme/../widgets"):
+            with self.subTest(repo=bad):
+                row = self._refused("", repo=bad)
+                self.assertEqual(row["repo"], bad if isinstance(bad, str) else None)
+
+    def test_a_malformed_diffstat_is_refused(self):
+        good = _push()["diffstat"]
+        for name, bad in (("not an object", [good]), ("missing", None),
+                          ("a key short", {k: good[k] for k in good if k != "paths"}),
+                          ("a key more", {**good, "x": 1}),
+                          *((f"{k} {v!r}", {**good, k: v})
+                            for k in ("files", "insertions", "deletions")
+                            for v in (True, "3", None, -1))):
+            with self.subTest(name):
+                self._refused("the diffstat is not", diffstat=bad)
+        path = {"path": "a", "insertions": 1, "deletions": 1}
+        for name, bad in (("not a list", path), ("an empty object", {}), ("a number", 5),
+                          ("not objects", ["a"]), ("numbers", [5]),
+                          ("a key short", [{"path": "a", "insertions": 1}]),
+                          ("a key more", [{**path, "x": 1}]),
+                          ("path no string", [{**path, "path": None}]),
+                          ("one of two bad", [path, {**path, "deletions": True}]),
+                          ("insertions", [{**path, "insertions": "1"}]),
+                          ("deletions", [{**path, "deletions": -1}])):
+            with self.subTest(name):
+                self._refused("the diffstat's paths are not",
+                              diffstat={**good, "paths": bad})
+
+    def test_over_a_cap_is_malformed(self):
+        good, h = _push()["diffstat"], cp.holds
+        path = {"path": "a", "insertions": 1, "deletions": 1}
+        self._refused("the client is not", client="1" * (h.PUSH_CLIENT_MAX + 1))
+        self._refused("the ref is not a string of at most",
+                      ref="refs/heads/" + "a" * (h.PUSH_REF_MAX - 10))
+        self._refused("the ref is not a string", ref=None)
+        self._refused("the subjects are not", subjects=["s"] * (h.PUSH_SUBJECTS_MAX + 1))
+        self._refused("the subjects are not", subjects=["s" * (h.PUSH_SUBJECT_MAX + 1)])
+        self._refused("the diffstat's paths are not",
+                      diffstat={**good, "paths": [path] * (h.PUSH_PATHS_MAX + 1)})
+        self._refused("the diffstat's paths are not", diffstat={
+            **good, "paths": [{**path, "path": "p" * (h.PUSH_PATH_MAX + 1)}]})
+
+    def test_a_lone_surrogate_anywhere_is_refused(self):
+        good = _push()["diffstat"]
+        path = {"path": f"a{LONE}", "insertions": 1, "deletions": 1}
+        for name, over in (("client", {"client": LONE}), ("repo", {"repo": REPO + LONE}),
+                           ("ref", {"ref": BRANCH + LONE}), ("old", {"old": LONE}),
+                           ("new", {"new": LONE}), ("default", {"default_branch": LONE}),
+                           ("force", {"force": LONE}), ("commits", {"commits": LONE}),
+                           ("subject", {"subjects": ["ok", LONE]}),
+                           ("path", {"diffstat": {**good, "paths": [path]}}),
+                           ("a key", {"diffstat": {**good, LONE: 1}})):
+            with self.subTest(name):
+                self._refused(cp.store.UNENCODABLE, **over)
+
+    def test_a_value_nested_past_any_recursion_is_an_audited_deny(self):
+        deep = []
+        for _ in range(100_000):
+            deep = [deep]
+        for over in ({"ref": deep}, {"old": deep}, {"force": deep}, {"updates": deep},
+                     {"client": deep}, {"repo": deep}, {"subjects": deep},
+                     {"diffstat": deep}, {"commits": 10 ** 5000}):
+            with self.subTest(field=next(iter(over))):
+                self._refused("", **over)
+
+    def test_a_reason_quotes_and_cuts_what_it_cannot_read(self):
+        row = self._refused("only a branch", ref="refs/tags/v 1\nAUDIT allow", force=True)
+        self.assertTrue(row["reason"].startswith(
+            f"'refs/tags/v 1\\nAUDIT allow' '{OLD}'..'{NEW}' (force: true): "))
+        row = self._refused("the ref is not a string", ref="r" * 9000)
+        self.assertLess(len(row["reason"]), 600)
+        row = self._refused("a SHA is not a string", old=None, new=[1], force=None)
+        self.assertTrue(row["reason"].startswith(
+            f"'{BRANCH}' null..a value of type list (force: null): "))
+        # An update that reads well is still quoted when its force does not.
+        row = self._refused("force is not true or false", force=1)
+        self.assertTrue(row["reason"].startswith(
+            f"'{BRANCH}' '{OLD}'..'{NEW}' (force: a value of type int): "))
+        row = self._refused("not a list of objects", updates="x")
+        self.assertTrue(row["reason"].startswith("a push with no readable ref update: "))
+
+
+class PushRouteTests(_PushCase):
+    """The route's own part: what it passes on, and what its models admit."""
+
+    def test_every_field_reaches_the_card(self):
+        with self._held(force=True) as (card, _):
+            [listed] = _push_cards()
+            ts = listed.pop("ts")
+            self.assertIsInstance(ts, float)
+            body = _push()
+            self.assertEqual(listed, {
+                "id": card["id"], "kind": "push", "requests": 1, "repo": REPO,
+                "client": CLASS_IP, "client_class": CLASS, "ref": BRANCH,
+                "branch": "task-1-widgets", "new_branch": False, "old_sha": OLD,
+                "new_sha": NEW, "force": True, "default_branch": "trunk", "commits": 3,
+                "subjects": body["subjects"], "subjects_left": 1, "files": 4,
+                "insertions": 10, "deletions": 2, "paths": body["diffstat"]["paths"],
+                "paths_left": 2})
+            self.assertIs(listed["force"], True)
+
+    def test_the_repo_is_normalised_on_the_card_and_in_the_trail(self):
+        with self._held(repo="GitHub.com/Acme/Widgets.git") as (card, _):
+            self.assertEqual(card["repo"], REPO)
+            self.assertEqual([r["repo"] for r in self._audit()], [REPO])
+            # And so in what makes two pushes the same.
+            self._refused(card["id"], repo=REPO)
+
+    def test_a_count_below_its_list_leaves_nothing_out(self):
+        stat = {**_push()["diffstat"], "files": 0}
+        with self._held(commits=0, diffstat=stat) as (card, _):
+            self.assertEqual((card["subjects_left"], card["paths_left"]), (0, 0))
+
+    def test_the_handler_is_sync(self):
+        # A held push blocks its worker; an async handler would block every listener.
+        self.assertFalse(asyncio.iscoroutinefunction(cp.api_git.git_push))
+
+    def test_every_request_field_is_typed_object_and_may_be_absent(self):
+        # The pydantic stub validates nothing, so a stricter model would pass every
+        # refusal test here and answer 422, unaudited, in the image.
+        model = cp.api_git.GitPushRequest
+        self.assertEqual(model.__annotations__, dict.fromkeys(_push(), "object"))
+        for field in model.__annotations__:
+            self.assertIsNone(getattr(model, field))
+        answer = cp.api_git.git_push(model())
+        self.assertEqual((answer.decision, answer.refusal), ("deny", "policy"))
+
+    def test_the_largest_question_fits_the_listeners_body_cap(self):
+        h, count = cp.holds, 2 ** 63 - 1
+        body = _push(
+            client=ASTRAL * h.PUSH_CLIENT_MAX, repo=f"github.com/{'o' * 39}/{'r' * 104}",
+            ref=ASTRAL * h.PUSH_REF_MAX, old="a" * 64, new="b" * 64,
+            default_branch=ASTRAL * h.PUSH_REF_MAX, commits=count,
+            subjects=[ASTRAL * h.PUSH_SUBJECT_MAX] * h.PUSH_SUBJECTS_MAX,
+            diffstat={"files": count, "insertions": count, "deletions": count,
+                      "paths": [{"path": ASTRAL * h.PUSH_PATH_MAX, "insertions": count,
+                                 "deletions": count}] * h.PUSH_PATHS_MAX})
+        size = len(json.dumps(body))
+        self.assertLess(size, cp.GIT_BODY_MAX)
+        # The caps it is built from are the ones enforced: at each, it is accepted.
+        self.assertIsNone(h._push_detail_error(False, count, body["subjects"],
+                                               body["diffstat"]))
+        self.assertTrue(h._is_text(body["client"], h.PUSH_CLIENT_MAX))
+        ref = "refs/heads/" + ASTRAL * (h.PUSH_REF_MAX - 11)
+        self.assertIsNone(h._push_error([{"ref": ref, "old": OLD, "new": NEW}],
+                                        ASTRAL * h.PUSH_REF_MAX))
+
+    def test_status_counts_pending_pushes(self):
+        self.assertIn(" 0 pending push approvals", cp.api_views.status())
+        with self._held():
+            self.assertIn(" 1 pending push approvals", cp.api_views.status())
+        self.assertIn(" 0 pending push approvals", cp.api_views.status())
+
+    def test_the_queue_places_a_push_by_its_age(self):
+        with self._held() as (card, _):
+            with cp.store._connect() as conn:
+                conn.execute("UPDATE push_approvals SET ts=ts-600")
+                conn.commit()
+            _repo_hold()
+            _hold("example.com", "hold-1")
+            self.assertEqual([c["id"] for c in cp.holds._pending_payload()["holds"]],
+                             [card["id"], "repo-1", "hold-1"])
+
+
+class PushSurfaceMigrationTests(_FreshStoreTestCase):
+    """v20: ``push_approvals`` and its indexes, created empty."""
+
+    def _v19_store(self, name):
+        self._use_store(name)
+        cp.store._init_db()
+        with cp.store._connect() as conn:
+            conn.execute("DROP TABLE push_approvals")
+            conn.execute("INSERT INTO repo_rules(pattern, action, source, created_at, "
+                         "client_class) VALUES ('github.com/a/b', 'allow', 'operator', "
+                         "1.0, 'sandbox')")
+            conn.execute("PRAGMA user_version = 19")
+            conn.commit()
+
+    @staticmethod
+    def _shape():
+        with cp.store._connect() as conn:
+            return sorted(tuple(r) for r in conn.execute(
+                "SELECT type, name, sql FROM sqlite_master "
+                "WHERE tbl_name='push_approvals'"))
+
+    def test_v20_is_the_current_step(self):
+        self.assertEqual(cp.store.SCHEMA_VERSION, 20)
+        self.assertEqual(cp.store._STEPS[-1][:2], (20, "the push surface"))
+
+    def test_the_step_alone_makes_the_table_and_keeps_the_rows(self):
+        self._v19_store("push-steps-only.db")
+        self.assertEqual(self._shape(), [])
+        cp.store._migrate()
+        names = {name for _, name, _ in self._shape()}
+        self.assertLessEqual({"push_approvals", "push_approvals_status",
+                              "push_approvals_result_token"}, names)
+        with cp.store._connect() as conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM push_approvals").fetchone()[0], 0)
+            self.assertEqual(conn.execute(
+                "SELECT pattern FROM repo_rules").fetchone()[0], "github.com/a/b")
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 20)
+
+    def test_a_migrated_and_a_fresh_store_agree(self):
+        self._v19_store("push-agree-migrated.db")
+        cp.store._migrate()
+        migrated = self._shape()
+        self._use_store("push-agree-fresh.db")
+        cp.store._init_db()
+        self.assertEqual(migrated, self._shape())
+
+    def test_two_cards_never_share_a_result_token(self):
+        self._use_store("push-token.db")
+        cp.store._init_db()
+        sql = ("INSERT INTO push_approvals(id, ts, repo, ref, old_sha, new_sha, force, "
+               "default_branch, commits, subjects, files, insertions, deletions, paths, "
+               "status, result_token) VALUES (?, 0, 'r', 'f', 'o', 'n', 0, 'd', 0, '[]', "
+               "0, 0, 0, '[]', 'allowed', ?)")
+        with cp.store._connect() as conn:
+            conn.execute(sql, ("p0", None))
+            conn.execute(sql, ("p1", None))
+            conn.execute(sql, ("p2", "t"))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(sql, ("p3", "t"))
 
 
 if __name__ == "__main__":

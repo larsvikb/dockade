@@ -64,7 +64,7 @@ USER cp
 # other enforcer's — see the module docstring in app.py and DESIGN.md.
 EXPOSE 8090 8091 8092 8093
 # `python app.py`, not `uvicorn app:app`: the process owns the uvicorn servers on
-# one event loop (app.main), because a held /authorize or /git/authorize and the
-# resolve that releases it share in-process state and cannot be split across
+# one event loop (app.main), because a held /authorize, /git/authorize or /git/push
+# and the resolve that releases it share in-process state and cannot be split across
 # containers.
 ENTRYPOINT ["python", "app.py"]

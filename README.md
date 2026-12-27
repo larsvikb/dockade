@@ -653,7 +653,8 @@ dockade/
                             #   serves, the bind guard, boot, entry point
     api_authorize.py        #   POST /authorize — the egress proxy's question (authorize-net)
     api_tool.py             #   /tool/* — the gateway's bridge (tool-authorize-net)
-    api_git.py              #   POST /git/authorize — the git service's bridge (git-authorize-net)
+    api_git.py              #   POST /git/authorize and /git/push — the git service's bridge
+                            #   (git-authorize-net)
     api_approvals.py        #   the queue and resolve — the endpoint that grants
     api_egress.py           #   standing egress rules, and leases
     api_repos.py            #   standing repo rules for the git surface, and leases
@@ -672,7 +673,7 @@ dockade/
                             #   class; (host, class) -> allow/deny/hold, and the
                             #   same for a repo
     holds.py                #   the in-process registry a held request blocks on,
-                            #   and the repo hold a git fetch waits in
+                            #   and the holds a git fetch and a git push wait in
     inventory.py            #   what each server exposes, as the gateway last reported it
     ingest.py               #   drains the proxy's and the gateway's audit streams into
                             #   the store — rows and cursor advance in one transaction

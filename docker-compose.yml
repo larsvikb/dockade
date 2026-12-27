@@ -104,12 +104,12 @@ networks:
       config:
         - subnet: 172.27.0.0/24
   # The git service's AUTHORIZE path. internal:true. Carries exactly one
-  # conversation: the git service asking the control plane whether a fetch of a repo
-  # may proceed.
+  # conversation: the git service asking the control plane whether a fetch of a repo,
+  # or a push to it, may proceed.
   #
   # A separate bridge rather than sharing authorize-net or tool-authorize-net,
   # because no two enforcers share a bridge: a bypassed egress proxy must not reach
-  # repo holds under the shared caps, and a compromised git service must not reach
+  # repo or push holds under the shared caps, and a compromised git service must not reach
   # the gateway's claim endpoint. The control plane binds this network's address
   # alone — app.py refuses to start on a wildcard here, as for the management and
   # tool listeners.
@@ -453,9 +453,9 @@ services:
   # control-net (via the control-plane-ui frontend below, the only other member),
   # the egress proxy reaches /authorize over authorize-net and can reach nothing
   # else, the tool gateway reaches its bridge over tool-authorize-net, and the git
-  # service reaches /git/authorize over git-authorize-net on the same terms. One port
-  # and one bind address per surface, one process — see app.py's module docstring
-  # for why the process cannot be split even though the sockets must be.
+  # service reaches /git/authorize and /git/push over git-authorize-net on the same
+  # terms. One port and one bind address per surface, one process — see app.py's
+  # module docstring for why the process cannot be split even though the sockets must be.
   control-plane:
     build:
       # Repo root so the Dockerfile can COPY the top-level policies/ seed.
@@ -494,7 +494,7 @@ services:
       # wildcard would put it within the egress proxy's reach. app.py refuses to
       # start on a wildcard here too.
       CONTROL_TOOL_BIND: 172.27.0.2
-      # The git service's bridge binds ONE address for the same reason: repo holds
+      # The git service's bridge binds ONE address for the same reason: its holds
       # share the hold registry's caps and raise cards, so serving it on the
       # wildcard would expose it on the other control networks. app.py refuses to
       # start on a wildcard here too.

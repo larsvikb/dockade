@@ -2023,6 +2023,7 @@ class OrphanedHoldSweepTests(_ToolAskTestCase):
         with cp.store._connect() as conn:
             conn.execute("DELETE FROM approvals")
             conn.execute("DELETE FROM repo_approvals")
+            conn.execute("DELETE FROM push_approvals")
             conn.commit()
 
     @staticmethod
@@ -2136,6 +2137,36 @@ class OrphanedHoldSweepTests(_ToolAskTestCase):
             self.assertEqual(conn.execute(
                 "SELECT COUNT(*) FROM audit WHERE approval_id LIKE 'repo-%'"
             ).fetchone()[0], 0)
+
+    def test_a_pending_push_card_is_expired_and_leaves_a_deny_row_with_its_update(self):
+        with cp.store._connect() as conn:
+            for approval_id, status in (("push-orphan", "pending"),
+                                        ("push-done", "allowed")):
+                conn.execute(
+                    "INSERT INTO push_approvals(id, ts, repo, client, client_class, "
+                    "ref, old_sha, new_sha, force, default_branch, commits, subjects, "
+                    "files, insertions, deletions, paths, status) VALUES (?, 0, "
+                    "'github.com/acme/widgets', '172.30.0.7', 'then-class', "
+                    "'refs/heads/x', ?, ?, 1, 'trunk', 1, '[]', 0, 0, 0, '[]', ?)",
+                    (approval_id, "a" * 40, "b" * 40, status))
+            conn.commit()
+        self.assertEqual(cp.holds._expire_orphaned_holds(), 1)
+        with cp.store._connect() as conn:
+            cards = {r["id"]: r["status"] for r in conn.execute(
+                "SELECT id, status FROM push_approvals")}
+            rows = [dict(r) for r in conn.execute(
+                "SELECT kind, stage, host, repo, client, client_class, approval_id, "
+                "reason FROM audit WHERE approval_id LIKE 'push-%'")]
+        self.assertEqual(cards, {"push-orphan": "expired", "push-done": "allowed"})
+        [row] = rows
+        reason = row.pop("reason")
+        self.assertEqual(row, {"kind": "deny", "stage": "boot-sweep",
+                               "host": "github.com", "repo": "github.com/acme/widgets",
+                               "client": "172.30.0.7", "client_class": "then-class",
+                               "approval_id": "push-orphan"})
+        self.assertTrue(reason.startswith(
+            f"refs/heads/x {'a' * 40}..{'b' * 40} (force): left pending by a previous "
+            f"control-plane process"), reason)
 
     def test_boot_runs_the_sweep(self):
         # The wiring: ``_bootstrap`` is what a restart actually runs.

@@ -187,7 +187,8 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
   to the gateway's claim endpoint — the one place an approved side effect is
   released. Sandbox not attached.
 - `git-authorize-net` (`internal: true`) — the git service's authorize path, one
-  conversation only: git service → the control plane's `/git/authorize` listener.
+  conversation only: git service → the control plane's git listener (decide a fetch,
+  hold a push).
   Its own bridge rather than sharing `authorize-net` or `tool-authorize-net`, so no
   two enforcers share a bridge. Two members: the control plane and the git service.
   Sandbox not attached.
@@ -1294,7 +1295,7 @@ control network). The backend is **quadruple-homed** (`control-net` + `authorize
 `tool-authorize-net` + `git-authorize-net`), every leg `internal`, and serves a
 different surface on each: the management API on `control-net`, the egress proxy's
 `/authorize` alone on `authorize-net`, the MCP gateway's bridge alone on
-`tool-authorize-net`, and the git service's `/git/authorize` alone on
+`tool-authorize-net`, and the git service's `/git/authorize` and `/git/push` alone on
 `git-authorize-net` (see below).
 The human UI is not the backend's to publish: `control-ui-net` belongs to the UI
 frontend. That bridge is non-internal **by necessity** — Docker cannot publish a
@@ -1338,7 +1339,7 @@ proxy is not on `control-net` at all. It sits on a single-conversation bridge to
 the control plane, and the control plane answers a *different surface* on each of
 its networks: the management API (approvals, `resolve`, the read-only views) on
 `control-net`, `POST /authorize` alone on `authorize-net`, the gateway's bridge
-alone on `tool-authorize-net`, and `POST /git/authorize` alone on
+alone on `tool-authorize-net`, and `POST /git/authorize` and `POST /git/push` alone on
 `git-authorize-net`.
 
 The reasoning is about which failure is worth designing around. The dangerous
@@ -1390,7 +1391,7 @@ hold, card or audit row, so neither the gateway nor the git service can ask
 `/authorize` (or raise egress cards naming another `client`). The tool and git
 listeners bind **one address**, like
 the management one, because the tool listener's claim endpoint has a side effect to
-release and the git listener raises repo holds under the shared caps; `app.py`
+release and the git listener raises repo and push holds under the shared caps; `app.py`
 refuses to start on a wildcard there for the same reason it does for management.
 
 Three guards stand where no compiler can: `tests/test_topology.py` reads
@@ -1418,8 +1419,8 @@ and `172.23.0.2:8091` are genuinely listening, so a drop on each is what makes t
 drop on `:8092` or `:8093` mean an unroutable subnet. For the gateway's bridge what
 is measured is sharper than for the management API — not "no self-approval path" but
 "the proxy cannot spend an approved tool ask". For the git bridge it proves the proxy
-cannot reach `/git/authorize` (and `control-plane:8093` refused proves the bind
-split on the live stack).
+cannot reach `/git/authorize` or `/git/push` (and `control-plane:8093` refused proves
+the bind split on the live stack).
 
 The probe classifies four outcomes rather than two, because "did not connect" hides
 three different meanings. A **dropped** packet is the one that proves a boundary. A
@@ -1531,7 +1532,8 @@ spans all three components:
   SQLite as the audit table, so rows and cursor advance in one transaction. Every
   push design delivers at-least-once, which imports an idempotency key, a unique
   index and a dedup pass — the entire complexity budget, spent on a problem the pull
-  simply does not have.
+  simply does not have. The git service's push results do drop a repeat, but a writer's,
+  a line it wrote twice, not the pull's.
 - **It leaves the security-critical image alone.** The egress proxy is `mitmproxy` +
   one stdlib-only file with a pinned base; a push would have put the first pip
   dependency, and a fire-and-forget task, in the component whose compromise is total.
@@ -2540,7 +2542,10 @@ identifier is left unresolved — is the page's own code, and is designed in
   off the authority's availability, which nothing else in the data plane does, and
   adds no write surface to the crown jewel. The ingest side is the same arrangement
   the egress proxy already has, and gets exactly-once for free: the cursor lives in
-  the same SQLite as the rows, so draining and advancing are one transaction.
+  the same SQLite as the rows, so draining and advancing are one transaction. A git
+  push's upstream result is the second case, and takes the same shape: a line in a file
+  of the git service's own (`ingest.GIT_PUSH_STREAM`), defined on the control plane's
+  side and written once the service's push half exists.
 - **Only the gateway can say how a call ended, and the reason is structural.** The
   control plane's claim row is written *before* the call runs, so the authority has
   answered and gone by the time the call succeeds or fails; an approved write that
@@ -2706,7 +2711,8 @@ the repo only as far as the image's file goes.
 
 ### Git service — the governed git path
 
-Decided on 2026-12-20; fetch is built, push is not (see "Status"). The service owns
+Decided on 2026-12-20; fetch is built, and of push only the control plane's side is (see
+"Status"). The service owns
 branch refs and commits — fetch and push — while the MCP gateway owns PR objects
 (create and update). `merge_pull_request` stays denied, and merging stays the
 operator's step.
@@ -2794,7 +2800,9 @@ force in phase 1, and not shown in phase 2.
 force or fast-forward, commit count, subjects and diffstat. The wait is bounded by the
 hold timeout and the agent's shell timeout, not git's client timeout (measured for
 fetch in `NOTES.md`; to be confirmed for push). The hook's answer reaches git as
-`remote:` lines, and every decision and upstream result is audited.
+`remote:` lines, and every decision and upstream result is audited. The card, its
+refusals and the result's record are the control plane's (`control-plane/DESIGN.md`,
+"The push surface").
 
 **Phase 2 (owned here).** Task 119 keeps the general progressive auto-approval
 mechanism and its never-auto list; this is its first concrete case. A push to a
@@ -3224,10 +3232,11 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | 3 | skills + quality-gate hooks in the image | planned |
 | 4 | pull-through package cache | planned |
 | — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot); GitHub stays open to the agent's class |
-| — | governed git path — push, phase 1 (blocking card, receive-then-push) | planned |
+| — | governed git path — push, phase 1: the control plane's side — `POST /git/push`, `push_approvals`, push cards, the result stream's ingest | **done** — nothing sends a push yet, no page draws the card, and the stream is not drained |
+| — | governed git path — push, phase 1: the push card on the page, and the git service's receive-then-push | planned |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net` |
-| — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` | **done** |
+| — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` and `POST /git/push` | **done** |
 | — | GitHub write set — catalogue defaults `GITHUB_READ_ONLY` on (`.env` override offers it behind the gateway, with `deny` as the boundary); per-tool repo scoping; file-writing rules are the operator's | planned |
 | — | pinned allows — `tool_pins`, read under an `ask` rule only; listed and revocable in the Tools tab | **done** |
 | — | run then ask — `run_first` under `ask`, read-only tools only; the call held before its card, released on approval | **done** — no server-provided preview |

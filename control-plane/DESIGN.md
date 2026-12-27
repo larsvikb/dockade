@@ -3,7 +3,7 @@
 The control plane's decisions as an operator meets them: how a card grants, how holds
 behave under load, the audit views, the verbs over standing policy, why the tool
 surface gets tables of its own but shares the queue, and how the repo surface reuses
-the holds with no allow-once. Each sits beside the code that decides it, in this
+the holds with no allow-once, and the push surface with nothing else. Each sits beside the code that decides it, in this
 directory, including where the approval page (`control-plane-ui/`) presents it. What
 the control plane shares with the rest of the system stays in the root, and this file
 does not repeat it:
@@ -502,8 +502,9 @@ Three choices in it are less obvious than the feature:
   same group, and it settles the edge cases by itself: `client` is in the key because one
   host refused for two sandboxes is two facts, while `port`/`proto` are out because keying
   on what is not shown splits a group into rows a reader cannot tell apart. The one
-  exception is the approval id on rows without a host: two approved tool calls are two
-  human decisions and stay two lines though they look alike (`audit.grouped`).
+  exception is the approval id, on rows without a host and on a push's allow and result:
+  two approved tool calls, or two approved pushes, are two human decisions and stay two
+  lines though they look alike (`audit.grouped`).
 - **The scan is bounded by event count, not by a time window.** Cost then stays fixed as
   the table grows, and coverage adapts on its own — about a day when something is
   retrying every minute, months when nothing is. A time bound would go empty on a quiet
@@ -934,6 +935,55 @@ literal (`git-advertise`, `git-upload`, `git`, `git-policy`), never the caller's
 names the rule it was created as, so a revoke needs no "as the page showed it"
 expectation (`api_repos.revoke_repo_rule`), and a change is a revoke and a create until
 something needs it as one operation.
+
+## The push surface
+
+The git service asks once per push, on `POST /git/push`, when it holds every object the
+push carries. Root `DESIGN.md`, "Git service — the governed git path", has the push
+invariants and the phases; this is what the control plane adds to them.
+
+**No standing grant reaches a push.** `holds._authorize_push` reads no rule and no
+lease, so a repo a class may fetch is still held when it is pushed to, and a push card
+takes `allow_once` and `deny_once` alone (`api_approvals.PUSH_ACTIONS`). With no grant to
+scope, no class is needed, so an unclassified client gets a card where its fetch would
+be refused.
+
+**The refusals come before the card, and are the control plane's own.** Refused from the
+ref and the SHAs, whatever the rest of the question says: anything but one update of one
+branch, a push to `main` or the default branch, and a deletion. Git refs differ by case,
+so the refusal compares case-folded and the hold does not. The default branch is the
+service's word: a missing or malformed one refuses the push, and a wrong one is the one
+way the default branch reaches a card, except `main`, which needs no word. Force, the
+subjects and the diffstat are the service's word too, shown and not checked, since the
+control plane has no objects.
+
+**A malformed question is an audited deny, not a 422.** The route's fields are typed
+`object` and checked in `holds`, so the attempt leaves a row. For the same reason the
+sender cuts the lists, and the caps on them fit the listener's body cap at their worst:
+past that cap the answer is a 413 with no row. What that leaves unaudited is a body the
+JSON parser cannot read, or one that is no object; no working git service sends either.
+
+**One card, one result.** A duplicate of a waiting push is refused, naming the card,
+where a duplicate fetch or request joins its card (`holds._reserve_hold`). A joined push
+would be sent upstream twice on one answer, and the second can only change nothing or be
+rejected.
+
+**A push card's id is not secret.** The answer carries it to the git service, and a
+duplicate's refusal names it to the agent, so the operator can be told which card to
+answer; a tool ask's id never leaves the control plane. The id grants nothing where the
+git service can send it: no route on the git listener takes one. `resolve` does, and
+what guards `resolve` is that the agent cannot reach the management listener, not that
+it does not know an id.
+
+**The result is drained, and the card says whose it is.** How an allowed push ended is
+known after an irreversible act, so it is buffered in the service's own file and not
+posted (root `DESIGN.md`, "A record written after an irreversible act cannot fail
+closed; it can only buffer"). A line names its push by a token the allow minted, and
+the row takes its repo, client and update from the card, never from the line, so the
+service cannot credit a result to a push nobody allowed. The first result is recorded on
+the card, which is what lets ingest drop a line the writer wrote twice and keep one that
+disagrees (`ingest._settle_push_row`). `ingest.GIT_PUSH_STREAM` is defined and not
+drained until the service writes the file.
 
 ## The policy export
 

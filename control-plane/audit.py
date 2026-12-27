@@ -42,7 +42,8 @@ from __future__ import annotations
 # "observe", "outcome", "withdraw" and "ingest" are the four that are NOT decisions,
 # and all four are here deliberately. `observe` records something a server claimed
 # about itself — its tool surface changed. `outcome` records how a tool call ended,
-# which only the gateway can know (`ingest.py`). `withdraw` records an agent taking back
+# which only the gateway can know, or an allowed git push, which only the git service can
+# (`ingest.py`). `withdraw` records an agent taking back
 # its own tool ask, which grants nothing. `ingest` records the trail itself starting or
 # ceasing to fill: a stream failing, stalling or recovering, or the drain loop dying
 # (``ingest._report``). None was decided by this process and none decides anything in
@@ -53,7 +54,8 @@ from __future__ import annotations
 # They stay SEPARATE words rather than one "not a decision" bucket, because `observe`
 # earns its worth by being rare — one writer, changes only, and an image bump that
 # starts exposing a destructive tool reads as the alarm it is. Outcome rows are one per
-# tool call. Folding them together would bury the rare signal under the common one.
+# tool call or push. Folding them together would bury the rare signal under the
+# common one.
 KINDS = ("allow", "deny", "hold", "revoke", "create", "edit", "observe",
          "outcome", "withdraw", "ingest")
 
@@ -277,7 +279,7 @@ def grouped(conn, limit: int, filt: Filter, scan: int) -> list:
     """The glance: rows folded by exactly the fields the UI displays, newest first.
 
     The group key is the DISPLAYED fields, plus one that is not: ``approval_id``, on
-    a row without a host.
+    a row without a host and on an allowed push and its result.
 
     The displayed part is why the tool columns and ``repo`` are in it — two `ok`
     outcomes for different tools are different facts, as are two allows of two repos
@@ -300,9 +302,13 @@ def grouped(conn, limit: int, filt: Filter, scan: int) -> list:
     high-volume read-only rows quiet. A repo row is never host-less: its ``host`` is
     ``policy.REPO_HOST``, so it folds as an egress row does, by what it displays.
     Egress rows carry their card's id too, for the record view's search, and still
-    fold: the id is in the key only for a row without a host. A retried request raises
-    a fresh card per hold window, so splitting on it would turn one agent retrying one
-    host into a line per window — the repetition this view exists to fold.
+    fold. A retried request raises a fresh card per hold window, so splitting on it
+    would turn one agent retrying one host into a line per window — the repetition
+    this view exists to fold.
+
+    A push is on both sides. Its allow is a grant spent on one push, so the allow and
+    the result split by id though the row has a host. Its holds and denies fold, being
+    what a retrying agent repeats.
 
     The cost is stated because it is real: two approved rows look identical on screen
     and nothing there explains why they did not merge. That is the confusion folding-by-
@@ -325,7 +331,9 @@ def grouped(conn, limit: int, filt: Filter, scan: int) -> list:
         f"FROM (SELECT * FROM audit {filt.where} ORDER BY ts DESC LIMIT ?) "
         "GROUP BY kind, stage, host, client, client_class, actor, reason, "
         "         server, tool, status, repo, "
-        "         CASE WHEN host IS NULL THEN approval_id END "
+        "         CASE WHEN host IS NULL OR stage = 'git-push-result' "
+        "                OR (stage = 'git-push' AND kind = 'allow') "
+        "              THEN approval_id END "
         "ORDER BY ts DESC LIMIT ?",
         [*filt.params, scan, limit]).fetchall()
 

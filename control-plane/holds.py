@@ -1262,10 +1262,11 @@ def _refuse_tool(scope: str, limit: int, detail: str = "",
                    0.0, cap=cap)
 
 
-# What either ask lookup returns. Of the sandbox id only whether there is one, which a
-# timed pin needs (``api_approvals._allow_pinned``), so the id is in no dict built from
-# a lookup. Of a held result its size and hash, never its view: what a lookup returns
-# reaches audit rows and the gateway's answers, and the view is for the card alone.
+# What either ask lookup returns, and a withdrawal of the row it retired
+# (``_withdraw_tool_ask``). Of the sandbox id only whether there is one, which a timed
+# pin needs (``api_approvals._allow_pinned``), so the id is in no dict built from these.
+# Of a held result its size and hash, never its view: what they return reaches audit
+# rows and the gateway's answers, and the view is for the card alone.
 _ASK_COLUMNS = ("id, ts, server, tool, args_json, client, status, deadline, "
                 "resolved_at, claimed_at, schema_digest, "
                 "sandbox IS NOT NULL AS has_sandbox, result_bytes, result_sha256")
@@ -1572,8 +1573,14 @@ def _claim_tool_ask(approval_id: str) -> dict | None:
     return _get_tool_ask(approval_id) if changed else None
 
 
-def _withdraw_tool_ask(approval_id: str) -> bool:
-    """Retire an ask its own agent no longer wants. True if this call retired it.
+def _withdraw_tool_ask(approval_id: str) -> dict | None:
+    """Retire an ask its own agent no longer wants. Returns the ask as it stood just
+    before this call retired it, None if it was not withdrawable.
+
+    The row is read and retired under one write lock (BEGIN IMMEDIATE), so an approval
+    or a held result's report lands before both or after both, and the status, size and
+    hash returned are those of the row retired. ``UPDATE ... RETURNING`` cannot say
+    this: it yields the row after the update, whose status is always `withdrawn`.
 
     Only ever REDUCES: a pending ask stops waiting on a human, a `preparing` one stops
     waiting for its result, so the gateway's report of it is refused, and an approved
@@ -1587,16 +1594,24 @@ def _withdraw_tool_ask(approval_id: str) -> bool:
     what was decided, and the audit row records that it was dropped."""
     _expire_tool_asks()
     now = time.time()
+    withdrawable = ("id=? AND (status IN ('pending', 'preparing') "
+                    "OR (status='allowed' AND claimed_at IS NULL "
+                    "AND resolved_at IS NOT NULL AND resolved_at > ?))")
+    ask = (approval_id, now - TOOL_GRANT_TIMEOUT)
     with store._connect() as conn:
-        changed = conn.execute(
-            "UPDATE tool_approvals SET status='withdrawn', "
+        conn.execute("BEGIN IMMEDIATE")
+        before = conn.execute(
+            f"SELECT {_ASK_COLUMNS} FROM tool_approvals "  # noqa: S608
+            f"WHERE {withdrawable}", ask).fetchone()
+        if before is None:
+            conn.rollback()
+            return None
+        conn.execute(
+            "UPDATE tool_approvals SET status='withdrawn', "  # noqa: S608
             "resolved_at=COALESCE(resolved_at, ?), result_view=NULL "
-            "WHERE id=? AND (status IN ('pending', 'preparing') "
-            "OR (status='allowed' AND claimed_at IS NULL "
-            "AND resolved_at IS NOT NULL AND resolved_at > ?))",
-            (now, approval_id, now - TOOL_GRANT_TIMEOUT)).rowcount
+            f"WHERE {withdrawable}", (now, *ask))
         conn.commit()
-    return bool(changed)
+    return dict(before)
 
 
 def _retire_tool_ask(approval_id: str) -> bool:

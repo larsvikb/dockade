@@ -745,6 +745,109 @@ class TierHookPrivilegeTests(unittest.TestCase):
                     break
         return found
 
+    # What names the config volume or the agent's home, both the user's side of the
+    # entrypoint's contract (sandbox-common/entrypoint.sh, "THE HOOK'S CONTRACT"):
+    # the config directory by any of its variables, in any spelling; the literal
+    # paths; `~` where bash expands it (at a word's start, an assignment's value, or
+    # after a `:`, which expands in an assignment and is reported anywhere; not the
+    # `=~` operator); and a bare `cd`, which goes to `$HOME`.
+    VOLUME_REF = re.compile(
+        r"\$\{?(?:SANDBOX_|CLAUDE_)?CONFIG_DIR\b"
+        r"|\$\{?HOME\b"
+        r"|(?<![\w.}])/(?:config|home)(?![\w.-])"
+        r"|(?:(?<=[\s(:])|(?<=\w=))~"
+        r"|\bcd\s*(?=[;&)])")
+
+    def root_phase_volume_refs(self, hook: str) -> list[str]:
+        """Each reference to the config volume or the agent's home in ``hook``'s root
+        phase: everything before the re-exec, read through bash's ``declare -f``, so
+        the functions defined above the ``if`` count too. The one ``CONFIG_DIR=``
+        assignment is the only line allowed to name it, and is asserted to be
+        exactly one. A match in prose (a heredoc, a function only the user phase
+        calls) is fixed by moving it below the re-exec or rewording."""
+        parsed = _bash_parsed(hook)
+        self.assertEqual(parsed.count(self.REEXEC), 1,
+                         "expected the re-exec exactly once")
+        root_phase = parsed.split(self.REEXEC, 1)[0]
+        anchors = re.findall(r"(?m)^\s*CONFIG_DIR=.*", root_phase)
+        self.assertEqual(len(anchors), 1,
+                         f"expected one CONFIG_DIR= assignment, got {anchors!r}")
+        return self.VOLUME_REF.findall(root_phase.replace(anchors[0], "", 1))
+
+    def test_no_root_phase_names_the_volume_or_home(self):
+        for tier, src in self.HOOKS.items():
+            with self.subTest(tier=tier):
+                self.assertEqual(self.root_phase_volume_refs(src), [])
+
+    def test_a_respelt_volume_reference_is_reported(self):
+        hook = self.HOOKS["claude-sandbox"]
+        reexec = self.REEXEC + "\n"
+        self.assertEqual(hook.count(reexec), 1, "the fixture edit's anchor moved")
+        reported = (
+            ("quoted-var-then-slash", 'touch "$CONFIG_DIR"/x'),
+            ("braces", "touch ${CONFIG_DIR}/x"),
+            ("quoted-braces", 'touch "${CONFIG_DIR}/x"'),
+            ("literal", "touch /config/x"),
+            ("control", 'touch "$CONFIG_DIR/x"'),
+            ("bare", 'cd "$CONFIG_DIR"'),
+            ("alias", "d=$CONFIG_DIR"),
+            ("default", 'touch "${CONFIG_DIR:-/config}/x"'),
+            ("sandbox-var", 'touch "$SANDBOX_CONFIG_DIR"/x'),
+            ("claude-var", 'touch "$CLAUDE_CONFIG_DIR"/x'),
+            ("continued", 'touch \\\n    "$CONFIG_DIR"/x'),
+            ("home", 'touch "$HOME"/x'),
+            ("home-braces", "touch ${HOME}/x"),
+            ("tilde", "touch ~/x"),
+            ("tilde-assign", "d=~/x"),
+            ("home-literal", "touch /home/sandbox/x"),
+            ("tilde-array", "a=(~/x)"),
+            ("tilde-after-colon", "P=/a:~/b"),
+            ("bare-cd", "cd"),
+            ("bare-cd-and", "cd && touch x"),
+            ("bare-cd-subst", "d=$(cd)"),
+        )
+        for name, cmd in reported:
+            with self.subTest(reported=name):
+                self.assertNotEqual(
+                    self.root_phase_volume_refs(hook.replace(reexec, f"{cmd}\n{reexec}")), [])
+        # Above the assignment, which a scan starting at `CONFIG_DIR=` never read.
+        above = "USERNAME=sandbox\n"
+        self.assertEqual(hook.count(above), 1, "the fixture edit's anchor moved")
+        with self.subTest(reported="above-assignment"):
+            self.assertNotEqual(self.root_phase_volume_refs(
+                hook.replace(above, above + "touch /config/x\n")), [])
+
+        not_reported = (
+            ("comment", '# touch "$CONFIG_DIR"/x'),
+            ("regex-match", "[[ $x =~ y ]]"),
+            ("cd-elsewhere", "cd /etc"),
+            ("cd-suffix", "echo abcd"),
+            ("etc-config", "touch /etc/config"),
+            ("configure", "touch /configure"),
+            ("config-d", "touch /config.d"),
+            ("config-dash", "touch /config-x"),
+            ("relative", "touch ./config"),
+            ("under-other-var", 'touch "${IMAGE_DIR}/config"'),
+            ("other-var", "echo $CONFIG_DIRS"),
+            ("other-home-var", "echo $HOMEDIR"),
+        )
+        for name, cmd in not_reported:
+            with self.subTest(not_reported=name):
+                self.assertEqual(self.root_phase_volume_refs(
+                    f"CONFIG_DIR=/config\n{cmd}\n{self.REEXEC}\n"), [])
+
+    def test_volume_refs_requires_one_config_dir_assignment(self):
+        for name, script in (
+            ("none", f"{self.REEXEC}\n"),
+            ("two", f"CONFIG_DIR=/config\nCONFIG_DIR=/other\n{self.REEXEC}\n"),
+            ("prefixed-only", f"SANDBOX_CONFIG_DIR=x\n{self.REEXEC}\n"),
+            ("no-reexec", "CONFIG_DIR=/config\ntouch /config/x\n"),
+            ("two-reexecs",
+             f"CONFIG_DIR=/config\n{self.REEXEC}\ntouch /config/x\n{self.REEXEC}\n"),
+        ):
+            with self.subTest(case=name), self.assertRaises(AssertionError):
+                self.root_phase_volume_refs(script)
+
     def test_no_hook_writes_agent_owned_files_as_root(self):
         # Read through bash's `declare -f` so a continued command (such as `chown \`
         # followed by `-h "$USERNAME"`) is seen whole. The re-exec check is not
@@ -829,14 +932,15 @@ class TierHookPrivilegeTests(unittest.TestCase):
 
     def test_root_owned_artefacts_live_only_in_the_image_layer(self):
         # Claude's gateway pointer, launch settings and managed note are what root
-        # writes, and they must be written BEFORE the re-exec and OUTSIDE the volume.
+        # writes, and they must be written BEFORE the re-exec and OUTSIDE the volume;
+        # that the root phase names no volume path is
+        # `test_no_root_phase_names_the_volume_or_home`.
         root_phase, user_phase = TIER_SETUP.split(self.REEXEC, 1)
         self.assertIn("MCP_GATEWAY_CONFIG=/etc/claude-code/", root_phase)
         self.assertIn("LAUNCH_SETTINGS=/etc/claude-code/launch-settings.json", root_phase)
         self.assertIn("MANAGED_NOTE=/etc/claude-code/", root_phase)
         self.assertIn("install -o root -g root -m 0644", root_phase)
         self.assertNotIn("install -o root", user_phase)
-        self.assertNotIn("$CONFIG_DIR/", root_phase.split("CONFIG_DIR=", 1)[1])
 
     @staticmethod
     def _code(src: str) -> list[str]:

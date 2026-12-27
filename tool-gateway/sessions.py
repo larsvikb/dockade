@@ -25,7 +25,8 @@ shutdown (``end_all``, in parallel). A session the server already refused (4xx) 
 on a server that answered without a session is dropped with no DELETE, except that an id
 refused at `notifications/initialized`, with a 4xx too, is still ended. A failed or
 timed-out DELETE is logged and left to the server to expire. The id is never printed,
-pushed or written anywhere: the log carries a short hash of it (``_hash``).
+pushed or written anywhere: the log carries a short hash of it (``_hash``), and a
+server's error text quoting it reaches a round's status with the hash in its place.
 
 No network: the caller hands ``request`` the ways it dials and ends a session, and
 the exception they raise, so this module imports none."""
@@ -34,6 +35,7 @@ from __future__ import annotations
 import collections
 import copy
 import hashlib
+import json
 import re
 import threading
 import time
@@ -53,6 +55,11 @@ CLIENT_INFO = {"name": "dockade-tool-gateway", "version": protocol.SERVER_VERSIO
 
 #: How much of a server's counter-offered version a refusal quotes, after repr.
 _VERSION_SHOWN = 60
+
+#: How many objects and arrays deep a server's JSON is quoted, and what stands for
+#: anything deeper. The decoder accepts nesting a recursive walk does not survive.
+_QUOTED_DEPTH = 20
+_TOO_DEEP = "(nested too deeply to show)"
 
 #: How much of a failed DELETE's reason the log prints, after escaping.
 _REASON_SHOWN = 200
@@ -105,8 +112,41 @@ def _headers(session: _Session) -> dict[str, str]:
 
 
 def _hash(session_id: str) -> str:
-    """What the log says of a session id: enough to tell two apart, nothing to send."""
+    """What the log and a round's status say of a session id: enough to tell two apart,
+    nothing to send."""
     return hashlib.sha256(session_id.encode()).hexdigest()[:12]
+
+
+def _redact_text(text: str, session_id: str | None) -> str:
+    """``text``, a server's, with ``session_id`` replaced by its ``_hash``, both as sent
+    and as JSON escapes it, which differ once it holds a backslash or a quote: a raw
+    body is JSON, and an error's message may be. For quoting: taken before ``repr``,
+    which can escape the id, and before any cut, which can leave part of it. An empty
+    id is none, as None is."""
+    if not session_id:
+        return text
+    digest = _hash(session_id)
+    for form in dict.fromkeys((json.dumps(session_id)[1:-1], session_id)):
+        text = text.replace(form, digest)
+    return text
+
+
+def _redacted(value, session_id: str, depth: int = _QUOTED_DEPTH):
+    """A copy of ``value``, decoded JSON a server sent, with ``_redact_text`` applied to
+    every string, object keys included, and ``_TOO_DEEP`` in place of an object or array
+    more than ``depth`` deep. An empty id is none, and ``value`` comes back as it is."""
+    if not session_id:
+        return value
+    if isinstance(value, str):
+        return _redact_text(value, session_id)
+    if not isinstance(value, (dict, list)):
+        return value
+    if depth == 0:
+        return _TOO_DEEP
+    if isinstance(value, dict):
+        return {_redacted(key, session_id): _redacted(item, session_id, depth - 1)
+                for key, item in value.items()}
+    return [_redacted(item, session_id, depth - 1) for item in value]
 
 
 def _auth_of(entry: dict):
@@ -327,8 +367,9 @@ def request(server: str, entry: dict, message: dict, sessionless, exchange, ende
 
     A round that fails after the 400 raises an ``error`` leading with the 400, then
     what failed, with that failure's ``kind``; a JSON-RPC error answering ``message``
-    under the session is such a failure, the mark left as it is. One that learns the
-    server issues no session raises the 400 itself."""
+    under the session is such a failure, the mark left as it is, and is quoted with the
+    session's id as its hash (``_send``). One that learns the server issues no session
+    raises the 400 itself."""
     try:
         response = sessionless()
     except error as exc:
@@ -378,7 +419,8 @@ def _under_session(server: str, entry: dict, message: dict, exchange, ender, err
 def _send(server: str, session: _Session, message: dict, exchange, error,
           expected_tag: str | None = None) -> dict:
     """``message`` under ``session``. A 4xx forgets the session with no DELETE: the
-    server will not take it."""
+    server will not take it. A JSON-RPC error in the response comes back ``_redacted``,
+    since the caller quotes it."""
     try:
         response, _session_id, _tag = exchange(
             message, _headers(session), False, expected_tag)
@@ -386,6 +428,8 @@ def _send(server: str, session: _Session, message: dict, exchange, error,
         if exc.status is not None and 400 <= exc.status < 500:
             _forget(server)
         raise
+    if "error" in response:
+        return {**response, "error": _redacted(response["error"], session.session_id)}
     return response
 
 
@@ -429,7 +473,8 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     )
     if "error" in response:
         _end_failed(server, session, "initialize answered with an error")
-        raise error(f"initialize was answered with an error: {response['error']}")
+        raise error(f"initialize was answered with an error: "
+                    f"{_redacted(response['error'], session.session_id)}")
     if session_id is None:
         _unmark(server)
         raise first
@@ -437,8 +482,9 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     version = result.get("protocolVersion") if isinstance(result, dict) else None
     if version not in protocol.PROTOCOL_VERSIONS:
         _end_failed(server, session, "an unsupported protocol version")
+        shown = _redacted(version, session.session_id)
         raise error(f"initialize offered protocol version "
-                    f"{version!r:.{_VERSION_SHOWN}}, which the gateway does not speak")
+                    f"{shown!r:.{_VERSION_SHOWN}}, which the gateway does not speak")
     session = session._replace(version=version)
     if not _SESSION_ID_RE.fullmatch(session_id):
         _end_failed(server, session, "an id not visible ASCII")

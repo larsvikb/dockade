@@ -223,6 +223,8 @@ _LABEL_RE = re.compile(r"^[a-z0-9_-]+$")
 # The DNS name ceiling, as a size bound: patterns are stored, listed in full and
 # compared on every decision.
 _PATTERN_MAX_LEN = 253
+# DNS's ceiling on one label (RFC 1035), as `_PATTERN_MAX_LEN` is on the whole name.
+_LABEL_MAX_LEN = 63
 
 
 def _normalize_pattern(pattern: str) -> str:
@@ -278,6 +280,10 @@ def _rule_error(pattern: str, action: str) -> str | None:
         return (f"{pattern!r} is not a hostname pattern — expected labels of letters, "
                 f"digits, '-' or '_' separated by dots, optionally led by one dot for "
                 f"a subdomain wildcard")
+    longest = max(len(label) for label in labels)
+    if longest > _LABEL_MAX_LEN:
+        return (f"a label is {longest} characters; the DNS ceiling is "
+                f"{_LABEL_MAX_LEN} per label")
     if wildcard and action == "allow" and len(labels) < _WILDCARD_MIN_LABELS:
         return (f"{pattern!r} is a wildcard over a single label, which as an allow "
                 f"grants everything under it — that needs at least "

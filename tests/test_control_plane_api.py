@@ -1411,8 +1411,7 @@ class PatternValidationTests(unittest.TestCase):
 
     def test_a_malformed_pattern_is_refused(self):
         for pattern in ("", "a..b", "exa mple.com", "http://example.com",
-                        "example.com/path", "*.example.com", "ex@mple.com",
-                        "a" * 300):
+                        "example.com/path", "*.example.com", "ex@mple.com"):
             with self.subTest(pattern=pattern):
                 self.assertIsNotNone(
                     cp.policy._rule_error(cp.policy._normalize_pattern(pattern),
@@ -1428,6 +1427,44 @@ class PatternValidationTests(unittest.TestCase):
                     self.assertIsNotNone(
                         cp.policy._rule_error(cp.policy._normalize_pattern(pattern),
                                               action))
+
+    def test_a_pattern_is_bounded_at_253_characters(self):
+        # Every label is short, so only the bound on the whole pattern can refuse these.
+        accepted, refused = "a." * 125 + "com", "a." * 125 + "comm"
+        self.assertEqual((len(accepted), len(refused)), (253, 254))
+        for action in ("allow", "block"):
+            with self.subTest(action=action):
+                self.assertIsNone(cp.policy._rule_error(accepted, action))
+                self.assertEqual(
+                    cp.policy._rule_error(refused, action),
+                    f"pattern is 254 characters; the DNS ceiling is "
+                    f"{cp.policy._PATTERN_MAX_LEN}")
+
+    def test_a_63_character_label_is_accepted(self):
+        label = "a" * 63
+        for pattern in (label + ".example.com", "." + label + ".example.com"):
+            for action in ("allow", "block"):
+                with self.subTest(pattern=pattern, action=action):
+                    self.assertIsNone(cp.policy._rule_error(pattern, action))
+
+    def test_a_64_character_label_is_refused_naming_the_limit(self):
+        # No DNS name has one, so stored it is a rule that never matches. The last
+        # pattern is also under the wildcard floor, whose reason would send the operator
+        # to add a label to a pattern that stays refused.
+        label = "a" * 64
+        for pattern in (label + ".example.com", "." + label + ".example.com",
+                        "a." + label + ".com", "." + label):
+            for action in ("allow", "block"):
+                with self.subTest(pattern=pattern, action=action):
+                    self.assertEqual(
+                        cp.policy._rule_error(pattern, action),
+                        f"a label is 64 characters; the DNS ceiling is "
+                        f"{cp.policy._LABEL_MAX_LEN} per label")
+
+    def test_a_long_label_outside_the_charset_gets_the_charset_reason(self):
+        # DNS counts octets, which a character count equals only for ASCII.
+        self.assertIn("is not a hostname pattern",
+                      cp.policy._rule_error("\u00e9" * 64 + ".com", "allow"))
 
     def test_an_ip_literal_is_a_valid_exact_pattern(self):
         self.assertIsNone(cp.policy._rule_error("10.0.0.7", "allow"))

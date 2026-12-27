@@ -253,7 +253,7 @@ _NOT_DECIDED = ("503", "000", 56)
 _HELD_MSG = ("held for approval (no CONNECT reply): approve it with a persisted rule,"
              " since once or a lease passes only for now, and rerun")
 _REFUSED_MSG = ("refused by the egress proxy (CONNECT 403): a deny rule, a human rejection,"
-                " or a destination the relay guard forbids")
+                " a destination the relay guard forbids, or a global hold cap at 0 or below")
 _NOT_DECIDED_MSG = ("not decided by the egress proxy (CONNECT 503): a hold cap reached, the"
                     " control plane unreachable, or an approval nobody answered; rerun later")
 
@@ -351,7 +351,7 @@ class ModelHostProbeTests(unittest.TestCase):
         self.assertEqual(run.counters, "pass=0 fail=1")
 
     def test_a_connect_503_is_not_decided_and_says_rerun(self):
-        # The proxy's refusal for a cap, an outage or an expired card: still a
+        # The proxy's refusal for a full cap, an outage or an expired card: still a
         # failure, but one a rerun can clear, unlike the 403.
         run = self._run("api.widgets.example", {"api.widgets.example": _NOT_DECIDED})
         self.assertEqual(run.verdicts,

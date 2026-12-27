@@ -7,9 +7,9 @@ the MCP gateway's surface, the address -> class mapping that feeds the first, an
 the hold registry (``_reserve_hold`` / ``_release_hold``: the two caps, and duplicate
 grouping).
 
-The hold cap is exactly what ``boundary-check.sh`` cannot assert: an over-cap
-request reaches the agent as the proxy's not-decided 503, but which cap refused it,
-and the cap's concurrency/availability behavior, are invisible from the sandbox's
+The hold cap is exactly what ``boundary-check.sh`` cannot assert: a request over
+a full cap reaches the agent as the proxy's not-decided 503, but which cap refused
+it, and the cap's concurrency/availability behavior, are invisible from the sandbox's
 vantage point (see DESIGN.md). Here we test the reservation function directly.
 
 Dependency-free: ``fastapi``/``pydantic`` are stubbed (see ``tests/_loader.py``),
@@ -1928,10 +1928,59 @@ class HoldCapTests(_HoldRegistryTestCase):
         # A different client is unaffected by A's saturation.
         self.assertIsNone(self._reserve("b1", "B").refused)
 
-    def test_per_client_cap_disabled_with_zero(self):
-        self._caps()
-        for i in range(10):
-            self.assertIsNone(self._reserve(f"x{i}", "same-client").refused)
+    def test_a_per_client_cap_at_zero_or_below_is_disabled(self):
+        for cap in ("cards_per_client", "waiters_per_client"):
+            for limit in (0, -1):
+                with self.subTest(cap=cap, limit=limit):
+                    self._wipe()
+                    self._caps(**{cap: limit})
+                    for i in range(10):
+                        self.assertIsNone(self._reserve(f"x{i}", "same-client").refused)
+
+    def test_a_global_cap_at_zero_or_below_refuses_as_policy(self):
+        # Refused by configuration: no hold ending can clear it, so not `busy`.
+        for noun in ("cards", "waiters"):
+            for limit in (0, -1):
+                with self.subTest(noun=noun, limit=limit):
+                    self._caps(**{noun: limit})
+                    before = cp.holds._SATURATION["count"]
+                    slot = self._reserve("a", "c1", host=f"{noun}{limit}.example.com")
+                    self.assertIsNone(slot.approval_id)
+                    self.assertEqual(
+                        (slot.refusal, slot.refused),
+                        ("policy", f"hold capacity exceeded (global {noun}, {limit} at "
+                                   f"once; refuses every hold) — fail-closed"))
+                    self.assertEqual(cp.holds._PENDING_EVENTS, {})
+                    # The one account still counts it, under the scope alone.
+                    self.assertEqual(cp.holds._SATURATION["count"], before + 1)
+                    self.assertEqual(cp.holds._SATURATION["last_scope"],
+                                     f"global {noun}")
+                    self.assertEqual(cp.holds._SATURATION["last_host"],
+                                     f"{noun}{limit}.example.com")
+
+    def test_a_full_cap_refuses_as_busy(self):
+        # Down to a cap of 1, the smallest that waiting can clear.
+        for cap, scope in (("cards", "global cards"), ("waiters", "global waiters"),
+                           ("cards_per_client", "client A cards"),
+                           ("waiters_per_client", "client A waiters")):
+            for limit in (1, 2):
+                with self.subTest(cap=cap, limit=limit):
+                    self._wipe()
+                    self._caps(**{cap: limit})
+                    for i in range(limit):
+                        self.assertIsNone(self._reserve(f"h{i}", "A").refused)
+                    slot = self._reserve("over", "A")
+                    self.assertEqual(
+                        (slot.refusal, slot.refused),
+                        ("busy", f"hold capacity exceeded ({scope}) — fail-closed"))
+
+    def test_an_accepted_slot_carries_no_refusal_kind(self):
+        self._caps()  # both per-client caps at 0, which disables them
+        new = self._reserve("a", "c1", host="same.example.com")
+        joined = self._reserve("b", "c1", host="same.example.com")
+        self.assertEqual((new.joined, new.refused, new.refusal), (False, None, None))
+        self.assertEqual((joined.joined, joined.refused, joined.refusal),
+                         (True, None, None))
 
     def test_none_client_bypasses_per_client_cap_but_not_global(self):
         self._caps(cards=3, cards_per_client=1)

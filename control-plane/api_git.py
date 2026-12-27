@@ -34,8 +34,8 @@ class GitAuthorizeResponse(BaseModel):
     decision: str                  # allow | deny  (hold is resolved internally)
     reason: str
     # Same refusal contract as api_authorize.AuthorizeResponse: ``policy`` is an
-    # answer, ``unanswered`` a hold that timed out, ``busy`` a cap refusal, and
-    # None on an allow.
+    # answer (a global hold cap at 0 or below included), ``unanswered`` a hold that
+    # timed out, ``busy`` a full cap's refusal, and None on an allow.
     refusal: str | None
 
 

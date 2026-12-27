@@ -42,9 +42,10 @@ class AuthorizeResponse(BaseModel):
     reason: str
     # What a deny tells the requester, which the proxy turns into the response the
     # client sees: ``policy`` is an answer (a rule, a human rejection, a field that
-    # cannot be recorded), ``unanswered`` a hold nobody decided in its window,
-    # ``busy`` a hold the caps refused to register. The last two are "ask again
-    # later", the first is not. None on an allow. The reason stays the full record.
+    # cannot be recorded, a global hold cap at 0 or below, which refuses every hold),
+    # ``unanswered`` a hold nobody decided in its window, ``busy`` a hold a full cap
+    # refused to register. The last two are "ask again later", the first is not. None
+    # on an allow. The reason stays the full record.
     refusal: str | None
 
 
@@ -113,7 +114,8 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
         store._audit("deny", stage=req.stage, host=req.host, port=req.port,
                      proto=req.proto, client=req.client, client_class=client_class,
                      method=req.method, url=req.url, reason=slot.refused)
-        return AuthorizeResponse(decision="deny", reason=slot.refused, refusal="busy")
+        return AuthorizeResponse(decision="deny", reason=slot.refused,
+                                 refusal=slot.refusal)
     approval_id, event = slot.approval_id, slot.event
 
     # The slot is RESERVED from here, and the `finally` is what gives it back. A leaked

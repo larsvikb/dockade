@@ -338,9 +338,10 @@ class AuthorizeDecisionTests(_CPTestCase):
         self.assertEqual(resp.refusal, "policy")
 
     def test_over_cap_hold_fails_closed_immediately(self):
-        # With no hold slots, an unmatched host must deny at once (not block).
+        # With every hold slot taken, an unmatched host must deny at once (not block).
+        _hold("held.example")
         saved = cp.holds.MAX_PENDING
-        cp.holds.MAX_PENDING = 0
+        cp.holds.MAX_PENDING = 1
         try:
             start = time.monotonic()
             resp = cp.api_authorize.authorize(_auth_req("unknown.com", client="a"))
@@ -352,6 +353,20 @@ class AuthorizeDecisionTests(_CPTestCase):
         self.assertLess(elapsed, 1.0)                      # did not block
         # Nobody decided it, so not an answer: the proxy's 503, ask again later.
         self.assertEqual(resp.refusal, "busy")
+
+    def test_a_global_cap_of_zero_is_answered_as_policy(self):
+        # It refuses every hold and never clears, so an answer: the proxy's 403.
+        with mock.patch.object(cp.holds, "MAX_PENDING", 0), \
+                mock.patch.object(cp.holds, "HOLD_TIMEOUT", 0.05):
+            resp = cp.api_authorize.authorize(_auth_req("unknown.com", client="a"))
+        self.assertEqual(
+            (resp.decision, resp.refusal, resp.reason),
+            ("deny", "policy", "hold capacity exceeded (global cards, 0 at once; "
+                               "refuses every hold) — fail-closed"))
+        self.assertEqual(cp.holds._list_pending(), [])
+        [call] = cp.store._audit.call_args_list
+        self.assertEqual((call.args, call.kwargs["host"], call.kwargs["reason"]),
+                         (("deny",), "unknown.com", resp.reason))
 
     def test_a_failed_store_write_does_not_leak_the_hold_slot(self):
         # The slot is reserved BEFORE the approvals row is written, so a store failure
@@ -14400,14 +14415,32 @@ class RepoHoldTests(_RepoHoldCase):
         self.assertEqual(cp.holds._PENDING_EVENTS, {})
 
     def test_over_a_cap_it_is_refused_as_busy_with_no_card(self):
-        cp.holds.MAX_PENDING = 0
+        _repo_hold(repo=f"{REPO}-2")
+        cp.holds.MAX_PENDING = 1
         answer = self._fetch()
         self.assertEqual((answer.decision, answer.refusal), ("deny", "busy"))
-        self.assertEqual(_repo_rows_by_ts(), [])
+        self.assertEqual([r["id"] for r in _repo_rows_by_ts()], ["repo-1"])
         self.assertEqual([r["kind"] for r in self._audit()], ["deny"])
         # The one saturation account, its subject the repo.
         self.assertEqual(cp.holds._SATURATION["last_host"], REPO)
         self.assertEqual(cp.holds._SATURATION["count"], 1)
+
+    def test_a_global_cap_of_zero_is_refused_as_policy_with_no_card(self):
+        cp.holds.MAX_PENDING = 0
+        answer = self._fetch()
+        self.assertEqual(answer, ("deny", "hold capacity exceeded (global cards, 0 at "
+                                          "once; refuses every hold) — fail-closed",
+                                  "policy"))
+        self.assertEqual(_repo_rows_by_ts(), [])
+        self.assertEqual([(r["kind"], r["reason"]) for r in self._audit()],
+                         [("deny", answer.reason)])
+
+    def test_the_route_answers_a_global_cap_of_zero_as_policy(self):
+        cp.holds.MAX_WAITERS = 0
+        resp = cp.api_git.git_authorize(cp.api_git.GitAuthorizeRequest(
+            client=CLASS_IP, repo=REPO, service="git-upload-pack", stage="advertise"))
+        self.assertEqual((resp.decision, resp.refusal), ("deny", "policy"))
+        self.assertIn("global waiters, 0 at once; refuses every hold", resp.reason)
 
     def test_identical_fetches_share_one_card(self):
         threads, results = self._held(CLASS_IP, CLASS_IP)
@@ -15344,8 +15377,15 @@ class PushHoldTests(_PushCase):
                 with self.subTest(over), self._held(**over) as (card, _):
                     self.assertNotEqual(card["id"], first["id"])
 
-    def test_over_a_cap_it_is_busy_and_audited_with_no_card(self):
+    def test_a_global_cap_of_zero_is_refused_as_policy_with_no_card(self):
         cp.holds.MAX_PENDING = 0
+        self._refused("hold capacity exceeded (global cards, 0 at once; refuses every "
+                      "hold) — fail-closed")
+        self.assertEqual(_push_rows(), [])
+
+    def test_over_a_cap_it_is_busy_and_audited_with_no_card(self):
+        _repo_hold()
+        cp.holds.MAX_PENDING = 1
         answer = self._ask()
         self.assertEqual((answer.decision, answer.refusal, answer.id),
                          ("deny", "busy", None))

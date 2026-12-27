@@ -388,9 +388,10 @@ recoverable from the constants:
   below its waiter cap — and a test asserts the relationship rather than the numbers.
 
 Zero means different things by scope, deliberately: on a global cap it refuses
-everything (fail-closed, and a plausible way to say "stop holding anything"), on a
-per-client cap it disables the cap — the fail-closed reading would make every client's
-first hold impossible, which cannot be what setting it meant.
+everything (fail-closed, and a plausible way to say "stop holding anything"; the
+refusal is an answer, `policy`, since it never clears, where a full cap's is `busy`),
+on a per-client cap it disables the cap — the fail-closed reading would make every
+client's first hold impossible, which cannot be what setting it meant.
 
 **Hold bounds are fail-closed, so their values stay env vars.** The obvious home for the
 four caps and `CONTROL_HOLD_TIMEOUT` would be the store, on the reasoning that governs

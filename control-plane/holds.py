@@ -10,6 +10,8 @@ which are in the ``api_*`` modules.
 
 A held git fetch blocks the same way, through ``_authorize_repo``: the REPO HOLDS
 reuse this registry whole, with their own tables and a group key of their own kind.
+A held git push does too, through ``_authorize_push``: the PUSH HOLDS, which no rule or
+lease answers and nothing joins.
 
 SINGLE PROCESS ONLY. Every dict below is in-memory, so a held ``/authorize`` and
 the ``api_approvals.resolve`` that releases it must share memory (see the ``app.py``
@@ -26,6 +28,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -122,13 +125,17 @@ _SATURATION: dict[str, object] = {
 
 
 def _group_key(client: str | None, host: str | None,
-               port: int | None, proto: str | None, kind: str = "egress") -> tuple:
+               port: int | None, proto: str | None, kind: str = "egress",
+               update: str | None = None) -> tuple:
     """What makes two held requests THE SAME REQUEST for grouping purposes.
 
-    ``kind`` is the surface that held it, `egress` or `repo`, so a repo hold never
-    joins an egress hold: an egress host is the agent's word, and one spelled as a repo
+    ``kind`` is the surface that held it, `egress`, `repo` or `push`, so a repo hold
+    never joins an egress hold: an egress host is the agent's word, and one spelled as a repo
     path (``github.com/acme/widgets``, no port, no proto) would otherwise share a key
     with the repo card and inherit its answer. A repo hold passes its repo as ``host``.
+
+    ``update`` is a push hold's ref and SHAs, None on every other. Not lower-cased, as
+    ``host`` is: git refs differ by case.
 
     ``client`` is in the key because a card names one client, and approving one
     sandbox's request must not silently release another's.
@@ -143,7 +150,7 @@ def _group_key(client: str | None, host: str | None,
     own audit line with its own method and url (``api_authorize.authorize``); only the
     CARD shows one representative."""
     return (kind, (client or None), (host or "").lower(),
-            port, (proto or "").lower() or None)
+            port, (proto or "").lower() or None, update)
 
 
 def _client_waiters_locked(client: str | None) -> int:
@@ -158,18 +165,21 @@ def _client_waiters_locked(client: str | None) -> int:
 
 class HoldSlot(NamedTuple):
     """Outcome of asking for a hold slot. Exactly one of ``refused`` / ``approval_id``
-    is set: refused means nothing was reserved and the caller must fail closed."""
+    is set: refused means nothing was reserved and the caller must fail closed.
+    ``duplicate_of``, set only beside ``refused``, is the pending card that already asks
+    about a push: the refusal is that, not a cap."""
     approval_id: str | None
     event: threading.Event | None
     joined: bool          # True -> attached to an existing card; write no new row
-    refused: str | None   # deny reason, over one of the caps
+    refused: str | None   # deny reason, over one of the caps, or a duplicate push
     deadline: float       # when to stop waiting; the CARD's, not this request's
+    duplicate_of: str | None = None
 
 
 def _reserve_hold(approval_id: str, event: threading.Event,
                   client: str | None, host: str | None = None,
                   port: int | None = None, proto: str | None = None,
-                  kind: str = "egress") -> HoldSlot:
+                  kind: str = "egress", update: str | None = None) -> HoldSlot:
     """Atomically check the hold caps and either reserve a slot for a NEW card, attach
     this request to an existing card for the same key, or refuse.
 
@@ -187,11 +197,16 @@ def _reserve_hold(approval_id: str, event: threading.Event,
       4. global cards     — only a new card reaches here
       5. per-client cards
 
-    A rejection is recorded in ``_SATURATION`` here, so the one place that decides
+    A PUSH (``kind`` `push`) is refused at step 3 instead of joining, naming the card:
+    one card, one result. Two waiters released by one allow would each push the same
+    commit upstream, and the second could only change nothing or be rejected. Here,
+    under ``_LOCK``, so two identical pushes cannot both raise a card.
+
+    A cap's rejection is recorded in ``_SATURATION`` here, so the one place that decides
     "over the cap" is the one place that reports it. The scope string names WHICH of
     the four fired: "one agent is hammering" and "the whole control plane is loaded"
     want different responses from the operator."""
-    key = _group_key(client, host, port, proto, kind)
+    key = _group_key(client, host, port, proto, kind, update)
     with _LOCK:
         def refuse(scope: str) -> HoldSlot:
             _SATURATION["count"] = int(_SATURATION["count"]) + 1  # type: ignore[arg-type]
@@ -210,6 +225,11 @@ def _reserve_hold(approval_id: str, event: threading.Event,
 
         joined_id = _GROUPS.get(key)
         joined_event = _PENDING_EVENTS.get(joined_id) if joined_id else None
+        if joined_id and joined_event is not None and kind == "push":
+            return HoldSlot(None, None, False,
+                            f"this push already waits on card {joined_id}; answer that "
+                            f"card, or let it lapse, before pushing it again", 0.0,
+                            duplicate_of=joined_id)
         if joined_id and joined_event is not None:
             _PENDING_WAITERS[joined_id] = _PENDING_WAITERS.get(joined_id, 0) + 1
             return HoldSlot(joined_id, joined_event, True, None,
@@ -313,8 +333,8 @@ def _release_hold(approval_id: str) -> None:
 
 
 def _expire_orphaned_holds() -> int:
-    """Retire every blocking card a previous process left pending, egress and repo.
-    Returns how many.
+    """Retire every blocking card a previous process left pending: egress, repo and
+    push. Returns how many.
 
     Called once at boot, before any listener binds. A held request cannot survive a
     restart: its blocked connection is gone, and the proxy or the git service records
@@ -335,9 +355,12 @@ def _expire_orphaned_holds() -> int:
         repos = conn.execute(
             "SELECT id, repo, client, client_class FROM repo_approvals "
             "WHERE status='pending'").fetchall()
+        pushes = conn.execute(
+            "SELECT id, repo, ref, old_sha, new_sha, force, client, client_class "
+            "FROM push_approvals WHERE status='pending'").fetchall()
         # One UPDATE per table for the rows just read, with nothing between them: no
-        # listener has bound yet, so nothing else can be writing either table.
-        for table in ("approvals", "repo_approvals"):
+        # listener has bound yet, so nothing else can be writing any of them.
+        for table in ("approvals", "repo_approvals", "push_approvals"):
             conn.execute(f"UPDATE {table} SET status='expired', resolved_at=? "  # noqa: S608
                          "WHERE status='pending'", (now,))      # a literal of the tuple
         conn.commit()
@@ -353,7 +376,14 @@ def _expire_orphaned_holds() -> int:
                      repo=row["repo"], client=row["client"],
                      client_class=row["client_class"], approval_id=row["id"],
                      reason=why)
-    return len(due) + len(repos)
+    for row in pushes:
+        words = store._update_words(row["ref"], row["old_sha"], row["new_sha"],
+                                    row["force"])
+        store._audit("deny", stage="boot-sweep", host=policy.REPO_HOST,
+                     repo=row["repo"], client=row["client"],
+                     client_class=row["client_class"], approval_id=row["id"],
+                     reason=f"{words}: {why}")
+    return len(due) + len(repos) + len(pushes)
 
 
 def _classified(client_class: str | None) -> bool:
@@ -589,6 +619,291 @@ def _list_repo_holds() -> list[dict]:
             for r in rows]
 
 
+# ── push holds — a git push, held for one answer ────────────────────────────
+#
+# The governed git service asks once per push, with every object in hand
+# (control-plane/DESIGN.md, "The push surface"). The hold BLOCKS and draws on the
+# registry above, as a repo hold does. NOTHING here reads the repo rules or leases: a
+# grant to fetch is not one to push, and phase 1 has no grant to push but a card's
+# allow-once. Called by ``api_git.git_push``.
+
+#: What a push question may carry, in characters. The sender cuts its lists and strings
+#: to these and sends the whole counts beside them, so anything over is a malformed
+#: question, never one cut here. Sized so that the worst one, every character astral and
+#: escaped in JSON (12 bytes each), fits ``app.GIT_BODY_MAX``, whose 413 leaves no audit
+#: row. Constants: they bound a card and grant nothing.
+PUSH_CLIENT_MAX = 64
+PUSH_REF_MAX = 255                # the full ref, and the default branch's short name
+PUSH_SUBJECTS_MAX = 20
+PUSH_SUBJECT_MAX = 100
+PUSH_PATHS_MAX = 20
+PUSH_PATH_MAX = 120
+
+_HEADS = "refs/heads/"
+_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+#: What `git check-ref-format` refuses in a branch name, beside the characters
+#: ``str.isprintable`` leaves out: that takes the control characters git refuses, and
+#: also the bidi and line-separator ones git admits, which could make a card's branch
+#: read as another.
+_BAD_BRANCH_RE = re.compile(r"[ ~^:?*\[\\]|\.\.|@\{|//|^[-/]|/$|\.$|(^|/)\.|\.lock(/|$)")
+
+
+class PushAnswer(NamedTuple):
+    """What the git service is told about a push: ``RepoAnswer``'s three, the card's id
+    when there is one (a refused duplicate names the pending card's), and on an allow
+    the token its one result line must carry."""
+    decision: str
+    reason: str
+    refusal: str | None
+    approval_id: str | None = None
+    result_token: str | None = None
+
+
+def _shown(raw: object) -> str:
+    """A malformed field for a reason: a string quoted and cut, true, false or null as
+    JSON spells it, and anything else by its type alone, since rendering a value nested
+    deep enough, or an integer long enough, raises."""
+    if raw is None or isinstance(raw, bool):
+        return json.dumps(raw)
+    return (policy._quoted(raw) if isinstance(raw, str)
+            else f"a value of type {type(raw).__name__}")
+
+
+def _any_unencodable(*values: object) -> bool:
+    """Whether a lone surrogate is anywhere in ``values``, inside lists and objects and
+    in an object's keys too. A loop, not recursion: the nesting is the sender's."""
+    todo = list(values)
+    while todo:
+        value = todo.pop()
+        if isinstance(value, dict):
+            todo.extend(value)
+            todo.extend(value.values())
+        elif isinstance(value, list):
+            todo.extend(value)
+        elif store._unencodable(value):
+            return True
+    return False
+
+
+def _is_text(value: object, limit: int) -> bool:
+    return isinstance(value, str) and len(value) <= limit
+
+
+def _is_count(value: object) -> bool:
+    """A whole number the store can bind; not JSON's `true`, though a bool is an int."""
+    return store._bindable(value) and value >= 0
+
+
+def _is_branch(name: str) -> bool:
+    """Whether ``name`` is a branch's short name, as git would accept it."""
+    return (name != "" and name.isprintable()
+            and _BAD_BRANCH_RE.search(name) is None)
+
+
+def _push_error(updates: object, default_branch: object) -> str | None:
+    """Why this push's ref update is refused whatever anything says about it, or None:
+    more than one, a ref that is no branch, the protected branches, a deletion, and any
+    field of it that cannot be read. Compared case-folded, so a spelling GitHub or a
+    checkout on a case-blind disk could take for the protected branch is it."""
+    if not isinstance(updates, list) or not all(isinstance(u, dict) for u in updates):
+        return "the ref updates are not a list of objects"
+    if len(updates) != 1:
+        return f"a push carries one ref update, not {len(updates)}; push each ref alone"
+    [update] = updates
+    if set(update) != {"ref", "old", "new"}:
+        return "a ref update takes exactly ref, old and new"
+    ref, old, new = update["ref"], update["old"], update["new"]
+    if not _is_text(ref, PUSH_REF_MAX):
+        return f"the ref is not a string of at most {PUSH_REF_MAX} characters"
+    if not ref.startswith(_HEADS):
+        return f"only a branch, a ref under {_HEADS}, may be pushed; tags are refused"
+    branch = ref[len(_HEADS):]
+    if not _is_branch(branch):
+        return "the ref is not a well-formed branch name"
+    if (not _is_text(default_branch, PUSH_REF_MAX) or not _is_branch(default_branch)
+            or default_branch.casefold().startswith("refs/")):
+        return ("the repo's default branch is missing or is not a short branch name, so "
+                "a push to it could not be told")
+    if branch.casefold() == "main" or branch.casefold() == default_branch.casefold():
+        return "main and the default branch are never pushed to; push a branch"
+    if not isinstance(old, str) or not isinstance(new, str):
+        return "a SHA is not a string"
+    if store._ZERO_SHA_RE.fullmatch(new):
+        return "a push may not delete a branch"
+    if (not _SHA_RE.fullmatch(old) or not _SHA_RE.fullmatch(new)
+            or len(old) != len(new)):
+        return "the SHAs are not two of 40, or two of 64, lowercase hex characters"
+    return None
+
+
+def _push_detail_error(force: object, commits: object, subjects: object,
+                       diffstat: object) -> str | None:
+    """Why what a push says about its update cannot go on a card, or None. The shape
+    alone: whether it is true, only the service that holds the objects can say."""
+    if type(force) is not bool:
+        return "force is not true or false"
+    if not _is_count(commits):
+        return "the commit count is not a whole number"
+    if (not isinstance(subjects, list) or len(subjects) > PUSH_SUBJECTS_MAX
+            or not all(_is_text(s, PUSH_SUBJECT_MAX) for s in subjects)):
+        return (f"the subjects are not a list of at most {PUSH_SUBJECTS_MAX} strings of "
+                f"at most {PUSH_SUBJECT_MAX} characters")
+    if (not isinstance(diffstat, dict)
+            or set(diffstat) != {"files", "insertions", "deletions", "paths"}
+            or not all(_is_count(diffstat[k])
+                       for k in ("files", "insertions", "deletions"))):
+        return ("the diffstat is not an object of files, insertions and deletions, each "
+                "a whole number, and paths")
+    paths = diffstat["paths"]
+    # A binary file has no line counts, so its two are null.
+    if (not isinstance(paths, list) or len(paths) > PUSH_PATHS_MAX
+            or not all(isinstance(p, dict)
+                       and set(p) == {"path", "insertions", "deletions"}
+                       and _is_text(p["path"], PUSH_PATH_MAX)
+                       and all(p[k] is None or _is_count(p[k])
+                               for k in ("insertions", "deletions")) for p in paths)):
+        return (f"the diffstat's paths are not a list of at most {PUSH_PATHS_MAX} "
+                f"objects of path, insertions and deletions, a path at most "
+                f"{PUSH_PATH_MAX} characters")
+    return None
+
+
+def _sent_words(updates: object, force: object) -> str:
+    """What a refused push asked for, for its reason to open with: ``store._update_words``
+    when the update can be read, and otherwise its first update's fields as sent."""
+    if not isinstance(updates, list) or not updates or not isinstance(updates[0], dict):
+        return "a push with no readable ref update"
+    ref, old, new = (updates[0].get(k) for k in ("ref", "old", "new"))
+    if (_is_text(ref, PUSH_REF_MAX) and _is_branch(ref)
+            and all(isinstance(s, str) and _SHA_RE.fullmatch(s) for s in (old, new))
+            and type(force) is bool):
+        words = store._update_words(ref, old, new, force)
+    else:
+        words = f"{_shown(ref)} {_shown(old)}..{_shown(new)} (force: {_shown(force)})"
+    more = len(updates) - 1
+    return words + (f" and {more} more" if more else "")
+
+
+def _authorize_push(client: object, repo: object, updates: object,
+                    default_branch: object, force: object, commits: object,
+                    subjects: object, diffstat: object) -> PushAnswer:
+    """Decide one git push: ``client`` the peer address the git service saw, ``repo`` as
+    its URL path named it, ``updates`` the ref updates asked for, and the rest what the
+    service read from the objects it received. Every answer is audited, with the repo,
+    under a reason that opens with the update.
+
+    Refused at once with no card, each an audited deny: a lone surrogate anywhere, a
+    repo ``policy._normalize_repo`` refuses, everything ``_push_error`` names, whatever
+    any other field claims, and a field ``_push_detail_error`` cannot read. The fields
+    are typed ``object`` so that a wrongly typed one is that audited deny, not a 422
+    with no row.
+
+    Everything else is HELD: no rule, lease or class answers a push. So an unclassified
+    client gets a card, unlike a fetch's: allow-once needs no class. The same push asked
+    again while its card is pending is refused, naming it (``_reserve_hold``)."""
+    peer = client if isinstance(client, str) else None
+    client_class = policy._client_class(peer)
+    bad_text = _any_unencodable(client, repo, updates, default_branch, force, commits,
+                                subjects, diffstat)
+    normal, why_not = policy._normalize_repo(repo)
+    where = dict(stage="git-push", host=policy.REPO_HOST,
+                 repo=normal or (repo if isinstance(repo, str) else None), client=peer,
+                 client_class=client_class)
+    words = _sent_words(updates, force)
+
+    def refused(why: str, refusal: str = "policy",
+                approval_id: str | None = None) -> PushAnswer:
+        reason = f"{words}: {why}"
+        store._audit("deny", **where, approval_id=approval_id, reason=reason)
+        return PushAnswer("deny", reason, refusal, approval_id)
+
+    if bad_text:
+        return refused(store.UNENCODABLE)
+    if client is not None and not _is_text(client, PUSH_CLIENT_MAX):
+        return refused(f"the client is not a string of at most {PUSH_CLIENT_MAX} "
+                       f"characters")
+    error = (why_not or _push_error(updates, default_branch)
+             or _push_detail_error(force, commits, subjects, diffstat))
+    if error is not None:
+        return refused(error)
+    [update] = updates
+    ref, old, new = update["ref"], update["old"], update["new"]
+
+    slot = _reserve_hold(uuid.uuid4().hex, threading.Event(), peer, normal,
+                         kind="push", update=f"{ref} {old} {new}")
+    if slot.duplicate_of is not None:
+        return refused(slot.refused, approval_id=slot.duplicate_of)
+    if slot.refused is not None:
+        return refused(slot.refused, "busy")
+    approval_id, event = slot.approval_id, slot.event
+    # Reserved from here, and the `finally` gives it back, as in ``_authorize_repo``.
+    try:
+        with store._connect() as conn:
+            conn.execute(
+                "INSERT INTO push_approvals(id, ts, repo, client, client_class, ref, "
+                "old_sha, new_sha, force, default_branch, commits, subjects, files, "
+                "insertions, deletions, paths, status) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending')",
+                (approval_id, time.time(), normal, peer, client_class, ref, old, new,
+                 int(force), default_branch, commits, json.dumps(subjects),
+                 diffstat["files"], diffstat["insertions"], diffstat["deletions"],
+                 json.dumps(diffstat["paths"])))
+            conn.commit()
+        store._audit("hold", **where, approval_id=approval_id,
+                     reason=f"{words}: held for approval")
+        # As ``_authorize_repo`` waits: exactly one of this expiry and ``resolve``
+        # flips the row out of 'pending', and the row is the outcome.
+        event.wait(max(0.0, slot.deadline - time.time()))
+        with store._connect() as conn:
+            expired = conn.execute(
+                "UPDATE push_approvals SET status='expired', resolved_at=? "
+                "WHERE id=? AND status='pending'", (time.time(), approval_id)).rowcount
+            row = conn.execute(
+                "SELECT status, resolved_by, result_token FROM push_approvals "
+                "WHERE id=?", (approval_id,)).fetchone()
+            conn.commit()
+        if expired:
+            _close_group(approval_id)
+    finally:
+        _release_hold(approval_id)
+
+    if row["status"] == "allowed":
+        final, why, refusal = "allow", "human approval (this push only)", None
+    elif row["status"] == "denied":
+        final, why, refusal = "deny", "human rejection (this push only)", "policy"
+    else:
+        final, why, refusal = ("deny", "no decision within hold timeout — default-deny",
+                               "unanswered")
+    reason = f"{words}: {why}"
+    store._audit(final, **where, actor=row["resolved_by"], approval_id=approval_id,
+                 reason=reason)
+    return PushAnswer(final, reason, refusal, approval_id, row["result_token"])
+
+
+def _list_push_holds() -> list[dict]:
+    """Pending push cards, oldest first: the fourth builder behind the one queue.
+
+    ``subjects_left`` and ``paths_left`` count what the sender cut from each list, so
+    the card can say what it does not show. ``requests`` is always 1, as nothing joins a
+    push. What ``resolve`` takes is ``api_approvals.PUSH_ACTIONS``, which grants nothing
+    that outlives the push, so there is no pattern, class or lease to offer."""
+    with store._connect() as conn:
+        rows = conn.execute(
+            "SELECT id, ts, repo, client, client_class, ref, old_sha, new_sha, force, "
+            "default_branch, commits, subjects, files, insertions, deletions, paths "
+            "FROM push_approvals WHERE status='pending' ORDER BY ts").fetchall()
+    cards = []
+    for row in rows:
+        card = dict(row, kind="push", requests=1, force=bool(row["force"]),
+                    branch=row["ref"][len(_HEADS):],
+                    new_branch=store._ZERO_SHA_RE.fullmatch(row["old_sha"]) is not None,
+                    subjects=json.loads(row["subjects"]), paths=json.loads(row["paths"]))
+        card["subjects_left"] = max(0, card["commits"] - len(card["subjects"]))
+        card["paths_left"] = max(0, card["files"] - len(card["paths"]))
+        cards.append(card)
+    return cards
+
+
 # ── tool asks — the same three states, and almost none of the same machinery ──
 #
 # A tool ask is registered and answered IMMEDIATELY: the gateway takes an id back at
@@ -617,7 +932,7 @@ TOOL_HOLD_TIMEOUT = float(os.environ.get("CONTROL_TOOL_HOLD_TIMEOUT", "3600"))
 # grant parser, not as a bare float like the bounds beside it: a large value widens.
 TOOL_GRANT_TIMEOUT = policy._grant_seconds("CONTROL_TOOL_GRANT_TIMEOUT", "900")
 # The card caps, tool-side. Their own numbers, since tool asks share no pool with the
-# blocking holds, egress and repo, and a queue of asks costs no workers.
+# blocking holds (egress, repo and push), and a queue of asks costs no workers.
 MAX_TOOL_PENDING = int(os.environ.get("CONTROL_MAX_TOOL_PENDING", "12"))
 MAX_TOOL_PENDING_PER_CLIENT = int(
     os.environ.get("CONTROL_MAX_TOOL_PENDING_PER_CLIENT", "4"))
@@ -1553,15 +1868,16 @@ def _pending_payload() -> dict:
     emits on change, so a rejection reaches the banner within a second through the
     push the page already listens to.
 
-    **ONE list over three builders**, egress, repo and tool, where everything else
-    about the surfaces splits:
+    **ONE list over four builders**, egress, repo, push and tool, where everything
+    else about the surfaces splits:
     two streams merged in the browser would render a silent subset when one dropped,
     and a subset of a queue looks exactly like an empty one (control-plane/DESIGN.md,
     "`approvals` splits the same way; the operator's queue does not").
 
     Ordered by ``ts`` ACROSS them, because the operator's question is which
     decision has waited longest, whichever subsystem raised it."""
-    holds_and_asks = _list_pending() + _list_repo_holds() + _list_tool_asks()
+    holds_and_asks = (_list_pending() + _list_repo_holds() + _list_push_holds()
+                      + _list_tool_asks())
     holds_and_asks.sort(key=lambda card: card["ts"])
     # Read AFTER the queue: a withdrawal landing between the two reads then puts an id
     # in both lists, which is harmless, rather than in neither, which would leave its

@@ -164,6 +164,8 @@ def status() -> str:
             "SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
         repo_pending = conn.execute(
             "SELECT COUNT(*) FROM repo_approvals WHERE status='pending'").fetchone()[0]
+        push_pending = conn.execute(
+            "SELECT COUNT(*) FROM push_approvals WHERE status='pending'").fetchone()[0]
     return (f"dockade control plane — {rules} rules, {repo_rules} repo rules, "
             f"{audits} audit rows, {pending} pending approvals, {repo_pending} "
-            f"pending repo approvals\n")
+            f"pending repo approvals, {push_pending} pending push approvals\n")

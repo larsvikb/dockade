@@ -29,11 +29,17 @@ no new dependency, no fire-and-forget task in a hot path. For the tool stream a 
 is ruled out outright: see "A record written after an irreversible act cannot fail
 closed" in DESIGN.md.
 
+A THIRD stream is defined here and not yet drained: ``GIT_PUSH_STREAM``, how each
+allowed git push ended upstream, which only the git service sees. Its writer comes with
+the service's push half, and until then the file would be reported missing at every boot.
+Its settle pass does drop repeats, which is not the dedup pass above: the pull still
+reads each line once, and what it drops is a line the WRITER wrote twice.
+
 What a stream must supply is in ``_Stream``: where its file is, which audit columns it
 fills, how to turn one line into a row, if the row needs the store to finish, a pass
-that does it on the drain's own connection, and how long a line this process knows is
-owed may take to arrive before the file is called stalled. Everything else here —
-rotation, the inode-keyed cursor, the bounded block, the partial-line rule, the stall
+that does it, or drops the row, on the drain's own connection, and how long a line this
+process knows is owed may take to arrive before the file is called stalled. Everything
+else here — rotation, the inode-keyed cursor, the bounded block, the partial-line rule, the stall
 watch and the supervisor that restarts the loop — is shared, because none of it has
 anything to do with what the lines mean.
 """
@@ -58,6 +64,10 @@ EGRESS_AUDIT_LOG = os.environ.get("EGRESS_AUDIT_LOG", "/var/log/egress/audit.jso
 # gateway records happily, this finds no file, and the column is simply always empty.
 TOOL_AUDIT_LOG = os.environ.get("TOOL_AUDIT_LOG",
                                 "/var/log/tool-gateway/audit.jsonl")
+# The git service's push results. The same path belongs in that service and in both
+# compose mounts once it writes the file; nothing does yet.
+GIT_PUSH_AUDIT_LOG = os.environ.get("GIT_PUSH_AUDIT_LOG",
+                                    "/var/log/git-service/audit.jsonl")
 # Seconds between drains; 0 disables ingest entirely. An idle pass is a short scan of
 # the audit dir and a stat per file (rotation, below), so frequency is nearly free —
 # what bounds it from ABOVE is that the UI polls /api/audit every 4s, so anything
@@ -84,16 +94,22 @@ DRAIN_BLOCK = int(os.environ.get("CONTROL_AUDIT_DRAIN_BLOCK", str(1 << 20)))
 # included.
 STALL_GRACE = 30.0
 TOOL_STALL_GRACE = 60.0 + STALL_GRACE
+# A push result is written when the push upstream ENDS, so its grace is the longest one
+# may run, 600 s, plus the same slack. The git service is what must hold a whole push to
+# that bound (a socket timeout would not); it has no push half yet, so nothing does.
+GIT_PUSH_STALL_GRACE = 600.0 + STALL_GRACE
 
 
-# The audit columns each stream fills. Two streams describe different events, so
-# neither should have to carry the other's columns as a row of NULLs it has to know to
+# The audit columns each stream fills. The streams describe different events, so
+# none should have to carry another's columns as a row of NULLs it has to know to
 # write — an egress decision has no tool identity, and an outcome has no host or port.
 _EGRESS_COLUMNS = ("ts", "kind", "stage", "host", "port", "proto", "client",
                    "client_class", "method", "url", "reason")
 _TOOL_COLUMNS = ("ts", "kind", "stage", "client", "client_class", "reason",
                  "server", "tool", "approval_id", "status",
                  "result_bytes", "result_sha256", "duration", "settled_by")
+_GIT_PUSH_COLUMNS = ("ts", "kind", "stage", "host", "repo", "client", "client_class",
+                     "reason", "approval_id", "status")
 
 
 def _insert_for(columns: tuple[str, ...]) -> str:
@@ -120,8 +136,8 @@ class _Stream:
         self.insert = _insert_for(columns)
         self.row = row                # (line: bytes) -> dict | None
         self.describe = describe      # (row: dict) -> str, for the stdout mirror
-        # (conn, row: dict) -> None, run on each mapped row before the insert. Apart
-        # from ``row`` so a mapper stays a pure function of its line.
+        # (conn, row: dict) -> bool, run on each mapped row before the insert: whether
+        # to keep it. Apart from ``row`` so a mapper stays a pure function of its line.
         self.settle = settle
         # Seconds an owed line may take before the file is reported stalled, and the
         # noun the owed lines are counted in in that report (``_check_growth``).
@@ -307,7 +323,7 @@ def _result_facts(rec: dict) -> dict:
             "duration": seconds if math.isfinite(seconds) and seconds >= 0 else None}
 
 
-def _settle_tool_row(conn, row: dict) -> None:
+def _settle_tool_row(conn, row: dict) -> bool:
     """Name the card the outcome's call ran under, so ``audit.approval_id`` joins the
     outcome to that card's other rows, and keep both tokens out of the store.
 
@@ -327,7 +343,9 @@ def _settle_tool_row(conn, row: dict) -> None:
     why, at its DDL in ``store._init_db``. A line about a call run before its card is
     settled by its disposition instead: `held` for the run, `discarded` for a result
     never released, and `resume` for the release, which is the card's own ending as a
-    resumed call's is."""
+    resumed call's is.
+
+    Every row is kept, so this always answers True."""
     resume_token = row.pop("resume_token", None)
     call_token = row.pop("call_token", None)
     disposition = row.pop("disposition", None)
@@ -342,7 +360,7 @@ def _settle_tool_row(conn, row: dict) -> None:
             "SELECT approval_id, server, tool, client FROM tool_call_tokens "
             "WHERE token=?", (call_token,)).fetchone()
         if found is None:
-            return
+            return True
         conn.execute("DELETE FROM tool_call_tokens WHERE token=?", (call_token,))
         # Guards against a BUGGY gateway, not a forged one: the gateway wrote the
         # request this row was minted from and the line it is compared with, so a
@@ -351,6 +369,71 @@ def _settle_tool_row(conn, row: dict) -> None:
         if (found["server"], found["tool"], found["client"]) == (
                 row["server"], row["tool"], row["client"]):
             row["approval_id"] = found["approval_id"]
+    return True
+
+
+def _git_push_row(line: bytes) -> dict | None:
+    """Map one line of the git service's push results to an ``audit`` row, or None.
+
+    ``_tool_row``'s whitelist, for its reasons: the stage and the status are checked, and
+    ``kind`` is a constant, so the writer cannot name a decision. The line names its push
+    by the RESULT TOKEN the allow carried and by nothing else: a repo, client or id on it
+    is never read, since ``_settle_push_row`` takes those from the card."""
+    rec = _parsed(line)
+    if rec is None or rec.get("stage") != "git-push-result":
+        return None
+    if rec.get("status") not in PUSH_STATUSES:
+        return None
+    ts = _timestamp(rec)
+    if ts is None:
+        return None
+    # The token is not an audit column; ``_settle_push_row`` takes it out.
+    return {"ts": ts, "kind": "outcome", "stage": "git-push-result",
+            "host": policy.REPO_HOST, "repo": None, "client": None,
+            "client_class": None, "reason": _ingest_field(rec.get("reason")),
+            "approval_id": None, "status": _ingest_field(rec.get("status")),
+            "result_token": _ingest_field(rec.get("result_token"))}
+
+
+def _settle_push_row(conn, row: dict) -> bool:
+    """Credit a push result to its card, or answer False to drop the row.
+
+    The token must name an ALLOWED card, and that card supplies the row's id, repo,
+    client, class and update. Its FIRST result is recorded on it, so a card has one. A
+    later line with the same status and reason is the writer's repeat, a rewrite after
+    a crash before its fsync, and is dropped. One that differs, or a token naming no
+    allowed card, is kept as evidence and credited to nothing.
+
+    On the drain's connection, inside its transaction, so a drain that rolls back
+    records no result and the line reads as the first again."""
+    token, reason = row.pop("result_token"), row["reason"]
+    card = conn.execute(
+        "SELECT id, repo, client, client_class, ref, old_sha, new_sha, force, "
+        "result_status, result_reason FROM push_approvals "
+        "WHERE result_token=? AND status='allowed'", (token,)).fetchone()
+    if card is None:
+        row["reason"] = _joined("a result whose token names no allowed push", reason)
+        return True
+    if card["result_status"] is not None:
+        if (card["result_status"], card["result_reason"]) == (row["status"], reason):
+            return False
+        row["reason"] = _joined(
+            f"a second, different result for the push on card {card['id']}", reason)
+        return True
+    conn.execute("UPDATE push_approvals SET result_status=?, result_reason=? WHERE id=?",
+                 (row["status"], reason, card["id"]))
+    row.update(approval_id=card["id"], repo=card["repo"], client=card["client"],
+               client_class=card["client_class"],
+               reason=_joined(store._update_words(card["ref"], card["old_sha"],
+                                                  card["new_sha"], card["force"]),
+                              reason))
+    return True
+
+
+def _joined(opening: str, reason: str | None) -> str:
+    """This process's words, then the writer's, within the store's cap."""
+    text = f"{opening}: {reason}" if reason else opening
+    return text[:store.DRAIN_MAX_FIELD]
 
 
 def _describe_egress(row: dict) -> str:
@@ -370,6 +453,13 @@ def _describe_tool(row: dict) -> str:
             + (f" :: {shown['reason']}" if row["reason"] else ""))
 
 
+def _describe_git_push(row: dict) -> str:
+    shown = {k: store._printable(v) for k, v in row.items()}
+    return (f"outcome (ingested) {shown['status']} git push"
+            + (f" approval_id={shown['approval_id']}" if row["approval_id"] else "")
+            + f" :: {shown['reason']}")
+
+
 #: The gateway's status vocabulary, restated rather than imported: that module lives in
 #: another image on another network, so this process cannot import it. Held equal to
 #: ``outcomes.STATUSES`` by tests/test_control_plane_ingest.py — a word added there and
@@ -377,6 +467,10 @@ def _describe_tool(row: dict) -> str:
 #: a gap worth a test rather than a habit.
 TOOL_STATUSES = ("ok", "tool-error", "rpc-error", "transport-error", "too-large",
                  "timeout", "credential-needed")
+
+#: How an allowed push may end upstream: the ref moved; GitHub, or the lease on the old
+#: SHA, refused it; or it never got an answer.
+PUSH_STATUSES = ("pushed", "rejected", "failed")
 
 #: What became of the result of a call run before its card, as the gateway's line says
 #: (``outcomes.DISPOSITIONS``, held equal by tests/test_control_plane_ingest.py): held
@@ -386,16 +480,21 @@ DISPOSITIONS = ("held", "released", "discarded")
 #: the release is the call's ending on the card (``holds._list_granted``).
 _SETTLED_BY = {"held": "held", "released": "resume", "discarded": "discarded"}
 
-#: The two streams, by name for the handlers that owe them lines
-#: (``api_authorize.authorize``, ``api_tool.tool_authorize`` and ``tool_claim``).
+#: The streams, by name for the handlers that owe them lines
+#: (``api_authorize.authorize``, ``api_tool.tool_authorize`` and ``tool_claim``, and
+#: ``api_git.git_push``).
 EGRESS_STREAM = _Stream("egress", EGRESS_AUDIT_LOG, _EGRESS_COLUMNS, _egress_row,
                         _describe_egress, STALL_GRACE, "answered request(s)")
 TOOL_STREAM = _Stream("tool outcomes", TOOL_AUDIT_LOG, _TOOL_COLUMNS, _tool_row,
                       _describe_tool, TOOL_STALL_GRACE,
                       "allowed or claimed tool call(s)", _settle_tool_row)
+GIT_PUSH_STREAM = _Stream("git push results", GIT_PUSH_AUDIT_LOG, _GIT_PUSH_COLUMNS,
+                          _git_push_row, _describe_git_push, GIT_PUSH_STALL_GRACE,
+                          "allowed git push(es)", _settle_push_row)
 
 #: Every stream this process drains. Adding one is this tuple plus a mapper; nothing
-#: below knows how many there are.
+#: below knows how many there are. ``GIT_PUSH_STREAM`` joins with its writer (the module
+#: docstring says why not before).
 STREAMS = (EGRESS_STREAM, TOOL_STREAM)
 
 
@@ -507,8 +606,7 @@ def _drain(stream: _Stream) -> int:
                                 for ln in block[:consumed].split(b"\n") if ln.strip())
                     if r is not None]
             if stream.settle is not None:
-                for r in rows:
-                    stream.settle(conn, r)
+                rows = [r for r in rows if stream.settle(conn, r)]
             if rows:
                 conn.executemany(
                     stream.insert,
@@ -545,6 +643,7 @@ def _drain(stream: _Stream) -> int:
 _INGEST_STAGES = {
     "egress": {"stage": "ingest-egress"},
     "tool outcomes": {"stage": "ingest-tool"},
+    "git push results": {"stage": "ingest-git-push"},
     "loop": {"stage": "ingest-loop"},
 }
 
@@ -585,6 +684,8 @@ _STREAM_STAKES = {
     "egress": "locally-decided egress will not appear in /api/audit",
     "tool outcomes": "how tool calls ENDED will not appear in /api/audit — approved "
                      "calls will show as granted with no record of what came of them",
+    "git push results": "how allowed git pushes ENDED will not appear in /api/audit — "
+                        "each will show as allowed with no record of whether it landed",
 }
 
 
@@ -593,7 +694,8 @@ _STREAM_STAKES = {
 # the same size, and "nothing new" is also what a quiet writer looks like. What tells
 # them apart is a line this process KNOWS is owed: every /authorize answer is one the
 # proxy records (``api_authorize.authorize``), and every allowed /tool/authorize and
-# granted claim is a call whose end the gateway records (``api_tool``). So a file whose
+# granted claim is a call whose end the gateway records (``api_tool``), and every allowed
+# /git/push is a push whose end the git service records (``api_git``). So a file whose
 # inode and size have not moved for its stream's ``grace`` since a line became owed is
 # reported STALLED.
 #
@@ -602,7 +704,9 @@ _STREAM_STAKES = {
 # Known false positives, each cleared by the writer's next line: an allow the gateway
 # never received owes a line it will never write. That happens when this handler
 # answers after the gateway's DECIDE_TIMEOUT, which the gateway refuses without an
-# outcome line (``execute.call``), or when the answer is lost on the way back.
+# outcome line (``execute.call``), or when the answer is lost on the way back. The same
+# holds of a push: a git service that restarts while one is held, or whose hook dies
+# before it writes, never acts on the allow, or never says so.
 _owed: dict[str, int] = {}
 _owed_lock = threading.Lock()
 

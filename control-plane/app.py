@@ -12,7 +12,7 @@ and nowhere else:
 
   - ``api_authorize`` — ``POST /authorize``, the egress proxy's question.
   - ``api_tool``      — ``/tool/*``, the MCP gateway's bridge.
-  - ``api_git``       — ``POST /git/authorize``, the git service's bridge.
+  - ``api_git``       — ``/git/authorize`` and ``/git/push``, the git service's bridge.
   - ``api_approvals`` — the queue and ``resolve``: the endpoint that grants.
   - ``api_egress``    — standing egress rules, and the leases a card granted.
   - ``api_repos``     — standing repo rules for the git surface, and its leases.
@@ -31,10 +31,11 @@ reader can see which one is being asked:
   - ``policy``  — what a rule pattern matches, and what a host, a tool call or a
     repo decides to.
   - ``holds``   — the in-process registry a blocked request waits on, its caps
-    and its duplicate grouping; the repo hold the git service's bridge calls;
-    and the tool asks, which block nothing.
+    and its duplicate grouping; the repo and push holds the git service's
+    bridge calls; and the tool asks, which block nothing.
   - ``ingest``  — draining the egress proxy's and the MCP gateway's own audit files
-    into the store, and watching both for a writer that stopped.
+    into the store, and watching both for a writer that stopped. The git service's
+    push results are a third, defined and not yet drained.
   - ``inventory`` — what each MCP server last said it exposes, held in memory.
 
 They import in that order and never back. The ``api_*`` modules import them and
@@ -60,7 +61,7 @@ self-approve, while an enforcer's bridge can only answer a policy question:
   - the TOOL listener (CONTROL_TOOL_PORT, on tool-authorize-net) serves the MCP
     gateway's bridge and nothing else — ``tool_app`` below.
   - the GIT listener (CONTROL_GIT_PORT, on git-authorize-net) serves exactly
-    POST /git/authorize and GET /healthz — ``git_app`` below.
+    POST /git/authorize, POST /git/push and GET /healthz — ``git_app`` below.
   - the MANAGEMENT listener (CONTROL_MANAGE_PORT, bound to the control-net address
     ALONE — a wildcard bind is refused at startup) serves everything else, and is
     reachable only from control-plane-ui.
@@ -77,19 +78,19 @@ this service by network topology, by the proxy's relay guard and by the proxy's
 port gate. What the split adds is that those layers failing at once yields a policy
 QUERY rather than a self-approval. See DESIGN.md.
 
-Concurrency: a SINGLE uvicorn worker. `/authorize`, `/git/authorize` and `resolve`
-are sync (run in a threadpool), and a held request blocks its worker on a
+Concurrency: a SINGLE uvicorn worker. `/authorize`, `/git/authorize`, `/git/push` and
+`resolve` are sync (run in a threadpool), and a held request blocks its worker on a
 threading.Event that `resolve` sets. Blocked workers are capped (CONTROL_MAX_WAITERS,
 and per client) so one sandbox cannot stall governance for all; cards are capped
 separately (CONTROL_MAX_PENDING, and per client) to protect the operator's attention.
-holds.py says why the two nouns need four caps. Over any cap, /authorize and
-/git/authorize fail closed. The SQLite store is the UI's source of truth (the SSE
-stream polls it).
+holds.py says why the two nouns need four caps. Over any cap, /authorize,
+/git/authorize and /git/push fail closed. The SQLite store is the UI's source of truth
+(the SSE stream polls it).
 
 Never run more than one worker: the registry a held request waits on is in-process
 (holds.py). It is also why the listeners are separate sockets in ONE process rather
-than separate services: a held /authorize or /git/authorize and the `resolve` that
-releases it must share memory, precisely because they must not share a socket.
+than separate services: a held /authorize, /git/authorize or /git/push and the `resolve`
+that releases it must share memory, precisely because they must not share a socket.
 
 No egress: this service sits on control-net, authorize-net, tool-authorize-net and
 git-authorize-net, all internal. It must never be given an internet route — it is
@@ -141,7 +142,7 @@ MANAGE_PORT = int(os.environ.get("CONTROL_MANAGE_PORT", "8090"))
 TOOL_BIND = os.environ.get("CONTROL_TOOL_BIND", "127.0.0.1")
 TOOL_PORT = int(os.environ.get("CONTROL_TOOL_PORT", "8092"))
 # The git service's bridge binds ONE address too, defaulting to loopback so
-# forgetting to set it fails visibly rather than exposing repo holds on another
+# forgetting to set it fails visibly rather than exposing repo and push holds on another
 # bridge.
 GIT_BIND = os.environ.get("CONTROL_GIT_BIND", "127.0.0.1")
 GIT_PORT = int(os.environ.get("CONTROL_GIT_PORT", "8093"))
@@ -194,10 +195,11 @@ _LOOPBACK_NETS = (
 #: closed while it restarts, but governance down on the sandbox's say-so.
 #:
 #: Sized to the peer. An egress question is a host, a port and a URL; a git question
-#: is four short strings; the tool bridge carries complete tool arguments, already
-#: capped at the gateway's intake (``GATEWAY_BODY_MAX``), so this is the backstop
-#: behind that cap. Env vars, since they fail closed (control-plane/DESIGN.md,
-#: "Hold bounds are fail-closed, so their values stay env vars").
+#: is four short strings, or for a push what its card shows, which the caps beside
+#: ``holds.PUSH_REF_MAX`` keep under this one; the tool bridge carries complete tool
+#: arguments, already capped at the gateway's intake (``GATEWAY_BODY_MAX``), so this is
+#: the backstop behind that cap. Env vars, since they fail closed
+#: (control-plane/DESIGN.md, "Hold bounds are fail-closed, so their values stay env vars").
 AUTHORIZE_BODY_MAX = int(os.environ.get("CONTROL_AUTHORIZE_BODY_MAX", str(64 * 1024)))
 TOOL_BODY_MAX = int(os.environ.get("CONTROL_TOOL_BODY_MAX", str(2 * 1024 * 1024)))
 GIT_BODY_MAX = int(os.environ.get("CONTROL_GIT_BODY_MAX", str(64 * 1024)))
@@ -229,10 +231,10 @@ authorize_app = FastAPI(title="dockade control plane (authorize)",
 # read on the policy export").
 tool_app = FastAPI(title="dockade control plane (tool)",
                    openapi_url=None, docs_url=None, redoc_url=None)
-# POST /git/authorize and GET /healthz, and nothing else, ever. The question for any
-# new route is the same one with the git service: "would I let a compromised git
-# service call it". Nothing on this app may GRANT; `resolve` stays on the management
-# app (asserted by tests/test_control_plane_api.py).
+# POST /git/authorize, POST /git/push and GET /healthz, and nothing else, ever. The
+# question for any new route is the same one with the git service: "would I let a
+# compromised git service call it". Nothing on this app may GRANT; `resolve` stays on
+# the management app (asserted by tests/test_control_plane_api.py).
 git_app = FastAPI(title="dockade control plane (git)",
                   openapi_url=None, docs_url=None, redoc_url=None)
 
@@ -533,7 +535,7 @@ def _assert_listeners_separated() -> None:
         raise SystemExit(
             f"control-plane: CONTROL_GIT_BIND={GIT_BIND!r} is a wildcard, which "
             f"would serve the git service's bridge on another network — a lateral "
-            f"edge between enforcers that can raise repo cards under the shared hold "
+            f"edge between enforcers that can raise git cards under the shared hold "
             f"caps. Bind the git-authorize-net address instead. Refusing to start "
             f"(fail closed).")
     # The same mistake spelled as an address on an enforcer's network, which a
@@ -559,7 +561,7 @@ def _assert_listeners_separated() -> None:
         if _bind_within(GIT_BIND, net):
             raise SystemExit(
                 f"control-plane: CONTROL_GIT_BIND={GIT_BIND!r} is inside {net}, "
-                f"which is another listener's network — serving repo holds there is "
+                f"which is another listener's network — serving git holds there is "
                 f"the lateral edge the separate bridge exists to remove, and nothing "
                 f"downstream can detect it. Bind the git-authorize-net address "
                 f"instead. Refusing to start (fail closed).")

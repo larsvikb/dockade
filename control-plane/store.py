@@ -4,8 +4,8 @@
 This is the crown-jewel state: the policy rules that decide egress, the timed
 leases that decide it for a while, the per-tool rules that decide the MCP
 gateway's surface and the pins that answer its asks in advance, the per-repo rules,
-leases and cards of the git surface, the audit trail those decisions are written to,
-the durable approvals rows that are the single source of truth for a hold's outcome,
+leases and cards of the git surface, its push cards, the audit trail those decisions
+are written to, the durable approvals rows that are the single source of truth for a hold's outcome,
 the call tokens that carry a pin's card to its calls' outcomes, and the ingest
 cursor. Everything else in this service reads
 and writes through here.
@@ -48,7 +48,7 @@ LEGACY_CLIENT_CLASS = "sandbox"
 # The schema this code expects. Every entry in ``_STEPS`` below adds exactly one,
 # and a store records the version it is at (see ``_migrate``), so "what has already
 # run here" is a number to compare rather than a schema to interrogate.
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 # The integers sqlite3 can bind: SQLite's INTEGER is 64-bit signed, and binding a
 # value outside it raises OverflowError, which a route would answer as a 500. A fact
@@ -542,7 +542,8 @@ def _step_12_schema_digest(conn: sqlite3.Connection) -> None:
 # did: the rows are egress-shaped there — host, port, proto, method, url — against a
 # server, a tool and a payload here (control-plane/DESIGN.md, "``approvals`` splits
 # the same way"). What does NOT split is the operator's pending queue; these rows,
-# those and the repo cards (`_REPO_APPROVALS_DDL`) are builders behind one list.
+# those, the repo cards (`_REPO_APPROVALS_DDL`) and the push cards
+# (`_PUSH_APPROVALS_DDL`) are builders behind one list.
 #
 # ONE definition, shared by the v16 rebuild and the fresh-store DDL, as `_LEASES_DDL`
 # is and with its rule for a column added later.
@@ -1017,6 +1018,73 @@ def _step_19_run_first(conn: sqlite3.Connection) -> None:
               f"tool_approvals (existing asks keep NULL — none ran first)", flush=True)
 
 
+# A push the governed git service holds: the card, its answer and its one upstream
+# result (control-plane/DESIGN.md, "The push surface"). No rules or leases beside it:
+# phase 1 holds every push. ONE definition, shared by the v20 step and the fresh-store
+# DDL, as `_REPO_APPROVALS_DDL` is and with its rule for a column added later.
+_PUSH_APPROVALS_DDL = """
+    CREATE TABLE IF NOT EXISTS push_approvals (
+        id             TEXT PRIMARY KEY,
+        ts             REAL NOT NULL,
+        repo           TEXT NOT NULL,        -- `policy._normalize_repo` form
+        client         TEXT,
+        -- Settled when the hold is raised, as on `approvals`. Unlike a repo card's it
+        -- may be unclassified: a push card grants this one push, to no class.
+        client_class   TEXT,
+        -- The one ref update asked about: the full ref in the caller's case, and
+        -- lowercase hex SHAs. An all-zero `old_sha` is a branch being created.
+        ref            TEXT NOT NULL,
+        old_sha        TEXT NOT NULL,
+        new_sha        TEXT NOT NULL,
+        -- From here to `paths`, the git service's word: the control plane has no
+        -- objects to check it against.
+        force          INTEGER NOT NULL,
+        default_branch TEXT NOT NULL,
+        commits        INTEGER NOT NULL,
+        subjects       TEXT NOT NULL,        -- JSON list, the first of `commits`
+        files          INTEGER NOT NULL,
+        insertions     INTEGER NOT NULL,
+        deletions      INTEGER NOT NULL,
+        paths          TEXT NOT NULL,        -- JSON list, the first of `files`
+        status         TEXT NOT NULL,        -- pending | allowed | denied | expired
+        resolved_at    REAL,
+        resolved_by    TEXT,                 -- provenance of the resolver
+        -- Minted by the allow, in the same write, so only an allowed card has one: what
+        -- the git service writes on its result line (`ingest._settle_push_row`).
+        result_token   TEXT,
+        -- The first result recorded for the push, `ingest.PUSH_STATUSES`, and its
+        -- reason: what a line written again is told by.
+        result_status  TEXT,
+        result_reason  TEXT
+    )"""
+
+# The result token is a lookup key, so UNIQUE for `_TOOL_APPROVALS_RESUME_INDEX`'s
+# reason.
+_PUSH_APPROVALS_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS push_approvals_status ON push_approvals(status)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS push_approvals_result_token "
+    "ON push_approvals(result_token)",
+)
+
+
+#: An all-zero SHA, git's way to say "no object": as the old one, the update creates the
+#: branch, and as the new one it deletes it.
+_ZERO_SHA_RE = re.compile(r"0{40}|0{64}")
+
+
+def _update_words(ref: str, old: str, new: str, force: object) -> str:
+    """One well-formed ref update, as every audit reason about it opens."""
+    how = ("force" if force else "new branch" if _ZERO_SHA_RE.fullmatch(old)
+           else "fast-forward")
+    return f"{ref} {old}..{new} ({how})"
+
+
+def _step_20_push_surface(conn: sqlite3.Connection) -> None:
+    """v20 — the push surface: ``push_approvals``, created empty."""
+    for ddl in (_PUSH_APPROVALS_DDL, *_PUSH_APPROVALS_INDEXES):
+        conn.execute(ddl)
+
+
 # Ordered, and the order is the only thing that decides what runs: a step is applied
 # when its version exceeds the store's, so steps must be APPEND-ONLY and never
 # renumbered, reordered or edited once shipped — a store in the field has already run
@@ -1042,6 +1110,7 @@ _STEPS: tuple[tuple[int, str, Callable[[sqlite3.Connection], None]], ...] = (
     (17, "a tool card's outcome: settled_by and refused_at", _step_17_card_outcome),
     (18, "the repo surface", _step_18_repo_surface),
     (19, "run then ask: run_first and the held result", _step_19_run_first),
+    (20, "the push surface", _step_20_push_surface),
 )
 
 
@@ -1190,6 +1259,10 @@ def _init_db() -> None:
                 --   - an egress or repo hold's hold row, its joined duplicates, its
                 --     final row, and the boot-sweep deny standing in for a final row
                 --     a dead process never wrote;
+                --   - a push hold's rows, the same three, a push refused because
+                --     that card already asks about the same update, and the
+                --     upstream result ingest credits to an allowed card
+                --     (ingest._settle_push_row);
                 --   - an allow a lease decided, and a lease's revoke, egress or repo;
                 --   - a tool ask's rows: the hold, the operator's click, the claim,
                 --     a withdraw or retire, the held-result rows, and the expiry deny
@@ -1214,17 +1287,18 @@ def _init_db() -> None:
                 -- proxy's own decisions ingested from its stream, on an ask or hold
                 -- refused before it had a card, on a resume token naming no ask, on
                 -- a write to a rule or an MCP server, on `observe` and `ingest` rows,
-                -- on an outcome ingest could not name, and on every tool row written
-                -- before v3, for the reason `client_class` is nullable: these are
-                -- records, not constraints, and a row that predates the column
-                -- genuinely has no value for it.
+                -- on an outcome ingest could not name, a push result's among them, and
+                -- on every tool row written before v3, for the reason `client_class`
+                -- is nullable: these are records, not constraints, and a row that
+                -- predates the column genuinely has no value for it.
                 server       TEXT,
                 tool         TEXT,
                 approval_id  TEXT,
-                -- How the call ENDED, from the gateway's own stream (ingest.py). Its
-                -- vocabulary is `ingest.TOOL_STATUSES`, not `kind`'s: an outcome
-                -- answers a different question than allow/deny/hold. NULL on every
-                -- row that is not a tool outcome.
+                -- How the call ENDED, from the gateway's own stream (ingest.py), or
+                -- an allowed push, from the git service's. Its vocabulary is
+                -- `ingest.TOOL_STATUSES` or `ingest.PUSH_STATUSES`, not `kind`'s: an
+                -- outcome answers a different question than allow/deny/hold. NULL on
+                -- every row that is not an outcome.
                 status       TEXT,
                 -- What a tool call RETURNED, as the gateway measured it: the size and
                 -- SHA-256 of the result the agent was sent, and the seconds the dial
@@ -1300,6 +1374,9 @@ def _init_db() -> None:
         # The repo surface (``_REPO_RULES_DDL`` and the two beside it).
         for ddl in (_REPO_RULES_DDL, _REPO_LEASES_DDL, _REPO_APPROVALS_DDL,
                     _REPO_APPROVALS_INDEX):
+            conn.execute(ddl)
+        # The push surface (``_PUSH_APPROVALS_DDL``).
+        for ddl in (_PUSH_APPROVALS_DDL, *_PUSH_APPROVALS_INDEXES):
             conn.execute(ddl)
         # Call tokens (``_TOOL_CALL_TOKENS_DDL``). New as a table, so it needs no
         # `_STEPS` entry: a store from before it gains it here, and its version stays.

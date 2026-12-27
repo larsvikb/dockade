@@ -5,7 +5,8 @@ and ``_drain``).
 TWO STREAMS share one drain. Most of this file exercises the egress one, because the
 rotation/cursor/partial-line machinery is shared and that is where it was written;
 ``ToolOutcomeRowTests`` covers what is specific to the gateway's outcome stream, which
-is entirely in its mapper.
+is entirely in its mapper. ``GitPushResultTests`` covers a third, the git service's push
+results, which is defined and not yet in ``STREAMS``.
 
 Not every egress decision is made by ``/authorize`` — the relay guard, the port
 gate, the SNI anti-fronting check and the permanent-lifeline allow are decided
@@ -144,6 +145,7 @@ class IngestTestCase(unittest.TestCase):
             conn.execute("DELETE FROM audit")
             conn.execute("DELETE FROM audit_cursor")
             conn.execute("DELETE FROM tool_call_tokens")
+            conn.execute("DELETE FROM push_approvals")
             conn.commit()
         self.path = os.path.join(_TMP, f"audit-{self.id()}.jsonl")
         # The STREAM's path, not the module constant: `STREAMS` is built at import and
@@ -1407,6 +1409,180 @@ class ToolStalledStreamTests(IngestTestCase):
         self.assertEqual(len(stalled), 1)
         self.assertIn("tool outcomes audit file STALLED", stalled[0])
         self.assertIn("2 allowed or claimed tool call(s)", stalled[0])
+
+
+class GitPushResultTests(IngestTestCase):
+    """How an allowed push ended, from the git service's file through the REAL drain:
+    credited once, to the card its token names, and to nothing on the line's own word."""
+
+    TOKEN = "e" * 32
+    OLD, NEW = "a" * 40, "b" * 40
+    WORDS = f"refs/heads/task-1-widgets {OLD}..{NEW} (force)"
+
+    def setUp(self):
+        super().setUp()
+        self.push = cp.ingest.GIT_PUSH_STREAM
+        self.addCleanup(setattr, self.push, "path", self.push.path)
+        self.push.path = self.path
+        self._card()
+
+    def _card(self, approval_id="push-1", token=TOKEN, status="allowed"):
+        with cp.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO push_approvals(id, ts, repo, client, client_class, ref, "
+                "old_sha, new_sha, force, default_branch, commits, subjects, files, "
+                "insertions, deletions, paths, status, result_token) VALUES "
+                "(?, 0, 'github.com/acme/widgets', '172.30.0.7', 'then-class', "
+                "'refs/heads/task-1-widgets', ?, ?, 1, 'trunk', 1, '[]', 0, 0, 0, '[]', "
+                "?, ?)", (approval_id, self.OLD, self.NEW, status, token))
+            conn.commit()
+
+    def _start_over(self):
+        self._forget()
+        if os.path.exists(self.path):
+            os.remove(self.path)
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE push_approvals SET result_status=NULL, "
+                         "result_reason=NULL")
+            conn.commit()
+
+    @classmethod
+    def line(cls, **over):
+        return json.dumps({"ts": 1000.0, "stage": "git-push-result",
+                           "result_token": cls.TOKEN, "status": "pushed",
+                           "reason": "the ref moved", **over}) + "\n"
+
+    def drain(self, *lines):
+        self.write("".join(lines))
+        while cp.ingest._drain(self.push):
+            pass
+
+    def outcomes(self):
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT ts, kind, stage, host, repo, client, client_class, approval_id, "
+                "status, reason, settled_by FROM audit ORDER BY id")]
+
+    def recorded(self, approval_id="push-1"):
+        with cp.store._connect() as conn:
+            return tuple(conn.execute(
+                "SELECT result_status, result_reason FROM push_approvals WHERE id=?",
+                (approval_id,)).fetchone())
+
+    def assert_uncredited(self, row, opening, reason="the ref moved"):
+        self.assertEqual((row["host"], row["repo"], row["client"], row["client_class"],
+                          row["approval_id"], row["reason"]),
+                         ("github.com", None, None, None, None, f"{opening}: {reason}"))
+
+    def test_a_result_credits_the_card_which_says_whose_it_is(self):
+        for status in cp.ingest.PUSH_STATUSES:
+            with self.subTest(status=status):
+                self._start_over()
+                # What the line says of itself is not read.
+                self.drain(self.line(status=status, repo="github.com/x/y", client="1.2.3.4",
+                                     approval_id="forged", kind="allow"))
+                self.assertEqual(self.outcomes(), [
+                    {"ts": 1000.0, "kind": "outcome", "stage": "git-push-result",
+                     "host": "github.com", "repo": "github.com/acme/widgets",
+                     "client": "172.30.0.7", "client_class": "then-class",
+                     "approval_id": "push-1", "status": status, "settled_by": None,
+                     "reason": f"{self.WORDS}: the ref moved"}])
+                self.assertEqual(self.recorded(), (status, "the ref moved"))
+                self.assertIn(f"outcome (ingested) {status} git push "
+                              f"approval_id=push-1 :: {self.WORDS}", self.out.getvalue())
+                self.assertNotIn(self.TOKEN, self.out.getvalue())
+
+    def test_a_result_with_no_reason_is_the_update_alone(self):
+        self.drain(self.line(reason=None), self.line(reason=None))
+        self.assertEqual([r["reason"] for r in self.outcomes()], [self.WORDS])
+        self.assertEqual(self.recorded(), ("pushed", None))
+
+    def test_a_line_written_twice_adds_no_row(self):
+        self.drain(self.line(), self.line(ts=1001.0))       # in one block
+        self.drain(self.line())                              # and in a later pass
+        self.assertEqual([r["approval_id"] for r in self.outcomes()], ["push-1"])
+        # A dropped line is still a consumed one.
+        self.assertEqual(self.cursor()["offset"], os.path.getsize(self.path))
+
+    def test_a_second_different_result_is_kept_and_credited_to_nothing(self):
+        for over in ({"status": "failed"}, {"reason": "another"}):
+            with self.subTest(over):
+                self._start_over()
+                self.drain(self.line(), self.line(**over))
+                first, second = self.outcomes()
+                self.assertEqual(first["approval_id"], "push-1")
+                self.assert_uncredited(
+                    second, "a second, different result for the push on card push-1",
+                    over.get("reason", "the ref moved"))
+                self.assertEqual(self.recorded(), ("pushed", "the ref moved"))
+
+    def test_a_token_naming_no_allowed_push_is_kept_and_credited_to_nothing(self):
+        self._card("push-pending", "1" * 32, "pending")
+        self._card("push-denied", "2" * 32, "denied")
+        self._card("push-expired", "3" * 32, "expired")
+        self._card("push-tokenless", None)
+        for token in ("f" * 32, "1" * 32, "2" * 32, "3" * 32, None, ["x"], "push-1"):
+            with self.subTest(token=token):
+                self.drain(self.line(result_token=token))
+                self.assert_uncredited(self.outcomes()[-1],
+                                       "a result whose token names no allowed push")
+        self.assertEqual(len(self.outcomes()), 7)
+        for card in ("push-1", "push-pending", "push-denied", "push-expired",
+                     "push-tokenless"):
+            self.assertEqual(self.recorded(card), (None, None))
+
+    def test_a_line_it_does_not_recognise_is_dropped(self):
+        for over in ({"stage": "tool-result"}, {"stage": None}, {"status": "ok"},
+                     {"status": None}, {"status": ["pushed"]}, {"ts": None},
+                     {"ts": True}, {"ts": float("nan")}):
+            with self.subTest(over):
+                self.assertIsNone(cp.ingest._git_push_row(self.line(**over).encode()))
+        self.drain(self.line(status="Pushed"), "[]\n", "not json\n")
+        self.assertEqual((self.outcomes(), self.recorded()), ([], (None, None)))
+
+    def test_text_is_escaped_on_the_row_and_on_the_card(self):
+        self.drain(self.line(reason="bad \ud800"), self.line(reason="bad \ud800"))
+        [row] = self.outcomes()
+        self.assertEqual(row["reason"], f"{self.WORDS}: bad \\ud800")
+        self.assertEqual(self.recorded(), ("pushed", "bad \\ud800"))
+
+    def test_a_reason_is_cut_to_the_stores_cap_with_the_update_before_it(self):
+        self.drain(self.line(reason="x" * 9000), self.line(reason="x" * 9000))
+        [row] = self.outcomes()
+        self.assertEqual(len(row["reason"]), cp.store.DRAIN_MAX_FIELD)
+        self.assertTrue(row["reason"].startswith(self.WORDS))
+
+    def test_a_drain_that_rolls_back_records_no_result(self):
+        self.write(self.line())
+        real = cp.store._connect
+        with mock.patch.object(cp.store, "_connect",
+                               lambda: _FailsOn(real(), "INSERT INTO audit_cursor")), \
+                self.assertRaises(OSError):
+            cp.ingest._drain(self.push)
+        self.assertEqual((self.outcomes(), self.recorded()), ([], (None, None)))
+        cp.ingest._drain(self.push)
+        self.assertEqual([r["approval_id"] for r in self.outcomes()], ["push-1"])
+
+    def test_the_settled_row_fills_exactly_the_columns_it_is_inserted_under(self):
+        row = cp.ingest._git_push_row(self.line().encode())
+        with cp.store._connect() as conn:
+            self.assertTrue(cp.ingest._settle_push_row(conn, row))
+        self.assertEqual(set(row), set(cp.ingest._GIT_PUSH_COLUMNS))
+
+    def test_the_stream_waits_for_a_whole_push_and_is_not_yet_drained(self):
+        self.assertEqual(self.push.grace, 600.0 + cp.ingest.STALL_GRACE)
+        # With no writer, the missing file would be reported FAILING at every boot.
+        self.assertNotIn(self.push, cp.ingest.STREAMS)
+
+    def test_every_stream_defined_has_its_stakes_and_a_stage(self):
+        defined = [v for v in vars(cp.ingest).values()
+                   if isinstance(v, cp.ingest._Stream)]
+        self.assertIn(self.push, defined)
+        for stream in defined:
+            with self.subTest(stream=stream.name):
+                self.assertTrue(cp.ingest._STREAM_STAKES[stream.name])
+                self.assertRegex(cp.ingest._INGEST_STAGES[stream.name]["stage"],
+                                 r"^ingest-")
 
 
 def _reset_ingest_state(test):

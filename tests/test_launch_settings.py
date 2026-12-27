@@ -394,6 +394,32 @@ class AdvisoryTests(unittest.TestCase):
         self.assertNotIn("p@cached", err)
         self.assertIn("q@nowhere", err)
 
+    def test_each_official_id_the_volume_lacks_is_said_to_be_cloned(self):
+        self.settings.write_text(
+            '{"enabledPlugins":{"p@claude-plugins-official":true,"r@claude-plugins-official":true}}')
+        self.assertEqual(self.advise(), "".join(
+            f"NOTE: '{p}@claude-plugins-official' names Claude Code's official"
+            " marketplace, which this config\n"
+            "      volume does not have. An interactive session tries to clone it from\n"
+            "      github.com, and after a refusal the next one tries again: held for\n"
+            "      approval in governed mode, refused by the firewall in standalone. The\n"
+            "      plugin will not load without it.\n"
+            for p in "pr"))
+
+    def test_a_marketplace_named_like_the_official_one_keeps_the_ordinary_note(self):
+        for market in ("my-claude-plugins-official", "claude-plugins-official-2"):
+            with self.subTest(market=market):
+                self.settings.write_text(json.dumps({"enabledPlugins": {f"q@{market}": True}}))
+                self.assertEqual(self.advise(), (
+                    f"NOTE: 'q@{market}' names marketplace '{market}', which is neither"
+                    " mounted nor\n"
+                    "      known to this config volume — it will not load until it is.\n"))
+
+    def test_an_official_id_the_volume_knows_is_silent(self):
+        self.settings.write_text('{"enabledPlugins":{"p@claude-plugins-official":true}}')
+        self.known.write_text('{"claude-plugins-official":{}}')
+        self.assertEqual(self.advise(), "")
+
     def test_no_launch_settings_is_silent(self):
         self.assertEqual(self.advise(), "")
 

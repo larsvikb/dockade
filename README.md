@@ -470,9 +470,9 @@ default images. Removing `Dockerfile` switches back to the base image.
 
 ## Plugins and marketplaces
 
-The sandbox does not clone a marketplace itself; in governed mode every clone would
-wait on a repo's approval. Instead **you** clone marketplace repos on the host and the
-sandbox reads them:
+The sandbox does not clone a marketplace itself, Claude Code's official one apart
+(below); in governed mode every clone would wait on a repo's approval. Instead **you**
+clone marketplace repos on the host and the sandbox reads them:
 
 ```bash
 mkdir -p ~/.config/dockade/claude/marketplaces
@@ -529,6 +529,20 @@ is still shared, so:
 - A `/plugin install` in a sibling's session lands in the shared settings, so
   until the next boot of either it loads in this sandbox's new sessions too,
   beside the host's plugins.
+
+**Claude Code's official marketplace**, `claude-plugins-official`, is not added to a
+new config volume unprompted: the image turns that off (measured; NOTES.md). A volume
+that already has it keeps it, and its plugins still load. To use it, list
+`<plugin>@claude-plugins-official` in `~/.config/dockade/claude/plugins`. On a volume
+without the marketplace, boot prints a `NOTE`, and an interactive session tries to
+clone it from github.com, the next one again after a refusal: held for your approval in
+governed mode, without holding up the prompt, and refused by the firewall in standalone.
+An id enabled in
+a project's settings or in the shared user settings does the same, with no `NOTE`. Until
+the volume has the marketplace, `/plugin install <plugin>@claude-plugins-official` fails;
+`/plugin marketplace add anthropics/claude-plugins-official` is a clone too. A host
+checkout cannot stand in for it: `claude plugin marketplace add` refuses a directory
+under that reserved name.
 
 | Path | Holds |
 |---|---|

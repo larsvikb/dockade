@@ -582,18 +582,24 @@ only makes plugins installable, and a plugin loads only if it is in
 because an in-session `/plugin install` writes the shared `settings.json`, which is
 re-materialized every boot, so it does not survive a restart. The list travels as
 an env var rather than a second mount, keeping the sandbox free of host paths it
-does not need.
+does not need. With the image's opt-out (`claude-sandbox/Dockerfile`), Claude Code's
+official marketplace is not registered unprompted (measured; `NOTES.md`). An enabled
+`…@claude-plugins-official` id still has sessions clone it, wherever
+`enabledPlugins` applies: the allowlist, a project's settings or the shared user
+settings. Only the allowlisted one is the operator's choice, and boot's NOTE sees
+only that one.
 
 **What stays shared.** Claude Code's own cache in the volume
 (`plugins/known_marketplaces.json`, `installed_plugins.json`) records every
 marketplace a sibling's session registered, so `/plugin` and `plugin marketplace
 list` can show a sibling's, its plugins disabled, and whether an id naming an
-unmounted marketplace resolves depends on which siblings ran first. And
-`enabledPlugins` merges per plugin across scopes (measured; `NOTES.md`), so a
-sibling's in-session `/plugin install`, written to the shared user `settings.json`,
-loads in this sandbox's new sessions too until a boot rewrites that file. Making
-the cache and user scope per-container would mean a per-container config dir, and
-the volume holds the credentials and history every sibling needs.
+unmounted marketplace resolves depends on which siblings ran first; an official
+marketplace id has a session try to clone that marketplace if none did (measured;
+`NOTES.md`). And `enabledPlugins` merges per plugin across scopes (measured;
+`NOTES.md`), so a sibling's in-session `/plugin install`, written to the shared user
+`settings.json`, loads in this sandbox's new sessions too until a boot rewrites that
+file. Making the cache and user scope per-container would mean a per-container
+config dir, and the volume holds the credentials and history every sibling needs.
 
 **The trust framing:** a mounted marketplace is code the agent runs — skills,
 agents, hooks, MCP declarations. Mounting one is a trust decision on par with what
@@ -870,7 +876,8 @@ even where it ignores managed settings". What follows:
   the disclaimer flag and the read allow for `/refs`.)
 - **A settings opt-out is not a containment control.** Hardening env flags
   (`DISABLE_TELEMETRY`, `DO_NOT_TRACK`,
-  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`) are set as real process
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
+  `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL`) are set as real process
   `ENV` — the robust, unshadowable place for them — but they are defense-in-depth,
   not the boundary. Whatever the sandbox didn't configure and can't see coming (a
   telemetry exporter enabled upstream, any other unexpected egress) is stopped by
@@ -1247,11 +1254,16 @@ consequences are this repo's:
   path with capability behind it (see "Server-side execution: accepted governance
   blind spots"). `ENABLE_CLAUDEAI_MCP_SERVERS=false` is the switch if their deny-log
   noise ever becomes a nuisance. The CLI's other hosts stay out of that log by the
-  image's `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`
-  (`claude-sandbox/Dockerfile`), except the official marketplace's at a fresh config's
-  first start (from Claude Code's docs, not measured here): its download from
-  `downloads.claude.ai` is held, and the fallback clone from github.com meets the proxy,
-  which holds it too, or the git service if the rewrite applies.
+  image's `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and
+  `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1` (`claude-sandbox/Dockerfile`),
+  except the official marketplace's on a config volume without it, when one of its
+  plugins is enabled in the allowlist (the operator's choice), a project's settings or
+  the shared user settings (neither of them the operator's, and boot's NOTE sees neither):
+  an interactive session then tries to clone it from github.com, and the next one again
+  after a refusal (measured; `NOTES.md`). Where boot's github.com rewrite applies, that
+  is a repo card at the git service; otherwise it is a github.com card at the proxy. In
+  standalone the firewall refuses it, since `init-firewall.sh`'s allowlist has no GitHub
+  host (read from the code, not run).
 - **Proxy variables are real process environment** — `docker run -e` from the
   launcher, as the Dockerfile's `ENV` is for the hardening opt-outs — never a shell
   export, because a background or supervisor process does not reliably inherit one.

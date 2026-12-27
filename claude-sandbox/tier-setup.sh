@@ -430,10 +430,13 @@ render_launch_settings() {
 # config volume's cache <known_marketplaces.json> knows, said once per boot.
 # Written anyway — the entry is inert, not harmful (measured: an unresolvable id
 # costs a session nothing and triggers no fetch), and the marketplace may
-# legitimately be added later in the session. But a mistyped marketplace name is
-# otherwise completely silent, which is the one failure mode of this feature a
-# human cannot see from the outside. The cache is every sibling's (NOTES.md), so
-# whether this speaks can depend on which of them ran first.
+# legitimately be added later in the session. The exception is an id of Claude
+# Code's official marketplace, which has an interactive session try to clone it, and
+# the next one again after a refusal (measured; NOTES.md): the note says so. But a
+# mistyped marketplace name is otherwise completely silent, which is the one failure
+# mode of this feature a human cannot see from the outside. The cache is every
+# sibling's (NOTES.md), so whether this speaks can depend on which of them ran
+# first.
 plugin_advisory() {
     local id market
     [[ -f "$1" ]] || return 0
@@ -442,6 +445,14 @@ plugin_advisory() {
         jq -e --arg m "$market" '.extraKnownMarketplaces // {} | has($m)' "$1" >/dev/null \
             && continue
         jq -e --arg m "$market" 'has($m)' "$2" >/dev/null 2>&1 && continue
+        if [[ "$market" == "claude-plugins-official" ]]; then
+            echo "NOTE: '$id' names Claude Code's official marketplace, which this config" >&2
+            echo "      volume does not have. An interactive session tries to clone it from" >&2
+            echo "      github.com, and after a refusal the next one tries again: held for" >&2
+            echo "      approval in governed mode, refused by the firewall in standalone. The" >&2
+            echo "      plugin will not load without it." >&2
+            continue
+        fi
         echo "NOTE: '$id' names marketplace '$market', which is neither mounted nor" >&2
         echo "      known to this config volume — it will not load until it is." >&2
     done < <(jq -r '.enabledPlugins // {} | keys[]' "$1")

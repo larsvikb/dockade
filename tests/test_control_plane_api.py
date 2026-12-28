@@ -16347,6 +16347,144 @@ class PushRouteTests(_PushCase):
                              [card["id"], "repo-1", "hold-1"])
 
 
+class UnreadablePushListTests(_PushCase):
+    """A pending push whose stored ``subjects`` or ``paths`` was edited by hand or
+    corrupted costs its own card that list, served as null and never as empty; not the
+    queue, its stream, the other cards or the push's answer."""
+
+    COLUMNS = ("subjects", "paths")
+
+    def setUp(self):
+        super().setUp()
+        _hold("example.com", "hold-1")
+        cp.holds._register_tool_ask("mcp-github", "issue_write", {"n": 1})
+
+    @staticmethod
+    def _entry(column, text="x"):
+        return text if column == "subjects" else {
+            "path": text, "insertions": 1, "deletions": None}
+
+    @staticmethod
+    def _store(column, value, placeholder="?"):
+        with cp.store._connect() as conn:
+            conn.execute(f"UPDATE push_approvals SET {column}={placeholder} "  # noqa: S608
+                         f"WHERE status='pending'", (value,))
+            conn.commit()
+
+    @staticmethod
+    def _queue():
+        """The queue's cards by id, once it has serialised as the stream sends it, and
+        as strictly as the route's encoder and the page's parser read it between them:
+        no lone surrogate, no NaN."""
+        payload = cp.holds._pending_payload()
+        json.dumps(payload)
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return {card["id"]: card for card in payload["holds"]}
+
+    def _assert_only_these_are_null(self, before, push_id, *columns):
+        null = {key: None for c in columns for key in (c, f"{c}_left")}
+        self.assertEqual(self._queue(),
+                         {**before, push_id: {**before[push_id], **null}})
+
+    def test_a_list_that_cannot_be_read_is_null_on_its_card_alone(self):
+        with self._held() as (card, _):
+            before = self._queue()
+            self.assertEqual(sorted(c["kind"] for c in before.values()),
+                             ["egress", "push", "tool"])
+            for column in self.COLUMNS:
+                entry, limit = self._entry(column), {
+                    "subjects": cp.holds.PUSH_SUBJECT_MAX,
+                    "paths": cp.holds.PUSH_PATH_MAX}[column]
+                most = {"subjects": cp.holds.PUSH_SUBJECTS_MAX,
+                        "paths": cp.holds.PUSH_PATHS_MAX}[column]
+                deep, good = "[" * 200000, json.dumps([entry])
+                for name, value, *placeholder in (
+                        ("deep text", deep), ("deep blob", deep.encode()),
+                        ("not JSON", "x"), ("empty text", ""), ("null", "null"),
+                        ("a number", "5"), ("a string", '"abc"'),
+                        ("an object", '{"a": 1}'), ("an empty object", "{}"),
+                        ("a wrong entry", json.dumps([entry, 1])),
+                        ("NaN", "[NaN]"),
+                        ("a lone surrogate", json.dumps([self._entry(column, LONE)])),
+                        ("an entry over the cap",
+                         json.dumps([self._entry(column, "x" * (limit + 1))])),
+                        ("too many entries", json.dumps([entry] * (most + 1))),
+                        # A list under a lenient decode, so only a strict one refuses it.
+                        ("a blob not UTF-8", good.replace("x", "\xff").encode("latin-1")),
+                        ("a UTF-16 blob", good.encode("utf-16")),
+                        ("text not UTF-8", b"\xff", "CAST(? AS TEXT)")):
+                    with self.subTest(column=column, value=name):
+                        self._store(column, value, *placeholder)
+                        self._assert_only_these_are_null(before, card["id"], column)
+                self._store(column, json.dumps(card[column]))
+                self.assertEqual(self._queue(), before)
+
+    def test_a_list_too_deep_for_the_parser_is_null_on_its_card_alone(self):
+        with self._held() as (card, _):
+            before = self._queue()
+            for column in self.COLUMNS:
+                marked = [self._entry(column, "too-deep")]
+                for value in (json.dumps(marked), json.dumps(marked).encode()):
+                    with self.subTest(column=column, type=type(value).__name__):
+                        self._store(column, value)
+                        # It reads, so it is the raise that costs the card its list.
+                        self.assertEqual(self._queue()[card["id"]][column], marked)
+                        with mock.patch.object(cp.policy.json, "loads",
+                                               _loads_recursing_on("too-deep")):
+                            self._assert_only_these_are_null(before, card["id"], column)
+                self._store(column, json.dumps(card[column]))
+
+    def test_both_lists_unreadable_leave_the_card_listed(self):
+        with self._held() as (card, _):
+            before = self._queue()
+            for column in self.COLUMNS:
+                self._store(column, "x")
+            self._assert_only_these_are_null(before, card["id"], *self.COLUMNS)
+
+    def test_an_empty_list_is_served_empty_with_its_whole_count(self):
+        with self._held() as (card, _):
+            for column in self.COLUMNS:
+                self._store(column, "[]")
+            listed = self._queue()[card["id"]]
+            self.assertEqual((listed["subjects"], listed["subjects_left"]), ([], 3))
+            self.assertEqual((listed["paths"], listed["paths_left"]), ([], 4))
+
+    def test_a_utf8_blob_of_a_list_is_that_list(self):
+        with self._held() as (card, _):
+            before = self._queue()
+            for column in self.COLUMNS:
+                value = [self._entry(column, "caf\u00e9"), self._entry(column)]
+                self._store(column, json.dumps(value, ensure_ascii=False).encode())
+                before[card["id"]][column] = value
+            self.assertEqual(self._queue(), before)
+
+    def test_such_a_card_is_still_answered(self):
+        for action, decision in (("allow_once", "allow"), ("deny_once", "deny")):
+            with self.subTest(action=action):
+                with self._held() as (card, answers):
+                    for column in self.COLUMNS:
+                        self._store(column, "x")
+                    self.assertTrue(_resolve(card["id"], action).body["ok"])
+                [answer] = answers
+                self.assertEqual((answer.decision, answer.id), (decision, card["id"]))
+                self.assertEqual(answer.result_token is not None, decision == "allow")
+                self.assertNotIn(card["id"], self._queue())
+
+    def test_the_largest_question_is_served_back_unchanged(self):
+        # The reader is never stricter than the intake.
+        h, count = cp.holds, 2 ** 63 - 1
+        subjects = [ASTRAL * h.PUSH_SUBJECT_MAX] * h.PUSH_SUBJECTS_MAX
+        counts = (count, 0, None)
+        paths = [{"path": ASTRAL * h.PUSH_PATH_MAX, "insertions": counts[i % 3],
+                  "deletions": counts[i // 3 % 3]} for i in range(h.PUSH_PATHS_MAX)]
+        stat = {"files": count, "insertions": count, "deletions": count, "paths": paths}
+        with self._held(commits=count, subjects=subjects, diffstat=stat) as (card, _):
+            listed = self._queue()[card["id"]]
+            self.assertEqual((listed["subjects"], listed["paths"]), (subjects, paths))
+            self.assertEqual((listed["subjects_left"], listed["paths_left"]),
+                             (count - len(subjects), count - len(paths)))
+
+
 class PushSurfaceMigrationTests(_FreshStoreTestCase):
     """v20: ``push_approvals`` and its indexes, created empty."""
 

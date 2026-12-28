@@ -804,16 +804,16 @@ def _parse_pins(pins_json: str) -> dict | None:
     return pins
 
 
-def _parse_args(args_json: str | bytes) -> object:
-    """A tool ask's stored arguments, or None if they do not parse, which a store edited
-    by hand or corrupted can hold.
+def _parse_stored(stored: str | bytes) -> object:
+    """A card's stored JSON, a tool ask's arguments or a push's lists, or None if it does
+    not parse, which a store edited by hand or corrupted can hold.
 
     SQLite returns a BLOB as bytes, read as strict UTF-8 only, so a pin is offered from
     the text the card shows: ``json.loads`` given bytes would guess UTF-16 or UTF-32.
     That refuses a BLOB with a UTF-8 byte order mark too, which it would have read."""
     try:
-        return json.loads(args_json.decode("utf-8") if isinstance(args_json, bytes)
-                          else args_json)
+        return json.loads(stored.decode("utf-8") if isinstance(stored, bytes)
+                          else stored)
     # RecursionError is a RuntimeError, not a ValueError, and the depth at which the
     # parser raises it is the interpreter's.
     except (TypeError, ValueError, RecursionError):
@@ -875,7 +875,7 @@ def _pin_candidates(args_json: str | bytes, schema_digest: str | None) -> dict:
                 "refused": "the gateway sent no digest of the tool's arguments with "
                            "this call, and a pin answers only calls made under the "
                            "one it was pinned under"}
-    args = _parse_args(args_json)
+    args = _parse_stored(args_json)
     if not isinstance(args, dict):
         return {"fields": [], "unpinnable": [], "refused": NOT_AN_OBJECT}
     if not _unambiguous(args):

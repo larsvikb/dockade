@@ -989,6 +989,13 @@ where a duplicate fetch or request joins its card (`holds._reserve_hold`). A joi
 would be sent upstream twice on one answer, and the second can only change nothing or be
 rejected.
 
+**A list the store cannot give back is null on the card, never empty.** An empty list
+says there is nothing to show; null says it could not be read, and the count of what was
+left out is null with it. It is the one exception to the card root `DESIGN.md` describes
+under "Phase 1", and it costs that card its list, not the queue its cards
+(`holds._stored_list`). The card can still be allowed as well as denied: the allow
+answers for the update the waiter holds, and the lists are shown, never checked.
+
 **A push card's id is not secret.** The answer carries it to the git service, and a
 duplicate's refusal names it to the agent, so the operator can be told which card to
 answer; a tool ask's id never leaves the control plane. The id grants nothing where the

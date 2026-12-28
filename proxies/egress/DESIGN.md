@@ -1,8 +1,8 @@
-# Egress proxy — the relay guard, and the proxy's side of `/authorize`
+# Egress proxy — what it refuses by itself, and its side of `/authorize`
 
-The two things the proxy decides for itself: which destinations it refuses whatever
-policy says, and how it asks the control plane about everything else. Both are
-`addon.py`, in this directory, and its tests, `tests/test_egress_addon.py` and
+What the proxy decides for itself: which destinations and which clients it refuses
+whatever policy says, and how it asks the control plane about everything else. All of
+it is `addon.py`, in this directory, and its tests, `tests/test_egress_addon.py` and
 `tests/test_egress_hooks.py`. What the proxy is to the rest of the system stays in the
 root, and this file does not repeat it:
 
@@ -159,13 +159,13 @@ a global hold cap at 0 or below, which refuses every hold and so never clears,
 won the expiry), `busy` for a hold a full cap refused; the proxy adds `unavailable` when
 it cannot reach or read the control plane. `_deny` answers `policy` with the 403 and
 body it always had, and the other three with a 503, `Retry-After: 60` and a body
-naming which and ending "retry later". Every refusal the proxy makes alone (the relay
-guard, the port gate, a resolve into a forbidden range, a crashed hook) is `policy`:
-a bug is not a wait. A deny with no `refusal`, or one the proxy does not know, is read
-as `policy`, so a control plane that names none refuses as it always did and nothing
-is told to retry on a guess; the price is that a missing kind hides a wait as an
-answer, which is why the tests in `tests/test_egress_hooks.py` pin each path. No body
-carries the control plane's reason or the rule; the audit row is the record.
+naming which and ending "retry later". Every refusal the proxy makes alone (a refused
+client, the relay guard, the port gate, a resolve into a forbidden range, a crashed
+hook) is `policy`: a bug is not a wait. A deny with no `refusal`, or one the proxy does
+not know, is read as `policy`, so a control plane that names none refuses as it always
+did and nothing is told to retry on a guess; the price is that a missing kind hides a
+wait as an answer, which is why the tests in `tests/test_egress_hooks.py` pin each path.
+No body carries the control plane's reason or the rule; the audit row is the record.
 
 The 403 also carries `x-proxy-error: blocked-by-allowlist`, which Claude Code's
 WebFetch turns into "Access to <host> is blocked by the network egress proxy". That
@@ -184,9 +184,9 @@ new one, and its own limit ends near the card's expiry, so it may see the 503 (w
 that section's table shows WebFetch reporting as `proxy refused the connection`), or,
 started after the expiry, raise one more card.
 
-**The lifeline is scoped by client, and it is the only decision here that is.**
-Everywhere else this proxy is deliberately client-agnostic: it asks the policy
-authority and the authority decides on the host. The lifeline is the one allow that
+**The lifeline is scoped by client, and it is the only allow here that is.**
+Beyond it and the clients refused outright (next section), this proxy does not decide
+by client: it asks the policy authority, which does. The lifeline is the one allow that
 skips that call, so who is asking has to be part of it — its justification names its
 own scope, *the agent class*, and only sandbox-net's sandbox pool runs agents — the
 tool gateway, the git service and the llm share the network, pinned below the pool.
@@ -203,3 +203,29 @@ plane never records. Enforced by `_is_lifeline` in
 Emptying it fails the safe way — no client qualifies and every host becomes the
 control plane's call — which is why, unlike `EGRESS_FORBIDDEN_CIDRS`, it carries no
 startup assertion.
+
+## Clients refused whatever policy says
+
+The infra that shares a network with this proxy and needs no egress is refused before
+any other check: the tool gateway on both its legs, the git service's `sandbox-net`
+leg, the llm, the task registry and the control plane's `authorize-net` leg. Left to
+policy, a rule for class `mcp` would let the registry and the gateway out, and one
+approval any of them. The list is `REFUSED_CLIENTS_DEFAULT` in
+`proxies/egress/addon.py` (`EGRESS_REFUSED_CLIENTS`), the check `_refused_client`. The
+refusal is the `policy` 403, raises no card, and is audited as the proxy's other local
+denials are.
+
+- **Addresses, though a class is a network** (`DESIGN.md` → "Policy is scoped to a
+  client class"). `sandbox-net` and `mcp-net` also carry clients that do need egress, so
+  a network cannot tell the infra apart. An address-keyed *allow* would pass to the next
+  tenant of the address; an address-keyed refusal fails closed there. Each address is a
+  compose pin, and `tests/test_topology.py` derives the list from compose: a service
+  newly pinned on one of this proxy's networks fails until it is listed or named as an
+  egress client, as the git service's `git-egress-net` leg is.
+- **First, so the reason is the client's.** What the client asked for does not matter,
+  so its audit row never reads as a relay or port refusal.
+- **An empty list refuses to start,** in `_assert_guard_configured`: it would put these
+  services back to policy, which fails open. To refuse nobody, set an address nothing
+  uses. Renumbering compose means changing the default or setting the override in
+  compose's `environment`: the same test holds the value in force there to the pins. It
+  cannot see an override made anywhere else.

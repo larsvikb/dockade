@@ -51,6 +51,13 @@ Anything that **crosses a boundary the design claims to hold**:
   fronting, a CONNECT-authority mismatch, a hostname-normalisation difference between
   the proxy's guard and the control plane's `_decide`, or anything else that turns a
   deny/hold into an allow.
+- **Infra getting egress through the proxy.** The proxy accepts on the networks it
+  shares with the tool gateway, the git service, the llm, the task registry and the
+  control plane, and refuses each of them whatever policy says. In scope: a request
+  from one of those legs that the proxy lets out or puts to policy, whether by a rule,
+  a lease, an approval or another spelling of its address. The git service's own
+  fetches are not one: they arrive on `git-egress-net` and are decided as class `git`.
+  See "Clients refused whatever policy says" in `proxies/egress/DESIGN.md`.
 - **A stored rule that grants more than was asked for.** The write paths are exposed
   differently, so they fail differently. A `*_persist` approval may only store a
   pattern from the bounded set the backend derives from the held host and re-validates
@@ -264,13 +271,6 @@ report.
   dockade's is stopped can answer `allow` (and the proxy marks JSON-object replies
   central, so the real control plane does not ingest them). See `DESIGN.md`,
   "Per-server identity has two different answers".
-- **Infra containers reaching the egress proxy.** The tool gateway and
-  the llm share sandbox-net with the agent, and the proxy accepts on it. Their
-  requests are not the agent's: they fall outside the sandbox pool, so they are
-  unclassified, held for a human, attributed to their own address, and can be
-  approved only once — never as a rule or lease, and never by the lifeline. The
-  control plane's authorize-net leg, which the proxy also accepts on, is the same
-  case. See "Policy is scoped to a client class" in `DESIGN.md`.
 - **A call run first having its effects before anyone approves it.** For a tool the
   operator sets to run first, the call is made before its card is raised, so a message
   marked read, an access-log entry or spent rate limit happens on a denial too. It is

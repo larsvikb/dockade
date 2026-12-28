@@ -8,11 +8,11 @@ rotation/cursor/partial-line machinery is shared and that is where it was writte
 is entirely in its mapper. ``GitPushResultTests`` covers a third, the git service's push
 results, which is defined and not yet in ``STREAMS``.
 
-Not every egress decision is made by ``/authorize`` — the relay guard, the port
-gate, the SNI anti-fronting check and the permanent-lifeline allow are decided
-locally in the proxy — so the control plane tails the proxy's audit file and
-ingests the lines marked ``central: false``. Two properties carry the design and
-are what most of this file exercises:
+Not every egress decision is made by ``/authorize`` — the refused clients, the
+relay guard, the port gate, the SNI anti-fronting check and the permanent-lifeline
+allow are decided locally in the proxy — so the control plane tails the proxy's audit
+file and ingests the lines marked ``central: false``. Two properties carry the design
+and are what most of this file exercises:
 
   1. **Exactly-once.** Rows and the cursor advance in ONE transaction, which is
      the entire reason for pulling rather than being pushed to. Nothing here has
@@ -228,8 +228,8 @@ class RowMappingTests(IngestTestCase):
         self.assertEqual(set(row), set(cp.ingest._EGRESS_COLUMNS))
 
     def test_the_class_is_derived_from_the_client_the_proxy_reported(self):
-        """The proxy sends no class and should not start: it is deliberately
-        client-agnostic about everything except the lifeline. These are its LOCAL
+        """The proxy sends no class and should not start: it knows only the
+        lifeline's range and the addresses it refuses. These are its LOCAL
         decisions — the fronting refusal above among them — so deriving the class here
         is what keeps the column populated across the whole audit view, rather than
         empty on exactly the most alarming rows."""

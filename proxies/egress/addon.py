@@ -22,14 +22,14 @@ plane writes the row as it decides), so policy and audit share the round-trip
 the proxy already makes — and no client-side cache, so an operator edit applies
 to the very next connection.
 
-But NOT every decision is made by that call. The relay guard, the port gate, the
-SNI anti-fronting check and the permanent-lifeline allow are all decided HERE,
-locally, precisely so they cannot be widened (or stalled) by the control plane —
-and a control-plane outage produces local fail-closed denials by definition. Those
-never reach the central store on the authorize path, so each audit line carries
-``central``: true when the control plane already wrote the row itself, false when
-this local stream is the only record of it. The control plane tails this file
-(read-only) and ingests the ``central: false`` lines, which is what keeps its
+But NOT every decision is made by that call. The refused clients, the relay guard,
+the port gate, the SNI anti-fronting check and the permanent-lifeline allow are all
+decided HERE, locally, precisely so they cannot be widened (or stalled) by the
+control plane — and a control-plane outage produces local fail-closed denials by
+definition. Those never reach the central store on the authorize path, so each audit
+line carries ``central``: true when the control plane already wrote the row itself,
+false when this local stream is the only record of it. The control plane tails this
+file (read-only) and ingests the ``central: false`` lines, which is what keeps its
 "recent decisions" view a record of *decisions* rather than of round-trips. The
 flag is the join key for that: it is what stops the ingest double-counting every
 governed request. See ``_egress_row`` in control-plane/ingest.py.
@@ -50,15 +50,19 @@ Fail-closed, with one deliberate exception:
     crashed would be dialled ungoverned and unaudited. So the hooks are their own
     last line — any error refuses the flow and writes a local audit row.
 
+Some clients are refused whatever they ask for: the infra containers that share a
+network with this proxy and need no egress (``REFUSED_CLIENTS``). That check runs
+before every other, so no rule, lease, approval or lifeline reaches one of them.
+
 Control-plane isolation: this proxy is the one component on sandbox-net that dials
 destinations the agent names, and it sits on a control bridge too, so it — not
 network segmentation — is what keeps the agent off the control plane. (The MCP
 gateway and the git service also sit on a bridge each, but dial no destination the
 agent names.) It hard-refuses any destination that names a control-plane host
 or resolves into any control subnet (``_forbidden_reason``), a guard that no rule,
-approval, or port change can widen. The name check runs before anything else; the
-resolve runs only once policy has allowed the name, so the agent cannot use a held or
-refused name to send queries to a name server it controls.
+approval, or port change can widen. The name check runs before the port gate and
+before policy; the resolve runs only once policy has allowed the name, so the agent
+cannot use a held or refused name to send queries to a name server it controls.
 
 The control network this proxy joins is authorize-net, which carries ONLY
 ``/authorize``. That is deliberate and it is what bounds the damage here: this
@@ -313,7 +317,8 @@ _BLOCKED_CIDRS = FORBIDDEN_CIDRS + PRIVATE_CIDRS
 # WHO may take the permanent lifeline. The lifeline is the one path here that
 # allows a host WITHOUT asking the control plane, so it is the one place where
 # "which client is asking" has to be part of the decision — everywhere else this
-# proxy is deliberately client-agnostic and lets the policy authority decide.
+# proxy lets the policy authority decide, except for the clients it refuses outright
+# (REFUSED_CLIENTS below).
 #
 # It exists for exactly one reason, and the reason names its own scope: a
 # control-plane outage must never sever THE AGENT's own API/auth. Only sandbox-net
@@ -335,6 +340,20 @@ _BLOCKED_CIDRS = FORBIDDEN_CIDRS + PRIVATE_CIDRS
 # centrally audited. The cost of that is outage resilience, not containment, which
 # is why it is a knob rather than a guard.
 LIFELINE_CIDRS = _parse_cidrs("EGRESS_LIFELINE_CIDRS", "172.30.0.128/25")
+
+# WHO gets no egress, whatever policy says: the infra that shares a network with this
+# proxy and never needs the outside. Left to policy, a rule for class `mcp` would let
+# the task registry and the tool gateway out, and one approval any of them.
+#
+# Each address is a compose pin, and tests/test_topology.py derives the set from
+# compose: a service newly pinned on one of this proxy's networks fails there until it
+# is listed here or named as an egress client. In order: the tool gateway's two legs,
+# the git service's sandbox-net leg (it fetches over git-egress-net, which stays class
+# `git`), the llm, the task registry, and the control plane's authorize-net leg.
+#: Named for the reason FORBIDDEN_CIDRS_DEFAULT is: the startup refusal suggests it.
+REFUSED_CLIENTS_DEFAULT = ("172.28.0.2/32,172.30.0.11/32,172.30.0.12/32,"
+                           "172.30.0.20/32,172.28.0.3/32,172.29.0.2/32")
+REFUSED_CLIENTS = _parse_cidrs("EGRESS_REFUSED_CLIENTS", REFUSED_CLIENTS_DEFAULT)
 
 # IPv6 forms that CARRY an embedded IPv4 address, and are therefore a way to write
 # a blocked v4 destination that a v4-only blocklist does not recognize.
@@ -461,15 +480,15 @@ def _blocked_cidr(ip_str: str):
 def _in_cidrs(ip_str: str | None, nets: tuple) -> bool:
     """True if this address parses and falls inside one of ``nets``.
 
-    Folds the IPv4-embedding IPv6 forms down the same way ``_blocked_cidr`` does,
-    for the opposite reason: there the fold stops a blocked destination hiding
-    behind a spelling, here it stops a legitimate client LOSING a grant because of
-    one. A v4 sandbox peer can be reported as ``::ffff:172.30.0.130`` on a
-    dual-stack listener, and that is the same client by any measure that matters.
+    Folds the IPv4-embedding IPv6 forms down the same way ``_blocked_cidr`` does. A
+    v4 peer can be reported as ``::ffff:172.30.0.130`` on a dual-stack listener, and
+    that is the same client by any measure that matters: the fold stops a sandbox
+    LOSING the lifeline over a spelling, and a refused client escaping its refusal by
+    one.
 
-    Unparseable or absent -> False, which for the only caller means the request
-    goes to the control plane instead of short-circuiting. That is the fail-safe
-    direction: an unidentifiable client gets governed, not exempted. Note this can
+    Unparseable or absent -> False, which for both callers (``_is_lifeline``,
+    ``_refused_client``) means the request goes to the control plane: no lifeline, and
+    not refused here. An unidentifiable client gets governed, not exempted. This can
     never be widened by a spoofed value — the address comes from the accepted
     socket's peername, not from anything on the wire."""
     if not ip_str:
@@ -528,7 +547,7 @@ def _forbidden_reason(host: str) -> str | None:
 def _forbidden_static(host: str) -> str | None:
     """The deterministic half of ``_forbidden_reason``: a forbidden hostname, a
     literal forbidden IP, or a name DNS cannot encode, decided from the request
-    alone. No DNS, so it is cheap enough to run first — before the port gate, so a
+    alone. No DNS, so it is cheap enough to run before the port gate, so a
     probe at the control plane is refused for what it is and not for the port it
     picked.
 
@@ -597,8 +616,10 @@ async def _forbidden(host: str) -> str | None:
 
 
 def _assert_guard_configured() -> None:
-    """Fail CLOSED at startup if the relay guard's CIDR check is disabled by
-    configuration. This proxy is the ONE bridge between sandbox-net and a control
+    """Fail CLOSED at startup if configuration disables the relay guard's CIDR check
+    or empties the refused clients.
+
+    The CIDR check: this proxy is the ONE bridge between sandbox-net and a control
     network, so the CIDR check is not optional: an empty ``EGRESS_FORBIDDEN_CIDRS``
     would silently drop BOTH the literal-IP and the resolve-based branches, leaving
     only exact-hostname matching — bypassable by a literal IP or a name that
@@ -606,6 +627,10 @@ def _assert_guard_configured() -> None:
     with that check off, so refuse to start rather than serve with the hole
     (matches the repo's "no silent unsafe defaults"). The hostname list is a cheap
     fast-path on top of this, not a substitute for it.
+
+    The refused clients: an empty ``EGRESS_REFUSED_CLIENTS`` puts the infra it names
+    back to policy, where a rule or an approval lets it out. That fails open, unlike
+    an empty ``EGRESS_LIFELINE_CIDRS``, so it is refused too.
 
     ``SystemExit``, not an ``Exception``: mitmproxy logs and swallows an
     ``Exception`` from ``load``, and the process then exits only because a
@@ -618,6 +643,11 @@ def _assert_guard_configured() -> None:
             "not block the control networks by IP. Refusing to start (fail "
             "closed). Set it to the control subnets, e.g. "
             f"{FORBIDDEN_CIDRS_DEFAULT}.")
+    if not REFUSED_CLIENTS:
+        raise SystemExit(
+            "EGRESS_REFUSED_CLIENTS is empty — the infra containers that must never "
+            "have egress would be decided by policy. Refusing to start (fail "
+            f"closed). Set it to their addresses, e.g. {REFUSED_CLIENTS_DEFAULT}.")
 
 
 # Per-connection record of the authorized CONNECT authority, keyed by the client
@@ -634,10 +664,11 @@ class _LoudFileHandler(logging.handlers.RotatingFileHandler):
     ``logging.FileHandler.emit`` catches its own exceptions and routes them to
     ``handleError``, whose default prints a bare "--- Logging error ---" traceback
     and carries on. This file is the only path by which the
-    decisions this proxy makes ITSELF (lifeline allows, relay-guard, port and SNI
-    denials, fail-closed denials) reach the control plane's audit store, so a full
-    volume would stop that silently. The tool gateway's ``outcomes._LoudFileHandler``
-    is the same need; this image is separate, so it is a copy rather than a share.
+    decisions this proxy makes ITSELF (lifeline allows, refused-client, relay-guard,
+    port and SNI denials, fail-closed denials) reach the control plane's audit store,
+    so a full volume would stop that silently. The tool gateway's
+    ``outcomes._LoudFileHandler`` is the same need; this image is separate, so it is a
+    copy rather than a share.
 
     ``print``, not a logger: ``audit_logger`` is the logger whose handler just failed,
     and an ERROR record at startup is fatal under mitmdump's errorcheck. The record
@@ -697,11 +728,22 @@ def _is_lifeline(host: str, client: str | None) -> bool:
     Both halves are required. The host half (``PERMANENT_HOSTS``) says what the
     lifeline is for; the client half (``LIFELINE_CIDRS``) says who it is for, and
     without it every container this proxy serves inherits an allow the control
-    plane never sees. A client outside the range is not denied — it simply falls
+    plane never sees. A client outside the range is not denied here — it falls
     through to ``/authorize`` like any other request, so an Anthropic host reached
-    from mcp-net, or from the llm on sandbox-net, is governed and centrally audited
-    rather than short-circuited."""
+    from an MCP server on mcp-net is governed and centrally audited rather than
+    short-circuited."""
     return _is_permanent(host) and _in_cidrs(client, LIFELINE_CIDRS)
+
+
+def _refused_client(client: str | None) -> str | None:
+    """The deny reason if this client never gets egress, else None. An absent or
+    unparseable peer is not refused here: it goes to the control plane, which holds
+    it as unclassified. Why: proxies/egress/DESIGN.md, "Clients refused whatever
+    policy says"."""
+    if _in_cidrs(client, REFUSED_CLIENTS):
+        return (f"client {client} never has egress, whatever policy says "
+                f"(EGRESS_REFUSED_CLIENTS)")
+    return None
 
 
 def _post_authorize(payload: dict) -> dict:
@@ -734,10 +776,9 @@ async def _authorize(host: str, *, stage: str, client: str | None = None,
                      **fields) -> Verdict:
     """Permanent lifeline hosts are allowed locally, FOR SANDBOX CLIENTS, without
     consulting the control plane (outage resilience — see ``_is_lifeline`` for why
-    the client is part of that decision and nothing else's). Everything else asks
-    the control plane; any error there fails CLOSED (deny). The control plane
-    audits every decision it makes itself, which is what ``Verdict.central``
-    reports.
+    the client is part of that decision). Everything else asks the control plane; any
+    error there fails CLOSED (deny). The control plane audits every decision it makes
+    itself, which is what ``Verdict.central`` reports.
 
     ``client`` is named explicitly rather than left to ``**fields`` because it is
     now read here and not merely forwarded. It still travels to the control plane
@@ -827,10 +868,10 @@ def _deny(flow: http.HTTPFlow, refusal: str | None = "policy") -> None:
 
     Two shapes, as the tool gateway's refused and held: a 403 is an answer, so the
     client should stop; a 503 is a request nobody decided, so asking again later
-    can work. Anything not in ``NOT_DECIDED`` is the 403, the relay guard, the port
-    gate and a crashed hook included. ``x-proxy-error: blocked-by-allowlist`` is the
-    header Claude Code's WebFetch names an egress-proxy block by (undocumented; see
-    proxies/egress/DESIGN.md); no 503 carries it.
+    can work. Anything not in ``NOT_DECIDED`` is the 403, a refused client, the relay
+    guard, the port gate and a crashed hook included. ``x-proxy-error:
+    blocked-by-allowlist`` is the header Claude Code's WebFetch names an egress-proxy
+    block by (undocumented; see proxies/egress/DESIGN.md); no 503 carries it.
 
     Both shapes carry ``Connection: close``, on which mitmproxy closes the client
     connection after the response. No client needs a refused connection again, and
@@ -929,9 +970,9 @@ def _fail_closed(stage: str, refuse):
 
 
 def load(loader) -> None:  # mitmproxy lifecycle hook
-    # Refuse to start with the relay guard's CIDR check disabled (fail closed)
-    # before announcing readiness. mitmproxy has already bound the listener by
-    # now; this exits before any of the addon's hooks is registered.
+    # Refuse to start with the relay guard's CIDR check disabled or no client refused
+    # (fail closed) before announcing readiness. mitmproxy has already bound the
+    # listener by now; this exits before any of the addon's hooks is registered.
     _assert_guard_configured()
     audit_error = _setup_audit_file()
     # The first line after the file opens, and one ingest skips (no ``central``): if
@@ -946,6 +987,7 @@ def load(loader) -> None:  # mitmproxy lifecycle hook
            audit_max_bytes=AUDIT_MAX_BYTES, audit_backups=AUDIT_BACKUPS,
            permanent=list(PERMANENT_HOSTS),
            lifeline_cidrs=[str(n) for n in LIFELINE_CIDRS],
+           refused_clients=[str(n) for n in REFUSED_CLIENTS],
            forbidden_hosts=list(FORBIDDEN_HOSTS),
            forbidden_cidrs=[str(n) for n in FORBIDDEN_CIDRS],
            private_cidrs=[str(n) for n in PRIVATE_CIDRS])
@@ -958,19 +1000,26 @@ def load(loader) -> None:  # mitmproxy lifecycle hook
 @_fail_closed("connect", _deny)
 async def http_connect(flow: http.HTTPFlow) -> None:
     """All HTTPS via a forward proxy arrives as CONNECT host:port. Decide here,
-    before any TLS — refusing with a response needs no CA. Port-gate LOCALLY first
-    (the tunnel is opaque TCP via ``ignore_connection`` below, so an allowed host
-    on an unrestricted port would carry any protocol), then ask the control plane
-    about the host."""
+    before any TLS — refusing with a response needs no CA. The LOCAL refusals come
+    first: a client that never has egress, a forbidden destination, then the port
+    gate (the tunnel is opaque TCP via ``ignore_connection`` below, so an allowed
+    host on an unrestricted port would carry any protocol). Only then ask the control
+    plane about the host."""
     # A-label BEFORE anything reads it: this one name becomes the audit line, the
     # /authorize question, the operator's card, any rule persisted from it, and the
     # authority the SNI stage compares against. See ``_a_label``.
     host = _a_label(flow.request.host)
     port = flow.request.port
     client = flow.client_conn.peername[0] if flow.client_conn.peername else None
-    # Refuse to relay onto the control plane / control-net BEFORE anything else
-    # — this proxy is the only bridge between the two, so this guard is what keeps
-    # the agent off the control plane, not (only) network segmentation. The half
+    refused = _refused_client(client)
+    if refused:
+        _audit("deny", stage="connect", proto="connect", host=host, port=port,
+               client=client, reason=refused, central=False)
+        _deny(flow)
+        return
+    # Refuse to relay onto the control plane / control-net BEFORE the port gate and
+    # policy — this proxy is the only bridge between the two, so this guard is what
+    # keeps the agent off the control plane, not (only) network segmentation. The half
     # that needs DNS waits until policy has allowed the name (``_forbidden_resolved``).
     forbidden = _forbidden_static(host)
     if forbidden:
@@ -1078,8 +1127,8 @@ async def request(flow: http.HTTPFlow) -> None:
     # -HTTP decision recorded with no client at all — and this control plane is shared
     # across sandboxes, so those audit rows could not say whose request they were. It
     # went unnoticed while the decisions view had no client column to be blank; it
-    # showed up in the first live test after the column was added. Read BEFORE the two
-    # guards below, not just before /authorize: those denials are audited too, and are
+    # showed up in the first live test after the column was added. Read BEFORE the
+    # local refusals below, not just before /authorize: they are audited too, and are
     # now ingested centrally, so leaving them clientless reopened the same hole on the
     # paths that need attribution most.
     client = flow.client_conn.peername[0] if flow.client_conn.peername else None
@@ -1093,6 +1142,13 @@ async def request(flow: http.HTTPFlow) -> None:
     asserted_host = _a_label(flow.request.pretty_host)
     # sorted() only to make the "which name failed" report deterministic.
     names = sorted({transport_host, asserted_host})
+    refused = _refused_client(client)
+    if refused:
+        _audit("deny", stage="http", proto=proto, host=asserted_host, port=port,
+               client=client, method=flow.request.method,
+               url=flow.request.pretty_url, reason=refused, central=False)
+        _deny(flow)
+        return
     # Forbid control-plane / control-net for EVERY name the client asserts
     # (transport host and Host/:authority). The static half runs before the port
     # gate, the resolving half only once policy allowed every name — see

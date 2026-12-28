@@ -64,8 +64,8 @@ CONTROL_URL = os.environ.get("GIT_CONTROL_URL", "http://172.23.0.2:8093").rstrip
 #: the control plane's CONTROL_HOLD_TIMEOUT (120 s), so this outlasts it, as the
 #: egress proxy's EGRESS_CONTROL_TIMEOUT does (tests/test_topology.py).
 CONTROL_TIMEOUT = _number("GIT_CONTROL_TIMEOUT", "130")
-#: The egress proxy's git-egress-net pin: never its sandbox-net address, where a
-#: client is in no class.
+#: The egress proxy's git-egress-net pin: never its sandbox-net address, where it
+#: refuses this service whatever policy says.
 EGRESS_PROXY_URL = os.environ.get("GIT_EGRESS_PROXY_URL", "http://172.22.0.10:8080")
 #: A read timeout on the upstream connection. The proxy may HOLD the CONNECT while
 #: a human answers a class `git` egress card, up to its EGRESS_CONTROL_TIMEOUT

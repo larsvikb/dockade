@@ -11,5 +11,5 @@ ignored:
   # of; every service uid is already pinned in its useradd line.
   - DL3066
   # DL3007 (base image :latest) is intentionally NOT ignored: the egress proxy is
-  # now pinned to mitmproxy:12.2.3, so a regression back to :latest should trip
-  # the gate.
+  # now pinned by tag and digest, so a regression back to :latest should trip the
+  # gate.

@@ -20,8 +20,8 @@ from _loader import ROOT, load_instructions_renderer
 render = load_instructions_renderer()
 
 FRAGMENTS = ROOT / render.FRAGMENTS
-EVERY_TIER, CLOUD_TIER, BASHRC_SHELL, PIPX_YAMLLINT = (
-    "every-tier", "cloud-tier", "bashrc-shell", "pipx-yamllint")
+EVERY_TIER, CLOUD_TIER, BASHRC_SHELL, OPEN_STDIN_SHELL, PIPX_YAMLLINT = (
+    "every-tier", "cloud-tier", "bashrc-shell", "open-stdin-shell", "pipx-yamllint")
 #: The mode the firewall and the boundary check key on: a launcher passing it starts a
 #: tier with no egress, no gateway and no registry.
 LOCAL = "SANDBOX_MODE=local"
@@ -97,6 +97,7 @@ class CoverageTests(unittest.TestCase):
     def test_every_fragment_is_included_by_some_tier(self):
         included = set().union(*(set(render.parse(p).includes) for p in render.sources()))
         self.assertTrue(_fragments(BASHRC_SHELL))
+        self.assertTrue(_fragments(OPEN_STDIN_SHELL))
         self.assertEqual(_all_fragments(), included)
 
 

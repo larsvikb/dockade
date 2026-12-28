@@ -264,11 +264,25 @@ for a marker no other process holds exits 0 and lists that shell. A wait that po
 `make ui-test` by about 18 minutes. Bash's `run_in_background` notifies the agent when
 the command exits, a subagent included, so no poll is needed.
 
-## A Bash call's stdin can be an open socket, depending on the call's text
+## Whether an agent CLI's shell tool gives a command an open stdin
 
+A command that reads an open stdin with no writer never sees EOF, so it hangs. The
+probe is the same for every tier, one shell-tool call per case; a `grep` that exits 124
+is an open stdin, and 1 is EOF at once:
+
+    A: readlink /proc/$$/fd/0; timeout --foreground 3 grep x; echo exit=$?
+    B: A, then a later `true </dev/null` in the same text (Claude Code's trigger)
+    C: B, started with `exec </dev/null;`
+
+`--foreground` matters where fd 0 is a terminal: plain `timeout` runs its command in a
+background process group, which a terminal read stops, so it exits 124 there even if EOF
+is sent. The A, B and C runs below, on all three CLIs, predate that and used plain
+`timeout 3 grep x`. Their 124 is conclusive on a socket or a pipe, and their 1
+anywhere, but a 124 on a terminal is not.
+
+**Claude Code (tier 1): open, depending on the call's text.**
 Measured on Claude Code 2.1.353 in the tier-1 sandbox, 2026-12-23, by a planning
-session and again by the session that wrote the instruction, one Bash call per case,
-each reading `/proc/$$/fd/0` and running `timeout 3 grep x`:
+session and again by the session that wrote the instruction, one Bash call per case:
 
 - a call with no `<` in its text: fd 0 is `/dev/null`, and `grep` exits 1 at once;
 - a call whose text holds `true </dev/null`: fd 0 is a `socket:[…]`, and `grep`
@@ -286,7 +300,53 @@ from Claude Code's interactive-mode docs, which give two cases: in the main conv
 a command moves at its timeout, while in a background subagent it can move after 3
 minutes, before its timeout. The one seen here was the second: a background subagent's
 waiting loop, its stdin on `/dev/null` and its Bash `timeout` 600 s, moved after 180 s.
-The instruction this backs is the `timeout` bullet in `claude-sandbox/instructions.md`.
+
+**opencode (tier 2): not open.** Measured 2026-12-28 on `opencode-ai@1.19.6`, the
+image's pin, in the tier-1 sandbox, in a scratch dir with HOME and the XDG dirs under
+`/tmp` and `SHELL=/bin/bash`. No model is needed:
+
+    opencode debug agent build --pure --tool bash --params '{"command":"<case>","description":"probe"}'
+
+Each case ran twice, with opencode's own stdin once `/dev/null` and once a pipe held
+open past the run's end. All six runs printed `/dev/null` and `exit=1`, so the tool
+does not pass its parent's stdin on. The pipe was open: the same `grep` run directly on
+such a pipe, with no opencode between, exited 124. The code bundled in the released
+binary agrees: the bash tool's spawn there passes `stdin:"ignore"`. Read in the bundle,
+not in the source at the tag, and not run: a TUI turn. The bump procedure in
+`opencode-sandbox/Dockerfile` re-runs the probe.
+
+**agy (tier 1): open, whatever the call's text.** Measured 2026-12-28 on agy 1.6.4 by
+the operator, in the `make agy` container, in print mode:
+
+    agy -p "Use run_command once to run exactly this command, unchanged, then stop: <case>" --output-format stream-json --dangerously-skip-permissions
+
+Each case ran once with agy's own stdin on `/dev/null` and once on a held-open pipe. The
+evidence is the stream-json `run_command` event, not the model's reply; in all six its
+command line was the case unchanged.
+
+- A and B, on either stdin: fd 0 is `/dev/pts/1`, and `grep` exits 124;
+- C, on either stdin: fd 0 is `/dev/null`, and `grep` exits 1.
+
+A 124 from plain `timeout` settles nothing on a terminal, so the operator ran one more
+call the same day, D: A with `--foreground`, then a print of whether stdout is a terminal
+and of the pager variables. agy's own stdin was `/dev/null`, and the version was not
+printed again. fd 0 is `/dev/pts/1`, and `grep` exits 124: a foreground reader saw no EOF
+in 3 s, which is what the instruction rests on for agy.
+
+So the open stdin is a terminal, not agy's own stdin passed on, and it does not follow
+the call's text as Claude's does. Not measured: an interactive session, and what agy does
+with a command that hangs for good. The image does not pin agy, so this holds for the
+version named, and nothing re-runs the probe when a rebuild takes a later one.
+
+D showed that the command's stdout is a terminal too, but git does not stop in a pager
+there: D printed `cat` for both `PAGER` and `GIT_PAGER`, which nothing in this repo sets,
+and in one more call, after `exec </dev/null`, `git log -n 200 --oneline` under
+`timeout --foreground 5` printed the log and exited 0.
+
+The instruction this backs is the
+`sandbox-common/instructions/open-stdin-shell/timeout.md` fragment, which the Claude and
+agy tiers include and opencode's does not. The rule for which tiers include it is in
+`sandbox-common/instructions/render.py`'s docstring.
 
 ## An MCP server can be declared four ways, and `settings.json` is not one of them
 

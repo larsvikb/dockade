@@ -14,6 +14,11 @@ what is true only where the agent's shell tool reads the shared ``.bashrc``: its
 ``rm`` alias. A tier includes it only on the evidence of the probe in NOTES.md,
 "An agent CLI's shell tool sees the shared `.bashrc`'s aliases only if its shell
 reads it": whether a CLI's tool reads the file cannot be derived from this repo.
+``open-stdin-shell/`` holds what is true only where the agent's shell tool can give a
+command an open stdin. A tier includes it only on the evidence of the probe in NOTES.md,
+"Whether an agent CLI's shell tool gives a command an open stdin", which this repo
+cannot show either, and its ``hang_clause`` says what the CLI does with a command that
+hangs, empty where that was not measured.
 ``pipx-yamllint/`` holds what is true where a tier's Dockerfile pipx-installs
 ``yamllint`` (its venv carries PyYAML); ``tests/test_instructions.py`` holds
 membership to that Dockerfile line both ways. A fragment names no CLI's tool, file

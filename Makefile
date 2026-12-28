@@ -299,7 +299,7 @@ REFFILES := $(SCRIPTS) \
         print-config-home \
         mcp-up mcp-down mcp-ps mcp-tools gateway-tools tasks-up tasks-down \
         claude opencode agy boundary check-boundary split-check ui-diff ui-test \
-        instructions metrics
+        instructions metrics test-egress-addon
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -694,6 +694,15 @@ test: ## Run the governance unit tests (dependency-free; python -m unittest)
 	# the Python side, so the default stays "skip".
 	DOCKADE_REQUIRE_TOOLS=$(REQUIRE_TOOLS) \
 	  python3 -W ignore::ResourceWarning -m unittest discover -s tests -t tests -v
+
+# Only the modules that execute addon.py: in production it runs on the Python in
+# mitmproxy's image, which may be another minor than the services', so CI runs these on
+# that one as well. tests/test_egress_python_pin.py holds the list complete.
+test-egress-addon: ## Run only the egress addon's tests, on `python3` (CI: on the proxy's Python minor, MITMPROXY_PYTHON in proxies/egress/Dockerfile)
+	@echo "== egress addon tests on $$(python3 --version) =="
+	cd tests
+	DOCKADE_REQUIRE_TOOLS=$(REQUIRE_TOOLS) \
+	  python3 -W ignore::ResourceWarning -m unittest -v test_egress_addon test_egress_hooks
 
 # The agent instructions each sandbox image ships are rendered, and the renders are
 # committed: tests/test_instructions.py fails when one is not a fresh render.

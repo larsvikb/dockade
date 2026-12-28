@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The service images and CI's tests run one Python minor.
+"""The service images and CI's ``checks`` job run one Python minor.
 
 The services are built ``FROM python:<X.Y>-slim``; CI's ``checks`` job sets
 ``PYTHON_VERSION`` and installs that minor with setup-python before anything runs
 ``python3``, then fails its toolchain step if ``python3`` is another. The two values are
 restated, not derived, so that a bump which moves one and misses the other fails here,
-in ``make test``, before the push. DESIGN.md's CI section gives the rule.
+in ``make test``, before the push. DESIGN.md's CI section gives the rule. The egress
+proxy's Python is mitmproxy's, and its own: test_egress_python_pin.py.
 
 Both files are read as text, by line shape. A line reformatted out of the shape read
 here fails closed, naming what was looked for, rather than matching nothing and passing.
@@ -130,16 +131,17 @@ def _not_softened(step: str, what: str, label: str) -> None:
                              f"can go on without it")
 
 
-def _comparison_fails_the_job(run: str, label: str) -> None:
-    """The toolchain step reads python3's minor, compares it with ``$PYTHON_VERSION``,
-    and the branch taken on a mismatch reaches ``exit 1``."""
+def _comparison_fails_the_job(run: str, label: str, want: str = "PYTHON_VERSION",
+                              what: str = "toolchain step") -> None:
+    """The step reads python3's minor, compares it with ``$want``, and the branch taken
+    on a mismatch reaches ``exit 1``."""
     if "|| true" in run:
-        raise AssertionError(f"{label}: the toolchain step has '|| true', so its "
+        raise AssertionError(f"{label}: the {what} has '|| true', so its "
                              f"comparison could not fail the job")
     variables = _READ_MINOR.findall(run)
     for var in variables:
-        pattern = (rf'^\s*if \[ "\${var}" != "\$PYTHON_VERSION" \]; then$'
-                   rf'|^\s*if \[ "\$PYTHON_VERSION" != "\${var}" \]; then$')
+        pattern = (rf'^\s*if \[ "\${var}" != "\${want}" \]; then$'
+                   rf'|^\s*if \[ "\${want}" != "\${var}" \]; then$')
         match = re.search(pattern, run, re.MULTILINE)
         if match is None:
             continue
@@ -151,12 +153,12 @@ def _comparison_fails_the_job(run: str, label: str) -> None:
             body.append(line.strip())
         if "exit 1" in body:
             return
-        raise AssertionError(f"{label}: the toolchain step's comparison with "
-                             f"$PYTHON_VERSION never reaches 'exit 1'")
+        raise AssertionError(f"{label}: the {what}'s comparison with "
+                             f"${want} never reaches 'exit 1'")
     raise AssertionError(
-        f"{label}: the toolchain step does not compare python3's minor with "
-        f"$PYTHON_VERSION (looked for VAR=$(python3 ...) and "
-        f'if [ "$VAR" != "$PYTHON_VERSION" ]; then)')
+        f"{label}: the {what} does not compare python3's minor with "
+        f"${want} (looked for VAR=$(python3 ...) and "
+        f'if [ "$VAR" != "${want}" ]; then)')
 
 
 def workflow_minor(text: str, label: str) -> str:
@@ -168,7 +170,7 @@ def workflow_minor(text: str, label: str) -> str:
     for job, body in jobs.items():
         if job != "checks" and _VERSION.search(_code(body)):
             raise AssertionError(f"{label}: PYTHON_VERSION is set in job {job!r}; "
-                                 f"only 'checks' runs the tests")
+                                 f"only 'checks' runs on the service images' minor")
     checks = jobs["checks"]
     key = _JOB_SOFTENED.search(_code(checks.split("\n    steps:")[0]))
     if key:

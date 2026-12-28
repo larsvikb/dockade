@@ -56,6 +56,10 @@ CLIENT_INFO = {"name": "dockade-tool-gateway", "version": protocol.SERVER_VERSIO
 #: How much of a server's counter-offered version a refusal quotes, after repr.
 _VERSION_SHOWN = 60
 
+#: How much of a server's JSON-RPC error a status quotes: what the control plane keeps of
+#: a whole status.
+_ERROR_SHOWN = 200
+
 #: How many objects and arrays deep a server's JSON is quoted, and what stands for
 #: anything deeper. The decoder accepts nesting a recursive walk does not survive.
 _QUOTED_DEPTH = 20
@@ -117,36 +121,107 @@ def _hash(session_id: str) -> str:
     return hashlib.sha256(session_id.encode()).hexdigest()[:12]
 
 
-def _redact_text(text: str, session_id: str | None) -> str:
-    """``text``, a server's, with ``session_id`` replaced by its ``_hash``, both as sent
-    and as JSON escapes it, which differ once it holds a backslash or a quote: a raw
-    body is JSON, and an error's message may be. For quoting: taken before ``repr``,
-    which can escape the id, and before any cut, which can leave part of it. An empty
-    id is none, as None is."""
-    if not session_id:
-        return text
-    digest = _hash(session_id)
-    for form in dict.fromkeys((json.dumps(session_id)[1:-1], session_id)):
-        text = text.replace(form, digest)
-    return text
+class _Mask(NamedTuple):
+    """What hides a session id in a quote: its ``_hash``, and the forms a server's text
+    may hold it in. Built once per quote, since nothing bounds an id's length."""
+
+    digest: str
+    forms: tuple[str, ...]
 
 
-def _redacted(value, session_id: str, depth: int = _QUOTED_DEPTH):
-    """A copy of ``value``, decoded JSON a server sent, with ``_redact_text`` applied to
-    every string, object keys included, and ``_TOO_DEEP`` in place of an object or array
-    more than ``depth`` deep. An empty id is none, and ``value`` comes back as it is."""
+def _mask(session_id: str | None) -> _Mask | None:
+    """The mask for ``session_id``, or None for no id: an empty one is none, as None is.
+
+    The forms are the id as JSON escapes it and as sent, which differ once it holds a
+    backslash or a quote: a raw body is JSON, and an error's message may be. Escaped
+    first, since the id as sent is its prefix when the id ends in a backslash."""
     if not session_id:
-        return value
-    if isinstance(value, str):
-        return _redact_text(value, session_id)
-    if not isinstance(value, (dict, list)):
-        return value
-    if depth == 0:
-        return _TOO_DEEP
-    if isinstance(value, dict):
-        return {_redacted(key, session_id): _redacted(item, session_id, depth - 1)
-                for key, item in value.items()}
-    return [_redacted(item, session_id, depth - 1) for item in value]
+        return None
+    return _Mask(_hash(session_id),
+                 tuple(dict.fromkeys((json.dumps(session_id)[1:-1], session_id))))
+
+
+def _apply(mask: _Mask | None, text: str, shown: int) -> str:
+    """The first ``shown`` characters of ``text`` with every id ``mask`` hides replaced.
+
+    Built from the left until it is long enough, so the work follows ``shown`` and the
+    id's length, never the text's. Each search reaches as far as an id that STARTS
+    within the room left, however far it runs on: such an id is replaced whole, and
+    what a replacement pulls into view is searched before it is copied."""
+    if mask is None:
+        return text[:shown]
+    parts: list[str] = []
+    at, room = 0, shown
+    while room > 0:
+        found = [(start, order) for order, form in enumerate(mask.forms)
+                 if (start := text.find(form, at, at + room - 1 + len(form))) >= 0]
+        if not found:
+            parts.append(text[at:at + room])
+            break
+        start, order = min(found)
+        parts += text[at:start], mask.digest
+        room -= start - at + len(mask.digest)
+        at = start + len(mask.forms[order])
+    return "".join(parts)[:shown]
+
+
+def _redact_text(text: str, session_id: str | None, shown: int) -> str:
+    """The first ``shown`` characters of ``text``, a server's, once ``session_id`` is
+    replaced by its ``_hash``, as sent and as JSON escapes it (``_mask``). One step,
+    since a cut made first can leave part of an id, and a replacement made first costs
+    what the server chose to send. For quoting: taken before ``repr``, which can escape
+    the id."""
+    return _apply(_mask(session_id), text, shown)
+
+
+def _redacted(value, session_id: str | None, shown: int, depth: int = _QUOTED_DEPTH):
+    """A copy of ``value``, decoded JSON a server sent, whose text is right for its
+    first ``shown`` characters, for a caller that formats it and cuts it there: every
+    string, object keys included, as ``_redact_text`` gives it, and ``_TOO_DEEP`` in
+    place of an object or array more than ``depth`` deep.
+
+    Members past that point are left out. Each value visited is counted as the least it
+    can print, one character or a string's length, and no member is visited once the
+    count reaches ``shown``. A string is cut to ``shown`` and not to what is left of it:
+    a key cut shorter could equal an earlier key and overwrite its value."""
+    mask = _mask(session_id)
+    left = shown
+
+    def walk(value, depth: int):
+        nonlocal left
+        if isinstance(value, str):
+            text = _apply(mask, value, shown)
+            left -= max(1, len(text))
+            return text
+        left -= 1
+        if not isinstance(value, (dict, list)):
+            return value
+        if depth == 0:
+            return _TOO_DEEP
+        if isinstance(value, dict):
+            members = {}
+            for key, item in value.items():
+                if left <= 0:
+                    break
+                name = walk(key, depth)
+                members[name] = walk(item, depth - 1)
+            return members
+        items = []
+        for item in value:
+            if left <= 0:
+                break
+            items.append(walk(item, depth - 1))
+        return items
+
+    return walk(value, depth)
+
+
+def quoted_error(error, session_id: str | None) -> str:
+    """A server's JSON-RPC ``error`` as a round's status quotes it: at most
+    ``_ERROR_SHOWN`` characters, with ``session_id``, if there is one, as its hash. The
+    one place such an error is quoted: every server's status goes to the control plane
+    in one body, refused whole when it is too large."""
+    return str(_redacted(error, session_id, _ERROR_SHOWN))[:_ERROR_SHOWN]
 
 
 def _auth_of(entry: dict):
@@ -367,9 +442,8 @@ def request(server: str, entry: dict, message: dict, sessionless, exchange, ende
 
     A round that fails after the 400 raises an ``error`` leading with the 400, then
     what failed, with that failure's ``kind``; a JSON-RPC error answering ``message``
-    under the session is such a failure, the mark left as it is, and is quoted with the
-    session's id as its hash (``_send``). One that learns the server issues no session
-    raises the 400 itself."""
+    under the session is such a failure, the mark left as it is (``_send``). One
+    that learns the server issues no session raises the 400 itself."""
     try:
         response = sessionless()
     except error as exc:
@@ -385,8 +459,6 @@ def request(server: str, entry: dict, message: dict, sessionless, exchange, ende
         if exc is first:
             raise
         raise error(f"{first}; then {exc}", kind=exc.kind) from exc
-    if "error" in response:
-        raise error(f"{first}; then server returned an error: {response['error']}")
     return response
 
 
@@ -419,8 +491,8 @@ def _under_session(server: str, entry: dict, message: dict, exchange, ender, err
 def _send(server: str, session: _Session, message: dict, exchange, error,
           expected_tag: str | None = None) -> dict:
     """``message`` under ``session``. A 4xx forgets the session with no DELETE: the
-    server will not take it. A JSON-RPC error in the response comes back ``_redacted``,
-    since the caller quotes it."""
+    server will not take it. A JSON-RPC error in the response is raised as an ``error``
+    quoting it (``quoted_error``), and leaves the session as it was."""
     try:
         response, _session_id, _tag = exchange(
             message, _headers(session), False, expected_tag)
@@ -429,7 +501,8 @@ def _send(server: str, session: _Session, message: dict, exchange, error,
             _forget(server)
         raise
     if "error" in response:
-        return {**response, "error": _redacted(response["error"], session.session_id)}
+        raise error("server returned an error: "
+                    f"{quoted_error(response['error'], session.session_id)}")
     return response
 
 
@@ -474,7 +547,7 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     if "error" in response:
         _end_failed(server, session, "initialize answered with an error")
         raise error(f"initialize was answered with an error: "
-                    f"{_redacted(response['error'], session.session_id)}")
+                    f"{quoted_error(response['error'], session.session_id)}")
     if session_id is None:
         _unmark(server)
         raise first
@@ -482,7 +555,7 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     version = result.get("protocolVersion") if isinstance(result, dict) else None
     if version not in protocol.PROTOCOL_VERSIONS:
         _end_failed(server, session, "an unsupported protocol version")
-        shown = _redacted(version, session.session_id)
+        shown = _redacted(version, session.session_id, _VERSION_SHOWN)
         raise error(f"initialize offered protocol version "
                     f"{shown!r:.{_VERSION_SHOWN}}, which the gateway does not speak")
     session = session._replace(version=version)

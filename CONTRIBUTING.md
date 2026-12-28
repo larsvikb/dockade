@@ -64,7 +64,11 @@ pass green, verifying less than the badge claims with nothing saying so.
 
 The second is the interpreter. CI runs the tests on the Python minor the service images
 are built on (the `checks` job's `PYTHON_VERSION`), so a test that depends on the minor
-can fail there and pass on a local `python3` of another one.
+can fail there and pass on a local `python3` of another one. A job of its own,
+`egress-addon`, runs the egress addon's tests again on the Python the proxy's image
+ships, which may be another minor (`MITMPROXY_PYTHON` in `proxies/egress/Dockerfile`). To
+reproduce its failure, run `make test-egress-addon` with a `python3` of that minor first
+on `PATH`.
 
 Two stages are worth knowing about in advance, because they fail for reasons that are
 not about your code being wrong:

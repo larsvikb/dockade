@@ -1622,23 +1622,51 @@ header, and it reads only the header: the pre-change 403, which had none, and th
 both reach it as `proxy refused the connection`. Its domain preflight goes to
 `api.anthropic.com`, which the proxy passes on the lifeline.
 
-WebFetch's timers on a held host are documented and reasoned, not measured. Claude
-Code's env-vars docs (code.claude.com/docs/en/env-vars, read 2026-12-21 and
-2026-12-23) give two: `CLAUDE_CODE_WEBFETCH_SILENCE_MS`, after which a fetch with no
-data arriving fails "with a message such as `No data for 30s`", default `30000` on
-v2.1.336 or later, and with `0` or above `60000` "a fetch can still time out after 60
-seconds with no data"; and `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, the whole download,
-default `300000`. The sandbox ran 2.1.353, with both at their defaults. A held CONNECT
-sends nothing, so a first fetch to a held host most likely fails with the silence
-message well inside the default hold window (`HOLD_TIMEOUT` in
-`control-plane/holds.py`), never with the 503. A retry about a minute after that failure
-starts while that card is still pending, so it joins it (`_group_key` in
-`control-plane/holds.py`: same client, host, port and proto) rather than raising a new
-card, and waits out only the card's remainder. Its own silence limit ends near the
-card's expiry, so it may show the silence message or the 503 for the expired card,
-which the table's WebFetch row says reaches WebFetch as `proxy refused the
-connection`; if the operator answers within the window, the joined retry gets the
-answer. Task 633 is the measurement that would graduate this.
+**WebFetch on a held host fails after 30 s without data, and so does its retry.**
+Measured 2026-12-28 on Claude Code 2.1.358 in the tier-1 sandbox, against the live proxy
+with `hold_timeout` 120 s, on two public hosts with no rule or lease, whose cards the
+operator left unanswered. All four fetches showed the same message:
+
+    No data for 30s. The site or this network isn't answering.
+
+Times are in seconds from each card's `held for approval` audit row. The CONNECTs and the
+expiries are audit rows too. "Given up by" is the next Bash call's clock, so it is an upper
+bound that includes some seconds of model latency: A's 122 does not say that the fetch
+outlasted the expiry.
+
+| Host | Retry timed from | Retry's CONNECT | First fetch, retry given up by | Expiry rows: first request, retry |
+|---|---|---|---|---|
+| A | about a minute after the first failure | 88, `joined hold` | 31; 122 | 116 and 119 |
+| B | a minute after the first fetch began | 59, `joined hold` | 32; 92 | 116 and 118 |
+
+So each host raised one card: the retry joined it (`_group_key` in
+`control-plane/holds.py`) and waited out only its remainder. No other card was answered
+meanwhile, which would have left an audit row.
+
+- A retry timed as the instructions say, a minute after the failure (A), meets its own
+  limit within a few seconds of the card's expiry. It showed the silence message, not the
+  503, which the table's WebFetch row says would read `proxy refused the connection`. The
+  clock (below) held that retry about 2.7 s past the real 120 s; on a steady clock it
+  would have had about 29 s left, so the 503 is at least as likely there.
+- A retry a minute after the first fetch began (B) gives up well before the expiry.
+- Not measured: a card answered while a fetch or its retry waits. By the code, the waiting
+  request gets that answer. The control plane goes on holding a request WebFetch has given
+  up on, as the first requests' expiry rows show, so an allow-once clicked between the
+  first failure and the retry is spent on it, and the retry raises a new card. A lease or
+  a rule still covers the retry.
+
+The seconds are good to a few only. The sandbox's wall clock was being set back during the
+run: a `sleep 57` spanned 55.2 s of it, a `sleep 38` 37.1 s. That is also why a 120 s hold
+reads as 116 to 119, and why the two expiry rows of one card differ: each request works out
+its remaining wait from the wall clock when it starts waiting, then waits it on a steady
+one (`control-plane/api_authorize.py`), so a clock set back before the retry joined makes
+the retry wake later.
+
+The limit is documented (code.claude.com/docs/en/env-vars, read 2026-12-21 and
+2026-12-23): `CLAUDE_CODE_WEBFETCH_SILENCE_MS`, default `30000` on v2.1.336 or later; with
+`0` or above `60000` "a fetch can still time out after 60 seconds with no data".
+`CLAUDE_CODE_WEBFETCH_DEADLINE_MS` bounds the whole download, default `300000`. Neither was
+set, as seen from a Bash call.
 
 Retrying by itself: pip's urllib3 retries a refused CONNECT whatever the status, so
 over HTTPS the 503 changes nothing for it; over plain HTTP it retries the 503 five

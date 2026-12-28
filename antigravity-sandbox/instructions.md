@@ -8,6 +8,7 @@ agent_kind: agy
 session_id_var: $DOCKADE_SESSION_ID
 repo_instructions: `AGENTS.md` or `CLAUDE.md`
 id_shared_clause: , and your subagents and a chat started with `/new` share it; a new `agy` process gets a new one
+hang_clause:
 ---
 # You are in a sandbox
 
@@ -34,3 +35,8 @@ is caught and can be skipped, and the item says how.
   human mounted read-only for you to read. Changes belong in the checkout.
 {{include cloud-tier/control-plane}}
 {{include every-tier/not-root}}
+
+What follows is the agy client's own behaviour, observed rather than enforced, and
+it may change with a release.
+
+{{include open-stdin-shell/timeout}}

@@ -131,6 +131,6 @@ What follows is the Claude Code client's own behaviour, observed rather than
 enforced, and it may change with a release.
 
 - **A command that may read stdin or hang runs under `timeout N` from the first
-  try.** A Bash call's stdin may be an open socket, so a command reading it never
-  sees EOF and, without a `timeout`, runs on until the tool moves it to the
-  background. Start such a call with `exec </dev/null`.
+  try.** A Bash call may have an open stdin, so a command reading it never
+  sees EOF and, without a `timeout`, runs on until the tool moves it to the background.
+  Start such a call with `exec </dev/null`.

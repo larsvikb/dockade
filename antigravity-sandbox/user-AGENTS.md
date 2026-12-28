@@ -123,3 +123,11 @@ is caught and can be skipped, and the item says how.
   `/refs`, and do not try to query it.
 - **You are not root and cannot become root.** No sudo, capabilities dropped.
   A permission error here is the design working, not a problem to route around.
+
+What follows is the agy client's own behaviour, observed rather than enforced, and
+it may change with a release.
+
+- **A command that may read stdin or hang runs under `timeout N` from the first
+  try.** A run_command call may have an open stdin, so a command reading it never
+  sees EOF and, without a `timeout`, runs on.
+  Start such a call with `exec </dev/null`.

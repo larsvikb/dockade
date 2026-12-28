@@ -114,7 +114,11 @@ ENV EDITOR=vim \
 #        installs no longer loading;
 #      - run the no-egress agentic turn (opencode-sandbox/DESIGN.md, "Runtime
 #        deps are baked at build time");
-#      - run root NOTES.md's model-free alias probe, recorded per version.
+#      - run root NOTES.md's model-free alias probe, recorded per version;
+#      - run root NOTES.md's model-free stdin probe ("Whether an agent CLI's shell
+#        tool gives a command an open stdin"), recorded per version. This probe and
+#        the alias one need no host: they run in any tier-1 sandbox with the
+#        incoming version installed in a scratch dir.
 #
 # The global @ai-sdk/openai-compatible install below stays for now, though
 # opencode lists it in BUNDLED_PROVIDERS and loads it from its own bundle

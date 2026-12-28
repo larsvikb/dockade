@@ -8,6 +8,7 @@ agent_kind: claude
 session_id_var: $CLAUDE_CODE_SESSION_ID
 repo_instructions: `CLAUDE.md` or `AGENTS.md`
 id_shared_clause: , and your subagents share it
+hang_clause:  until the tool moves it to the background
 ---
 # You are in a sandbox
 
@@ -37,7 +38,4 @@ is caught and can be skipped, and the item says how.
 What follows is the Claude Code client's own behaviour, observed rather than
 enforced, and it may change with a release.
 
-- **A command that may read stdin or hang runs under `timeout N` from the first
-  try.** A Bash call's stdin may be an open socket, so a command reading it never
-  sees EOF and, without a `timeout`, runs on until the tool moves it to the
-  background. Start such a call with `exec </dev/null`.
+{{include open-stdin-shell/timeout}}

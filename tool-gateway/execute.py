@@ -32,8 +32,8 @@ and answers the AGENT immediately with a resume token; `run_first` is an ask who
 is made first, its result held (below). Neither the agent's original call nor a
 control-plane worker is held open — a `resume_tool_call` with `wait_seconds` holds
 only a gateway threadpool worker, bounded by `MAX_RESUME_WAIT` and cut short when the
-gateway stops — so the human's window is free to be an hour and there is no caller to
-strand (DESIGN.md, "An `ask` answers immediately").
+gateway stops or the client disconnects — so the human's window is free to be an hour
+and there is no caller to strand (DESIGN.md, "An `ask` answers immediately").
 
 HOW IT ENDED IS RECORDED HERE, and only here. The control plane audits the decision,
 and structurally cannot audit the outcome: its claim row is written before the call, so
@@ -61,6 +61,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 import discovery
 import gateway_settings
@@ -543,7 +544,8 @@ def _served_digest(server: str, tool: str) -> str | None:
 
 
 def call(name: str, arguments: object, client: str | None,
-         sandbox: str | None = None) -> dict | protocol.EncodedResult:
+         sandbox: str | None = None,
+         disconnected: Callable[[], bool] | None = None) -> dict | protocol.EncodedResult:
     """Decide and then run one tool call. The whole agent-facing path in one function.
 
     ``name`` is the flattened name the agent was shown. It is resolved back to a
@@ -564,11 +566,14 @@ def call(name: str, arguments: object, client: str | None,
 
     ``sandbox`` is the id the calling sandbox sent (``app.sandbox_id``), relayed on
     the decision alone: an ask records it. Resume and withdraw do not carry it, since
-    the resume token and the client address stay the ownership check there."""
+    the resume token and the client address stay the ownership check there.
+
+    ``disconnected``, when given, is passed to ``resume`` only; without it a client
+    counts as connected."""
     # Routed before the split, because a native tool has no server to decide against.
     # See NATIVE_TOOLS for why the category needs its own rule.
     if name == surface.RESUME_TOOL:
-        return resume(arguments, client)
+        return resume(arguments, client, disconnected=disconnected)
     if name == surface.WITHDRAW_TOOL:
         return withdraw(arguments, client)
     pair = surface.split_exposed(name)
@@ -1064,7 +1069,9 @@ def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
         is_error=True)
 
 
-def resume(arguments: object, client: str | None) -> dict | protocol.EncodedResult:
+def resume(arguments: object, client: str | None,
+           disconnected: Callable[[], bool] | None = None
+           ) -> dict | protocol.EncodedResult:
     """Finish a call that was held: claim the approval, then run what it released.
 
     THE CLAIM IS THE GRANT, and it is single-use. The control plane's conditional
@@ -1085,7 +1092,12 @@ def resume(arguments: object, client: str | None) -> dict | protocol.EncodedResu
     here is the same question the agent would ask by calling again, asked on its
     behalf. Which of the two happens is the AGENT'S call and deliberately not this
     module's: only the agent knows whether it has other work to do while a human
-    decides. Zero is the default and is exactly today's behaviour."""
+    decides. Zero is the default and is exactly today's behaviour.
+
+    A wait ends early for ``stopping`` (the gateway is stopping) and checks
+    ``disconnected`` right before every claim, the first included. When
+    ``disconnected`` returns true it makes no claim and returns a fixed non-error
+    text noting that the token is unchanged."""
     resume_token = _resume_token(arguments)
     if resume_token is None:
         return _bad_token(surface.RESUME_TOOL)
@@ -1095,6 +1107,10 @@ def resume(arguments: object, client: str | None) -> dict | protocol.EncodedResu
     deadline = time.monotonic() + wait
     stopped = False
     while True:
+        if disconnected is not None and disconnected():
+            return text_result(
+                f"The client disconnected, so this resume claimed nothing and "
+                f"nothing about {resume_token} changed.")
         try:
             answer = _ask_control(f"/tool/asks/{resume_token}/claim", {"client": client})
         except Unanswered as exc:

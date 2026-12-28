@@ -2985,6 +2985,167 @@ class ResumeWaitTests(ExecutionTestCase):
         self.assertEqual(len(self.called), 1)
         self.assertEqual(self.text(result), "the issue")
 
+    def _disconnected_text(self) -> str:
+        return (f"The client disconnected, so this resume claimed nothing and "
+                f"nothing about {self.ID} changed.")
+
+    def _pause_sets(self, on_pause):
+        class FakeStopping:
+            def wait(self, _timeout):
+                on_pause()
+                return False
+
+        return mock.patch.object(self.execute, "stopping", FakeStopping())
+
+    def test_client_disconnect_after_pending_claim_stops_before_next_claim(self):
+        self.execute.MAX_RESUME_WAIT = 10.0
+        self.execute.RESUME_POLL_INTERVAL = 5.0
+        self._answers({"ok": False, "status": "pending"},
+                      {"ok": True, "server": "mcp-github", "tool": "get_issue",
+                       "args_json": '{"owner":"o"}'})
+        state = {"gone": False}
+        recorded = []
+        with self._pause_sets(lambda: state.__setitem__("gone", True)), \
+                mock.patch.object(self.execute.outcomes, "record",
+                                  lambda *a, **k: recorded.append((a, k))):
+            result = self.execute.resume(
+                {"resume_token": self.ID, "wait_seconds": 10}, "172.30.0.2",
+                disconnected=lambda: state["gone"])
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(self.called, [])
+        self.assertEqual(recorded, [])
+        self.assertFalse(result["isError"])
+        self.assertEqual(self.text(result), self._disconnected_text())
+
+    def test_client_gone_before_first_claim_makes_no_claim(self):
+        self._answers({"ok": True, "server": "mcp-github", "tool": "get_issue",
+                       "args_json": '{"owner":"o"}'})
+        for wait_seconds in (5, 0, None):
+            with self.subTest(wait_seconds=wait_seconds):
+                args = {"resume_token": self.ID}
+                if wait_seconds is not None:
+                    args["wait_seconds"] = wait_seconds
+                recorded = []
+                with mock.patch.object(self.execute.outcomes, "record",
+                                       lambda *a, **k: recorded.append((a, k))):
+                    result = self.execute.resume(
+                        args, "172.30.0.2", disconnected=lambda: True)
+                self.assertEqual(self.seen, [])
+                self.assertEqual(self.called, [])
+                self.assertEqual(recorded, [])
+                self.assertFalse(result["isError"])
+                self.assertEqual(self.text(result), self._disconnected_text())
+
+    def test_client_disconnect_during_approved_claim_runs_and_records(self):
+        self.seen = []
+        state = {"gone": False}
+        recorded = []
+
+        def ask_control(path, _payload):
+            self.seen.append(path)
+            state["gone"] = True
+            return {"ok": True, "server": "mcp-github", "tool": "get_issue",
+                    "args_json": '{"owner":"o"}'}
+
+        self.execute._ask_control = ask_control
+        with mock.patch.object(self.execute.outcomes, "record",
+                               lambda *a, **k: recorded.append((a, k))):
+            result = self.execute.resume(
+                {"resume_token": self.ID, "wait_seconds": 5}, "172.30.0.2",
+                disconnected=lambda: state["gone"])
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(len(self.called), 1)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][0][0], "ok")
+        self.assertEqual(self.text(result), "the issue")
+
+    def test_run_first_client_disconnect_keeps_held_result_for_later_resume(self):
+        self.addCleanup(self.execute.held.take, self.ID, "172.30.0.2")
+        self.execute.MAX_RESUME_WAIT = 10.0
+        self.execute.RESUME_POLL_INTERVAL = 5.0
+        wire = b'{"content":[{"type":"text","text":"held body"}],"isError":false}'
+        digest = hashlib.sha256(wire).hexdigest()
+        self.execute.held.put(
+            self.ID,
+            self.execute.held.Held(
+                wire, digest, "ok", None,
+                "mcp-github", "get_issue", "172.30.0.2", time.time() + 60))
+        approved = {"ok": True, "server": "mcp-github", "tool": "get_issue",
+                    "run_first": True, "result_sha256": digest}
+        self._answers({"ok": False, "status": "pending", "run_first": True}, approved)
+        state = {"gone": False}
+        recorded = []
+        with self._pause_sets(lambda: state.__setitem__("gone", True)), \
+                mock.patch.object(self.execute.outcomes, "record",
+                                  lambda *a, **k: recorded.append((a, k))):
+            first = self.execute.resume(
+                {"resume_token": self.ID, "wait_seconds": 10}, "172.30.0.2",
+                disconnected=lambda: state["gone"])
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(self.called, [])
+        self.assertEqual(recorded, [])
+        self.assertFalse(first["isError"])
+        self.assertEqual(self.text(first), self._disconnected_text())
+        self.assertTrue(self.execute.held.holds(self.ID, "172.30.0.2"))
+
+        self._answers(approved)
+        with mock.patch.object(self.execute.outcomes, "record",
+                               lambda *a, **k: recorded.append((a, k))):
+            second = self.execute.resume(
+                {"resume_token": self.ID, "wait_seconds": 10}, "172.30.0.2",
+                disconnected=lambda: False)
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(self.called, [])
+        self.assertEqual(self.text(second), "held body")
+        self.assertFalse(self.execute.held.holds(self.ID, "172.30.0.2"))
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][1].get("disposition"), "released")
+
+    def test_connected_client_wait_claims_and_answers_as_today(self):
+        self._answers({"ok": False, "status": "pending"},
+                      {"ok": False, "status": "pending"},
+                      {"ok": True, "server": "mcp-github", "tool": "get_issue",
+                       "args_json": '{"owner":"o"}'})
+        result = self.execute.resume(
+            {"resume_token": self.ID, "wait_seconds": 5}, "172.30.0.2",
+            disconnected=lambda: False)
+        self.assertEqual(len(self.seen), 3)
+        self.assertEqual(len(self.called), 1)
+        self.assertNotIn("Still waiting", self.text(result))
+        self.assertEqual(self.text(result), "the issue")
+
+    def test_call_passes_disconnected_to_resume_only(self):
+        self._answers({"ok": True, "server": "mcp-github", "tool": "get_issue",
+                       "args_json": '{"owner":"o"}'})
+        probes = []
+
+        def probe():
+            probes.append(1)
+            return True
+
+        result = self.execute.call(
+            self.execute.surface.RESUME_TOOL,
+            {"resume_token": self.ID, "wait_seconds": 5}, "172.30.0.2",
+            disconnected=probe)
+        self.assertEqual(probes, [1])
+        self.assertEqual(self.seen, [])
+        self.assertFalse(result["isError"])
+        self.assertEqual(self.text(result), self._disconnected_text())
+
+        def must_not_call():
+            raise AssertionError("disconnected must only be called by resume")
+
+        self._answers({"ok": True})
+        self.execute.call(
+            self.execute.surface.WITHDRAW_TOOL, {"resume_token": self.ID},
+            "172.30.0.2", disconnected=must_not_call)
+        self.assertEqual(self.seen, [f"/tool/asks/{self.ID}/withdraw"])
+
+        self._answers({"decision": "allow", "reason": "ok"})
+        self.execute.call(
+            "mcp-github__get_issue", {}, "172.30.0.2", disconnected=must_not_call)
+        self.assertEqual(self.seen, ["/tool/authorize"])
+
 
 class NonCanonicalNameTests(unittest.TestCase):
     """A name the control plane would normalise never reaches it."""

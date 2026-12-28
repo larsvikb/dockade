@@ -102,6 +102,30 @@ the reconcile loop and calls `sessions.end_all` under `END_ALL_CAP`; a tool call
 hung control-plane claim) still running past Docker's stop grace still means no DELETE
 is sent, and the server's expiry ends the session.
 
+**A waiting resume checks for a disconnect before every claim.** `app.py`'s `/mcp`
+handler binds a callable that runs Starlette's `request.is_disconnected()` on the
+event loop (`asyncio.run_coroutine_threadsafe`) and hands it to `execute.call`, which
+passes it to `resume` only; both uvicorn and Starlette are pinned in
+`requirements.txt`, so the disconnect check is repeated on loopback whenever either
+pin moves. `resume` asks it right before every claim, the first included (a resume
+can queue for a worker thread while its client leaves), and returns a fixed non-error
+text with no claim and no outcome line if the client is gone. It asks inside the loop
+that already polls rather than keeping a second event beside `execute.stopping`: an
+event would need a watcher task per request and its cleanup, and the thread would
+wait on two events, whereas the wait already wakes every `RESUME_POLL_INTERVAL` and
+only a claim can do harm (the worker is freed up to one interval after the close). A
+claim already in flight when the client leaves stands as one in flight when the
+gateway stops: the grant is already spent, so an approval runs the call or releases
+the held result and is recorded as today; dropping it would leave an approval that
+did nothing, and what remains is one claim's round trip rather than the whole wait.
+The HTTP-layer check applies regardless of negotiated protocol revision because the
+disconnect is not read as a cancellation: the ask, its approval, its grant window and
+any held result stay as they are, and the same token collects them later; only the
+waiting ends. A client that gives up while keeping its connection open (as measured
+on `2025-06-18`, where `2026-07-28` closes the socket; `NOTES.md` → "An MCP tool
+call has four timers, and the one that bites defaults to ~28 hours") is caught only
+once it closes the socket.
+
 **Every decision reaches the agent as a RESULT, not a protocol error**, generalising what
 `DESIGN.md` already required of the pending answer. Only a malformed request — no tool
 name, or arguments that are not an object — gets a JSON-RPC error, since nothing decided

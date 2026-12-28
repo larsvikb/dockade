@@ -48,8 +48,9 @@ class ResolveRequest(BaseModel):
     action: str
     # Which pattern a `*_persist` action writes: one of the approval's
     # ``policy._persist_candidates``, or a repo card's ``policy._repo_candidates``, the
-    # narrowest (the exact host or repo) if omitted. Ignored by every other egress or
-    # repo action; refused on a tool ask and on a push card.
+    # narrowest (the exact host or repo) if omitted. An egress one must also pass
+    # ``policy._rule_error``. Ignored by every other egress or repo action; refused on
+    # a tool ask and on a push card.
     pattern: str | None = None
     # Which fields a pinning action (``PIN_ACTIONS``) pins: NAMES only, each one of
     # the ask's ``policy._pin_candidates``. The values are copied from the stored ask,
@@ -224,6 +225,18 @@ def resolve(approval_id: str, req: ResolveRequest, request: Request) -> JSONResp
                      "detail": f"pattern {pattern!r} is not one this approval may "
                                f"persist (allowed: {', '.join(allowed)})"},
                     status_code=400)
+            # The candidates bound how BROAD a pattern is, not its grammar: the host is
+            # the agent's string, and a malformed one yields a rule no real service can
+            # match, which reads as policy in force. The default is refused too, never
+            # swapped for a wider candidate that passes.
+            wanted = "allow" if outcome == "allow" else "block"
+            error = policy._rule_error(pattern, wanted)
+            if error is not None:
+                conn.rollback()
+                return JSONResponse(
+                    {"ok": False,
+                     "detail": f"pattern {pattern!r} cannot be a standing rule: "
+                               f"{error}"}, status_code=400)
             # A rule for this pattern may already exist with the OPPOSITE action, and
             # nothing here replaces a rule, so writing this one would leave the card
             # confirming a standing rule that is not in force. Deny over allow is the
@@ -240,7 +253,6 @@ def resolve(approval_id: str, req: ResolveRequest, request: Request) -> JSONResp
             existing = conn.execute(
                 "SELECT action FROM rules WHERE pattern=? AND client_class=?",
                 (pattern, client_class)).fetchone()
-            wanted = "allow" if outcome == "allow" else "block"
             if existing is not None and existing["action"] != wanted:
                 conn.rollback()
                 return JSONResponse(

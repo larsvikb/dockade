@@ -51,16 +51,21 @@ The fix puts the pattern under the operator's control and out of the requester's
 `_persist_candidates(host)` derives a **bounded set** in the backend, beside the
 `_match` it must agree with: the exact host, `.host`, and `.<last two labels>` (the
 registrable domain, which is what one usually wants when a service spreads over many
-hostnames) — narrowest first, so the default is the safest. Leading dots, trailing FQDN
-dots and case are normalized away, IP literals get no wildcard at all (`.1.2.3.4` is
-nonsense), and a one-label wildcard is never offered because `.com` as a standing allow
-rule would end governance for an entire TLD in one click. `ResolveRequest` gained an
-optional `pattern`, **validated against that set server-side** and refused with a `400`
-*before* the conditional UPDATE — so a rejected pattern neither resolves the hold nor
-consumes it, and the operator can choose again rather than losing the approval to a
-race they didn't cause. The candidate list travels with each pending approval, so the
-UI offers exactly what the backend will accept instead of reimplementing the derivation
-in JavaScript and drifting into offering a pattern that then 400s.
+hostnames) — narrowest first, so the default is the safest on offer: the exact host,
+or a wildcard on the card of a malformed host whose exact pattern is filtered out
+(below). Leading dots, trailing FQDN dots and case are normalized away, IP literals get
+no wildcard at all (`.1.2.3.4` is nonsense), and a one-label wildcard is never offered
+because `.com` as a standing allow rule would end governance for an entire TLD in one
+click. `ResolveRequest` gained an optional `pattern`, **validated against that set
+server-side**, then by `policy._rule_error` (the set bounds breadth, not grammar), and
+refused with a `400` *before* the conditional UPDATE — so a rejected pattern neither
+resolves the hold nor consumes it, and the operator can choose again rather than losing
+the approval to a race they didn't cause. The candidate list, filtered by the same
+`_rule_error`, travels with each pending approval, so the UI offers exactly what the
+backend will accept instead of reimplementing the derivation in JavaScript and drifting
+into offering a pattern that then 400s. The exception is a host too malformed for any
+candidate to pass: the list is empty, and the page falls back to the exact host, which
+is a 400.
 
 On the card, both `*_persist` buttons now open a confirm panel — justified by **the
 question it asks rather than by risk**: which pattern to write, a choice one click
@@ -642,11 +647,12 @@ files is what does *not* carry over from the persist path:
 
 - **The pattern is caller-supplied, so it must be validated rather than constrained.**
   A persist is safe because `_persist_candidates` derives a bounded ladder from an
-  observed host and `resolve` re-checks the choice against it. Here there is no observed
-  host, so that guarantee is unavailable and `policy._rule_error` replaces it, as it
-  does for an edit and for each line of the seed file. Both live in `policy.py`,
-  beside the `_match` that defines what a pattern means, so the grammar has one home
-  rather than a copy per entrance — and every writer stores the form
+  observed host and `resolve` re-checks the choice against it, then runs
+  `policy._rule_error` on it, since a malformed host yields malformed candidates. Here
+  there is no observed host, so there is no ladder and `policy._rule_error` is the whole
+  check, as it is for an edit and for each line of the seed file. Both live in
+  `policy.py`, beside the `_match` that defines what a pattern means, so the grammar has
+  one home rather than a copy per entrance — and every writer stores the form
   `_normalize_pattern` defines, for the sharper reason that `_decide` strips a trailing
   FQDN dot from the *host*: a pattern that keeps one matches nothing while reading, in the
   rules view, as policy in force. An **inert rule is worse than a refused one**, which
@@ -1060,14 +1066,14 @@ commits to:
   backup already shows them; a tool name is picked from what the server reported.
   Egress and repo patterns are exported as stored too when JSON can carry the value:
   the operator forms and repo routes validate them (`policy._rule_error`,
-  `policy._normalize_repo_pattern`), a card's persist picks from derived candidates,
-  seeds come from the committed allowlist, and the views and audit already show them
-  all. A field copied as stored is exported as stored when JSON can carry it (null,
-  string, integer, or finite float); otherwise (a BLOB, undecodable text, or a
-  non-finite float) it is exported as null and named in the row's `fields_withheld`
-  list (dotted for nested fields such as `auth.type`, sorted, always present, and
-  empty on a sound row). `enabled` and `run_first` are exported as policy reads them
-  (`bool(...)` and `== 1`).
+  `policy._normalize_repo_pattern`), a card's persist picks from derived candidates (an
+  egress one passes `policy._rule_error` too), seeds come from the committed allowlist,
+  and the views and audit already show them all. A field copied as stored is exported as
+  stored when JSON can carry it (null, string, integer, or finite float); otherwise (a
+  BLOB, undecodable text, or a non-finite float) it is exported as null and named in the
+  row's `fields_withheld` list (dotted for nested fields such as `auth.type`, sorted,
+  always present, and empty on a sound row). `enabled` and `run_first` are exported as
+  policy reads them (`bool(...)` and `== 1`).
 
 ## The store, and the URLs
 

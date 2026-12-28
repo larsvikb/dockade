@@ -171,6 +171,13 @@ def _resolve(approval_id, action, request=None, **fields):
         request if request is not None else _FakeRequest())
 
 
+# Held hosts too long to be rules: a 259-character name, over the 253 a name may have
+# with or without a leading dot, and one with a 64-character label, over the 63 a label
+# may have, whose registrable domain is fine.
+LONG_NAME = "a" * 129 + "." + "b" * 129
+LONG_LABEL = "x" * 64 + ".example.com"
+
+
 def _hold(host, approval_id="hold-1", client=None, client_class=CLASS):
     """Register an INDEPENDENT pending approval with no blocked authorize() behind it:
     the durable row plus the in-process slot ``resolve`` looks for. Enough for every
@@ -1503,14 +1510,14 @@ class RevokeRuleTests(_CPTestCase):
 
 
 class PatternValidationTests(unittest.TestCase):
-    """``policy._normalize_pattern`` and ``policy._rule_error`` — the validation that
-    only exists because ``create_rule`` takes a pattern from a caller.
+    """``policy._normalize_pattern`` and ``policy._rule_error`` — what a pattern must be
+    to be stored, whether an operator typed it, the seed file lists it or a persist
+    derived it from a held host.
 
-    Every other write path derives its pattern from a host the proxy observed, so
-    well-formedness is a property of where the string came from. Here it has to be
-    checked, and the failure being guarded against is not a crash: SQLite stores any
-    text, ``_match`` compares it to nothing, and the result is a rule that appears in
-    the standing-policy view while deciding no request that will ever be made."""
+    No source makes a pattern well-formed: a held host is the agent's string. So it has
+    to be checked, and the failure being guarded against is not a crash: SQLite stores
+    any text, ``_match`` compares it to nothing, and the result is a rule that appears
+    in the standing-policy view while deciding no request that will ever be made."""
 
     def test_a_trailing_fqdn_dot_is_removed(self):
         # `_decide` strips it from the HOST before comparing, so a pattern that keeps
@@ -1529,17 +1536,27 @@ class PatternValidationTests(unittest.TestCase):
         p = cp.policy._normalize_pattern(".EXAMPLE.com.")
         self.assertTrue(cp.policy._match("api.example.com", p))
 
-    def test_every_persist_candidate_is_already_a_valid_rule(self):
-        """The two write paths tied together. ``_persist_candidates`` produces patterns
-        that bypass this validation entirely (a persist never calls it), so if the two
-        ever disagree, one path would be storing what the other refuses — and the
-        wildcard floor would be enforceable at one entrance only."""
-        for host in ("example.com", "api.example.com", "a.b.c.example.com",
-                     "localhost", "10.0.0.7"):
+    def test_a_persist_candidate_that_validates_is_already_normalized(self):
+        """What a persist relies on when it runs ``_rule_error`` on a candidate without
+        normalizing it first, and what the card relies on when it filters by one action
+        for both buttons. An IPv6 literal with a scope id is not sampled: its scope is
+        not checked."""
+        well_formed = ("example.com", "api.example.com", "a.b.c.example.com",
+                       "localhost", "10.0.0.7")
+        malformed = ("a .", "a b.example.com", " .example.com", "a. .com", "a\n.b.com",
+                     "a..b", "foo$.com", "foo$.com.", "EX$.com", LONG_NAME, LONG_LABEL)
+        for host in well_formed + malformed:
             for candidate in cp.policy._persist_candidates(host):
                 with self.subTest(host=host, pattern=candidate):
-                    self.assertEqual(cp.policy._normalize_pattern(candidate), candidate)
-                    self.assertIsNone(cp.policy._rule_error(candidate, "allow"))
+                    error = cp.policy._rule_error(candidate, "allow")
+                    if host in well_formed:
+                        self.assertIsNone(error)
+                    if error is None:
+                        self.assertEqual(
+                            cp.policy._normalize_pattern(candidate), candidate)
+                    self.assertEqual(
+                        error is None,
+                        cp.policy._rule_error(candidate, "block") is None)
 
     def test_a_single_label_wildcard_is_refused_as_an_allow(self):
         # `.com` as an allow ends governance for a TLD in one call, and nothing
@@ -3041,6 +3058,25 @@ class PersistCandidateTests(unittest.TestCase):
         self.assertEqual(row["persist_options"][0]["scope"], "exact host")
         self.assertEqual(row["persist_options"][1]["scope"], "host + subdomains")
 
+    def test_a_card_offers_only_the_candidates_that_can_be_rules(self):
+        cp.store._init_db()
+        for host, offered in (
+                ("a b.example.com", [".example.com"]),
+                (LONG_LABEL, [".example.com"]),
+                ("foo$.com", []),
+                (LONG_NAME, []),
+                ("example.com", ["example.com", ".example.com"]),
+                ("a.b.c.example.com",
+                 ["a.b.c.example.com", ".a.b.c.example.com", ".example.com"]),
+                ("localhost", ["localhost"]),
+                ("10.0.0.7", ["10.0.0.7"])):
+            with self.subTest(host=host):
+                _clear_all()
+                _hold(host)
+                (row,) = cp.holds._list_pending()
+                self.assertEqual([o["pattern"] for o in row["persist_options"]],
+                                 offered)
+
 
 class PersistPatternTests(_CPTestCase):
     """The resolve side of the same thing: which pattern actually gets written."""
@@ -3105,6 +3141,53 @@ class PersistPatternTests(_CPTestCase):
         resp = _resolve(approval, "allow_persist")
         self.assertEqual(resp.kwargs.get("status_code"), 400)
         self.assertEqual(_rules(), set())
+
+    def test_a_candidate_that_cannot_be_a_rule_is_refused(self):
+        # The candidates bound a pattern's breadth, not its grammar, and the held host
+        # is the agent's string.
+        for host, rejected in (
+                ("a b.example.com", ["a b.example.com", ".a b.example.com"]),
+                ("foo$.com", ["foo$.com", ".foo$.com"]),
+                (LONG_NAME, [LONG_NAME, "." + LONG_NAME]),
+                (LONG_LABEL, [LONG_LABEL, "." + LONG_LABEL])):
+            for action, stored in (("allow_persist", "allow"),
+                                   ("deny_persist", "block")):
+                with self.subTest(host=host, action=action):
+                    _clear_all()
+                    approval = _hold(host)
+                    # No pattern is the exact host, refused rather than widened.
+                    for chosen in (None, *rejected):
+                        pattern = chosen or rejected[0]
+                        resp = _resolve(approval, action, pattern=chosen)
+                        self.assertEqual(resp.kwargs.get("status_code"), 400)
+                        self.assertEqual(
+                            resp.args[0],
+                            {"ok": False,
+                             "detail": f"pattern {pattern!r} cannot be a standing rule: "
+                                       f"{cp.policy._rule_error(pattern, stored)}"})
+                        self.assertEqual(_rules(), set())
+                        self.assertEqual(
+                            [r["id"] for r in cp.holds._list_pending()], [approval])
+                    self.assertTrue(_resolve(approval, "allow_once").args[0]["ok"])
+                    self.assertEqual(cp.holds._list_pending(), [])
+
+    def test_the_refusal_names_the_pattern_and_the_reason(self):
+        # Spelled out whole, so a reason the validator stops giving shows here.
+        resp = _resolve(_hold(LONG_LABEL), "allow_persist")
+        self.assertEqual(
+            resp.args[0]["detail"],
+            f"pattern '{LONG_LABEL}' cannot be a standing rule: a label is 64 "
+            "characters; the DNS ceiling is 63 per label")
+
+    def test_a_malformed_host_can_still_persist_a_candidate_that_validates(self):
+        # The check refuses patterns, not hosts.
+        for action, stored in (("allow_persist", "allow"), ("deny_persist", "block")):
+            with self.subTest(action=action):
+                _clear_all()
+                resp = _resolve(_hold("a b.example.com"), action,
+                                pattern=".example.com")
+                self.assertTrue(resp.args[0]["persisted"])
+                self.assertEqual(_rules(), {(".example.com", stored)})
 
     def test_the_stored_pattern_is_normalized_not_taken_verbatim(self):
         # A host the agent spelled with a leading dot must not become a wildcard rule.

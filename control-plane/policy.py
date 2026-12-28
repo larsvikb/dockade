@@ -168,7 +168,9 @@ _WILDCARD_MIN_LABELS = 2
 
 
 def _persist_candidates(host: str) -> list[str]:
-    """The patterns an operator may persist for a held host, NARROWEST FIRST.
+    """The patterns a held host yields for an operator to choose from, NARROWEST FIRST.
+    Bounded in breadth, not in grammar: a malformed host yields malformed candidates,
+    which ``_rule_error`` refuses, so a persist runs it on the one chosen.
 
     The host on an approval is chosen by the AGENT, and a leading dot is a subdomain
     wildcard (``_match``), so storing it verbatim would let a request for
@@ -203,7 +205,7 @@ def _persist_candidates(host: str) -> list[str]:
         return out          # an IP literal has no subdomains to wildcard over
     labels = exact.split(".")
     if not all(labels):
-        return out          # malformed (`a..b`): offer the exact string, invent nothing
+        return out          # malformed (`a..b`): no wildcard; `_rule_error` refuses it
     for depth in (len(labels), _WILDCARD_MIN_LABELS):
         # `depth > len(labels)` is the single-label case (`localhost`), where the
         # two-label suffix does not exist and taking it anyway would manufacture
@@ -244,10 +246,11 @@ def _rule_error(pattern: str, action: str) -> str | None:
     """Why ``pattern`` cannot be stored as an ``action`` rule, or None if it can.
     Expects an already-``_normalize_pattern``'d pattern.
 
-    Only an operator-supplied pattern needs this: ``_persist_candidates`` derives its
-    patterns from an observed host, well-formed by construction. A malformed pattern
-    is refused rather than stored inert, because an inert rule reads as policy in
-    force and the operator stops asking why the host is still being held.
+    Every writer of a rule runs this: an operator's create or edit, each line of the
+    seed file, and a ``*_persist``, whose held host is the agent's string and whose
+    ``_persist_candidates`` are bounded in breadth, not in grammar. A malformed pattern
+    is refused rather than stored inert, because an inert rule reads as policy in force
+    and the operator stops asking why the host is still being held.
 
     **The wildcard floor applies to ALLOW only, and the asymmetry is the point.** A
     one-label wildcard is ``.com``: as an allow it ends governance for an entire TLD in

@@ -438,7 +438,7 @@ sc_tier_config_dir() {
 # a tmux server or an ssh-agent would take the agent's requests. Hence the
 # runtime directories, where those live, and a shallow scan for any elsewhere.
 _sc_ro_mount_reason() {
-    local real="$1" real_home home secrets secrets_store git_secrets reason hit
+    local real="$1" real_home home secrets secrets_store git_secrets reason hit status=0
     real_home="$(CDPATH='' cd "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
     home="$(sc_config_home)"
     [[ "$home" == /* ]] || home="$PWD/$home"
@@ -501,9 +501,29 @@ _sc_ro_mount_reason() {
     fi
     # Three levels reaches /tmp/tmux-<uid>/default and /tmp/ssh-*/agent.* from
     # anything holding them, without walking a whole checkout on every launch.
-    hit="$(find "$real" -maxdepth 3 \( -type s -o -type p \) -print -quit 2>/dev/null || true)"
+    # No -quit (not POSIX); -maxdepth stays (BSD finds have it), and a find
+    # that refuses it fails loudly below.
+    #
+    # Prune directories that neither the launching user nor the sandbox agent
+    # can search, since connecting to a socket or opening a FIFO needs search
+    # permission on every directory above it (a directory that is searchable
+    # but not listable still refuses: a name inside it can be guessed). Both
+    # checks are needed: for an image the launching user built, the sandbox
+    # user shares their uid and gid (sc_build_image's USER_UID/USER_GID) with
+    # no capabilities and cannot chmod through :ro, but lacks their
+    # supplementary groups, so a group-denied directory with "other" search set
+    # stays reachable by the agent. (A tier running as another uid or with
+    # extra groups would break this premise.) ! -perm -001 comes first so
+    # ordinary 0755 directories spawn no process, and -exec test ! -x prunes
+    # only on a positive "not searchable" answer (so a failing test fails the
+    # scan instead of pruning, unlike ! -exec test -x).
+    hit="$(find "$real" -maxdepth 3 \
+        \( -type d ! -perm -001 -exec test ! -x {} \; -prune \) \
+        -o \( -type s -o -type p \) -print)" || status=$?
     if [[ -n "$hit" ]]; then
-        echo "it holds a socket or FIFO ($hit), which read-only does not stop the agent using."
+        echo "it holds a socket or FIFO (${hit%%$'\n'*}), which read-only does not stop the agent using."
+    elif (( status != 0 )); then
+        echo "it could not be scanned for a socket or FIFO (find exited $status)."
     fi
 }
 

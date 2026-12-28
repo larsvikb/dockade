@@ -385,7 +385,8 @@ def _a_label(host: str) -> str:
 
     mitmproxy hands us the UNICODE form: ``parse_authority`` IDNA-*decodes* when it
     parses the authority off the wire as bytes, so a ``CONNECT xn--bcher-kva.de:443``
-    arrives at ``request.host`` as ``bücher.de`` (verified against the pinned 12.2.3
+    arrives at ``request.host`` as ``bücher.de`` (NOTES.md, "mitmproxy decodes
+    IDNA on the authority it parses, but not on the Host header or SNI"
     — ``request.pretty_host``, which re-parses the already-decoded Host header
     string, does not decode and keeps the ASCII form). Nothing else in this system
     speaks that dialect, so the decoded form has to be folded back here, at the one

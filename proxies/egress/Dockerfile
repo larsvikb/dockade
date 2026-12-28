@@ -9,7 +9,7 @@
 # line at once (the PYTHONUNBUFFERED below works only while mitmdump is a plain
 # Python console script). Get the digest for a new tag with:
 #   docker image inspect mitmproxy/mitmproxy:<tag> --format '{{index .RepoDigests 0}}'
-FROM mitmproxy/mitmproxy:12.2.3@sha256:00b77b5d8804c8ad18cb6caefbf9d5849e895e8986c5ce011f4ae30f4385962f
+FROM mitmproxy/mitmproxy:12.3.2@sha256:1287b9c8624fb66542863408db36775f990404ad3963df85557ad430057e7687
 
 # Policy + audit addon. Policy is no longer a baked file: the addon asks the
 # control plane per connection (EGRESS_CONTROL_PLANE_URL). The canonical seed

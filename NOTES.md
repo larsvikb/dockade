@@ -1572,7 +1572,7 @@ it. Both cases of the variables work, and `NO_PROXY` is honoured.
   mitmproxy rule; without it the connection was still open 15 s later.
   `boundary-check.sh`'s port-gate probe requires the header on the refusal.
 - **The close, run against the addon itself**: mitmproxy 12.2.3 from PyPI (the
-  image's version, not its digest) running `mitmdump -s proxies/egress/addon.py` on
+  version then pinned, not its digest) running `mitmdump -s proxies/egress/addon.py` on
   loopback, as the image's entrypoint does, with the control plane unreachable. The
   port gate's 403 (`CONNECT api.anthropic.com:8443`), the relay guard's 403
   (`CONNECT control-plane:443`), the 503 for an unreachable control plane and a
@@ -1580,7 +1580,9 @@ it. Both cases of the variables work, and `NO_PROXY` is honoured.
   within 0.02 s, with no header on the request. Node's `https.get` with the variable
   printed the 403 or 503 and exited 0, and the port-gate probe passed. The same run
   against the addon before the header: no EOF in 5 s, `https.get` killed by a 10 s
-  `timeout`, and the probe failed.
+  `timeout`, and the probe failed. Re-measured 2026-12-28 on mitmproxy 12.3.2 under
+  Python 3.15.3, from PyPI again and with the raw socket only: the same four
+  refusals, each with the header, and EOF within 0.01 s of the response.
 - **Claude Code under the variable**: `claude -p` (2.1.325) with
   `NODE_USE_ENV_PROXY=1` showed the `gateway` MCP server `connected` and answered.
 
@@ -1652,7 +1654,7 @@ established` and then the origin's `403`. Neither carries `x-proxy-error`.
 
 ## mitmproxy decodes IDNA on the authority it parses, but not on the Host header or SNI
 
-Measured against `mitmproxy 12.2.3` — the version pinned by digest in
+Measured against `mitmproxy 12.2.3` — the version then pinned by digest in
 `proxies/egress/Dockerfile`. A client sending `CONNECT xn--bcher-kva.de:443` (the
 A-label of `bücher.de`, which is what curl and browsers put on the wire) produces:
 
@@ -1678,10 +1680,16 @@ line`) before any of this.
 Measured by installing the same version and parsing synthetic request heads through
 `mitmproxy.net.http.http1.read_request_head`, not by reading the changelog.
 
+Re-measured 2026-12-28 the same way on mitmproxy 12.3.2 under Python 3.15.3: the three
+`request` rows and the raw UTF-8 refusal are unchanged. The `ClientHello.sni` row was
+measured in a running `mitmdump` with the egress addon, on loopback: a client that sent
+the SNI `xn--bcher-kva.de` reached the `tls_clienthello` hook with that ASCII string.
+
 ## mitmproxy decodes a raw path byte to a lone surrogate
 
-Measured against `mitmproxy 12.2.3`, the version pinned in `proxies/egress/Dockerfile`,
-by parsing synthetic request heads through `read_request_head` in a venv.
+Measured against `mitmproxy 12.2.3`, the version then pinned in
+`proxies/egress/Dockerfile`, by parsing synthetic request heads through
+`read_request_head` in a venv.
 
 An origin-form request line with a raw `0xff` in its path, `GET /a<0xff>b HTTP/1.1`,
 parses. That is the form a request takes inside an intercepted CONNECT tunnel, so the
@@ -1694,12 +1702,16 @@ back into the surrogate, which UTF-8, and so SQLite, cannot encode. The proxy se
 The absolute form, `GET http://example.com/a<0xff>b HTTP/1.1`, is refused at parse
 with `ValueError: Bad HTTP request line`.
 
+Re-measured 2026-12-28 the same way on mitmproxy 12.3.2 under Python 3.15.3: both
+forms are unchanged.
+
 ## mitmproxy binds an IP-literal listener before any script loads, and swallows an exception from `load`
 
-Measured against `mitmproxy 12.2.3`, the version pinned in `proxies/egress/Dockerfile`,
-by running `mitmdump` with the egress addon and its entrypoint flags, except that it
-listened on `127.0.0.1:18080` rather than `0.0.0.0:8080`, with `socket.listen` and
-`script.load_script` wrapped to log when they run.
+Measured against `mitmproxy 12.2.3`, the version then pinned in
+`proxies/egress/Dockerfile`, by running `mitmdump` with the egress addon and its
+entrypoint flags, except that it listened on `127.0.0.1:18080` rather than
+`0.0.0.0:8080`, with `socket.listen` and `script.load_script` wrapped to log when they
+run.
 
 **With an IP-literal `--listen-host`, the listener is bound before the addon exists.**
 `Master.run` turns on asyncio's eager task factory, and `setup_servers` runs eagerly
@@ -1745,6 +1757,15 @@ The process exits 1 every time. The control, a no-op script in place of the addo
 forward, about 36 ms after `listen()`: the probe sees forwarding when it happens. The
 zeros are measured, not structural. The paths through `ErrorCheck` run a few more loop
 iterations before exiting, and nothing but timing keeps a request from getting through.
+
+Re-measured 2026-12-28 on mitmproxy 12.3.2 under Python 3.15.3, on a free port, at the
+same run counts: `listen()` first in 20 of 20 on `127.0.0.1` and 10 of 10 on `0.0.0.0`,
+the script first in 10 of 10 on `localhost` and on the empty host; the four typos exit 1
+with the same two lines; and each row of the table connects in 20 of 20 and forwards in
+0 of 20, exiting 1. The no-op control forwarded in 20 of 20, 49 to 112 ms after
+`listen()`; 12.2.3 on the same Python, run next, gave the same zeros and a control of 40
+to 68 ms. The container was loaded (a one-minute load average of 12 to 16), so those
+times are not comparable with the 36 ms above.
 
 ## In the C locale, `curl` rejects a literal IDN even with `libidn2` linked in
 

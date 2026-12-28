@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Per-secret age store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (0700),
-# unlocked on demand to $XDG_RUNTIME_DIR/dockade/secrets (tmpfs, 0700).
-# Optional non-secret <server>.expiry files sit beside the secrets in plaintext.
+# Per-secret age store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (0700): MCP
+# credentials at its root, the git service's tokens (<owner>.read, <owner>.write) in
+# git/. Unlocked on demand to two tmpfs directories (0700), one per consumer, so the
+# gateway never sees a git token nor the git service an MCP credential:
+# $XDG_RUNTIME_DIR/dockade/secrets and $XDG_RUNTIME_DIR/dockade/git-secrets.
+# Optional non-secret <server>.expiry files sit beside the MCP secrets in plaintext.
 set -euo pipefail
 
 CONFIG_HOME="${DOCKADE_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/dockade}"
 STORE="$CONFIG_HOME/secrets-store"
 PLAIN="$CONFIG_HOME/secrets"
+GIT_STORE="$STORE/git"
+GIT_PLAIN="$CONFIG_HOME/git-secrets"
 EPOCH_FILE=".dockade-epoch"
 EPOCH_LABEL="dockade.secrets-epoch"
 
@@ -31,6 +36,26 @@ valid_server_name() {
     local name="$1"
     (( ${#name} >= 1 && ${#name} <= 63 )) || return 1
     [[ "$name" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]
+}
+
+# LC_ALL=C in both checks below: another locale's ranges follow its collation.
+#
+# Matches proxies/git/app.py _REPO_OWNER_RE: the service opens no other name.
+valid_git_owner() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[a-z0-9-]{1,39}$ ]]
+}
+
+# The token shape proxies/git/app.py _token accepts.
+valid_git_token() {
+    local LC_ALL=C
+    (( ${#1} >= 1 && ${#1} <= 1024 )) && [[ "$1" != *[^!-~]* ]]
+}
+
+# stdin as a token candidate. A NUL, which bash would drop, becomes a byte
+# valid_git_token refuses.
+read_git_token() {
+    tr '\000' '\001'
 }
 
 is_tmpfs() {
@@ -86,7 +111,7 @@ check_x25519_header() {
 }
 
 cmd_init() {
-    local tmp keygen_out recipient f base
+    local tmp keygen_out recipient f base token
     if [[ -e "$STORE" || -L "$STORE" ]]; then
         echo "ERROR: secrets store already exists at $STORE." >&2
         exit 1
@@ -143,10 +168,31 @@ cmd_init() {
         done
     fi
 
+    mkdir -m 700 "$tmp/git"
+    for f in "$GIT_PLAIN"/*.read "$GIT_PLAIN"/*.write; do
+        [[ -e "$f" ]] || continue
+        base="$(basename "$f")"
+        if ! valid_git_owner "${base%.*}"; then
+            echo "ERROR: $f: '${base%.*}' is not a valid owner (lowercase letters, digits and '-', 1-39 chars)." >&2
+            exit 1
+        fi
+        # Trimmed first, as app.py's _token reads the file.
+        token="$(read_git_token < "$f")"
+        token="${token#"${token%%[![:space:]]*}"}"
+        token="${token%"${token##*[![:space:]]}"}"
+        if ! valid_git_token "$token"; then
+            echo "ERROR: $f must hold one line of 1-1024 printable ASCII characters, no spaces inside." >&2
+            exit 1
+        fi
+        printf '%s\n' "$token" | age -r "$recipient" -o "$tmp/git/${base}.age"
+        chmod 0600 "$tmp/git/${base}.age"
+        echo "imported git token $base -> $GIT_STORE/${base}.age"
+    done
+
     mv "$tmp" "$STORE"
     _INIT_TMP=""
     trap - EXIT
-    echo "Initialized secrets store at $STORE. Delete plaintext files under $PLAIN once verified."
+    echo "Initialized secrets store at $STORE. Delete plaintext files under $PLAIN and $GIT_PLAIN once verified."
 }
 
 # Parse EXPIRES (ISO 8601 stamp, naive read in host local time, or epoch seconds)
@@ -380,8 +426,104 @@ cmd_set() {
     fi
 }
 
+cmd_git_set() {
+    local owner="${1:-}" kind="${2:-}" token recipient unlocked name
+    if ! valid_git_owner "$owner"; then
+        echo "ERROR: '$owner' is not a valid owner (lowercase letters, digits and '-', 1-39 chars)." >&2
+        exit 1
+    fi
+    if [[ "$kind" != "read" && "$kind" != "write" ]]; then
+        echo "ERROR: '$kind' is not a token kind — give read or write." >&2
+        exit 1
+    fi
+    if [[ ! -d "$STORE" || ! -r "$STORE/recipient" ]]; then
+        echo "ERROR: no secrets store at $STORE — run 'make secrets-init' first." >&2
+        exit 1
+    fi
+    require_age
+    token="$(read_git_token)"
+    token="${token%$'\r'}"
+    if ! valid_git_token "$token"; then
+        echo "ERROR: the token for '$owner' must be one line of 1-1024 printable ASCII characters, no spaces." >&2
+        exit 1
+    fi
+    recipient="$(tr -d '\r\n' < "$STORE/recipient")"
+    if [[ -z "$recipient" ]]; then
+        echo "ERROR: $STORE/recipient is empty." >&2
+        exit 1
+    fi
+
+    umask 077
+    name="${owner}.${kind}"
+    # Absent in a store made before git tokens joined it.
+    [[ -d "$GIT_STORE" ]] || mkdir -m 700 "$GIT_STORE"
+    _SET_TMP_AGE=""
+    _SET_TMP_PLAIN=""
+    trap 'rm -f "${_SET_TMP_AGE:-}" "${_SET_TMP_PLAIN:-}"' EXIT
+    _SET_TMP_AGE="$(mktemp "$GIT_STORE/.${name}.age.XXXXXX")"
+    printf '%s\n' "$token" | age -r "$recipient" -o "$_SET_TMP_AGE"
+    chmod 0600 "$_SET_TMP_AGE"
+    mv "$_SET_TMP_AGE" "$GIT_STORE/${name}.age"
+    _SET_TMP_AGE=""
+
+    unlocked="${GIT_SECRETS:-${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/dockade/git-secrets}}"
+    if is_unlocked_tmpfs "$unlocked"; then
+        _SET_TMP_PLAIN="$(mktemp "$unlocked/.${name}.XXXXXX")"
+        printf '%s\n' "$token" > "$_SET_TMP_PLAIN"
+        chmod 0600 "$_SET_TMP_PLAIN"
+        mv "$_SET_TMP_PLAIN" "$unlocked/$name"
+        _SET_TMP_PLAIN=""
+    fi
+    trap - EXIT
+    echo "stored the $kind token for $owner -> $GIT_STORE/${name}.age"
+}
+
+# Leaves $1 an 0700 tmpfs directory, or exits. An existing one is kept, never replaced:
+# a container's bind mount follows the inode.
+prepare_unlocked_dir() {
+    local dir="$1"
+    if [[ -e "$dir" || -L "$dir" ]]; then
+        if [[ -L "$dir" ]] || ! is_tmpfs "$dir"; then
+            echo "ERROR: $dir is not a tmpfs directory." >&2
+            exit 1
+        fi
+        chmod 0700 "$dir"
+    else
+        mkdir -p "$XDG_RUNTIME_DIR/dockade"
+        chmod 0700 "$XDG_RUNTIME_DIR/dockade"
+        mkdir -m 700 "$dir"
+        if ! is_tmpfs "$dir"; then
+            echo "ERROR: $dir is not on tmpfs." >&2
+            exit 1
+        fi
+    fi
+}
+
+write_epoch() {
+    local dir="$1" epoch="$2" tmp
+    tmp="$(mktemp "$dir/.${EPOCH_FILE}.XXXXXX")"
+    printf '%s\n' "$epoch" > "$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$dir/$EPOCH_FILE"
+}
+
+# Decrypt $2 (<name>.age) to $3/<name> with the identity $1. Called as a condition,
+# where `set -e` is off, so each step is tested here.
+decrypt_into() {
+    local identity="$1" file="$2" dir="$3" name tmp
+    name="$(basename "$file" .age)"
+    if tmp="$(mktemp "$dir/.${name}.XXXXXX")" \
+        && printf '%s\n' "$identity" | age -d -i - -o "$tmp" "$file" \
+        && chmod 0600 "$tmp" && mv "$tmp" "$dir/$name"; then
+        return 0
+    fi
+    rm -f "$tmp" "$dir/$name"
+    echo "ERROR: failed to decrypt $file — left $dir/$name absent." >&2
+    return 1
+}
+
 cmd_unlock() {
-    local unlocked f identity epoch tmp_ep name tmp_out base
+    local unlocked git_unlocked git_made=0 f identity epoch name tmp_out base
     local decrypt_failed=0 docker_failed=0 svc info status label
     local -a compose_cmd
 
@@ -392,7 +534,7 @@ cmd_unlock() {
     require_age
     require_runtime_tmpfs
 
-    for f in "$STORE"/*.json.age; do
+    for f in "$STORE"/*.json.age "$GIT_STORE"/*.age; do
         [[ -e "$f" ]] || continue
         check_x25519_header "$f"
     done
@@ -404,21 +546,10 @@ cmd_unlock() {
 
     umask 077
     unlocked="$XDG_RUNTIME_DIR/dockade/secrets"
-    if [[ -e "$unlocked" || -L "$unlocked" ]]; then
-        if [[ -L "$unlocked" || ! -d "$unlocked" ]] || ! is_tmpfs "$unlocked"; then
-            echo "ERROR: $unlocked is not a tmpfs directory." >&2
-            exit 1
-        fi
-        chmod 0700 "$unlocked"
-    else
-        mkdir -p "$XDG_RUNTIME_DIR/dockade"
-        chmod 0700 "$XDG_RUNTIME_DIR/dockade"
-        mkdir -m 700 "$unlocked"
-        if ! is_tmpfs "$unlocked"; then
-            echo "ERROR: $unlocked is not on tmpfs." >&2
-            exit 1
-        fi
-    fi
+    git_unlocked="$XDG_RUNTIME_DIR/dockade/git-secrets"
+    prepare_unlocked_dir "$unlocked"
+    [[ -d "$git_unlocked" ]] || git_made=1
+    prepare_unlocked_dir "$git_unlocked"
 
     epoch=""
     if [[ -s "$unlocked/$EPOCH_FILE" ]]; then
@@ -426,24 +557,18 @@ cmd_unlock() {
     fi
     if [[ -z "$epoch" ]]; then
         epoch="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-        tmp_ep="$(mktemp "$unlocked/.${EPOCH_FILE}.XXXXXX")"
-        printf '%s\n' "$epoch" > "$tmp_ep"
-        chmod 0600 "$tmp_ep"
-        mv "$tmp_ep" "$unlocked/$EPOCH_FILE"
+        write_epoch "$unlocked" "$epoch"
     fi
+    # One generation for both: the containers carry one epoch label.
+    write_epoch "$git_unlocked" "$epoch"
 
     for f in "$STORE"/*.json.age; do
         [[ -e "$f" ]] || continue
-        name="$(basename "$f" .age)"
-        tmp_out="$(mktemp "$unlocked/.${name}.XXXXXX")"
-        if printf '%s\n' "$identity" | age -d -i - -o "$tmp_out" "$f"; then
-            chmod 0600 "$tmp_out"
-            mv "$tmp_out" "$unlocked/$name"
-        else
-            rm -f "$tmp_out" "$unlocked/$name"
-            echo "ERROR: failed to decrypt $f — left $unlocked/$name absent." >&2
-            decrypt_failed=1
-        fi
+        decrypt_into "$identity" "$f" "$unlocked" || decrypt_failed=1
+    done
+    for f in "$GIT_STORE"/*.age; do
+        [[ -e "$f" ]] || continue
+        decrypt_into "$identity" "$f" "$git_unlocked" || decrypt_failed=1
     done
     identity=""
 
@@ -468,29 +593,39 @@ cmd_unlock() {
             echo "WARNING: $f has no matching ${base}.age in $STORE (kept in tmpfs; use 'make secrets-set' to store it)." >&2
         fi
     done
+    for f in "$git_unlocked"/*.read "$git_unlocked"/*.write; do
+        [[ -e "$f" ]] || continue
+        base="$(basename "$f")"
+        if [[ ! -e "$GIT_STORE/${base}.age" ]]; then
+            echo "WARNING: $f has no matching ${base}.age in $GIT_STORE (kept in tmpfs; use 'make git-token-set' to store it)." >&2
+        fi
+    done
 
     export MCP_SECRETS="$unlocked"
+    export GIT_SECRETS="$git_unlocked"
     export DOCKADE_SECRETS_EPOCH="$epoch"
     read -r -a compose_cmd <<< "${DOCKADE_COMPOSE:-docker compose -f docker-compose.yml -f mcp-servers.yml}"
     if ! docker info >/dev/null 2>&1; then
-        echo "ERROR: secrets written to $unlocked, but Docker is unreachable — container check did not run." >&2
+        echo "ERROR: secrets written to $unlocked and $git_unlocked, but Docker is unreachable — container check did not run." >&2
         docker_failed=1
     else
         # Re-unlock leaves running containers with the current epoch alone so
         # in-flight tool calls are not interrupted; stopped, missing-label, or
-        # stale-epoch containers are recreated with the current bind mount.
-        for svc in tool-gateway tasks; do
+        # stale-epoch containers are recreated with the current bind mount. So is a
+        # git-service whose directory this unlock made: its mount is of an older one.
+        for svc in tool-gateway tasks git-service; do
             info="$(docker inspect -f '{{.State.Status}}|{{index .Config.Labels "'"$EPOCH_LABEL"'"}}' "$svc" 2>/dev/null || true)"
             [[ -n "$info" ]] || continue
             status="${info%%|*}"
             label="${info#*|}"
-            if [[ "$status" == "running" && "$label" == "$epoch" ]]; then
+            if [[ "$status" == "running" && "$label" == "$epoch" ]] \
+                && ! { [[ "$svc" == "git-service" ]] && (( git_made )); }; then
                 continue
             fi
-            if [[ "$svc" == "tool-gateway" ]]; then
-                "${compose_cmd[@]}" up -d --no-deps --force-recreate tool-gateway || docker_failed=1
-            else
+            if [[ "$svc" == "tasks" ]]; then
                 "${compose_cmd[@]}" --profile tasks up -d --no-deps --force-recreate tasks tasks-ui || docker_failed=1
+            else
+                "${compose_cmd[@]}" up -d --no-deps --force-recreate "$svc" || docker_failed=1
             fi
         done
     fi
@@ -501,8 +636,8 @@ cmd_unlock() {
 }
 
 cmd_check_unlocked() {
-    local dir="${MCP_SECRETS:-}"
-    if [[ -z "$dir" || -L "$dir" || ! -d "$dir" ]] || ! is_tmpfs "$dir" || [[ ! -s "$dir/$EPOCH_FILE" ]]; then
+    local dir="${1:-}"
+    if ! is_unlocked_tmpfs "$dir"; then
         echo "ERROR: secrets store ($STORE) is locked or $dir is not an unlocked tmpfs — run 'make secrets-unlock'." >&2
         exit 1
     fi
@@ -522,7 +657,8 @@ warn_mode() {
 cmd_perm_check() {
     local f base
     if [[ -d "$STORE" ]]; then
-        for f in "$STORE" "$STORE/recipient" "$STORE/identity.age" "$STORE"/*.json.age; do
+        for f in "$STORE" "$STORE/recipient" "$STORE/identity.age" "$STORE"/*.json.age \
+            "$GIT_STORE" "$GIT_STORE"/*.age; do
             [[ -e "$f" ]] || continue
             warn_mode "$f"
         done
@@ -532,6 +668,14 @@ cmd_perm_check() {
                 echo "WARNING: plaintext secret $f sits beside $STORE — remove it once verified."
             done
         fi
+        for f in "$GIT_PLAIN"/*.read "$GIT_PLAIN"/*.write; do
+            [[ -e "$f" ]] || continue
+            if [[ -e "$GIT_STORE/$(basename "$f").age" ]]; then
+                echo "WARNING: plaintext git token $f sits beside $STORE — remove it once verified."
+            else
+                echo "WARNING: plaintext git token $f sits beside $STORE, which does not hold it — store it with 'make git-token-set', then remove it."
+            fi
+        done
         if [[ -n "${MCP_SECRETS:-}" && -d "$MCP_SECRETS" ]]; then
             for f in "$MCP_SECRETS"/*.json; do
                 [[ -e "$f" ]] || continue
@@ -541,18 +685,28 @@ cmd_perm_check() {
                 fi
             done
         fi
+        if [[ -n "${GIT_SECRETS:-}" ]]; then
+            for f in "$GIT_SECRETS"/*.read "$GIT_SECRETS"/*.write; do
+                [[ -e "$f" ]] || continue
+                base="$(basename "$f")"
+                if [[ ! -e "$GIT_STORE/${base}.age" ]]; then
+                    echo "WARNING: $f in unlocked secrets has no ${base}.age in $GIT_STORE."
+                fi
+            done
+        fi
     fi
 }
 
 case "${1:-}" in
     init) shift; cmd_init "$@" ;;
     set) shift; cmd_set "$@" ;;
+    git-set) shift; cmd_git_set "$@" ;;
     expiry) shift; cmd_expiry "$@" ;;
     unlock) shift; cmd_unlock "$@" ;;
     check-unlocked) shift; cmd_check_unlocked "$@" ;;
     perm-check) shift; cmd_perm_check "$@" ;;
     *)
-        echo "usage: secrets-store.sh {init|set <server>|expiry <server>|unlock|check-unlocked|perm-check}" >&2
+        echo "usage: secrets-store.sh {init|set <server>|git-set <owner> <read|write>|expiry <server>|unlock|check-unlocked <dir>|perm-check}" >&2
         exit 2
         ;;
 esac

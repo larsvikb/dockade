@@ -2101,7 +2101,13 @@ optional plaintext non-secret `<server>.expiry` files beside them. When
 the encrypted store exists, `make secrets-unlock` decrypts the identity once in memory
 into a tmpfs (`$XDG_RUNTIME_DIR/dockade/secrets` at 0700, files 0600, refusing a
 missing or non-tmpfs `XDG_RUNTIME_DIR`) and `MCP_SECRETS` defaults there, failing
-closed in `secrets-dir` until unlocked. Encrypting one file per secret rather than
+closed in `secrets-dir` until unlocked. The git service's tokens share the store, its
+identity and its unlock, but not a directory: they rest in `secrets-store/git/`
+(`<owner>.read.age`, `<owner>.write.age`; plaintext in `~/.config/dockade/git-secrets/`
+without a store) and unlock to a tmpfs of their own, `$XDG_RUNTIME_DIR/dockade/git-secrets`,
+where `GIT_SECRETS` defaults and `git-secrets-dir` gates. One directory per consumer,
+since each is mounted whole: the gateway never sees a git token, nor the git service an
+MCP credential. Encrypting one file per secret rather than
 one tar keeps rotation passphrase-free (`make secrets-set`) and avoids a lock step
 that could overwrite the store with a stale tmpfs copy; `make tasks-up` writes
 `tasks.json.age` too when a store exists. What encrypted-at-rest buys is protection
@@ -2109,9 +2115,10 @@ for home-directory backups, dotfile syncs, and offline disk copies while locked;
 does not protect against a compromise of the operator's account while unlocked (0600
 under the same uid, and the `docker` group can exec into `tool-gateway`), and on
 WSL2 Windows processes under the user can read the distro and its swap. A random
-epoch written into the tmpfs directory and carried on `tool-gateway` and `tasks`
-(`dockade.secrets-epoch`) lets a re-unlock leave running containers with the current
-epoch untouched while recreating stopped or stale-bound ones after a reboot or logout.
+epoch written into both tmpfs directories and carried on `tool-gateway`, `tasks` and
+`git-service` (`dockade.secrets-epoch`) lets a re-unlock leave running containers with
+the current epoch untouched while recreating stopped or stale-bound ones after a reboot
+or logout.
 Hence a property worth having explicitly: **a crown-jewel backup never contains a
 credential.** That does not rest
 on the operator never pasting a token into the descriptor: the store refuses a header
@@ -3306,7 +3313,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | MCP servers outside the catalogue — a compose project of their own on `mcp-net`, a reserved address block, `mcp-local.example.yml` | **done** — nothing checks such a server's address or name |
 | — | gateway discovery — roster pull, `tools/list`, policy-vs-server report | **done** — reports to the log; writes no rule |
 | — | MCP client credentials — read-only mount, path derived from the server name | **done** — the gateway holds the directory; the task registry, its own file alone |
-| — | encrypted MCP secrets at rest (`secrets-store.sh`) — opt-in age store unlocked to tmpfs | **done** — per-secret `.json.age`, passphrase-free `secrets-set`, epoch-bound containers |
+| — | encrypted MCP secrets and git tokens at rest (`secrets-store.sh`) — opt-in age store unlocked to a tmpfs per consumer | **done** — per-secret `.age` files, passphrase-free `secrets-set` and `git-token-set`, epoch-bound containers |
 | — | MCP server registration — UI tab: register, enable/disable, revoke | **done** |
 | — | tool inventory — gateway pushes, control plane holds it in memory | **done** — audited on change |
 | — | tool policy UI — pick from the inventory, write allow/ask/deny, promote | **done** — every row in `tool_rules` now has an operator surface |

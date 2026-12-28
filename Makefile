@@ -76,11 +76,12 @@ export MCP_SECRETS
 # epoch `secrets-unlock` wrote into the tmpfs to `up`'s containers.
 DOCKADE_SECRETS_EPOCH = $(shell [ -d "$(SECRETS_STORE)" ] && [ -r "$(MCP_SECRETS)/.dockade-epoch" ] && cat "$(MCP_SECRETS)/.dockade-epoch" || true)
 export DOCKADE_SECRETS_EPOCH
-# The git service's read tokens, one `<owner>.read` per owner, outside this repo for
-# MCP_SECRETS's reason. Bind-mounted read-only into the git service alone, so EXPORTED
-# for compose, whose fallback is an absent absolute path. Plaintext even when the age
-# store exists (task 613 brings it under the store); `git-secrets-dir` makes it.
-GIT_SECRETS ?= $(DOCKADE_CONFIG_HOME)/git-secrets
+# The git service's tokens, `<owner>.read` and, for when push is built, `<owner>.write`,
+# outside this repo for MCP_SECRETS's reason. Bind-mounted read-only into the git service
+# alone, so EXPORTED for compose, whose fallback is an absent absolute path.
+# Under $(SECRETS_STORE) they rest encrypted in its git/ and this is a tmpfs of its own,
+# by MCP_SECRETS's rule; `git-secrets-dir` makes the plaintext directory or gates.
+GIT_SECRETS ?= $(if $(wildcard $(SECRETS_STORE)),$(if $(XDG_RUNTIME_DIR),$(XDG_RUNTIME_DIR)/dockade/git-secrets,/nonexistent/dockade-git-secrets-locked),$(DOCKADE_CONFIG_HOME)/git-secrets)
 export GIT_SECRETS
 # The gateway bind-mounts that directory read-only, and the files in it are the host
 # user's, mode 0600 — which `secrets-perm-check` below exists to keep that way. A
@@ -94,8 +95,8 @@ export DOCKADE_UID
 export DOCKADE_GID
 # Durable per-machine config lives here, OUTSIDE the repo, for the reason above:
 # this tree is bind-mounted read-write into a sandbox, so anything configured
-# from inside it is agent-writable. Holds `secrets/` or `secrets-store/` (MCP
-# credentials), `git-secrets/` (the git service's read tokens), `mcp-local/`
+# from inside it is agent-writable. Holds `secrets/` (MCP credentials) and
+# `git-secrets/` (the git service's tokens), or `secrets-store/` for both, `mcp-local/`
 # (compose files for servers outside the catalogue), and a folder per tier
 # (`claude/`, `opencode/`, `agy/`) for the operator's own additions to it
 # (`claude/` also holds `marketplaces/` and `plugins`).
@@ -293,7 +294,7 @@ REFFILES := $(SCRIPTS) \
 .PHONY: help check check-strict lint consistency test verify-build \
         up down destroy audit-prune control-tool-preflight backup restore \
         tasks-tool-preflight restore-tasks secrets-dir git-secrets-dir secrets-perm-check \
-        secrets-init secrets-set secrets-unlock credential-expiry \
+        secrets-init secrets-set git-token-set secrets-unlock credential-expiry \
         rebuild logs-ep logs-cp logs-tg tool-outcomes tool-content \
         print-config-home \
         mcp-up mcp-down mcp-ps mcp-tools gateway-tools tasks-up tasks-down \
@@ -941,11 +942,11 @@ secrets-perm-check: secrets-dir git-secrets-dir
 	    warn_mode "$$f"
 	  done
 	fi
-	for f in "$(GIT_SECRETS)" "$(GIT_SECRETS)"/*.read; do
+	for f in "$(GIT_SECRETS)" "$(GIT_SECRETS)"/*.read "$(GIT_SECRETS)"/*.write; do
 	  [ -e "$$f" ] || continue
 	  warn_mode "$$f"
 	done
-	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh perm-check
+	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" GIT_SECRETS="$(GIT_SECRETS)" ./secrets-store.sh perm-check
 
 # The one place MCP_SECRETS is made: as the invoking user, before any compose call
 # that can (re)create the gateway (directly, or through secrets-perm-check). Compose will not make it (`create_host_path:
@@ -961,7 +962,7 @@ secrets-perm-check: secrets-dir git-secrets-dir
 # A parent that stops the directory being made at all fails, since compose would next.
 secrets-dir:
 	@if [ -d "$(SECRETS_STORE)" ]; then
-	  DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" ./secrets-store.sh check-unlocked
+	  DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" ./secrets-store.sh check-unlocked "$(MCP_SECRETS)"
 	  exit $$?
 	fi
 	# ls -ld, as stat's options differ between GNU and BSD. -L, as -O below follows a
@@ -995,27 +996,36 @@ secrets-dir:
 
 # GIT_SECRETS, made as the invoking user at 0700 before any target that can (re)create
 # the git service, for secrets-dir's reason: its mount has `create_host_path: false`.
-# A target of its own because secrets-dir makes nothing under an age store, and these
-# tokens are plaintext either way until task 613. Made, never chmod-ed: an existing
-# directory's mode is secrets-perm-check's to warn about.
+# Made, never chmod-ed: an existing directory's mode is secrets-perm-check's to warn
+# about. Under $(SECRETS_STORE) it makes nothing and refuses until GIT_SECRETS is
+# unlocked, as secrets-dir does: a store unlocked before it held git tokens has the
+# gateway's tmpfs and not this one.
 git-secrets-dir:
-	@if ! mkdir -p -m 700 "$(GIT_SECRETS)"; then
+	@if [ -d "$(SECRETS_STORE)" ]; then
+	  DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" ./secrets-store.sh check-unlocked "$(GIT_SECRETS)"
+	  exit $$?
+	fi
+	if ! mkdir -p -m 700 "$(GIT_SECRETS)"; then
 	  echo "ERROR: cannot make $(GIT_SECRETS) — the git service will not start without it."
 	  exit 1
 	fi
 
-secrets-init: ## Initialize age-encrypted MCP secrets store under $(DOCKADE_CONFIG_HOME)/secrets-store/ (imports secrets/*.json and *.expiry)
+secrets-init: ## Initialize the age-encrypted store for MCP secrets and git tokens under $(DOCKADE_CONFIG_HOME)/secrets-store/ (imports secrets/*.json and *.expiry, git-secrets/*.read and *.write)
 	@DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" ./secrets-store.sh init
 
 secrets-set: ## Store or rotate one MCP server secret (JSON on stdin), optional EXPIRES= or IN=: make secrets-set SERVER=mcp-github
 	@if [ -z "$(SERVER)" ]; then echo "usage: make secrets-set SERVER=mcp-github [EXPIRES=...|IN=...] < secret.json"; exit 2; fi
 	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" EXPIRES="$(EXPIRES)" IN="$(IN)" ./secrets-store.sh set "$(SERVER)"
 
+git-token-set: ## Store or rotate one git token in the encrypted store (one line on stdin): make git-token-set OWNER=acme KIND=read|write
+	@if [ -z "$(OWNER)" ] || [ -z "$(KIND)" ]; then echo "usage: make git-token-set OWNER=acme KIND=read|write < token"; exit 2; fi
+	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" GIT_SECRETS="$(GIT_SECRETS)" ./secrets-store.sh git-set "$(OWNER)" "$(KIND)"
+
 credential-expiry: ## Record or clear an MCP server credential's expiry: make credential-expiry SERVER=mcp-github EXPIRES=...|IN=...|CLEAR=1
 	@if [ -z "$(SERVER)" ]; then echo "usage: make credential-expiry SERVER=mcp-github {EXPIRES=...|IN=...|CLEAR=1}"; exit 2; fi
 	DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" MCP_SECRETS="$(MCP_SECRETS)" EXPIRES="$(EXPIRES)" IN="$(IN)" CLEAR="$(CLEAR)" ./secrets-store.sh expiry "$(SERVER)"
 
-secrets-unlock: ## Decrypt the secrets store into tmpfs ($XDG_RUNTIME_DIR/dockade/secrets) and reconcile bound containers
+secrets-unlock: ## Decrypt the secrets store into tmpfs ($XDG_RUNTIME_DIR/dockade/secrets and git-secrets) and reconcile bound containers
 	@DOCKADE_CONFIG_HOME="$(DOCKADE_CONFIG_HOME)" DOCKADE_COMPOSE="$(COMPOSE)" ./secrets-store.sh unlock
 
 up: secrets-perm-check ## Bring up the shared infra (every compose service without a profile), building if needed

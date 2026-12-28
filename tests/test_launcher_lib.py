@@ -2882,7 +2882,8 @@ class RefsTests(unittest.TestCase):
 
     def test_git_secrets_linked_or_held_is_refused_and_matches_makefile(self):
         makefile = (ROOT / "Makefile").read_text()
-        self.assertRegex(makefile, r"GIT_SECRETS \?= \$\(DOCKADE_CONFIG_HOME\)/git-secrets")
+        self.assertRegex(makefile,
+                         r"GIT_SECRETS \?= .*,\$\(DOCKADE_CONFIG_HOME\)/git-secrets\)\n")
         lands = self.root / "vault" / "git-tokens"
         (lands / "sub").mkdir(parents=True)
         (self.config / "git-secrets").symlink_to(lands)

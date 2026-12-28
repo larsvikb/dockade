@@ -144,7 +144,9 @@ dependency. The canonical allow policy now lives at `policies/egress-allowlist.t
 no longer bakes or reads an allowlist file. Two deliberate properties: (1) the
 **permanent lifeline** (Anthropic API/auth) is allowed by a *local* check in the
 proxy *before* the control plane is consulted, so a control-plane outage never
-bricks Anthropic's lifeline; (2) everything else **fails closed** — if the control
+bricks Anthropic's lifeline — though the port gate runs before it, so an
+`EGRESS_CONNECT_PORTS` without 443 refuses to start while the lifeline is on
+(`_assert_lifeline_port`); (2) everything else **fails closed** — if the control
 plane is unreachable or times out, the request is denied and audited locally. That
 second property has to include the proxy's own errors: mitmproxy answers an
 exception in an addon hook by logging it and letting the flow proceed, so an
@@ -200,8 +202,8 @@ plane never records. Enforced by `_is_lifeline` in
 `proxies/egress/addon.py` against `EGRESS_LIFELINE_CIDRS`, whose default
 `tests/test_topology.py` holds equal to that pool (sandbox-net's `ip_range`).
 Emptying it fails the safe way — no client qualifies and every host becomes the
-control plane's call — which is why, unlike `EGRESS_FORBIDDEN_CIDRS`, it carries no
-startup assertion.
+control plane's call — which is why, unlike `EGRESS_FORBIDDEN_CIDRS`, emptying it
+carries no startup assertion.
 
 ## Clients refused whatever policy says
 

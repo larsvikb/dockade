@@ -500,6 +500,56 @@ class GuardConfigTests(unittest.TestCase):
         self.assertIn(addon.REFUSED_CLIENTS_DEFAULT, message)
 
 
+class LifelinePortConfigTests(unittest.TestCase):
+    """The port gate runs before ``_is_lifeline``, so an ``EGRESS_CONNECT_PORTS``
+    without 443 cuts the lifeline while it is on; ``load()`` must refuse to start
+    before opening the audit file or writing the ``startup`` row."""
+
+    def test_startup_ok_with_default_connect_ports_and_with_extra_ports(self):
+        addon._assert_lifeline_port()
+        with mock.patch.object(addon, "ALLOWED_CONNECT_PORTS", frozenset({443, 8443})):
+            addon._assert_lifeline_port()
+
+    def test_startup_fails_closed_when_connect_ports_exclude_443(self):
+        for ports, held in ((frozenset({8443}), "holds [8443]"),
+                            (frozenset(), "is empty")):
+            with self.subTest(ports=ports):
+                with mock.patch.object(addon, "ALLOWED_CONNECT_PORTS", ports), \
+                        self.assertRaises(SystemExit) as caught:
+                    addon._assert_lifeline_port()
+                self.assertEqual(
+                    str(caught.exception),
+                    f"EGRESS_CONNECT_PORTS {held} and does not include 443, which the "
+                    "permanent lifeline requires (the list replaces the default rather "
+                    "than adding to it). Refusing to start (fail closed). Add 443 to "
+                    "EGRESS_CONNECT_PORTS, or empty EGRESS_LIFELINE_CIDRS to run "
+                    "without the lifeline.")
+
+    def test_startup_ok_without_443_when_lifeline_is_off(self):
+        for setting in ("LIFELINE_CIDRS", "PERMANENT_HOSTS"):
+            for ports in (frozenset({8443}), frozenset()):
+                with self.subTest(setting=setting, ports=ports), \
+                        mock.patch.object(addon, setting, ()), \
+                        mock.patch.object(addon, "ALLOWED_CONNECT_PORTS", ports):
+                    addon._assert_lifeline_port()
+
+    def test_load_refuses_before_opening_audit_file_or_writing_startup_row(self):
+        setup_audit = mock.Mock(return_value=None)
+        audit = mock.Mock()
+        with mock.patch.object(addon, "_assert_guard_configured"), \
+                mock.patch.object(addon, "METADATA_CHECK", False), \
+                mock.patch.object(addon, "ALLOWED_CONNECT_PORTS", frozenset({8443})), \
+                mock.patch.object(addon, "_setup_audit_file", setup_audit), \
+                mock.patch.object(addon, "_audit", audit), \
+                self.assertRaises(SystemExit) as caught:
+            addon.load(None)
+        self.assertRegex(str(caught.exception), r"\b443\b")
+        self.assertIn("EGRESS_CONNECT_PORTS", str(caught.exception))
+        self.assertIn("EGRESS_LIFELINE_CIDRS", str(caught.exception))
+        setup_audit.assert_not_called()
+        audit.assert_not_called()
+
+
 class MetadataProbeTests(unittest.TestCase):
     """The cloud sanity check warns IFF the metadata service is actually reachable from
     the proxy. It is a heads-up, not a control (the relay guard blocks metadata

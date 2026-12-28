@@ -14369,6 +14369,51 @@ class PreparingAskTests(_RunFirstCase):
                          f"the result of the call to get_message on mcp-github it ran "
                          f"first will not be released")
 
+    @contextlib.contextmanager
+    def _reported_before(self, name):
+        """Report the held result once, just before ``holds.<name>`` writes."""
+        answers = []
+        real = getattr(cp.holds, name)
+
+        def report_then_write(*args, **kwargs):
+            if not answers:
+                answers.append(_report(self.token))
+            return real(*args, **kwargs)
+        with mock.patch.object(cp.holds, name, report_then_write):
+            yield answers
+
+    def test_a_result_reported_before_the_answer_is_audited(self):
+        # The report lands after the route's reads and just before the write that
+        # answers the ask: the audit row carries the reported size, hash and wording.
+        cases = [
+            ("allow", {}, "_resolve_tool_ask", "allow", "allowed",
+             "tool ask allowed; get_message on mcp-github — the call ran first, "
+             "and its held result is released only if the agent returns for it"),
+            ("deny", {}, "_resolve_tool_ask", "deny", "denied",
+             "tool ask denied; get_message on mcp-github ran first, and its held "
+             "result is discarded"),
+            ("allow_pinned", {"pins": ["id"]}, "_resolve_tool_ask_pinned", "allow",
+             "allowed",
+             "tool ask allowed and pinned on id (pin {pin_id}); get_message on "
+             "mcp-github — the call ran first, and its held result is released only "
+             "if the agent returns for it"),
+        ]
+        for action, extra, write, kind, status, reason in cases:
+            with self.subTest(action=action):
+                _clear_all()
+                self.setUp()
+                with self._reported_before(write) as answers:
+                    response = _resolve(self.ask, action, **extra)
+                self.assertEqual([a.status_code for a in answers], [200])
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.body["status"], status)
+                [row] = self.rows("tool-ask")
+                expected = (reason.format(pin_id=response.body["pin"]["id"])
+                            if action == "allow_pinned" else reason)
+                self.assertEqual((row["kind"], row["result_bytes"],
+                                  row["result_sha256"], row["reason"]),
+                                 (kind, 321, _HELD_SHA, expected))
+
     def test_a_claim_under_a_rule_that_now_denies_retires_it(self):
         _edit_run_first(cp.api_mcp.api_mcp_rules()[0]["id"], False, action="deny")
         body = _claim_with(self.token).body

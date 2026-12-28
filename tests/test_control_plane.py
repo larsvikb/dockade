@@ -1636,9 +1636,9 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
 
     def test_a_decision_is_recorded_once(self):
         ask = self._ask()
-        self.assertEqual(
-            cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator"),
-            "allowed")
+        answered = cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
+        self.assertEqual((answered["id"], answered["status"]),
+                         (ask.approval_id, "allowed"))
         # A second click changes no row and reads back as the non-transition it was,
         # rather than overwriting a decision already made.
         self.assertIsNone(

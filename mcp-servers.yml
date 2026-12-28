@@ -90,7 +90,7 @@ services:
       - mcp-github
     # Pinned deliberately: this container holds a write-capable credential, so an
     # unreviewed `latest` would be an auto-updating supply chain into it.
-    image: ghcr.io/github/github-mcp-server:v1.12.2
+    image: ghcr.io/github/github-mcp-server:v2.4.1
     container_name: mcp-github
     hostname: mcp-github
     # `http` is the streamable-HTTP transport. stdio is the image's default and is
@@ -160,20 +160,20 @@ services:
         condition: service_healthy
     restart: unless-stopped
     read_only: true
-    # Lowest tier of the capped services, alongside control-plane-ui: a Go binary
-    # that marshals JSON between two HTTP endpoints holds no state and has no
-    # workload that grows. Peak is driven by response SIZE — a big file fetch or a
+    # A Go binary that marshals JSON between two HTTP endpoints holds no state and has
+    # no workload that grows. Peak is driven by response SIZE — a big file fetch or a
     # large diff — not by concurrency, so the headroom here is for one outlier
-    # response, not for many. Measured under cgroup v2 well below this cap up to
-    # the gateway's reply limit (NOTES.md, "What mcp-github costs in memory, by
-    # response shape"); oversized diffs above the gateway's cap can still OOM
-    # (accepted per DESIGN.md, "Resource limits — blast radius, not boundary"). An
-    # OOM under `unless-stopped` causes one restart per offending call, and a
-    # crash loop only if retried.
-    mem_limit: 256m
+    # response, not for many. Sized so that every measured reply within the gateway's
+    # limit peaked under 75% of it: at 256m a 14.2 MB diff reached 93%, at 384m its
+    # highest reading was 67%. Readings of one diff vary widely between containers, so
+    # that is no bound (NOTES.md, "What mcp-github costs in memory, by response shape").
+    # Diffs above the gateway's limit can still OOM (accepted per DESIGN.md, "Resource
+    # limits — blast radius, not boundary"). An OOM under `unless-stopped` causes one
+    # restart per offending call, and a crash loop only if retried.
+    mem_limit: 384m
     # Swap ceiling == memory ceiling, or the cap is really 2x (see DESIGN.md,
     # "Resource limits"). Every other capped service does the same.
-    memswap_limit: 256m
+    memswap_limit: 384m
     pids_limit: 128
     cap_drop:
       - ALL

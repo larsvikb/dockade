@@ -2482,8 +2482,12 @@ outcomes of the calls its pin let through, and still never leaves the control pl
 back for the result — never at the instant the human clicks. This makes the
 stranded-caller property structural rather than detected: an approved call nobody
 returns for simply never runs, so a side effect cannot happen with no one to receive
-it. Eager execution is the obvious implementation and it quietly reintroduces the exact
-failure that answering immediately was chosen to remove. It also means the agent never
+it — except in the small windows around a waiting `resume_tool_call`. A waiting
+resume stops claiming when its client's connection closes; a client that leaves once
+a claim is on its way can still miss a result, and so can one that gives up on a
+request while keeping its connection open. Eager execution is the obvious
+implementation and it quietly reintroduces the exact failure that answering
+immediately was chosen to remove. It also means the agent never
 re-sends the payload, so the arguments that execute are necessarily the ones the human
 read. The one exception is chosen per tool by the operator: a call set to run first is
 made before its card, and what resumption hands over is its held result, never a
@@ -2594,8 +2598,9 @@ identifier is left unresolved — is the page's own code, and is designed in
   recorded a failure — a message sent that nobody wanted, invisible to both sides.
   The proxy has no side effects to strand, which is why this appears for the first
   time here. **Answering an `ask` immediately removes it** (see "An `ask` answers
-  immediately"): nothing is held open, so there is no caller to lose and no
-  disconnect to cancel on. A blocking gateway would have to cancel on disconnect and
+  immediately"): for the ask itself nothing is held open, so there is no caller to
+  lose and no disconnect to cancel on; a waiting `resume_tool_call` does watch for a
+  closed connection and stops before its next claim (`tool-gateway/DESIGN.md`). A blocking gateway would have to cancel on disconnect and
   keep its hold window under the client timeout, and the timers that rule that out
   are in NOTES.md (documented, not measured — see "An `ask` answers immediately").
 - **The response is the channel.** The gateway governs the *request*, but what steers

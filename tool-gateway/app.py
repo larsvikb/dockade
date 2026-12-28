@@ -45,11 +45,13 @@ Concurrency model: a single uvicorn server on one event loop. An `ask` is
 registered with the control plane and answered immediately (see DESIGN.md,
 "An `ask` answers immediately"). A ``resume_tool_call`` holds a threadpool worker
 only when the agent asks it to wait (``wait_seconds``, up to
-``execute.MAX_RESUME_WAIT``), and a stopping gateway ends that wait via
-``execute.stopping`` so shutdown does not stall behind it.
+``execute.MAX_RESUME_WAIT``); a stopping gateway ends that wait via
+``execute.stopping`` so shutdown does not stall behind it, and a disconnected
+client ends it before the next claim.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import ipaddress
 import json
@@ -333,6 +335,15 @@ async def mcp(request: Request) -> Response:
     # Beside the address, which is dynamic and so cannot say which sandbox raised an
     # ask (``sandbox_id``). Relayed on `/tool/authorize`, where an ask records it.
     sandbox = sandbox_id(request)
+    # Relies on uvicorn and Starlette reporting a disconnect once the body is read;
+    # both are pinned in requirements.txt, so repeat the loopback scratch check
+    # when either pin moves (tool-gateway/DESIGN.md).
+    loop = asyncio.get_running_loop()
+
+    def disconnected() -> bool:
+        return asyncio.run_coroutine_threadsafe(
+            request.is_disconnected(), loop).result()
+
     # OFF THE EVENT LOOP. A tool call is blocking stdlib HTTP to the control plane and
     # then to a server, and a server call crosses the internet through the egress proxy
     # — which may itself be holding it for a human. Run inline, one slow call would
@@ -340,7 +351,8 @@ async def mcp(request: Request) -> Response:
     # symptom would be an unhealthy gateway rather than a slow tool.
     answer = await run_in_threadpool(
         protocol.handle, message, surface.listing(),
-        lambda name, arguments: execute.call(name, arguments, client, sandbox))
+        lambda name, arguments: execute.call(
+            name, arguments, client, sandbox, disconnected))
     if answer is None:
         # A notification. Accepted with no body, which is what the transport asks for
         # and what keeps a client from waiting on a reply that is not coming.

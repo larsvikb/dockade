@@ -673,7 +673,7 @@ class ResponseBodyTests(unittest.TestCase):
                   "isError": False}
         hashed = gateway.protocol.encode(result)
 
-        def call(name, arguments, client, sandbox=None):
+        def call(name, arguments, client, sandbox=None, disconnected=None):
             gateway.outcomes.record("ok", "mcp-github", "get_pr", client=client,
                                     wire=hashed)
             return gateway.protocol.EncodedResult(result, hashed)
@@ -917,7 +917,7 @@ class SandboxHeaderTests(unittest.TestCase):
         gateway = load_tool_gateway(GOOD)
         seen = []
 
-        def call(name, arguments, client, sandbox=None):
+        def call(name, arguments, client, sandbox=None, disconnected=None):
             seen.append((client, sandbox))
             return {"content": [], "isError": False}
 
@@ -952,7 +952,7 @@ class DeepBodyTests(unittest.TestCase):
         pass
 
     def _post(self, gateway, body):
-        def call(name, arguments, client):  # pragma: no cover - must not run
+        def call(name, arguments, client, sandbox=None, disconnected=None):  # pragma: no cover - must not run
             raise AssertionError("the executor was reached")
 
         with mock.patch.object(gateway.execute, "call", call):
@@ -1293,6 +1293,114 @@ class CredentialExpiryReconcileTests(unittest.TestCase):
                     json.dumps({"expires_at": "2099-02-01T00:00:00Z"}))
                 gateway._reconcile_once(*state)
                 self.assertEqual(len(pushed), 3)
+
+
+class ResumeDisconnectTests(unittest.TestCase):
+    """``/mcp`` hands a loop-bound disconnect check to ``execute.call`` on a real
+    worker thread, so a waiting resume stops claiming when its request leaves."""
+
+    TOKEN = "b" * 32
+
+    def _run_resume(self, disconnect_during_pause: bool):
+        gateway = load_tool_gateway(GOOD)
+        gateway.execute.surface.publish(
+            [{"server": "mcp-github", "auth": {"type": "none"},
+              "endpoint": {"port": 8082, "path": "/mcp"},
+              "tools": [{"tool": "get_issue", "action": "allow"}]}],
+            [{"server": "mcp-github", "status": "ok", "rules": 1, "exposed": 1,
+              "tools": [{"name": "get_issue", "description": "",
+                         "inputSchema": {"type": "object"}}],
+              "ruled_but_absent": [], "exposed_but_unruled": []}])
+        gateway.execute.MAX_RESUME_WAIT = 10.0
+        gateway.execute.RESUME_POLL_INTERVAL = 5.0
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+             "params": {"name": "resume_tool_call",
+                        "arguments": {"resume_token": self.TOKEN,
+                                      "wait_seconds": 10}}}).encode()
+        seen, called, recorded = [], [], []
+        loop_threads, worker_threads = [], []
+        state = {"gone": False}
+
+        class FakeRequest:
+            client = type("Peer", (), {"host": "172.30.0.5"})()
+
+            def __init__(self):
+                self.headers: dict = {}
+
+            async def stream(self):
+                yield body
+
+            async def is_disconnected(self):
+                loop_threads.append(threading.get_ident())
+                return state["gone"]
+
+        class FakeStopping:
+            def wait(self, _timeout):
+                if disconnect_during_pause:
+                    state["gone"] = True
+                return False
+
+        def ask_control(path, _payload):
+            worker_threads.append(threading.get_ident())
+            seen.append(path)
+            if len(seen) == 1:
+                return {"ok": False, "status": "pending"}
+            return {"ok": True, "server": "mcp-github", "tool": "get_issue",
+                    "args_json": '{"owner":"o"}'}
+
+        def post(entry, message, deadline=None):
+            called.append((entry, message))
+            raw = (b'data: {"jsonrpc":"2.0","id":1,"result":{"content":'
+                   b'[{"type":"text","text":"the issue"}],"isError":false}}\n\n')
+            return gateway.execute.discovery.read_reply(
+                io.BytesIO(raw), "text/event-stream", 1, lambda _req: None)
+
+        async def real_threadpool(fn, *args, **kwargs):
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
+        async def invoke():
+            main_tid = threading.get_ident()
+            response = await gateway.mcp(FakeRequest())
+            return main_tid, response
+
+        with mock.patch.object(gateway, "run_in_threadpool", real_threadpool), \
+                mock.patch.object(gateway.execute, "stopping", FakeStopping()), \
+                mock.patch.object(gateway.execute, "_ask_control", ask_control), \
+                mock.patch.object(gateway.execute.discovery, "post", post), \
+                mock.patch.object(gateway.execute.outcomes, "record",
+                                  lambda *a, **k: recorded.append((a, k))):
+            main_tid, response = asyncio.run(invoke())
+        self.assertTrue(loop_threads)
+        self.assertTrue(worker_threads)
+        self.assertTrue(all(tid == main_tid for tid in loop_threads))
+        self.assertTrue(all(tid != main_tid for tid in worker_threads))
+        return response, seen, called, recorded
+
+    def test_disconnect_after_first_claim_stops_before_approval(self):
+        response, seen, called, recorded = self._run_resume(
+            disconnect_during_pause=True)
+        self.assertEqual(response.status_code, 200)
+        result = json.loads(response.body)["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(
+            result["content"][0]["text"],
+            f"The client disconnected, so this resume claimed nothing and "
+            f"nothing about {self.TOKEN} changed.")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(called, [])
+        self.assertEqual(recorded, [])
+
+    def test_connected_request_runs_approved_call_and_returns_result(self):
+        response, seen, called, recorded = self._run_resume(
+            disconnect_during_pause=False)
+        self.assertEqual(response.status_code, 200)
+        result = json.loads(response.body)["result"]
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["content"][0]["text"], "the issue")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(len(called), 1)
+        self.assertEqual(len(recorded), 1)
 
 
 if __name__ == "__main__":

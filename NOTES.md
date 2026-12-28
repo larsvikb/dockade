@@ -456,6 +456,14 @@ What follows, in the order it matters:
 - **Resumable Streamable HTTP (`Last-Event-ID`) is not documented for this client.**
   Nothing to build on.
 
+**What Claude Code does when it gives up on a call (2026-12-28).** Measured on
+Claude Code 2.1.358 with `MCP_TOOL_TIMEOUT=3000` against a loopback stand-in, one run
+per revision:
+
+- On protocol revision `2026-07-28`, it closes the connection at the timeout.
+- On protocol revision `2025-06-18`, it posts `notifications/cancelled` and keeps the
+  connection open until the process exits (13 s later in that run).
+
 ## An `http` MCP server's `headers` reach the server on every request
 
 Measured in a tier-1 container on 2026-11-20, Claude Code 2.1.329. A Python listener on

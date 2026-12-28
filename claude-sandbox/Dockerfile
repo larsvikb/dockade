@@ -160,6 +160,14 @@ ENV CLAUDE_CONFIG_DIR=/config
 # is read directly and cannot be silenced by any settings layer. Update by rebuilding.
 ENV DISABLE_AUTOUPDATER=1
 
+# Claude Code's official marketplace is not registered unprompted. A fresh config's
+# first interactive start otherwise downloads it from downloads.claude.ai, then
+# tries a github.com clone, whatever CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC says
+# (measured; NOTES.md): neither host is in the agent's egress, so that is a card
+# nobody chose. It does not stop the clone an enabled `…@claude-plugins-official`
+# id asks for (tier-setup.sh, plugin_advisory).
+ENV CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
+
 # Telemetry opt-outs as REAL process env — the robust, unshadowable place for them
 # (a settings `env` block can be overridden or, under org-managed settings, not
 # loaded at all). These are defense-in-depth, NOT the containment boundary: if a

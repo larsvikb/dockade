@@ -163,7 +163,8 @@ docs, and the probe that confirmed the parts `DESIGN.md` leans on. Documented:
   `bundled,system`) to pick the trust stores, and mTLS via `CLAUDE_CODE_CLIENT_CERT` /
   `CLAUDE_CODE_CLIENT_KEY` / `CLAUDE_CODE_CLIENT_KEY_PASSPHRASE`.
 - Beyond `api.anthropic.com` it reaches `downloads.claude.ai` and
-  `storage.googleapis.com` (the native installer and auto-updater),
+  `storage.googleapis.com` (the native installer and auto-updater; the first also
+  serves the official plugin marketplace's catalog),
   `raw.githubusercontent.com` (the `/release-notes` changelog) and
   `mcp-proxy.anthropic.com`, which carries the claude.ai MCP connectors and is on by
   default (`ENABLE_CLAUDEAI_MCP_SERVERS=false` turns them off). The statsig,
@@ -440,10 +441,11 @@ throwaway `CLAUDE_CONFIG_DIR`. Four facts, each of which changed a design choice
 marketplace add /tmp/mkt/local-demo` recorded
 `{"source":{"source":"directory","path":"/tmp/mkt/local-demo"}}` with
 `installLocation` equal to that same path, and copied nothing into
-`plugins/marketplaces/` (a *github* source clones there — the shipped
-`claude-plugins-official` entry does). No network, no credential: the add succeeded
-in a config dir holding no `.credentials.json`. `installLocation` being the path as
-given is why the container path has to be the in-container one.
+`plugins/marketplaces/` (a *github* source is copied there: the
+`claude-plugins-official` entry's source is `github`, though its copy on the reference
+machine is a download, with a `.gcs-sha` and no `.git`). No network, no credential: the
+add succeeded in a config dir holding no `.credentials.json`. `installLocation` being
+the path as given is why the container path has to be the in-container one.
 
 **Installing from a read-only tree works.** With the fixture `chmod -R a-w`,
 `claude plugin install hello@local-demo` still succeeded — the tree is read, never
@@ -474,7 +476,45 @@ id naming a marketplace that does not exist is **inert, not fatal** — a sessio
 same session without it, and triggered no fetch (nothing appeared in
 `known_marketplaces.json`). Worth knowing because the opposite would have been
 worse than an error: an unresolvable id that made Claude Code try to clone would
-hang on the proxy's hold-for-approval path at every boot.
+meet the proxy's hold-for-approval path. **The exception is an id of the official
+marketplace**, `…@claude-plugins-official`, which has a session try to clone it (below).
+
+**The official marketplace: what the opt-out stops and what it does not.** Measured
+in-container on 2026-12-28, Claude Code 2.1.358, with every proxy variable pointed at a
+loopback listener that logged each request and answered 403. Throwaway config dirs held
+past-onboarding state and a dummy API key, and each start was the real binary in a PTY
+from `script`, for 45 to 60 s, with the image's other hardening variables set. A system
+git config rewrote github.com as `init-firewall.sh` does, to a name only the listener
+answered. API hosts apart, the listener saw:
+
+| `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL` | official id enabled in | requests |
+| --- | --- | --- |
+| unset | nothing | `downloads.claude.ai`, then a git clone of `anthropics/claude-plugins-official` at the rewritten URL |
+| `1` | nothing | none |
+| `1` | `--settings`, a project's `settings.json`, or the user one (one run each) | the git clone only |
+| unset | `--settings` | `downloads.claude.ai` and the git clone |
+
+- An enabled id is a clone by system git, not a download. With no rewrite it was a
+  `CONNECT github.com:443`.
+- A second start with the same config and the id enabled tried the clone again. The
+  unprompted install did not try again: `.claude.json` had
+  `officialMarketplaceAutoInstallNextRetryTime` two hours on.
+- With the clone's answer delayed 60 s, the prompt was up and took typing meanwhile.
+- A config first started with the variable set recorded
+  `officialMarketplaceAutoInstallFailReason: "policy_blocked"`, and its next start with
+  the variable unset requested nothing. Claude Code's docs say it does not resume;
+  whether a much later start would is not measured.
+- With a copy of a used volume's `plugins/` and the variable set, the `init` event of
+  `claude -p` listed `session-report@claude-plugins-official`, with no such request.
+
+Not measured: a clone approved at the git service or the proxy, and the plugin loading
+after it on a new volume; a third start, or one after a held clone that expired.
+
+**Its name is reserved.** Same version, with the variable set. `plugin marketplace add`
+of a directory whose manifest names itself `claude-plugins-official` exits 1, the name
+being reserved for GitHub sources in the `anthropics` organization, and `plugin install
+x@claude-plugins-official` in an empty config dir exits 1 because the marketplace has not
+been added.
 
 ## `--settings` is command-line scope: it outranks a project's `enabledPlugins: false`
 

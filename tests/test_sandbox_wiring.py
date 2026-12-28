@@ -440,6 +440,19 @@ class WrapperTests(unittest.TestCase):
         self.assertIn("alias claude-yolo='claude ", bashrc)
 
 
+class OfficialMarketplaceTests(unittest.TestCase):
+    """Claude Code's official marketplace is not registered unprompted."""
+
+    def test_the_image_opts_out_in_its_process_environment(self):
+        # An ENV instruction: a RUN's export ends with its layer, and a settings
+        # file's env block can be shadowed (the Dockerfile's comment).
+        env = [word for _, instr in _dockerfile_instructions(DOCKERFILE)
+               if instr.split(None, 1)[0].upper() == "ENV" for word in instr.split()[1:]]
+        self.assertEqual(
+            [word for word in env if "MARKETPLACE" in word],
+            ["CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1"])
+
+
 class AntigravityWiringTests(unittest.TestCase):
     """agy's tier, where the files cannot see each other: the Dockerfile, the hook and
     the wrapper. The hook and the wrapper are run in tests/test_antigravity_setup.py;

@@ -176,13 +176,12 @@ retry-once. Only the 403 carries it, so a site's own 403 never reads as the prox
 What the 503 costs: a client that retries it by itself after an expiry raises a new
 card per retry, each holding its full window up to the hold caps, so the operator can
 see repeated cards for one host. Which clients retry, and how often, is in the same
-`NOTES.md` section. Reasoned from Claude Code's documented WebFetch limits, not
-measured (the same section): WebFetch gives up on a silent connection well inside the
-hold window, so a fresh hold reaches it as a timeout, never as the 503. The
-instructions' retry after a minute can join the still-pending card rather than raise a
-new one, and its own limit ends near the card's expiry, so it may see the 503 (which
-that section's table shows WebFetch reporting as `proxy refused the connection`), or,
-started after the expiry, raise one more card.
+`NOTES.md` section. WebFetch, measured there, gives up on a silent connection well
+inside the hold window, so a fresh hold reaches it as a timeout, not as the 503. The
+instructions' retry after a minute joins the still-pending card rather than raising a new
+one, and its own limit ends near the card's expiry, so it may see a timeout or the 503
+(which that section's table shows WebFetch reporting as `proxy refused the connection`).
+A retry started after the expiry raises one more card.
 
 **The lifeline is scoped by client, and it is the only allow here that is.**
 Beyond it and the clients refused outright (next section), this proxy does not decide

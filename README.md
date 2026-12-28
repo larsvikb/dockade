@@ -271,7 +271,8 @@ Every launcher takes the same variable, separated by commas or newlines. The pat
 `/marketplaces` refuses as too broad are refused here too: the filesystem root, your home or
 anything holding it, a Windows profile, the dockade secrets directory and secrets store, `/tmp`,
 `/run` and `$XDG_RUNTIME_DIR`, and any directory with a unix socket or FIFO near
-its top — read-only does not stop the agent using those. So is a credential
+its top — read-only does not stop the agent using those — or one that cannot be
+scanned for them. So is a credential
 directory such as `~/.ssh`, a name with a leading dot, and an entry that is not
 a directory: every entry was named on purpose, so a bad one stops the launch
 rather than vanishing.

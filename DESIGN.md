@@ -625,6 +625,8 @@ of the boundary — provided what is mounted is only files.
   has the host's uid, so a mounted tmux or ssh-agent socket is host command
   execution from a tier with no egress. The guard therefore refuses the runtime
   directories and any directory with a socket or FIFO in its top three levels.
+  A scan that fails refuses, and only directories neither the user nor the agent
+  can enter are skipped.
   Deeper ones are not looked for, which is the same exposure the read-write
   workspace already carries: `sc_guard_workspace` refuses the runtime directories
   too, but does not scan, since a project can hold a socket of its own (a

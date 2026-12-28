@@ -2987,6 +2987,141 @@ class RefsTests(unittest.TestCase):
         os.mkfifo(deep / "pipe")
         self.assertEqual(len(self.mounts(f"{self.src}/b/docs")), 1)
 
+    def _shim(self, name: str, script: str) -> str:
+        """A PATH whose ``name`` runs ``script`` ahead of the real one."""
+        stub = self.root / "stub-bin"
+        stub.mkdir(exist_ok=True)
+        path = stub / name
+        path.write_text(f"#!/bin/sh\n{script}")
+        path.chmod(0o755)
+        return f"{stub}{os.pathsep}{os.environ['PATH']}"
+
+    def test_a_find_that_refuses_quit_still_scans(self):
+        real_find = shutil.which("find")
+        self.assertIsNotNone(real_find)
+        path = self._shim("find", (
+            'for a in "$@"; do\n'
+            '  if [ "$a" = "-quit" ]; then\n'
+            '    echo "find: -quit: unknown primary or operator" >&2; exit 1\n'
+            '  fi\n'
+            'done\n'
+            f'exec {real_find} "$@"\n'))
+        fifo = self.src / "a" / "docs" / "pipe"
+        os.mkfifo(fifo)
+        proc = self.refs(f"{self.src}/a/docs", PATH=path)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("REFUSING to mount ref", proc.stderr)
+        self.assertIn(f"holds a socket or FIFO ({fifo}), which read-only does not stop the agent using.",
+                      proc.stderr)
+        self.assertNotIn("unknown primary", proc.stderr)
+        clean = self.refs(f"{self.src}/b/docs", PATH=path)
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertEqual(clean.stderr, "")
+        self.assertEqual(clean.stdout.splitlines(), ["-v", f"{self.src}/b/docs:/refs/docs:ro"])
+
+    def test_a_find_that_fails_refuses_as_unscanned(self):
+        path = self._shim("find", 'echo "find: broken" >&2; exit 2\n')
+        proc = self.refs(f"{self.src}/b/docs", PATH=path)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("REFUSING to mount ref", proc.stderr)
+        self.assertIn("could not be scanned for a socket or FIFO (find exited 2).", proc.stderr)
+        self.assertIn("find: broken", proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can list a mode-0100 directory anyway")
+    def test_a_directory_searchable_but_not_listable_is_refused_as_unscanned(self):
+        locked = self.src / "a" / "docs" / "search-only"
+        locked.mkdir()
+        locked.chmod(0o100)
+        self.addCleanup(locked.chmod, 0o700)
+        proc = self.refs(f"{self.src}/a/docs")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("REFUSING to mount ref", proc.stderr)
+        self.assertIn("could not be scanned for a socket or FIFO", proc.stderr)
+        self.assertIn("search-only", proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can enter a mode-0001 directory anyway")
+    def test_a_directory_closed_to_owner_but_open_to_other_is_refused_as_unscanned(self):
+        # Stands in for a group-denied directory with "other" search set, which the
+        # container's single-group user cannot build.
+        other_only = self.src / "a" / "docs" / "other-only"
+        other_only.mkdir()
+        other_only.chmod(0o001)
+        self.addCleanup(other_only.chmod, 0o700)
+        proc = self.refs(f"{self.src}/a/docs")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("REFUSING to mount ref", proc.stderr)
+        self.assertIn("could not be scanned for a socket or FIFO", proc.stderr)
+        self.assertIn("other-only", proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory anyway")
+    def test_a_failing_test_does_not_prune_an_unsearchable_directory(self):
+        locked = self.src / "a" / "docs" / "locked"
+        locked.mkdir()
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        path = self._shim("test", 'echo "test: cannot answer" >&2; exit 2\n')
+        proc = self.refs(f"{self.src}/a/docs", PATH=path)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("REFUSING to mount ref", proc.stderr)
+        self.assertIn("could not be scanned for a socket or FIFO", proc.stderr)
+        self.assertIn("test: cannot answer", proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory anyway")
+    def test_an_unsearchable_directory_is_skipped_and_depth_stays_three(self):
+        locked = self.src / "b" / "docs" / "locked"
+        locked.mkdir()
+        locked.chmod(0o000)
+        self.addCleanup(locked.chmod, 0o700)
+        deep = self.src / "b" / "docs" / "one" / "two" / "three"
+        deep.mkdir(parents=True)
+        os.mkfifo(deep / "pipe")
+        proc = self.refs(f"{self.src}/b/docs")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(proc.stdout.splitlines(), ["-v", f"{self.src}/b/docs:/refs/docs:ro"])
+
+    def test_a_mode_0700_directory_holding_a_fifo_is_refused(self):
+        private = self.src / "a" / "docs" / "private"
+        private.mkdir()
+        private.chmod(0o700)
+        fifo = private / "pipe"
+        os.mkfifo(fifo)
+        self.assertRefused(f"{self.src}/a/docs",
+                           f"holds a socket or FIFO ({fifo}), which read-only does not stop the agent using.")
+
+    def test_a_hit_refuses_as_holding_it_even_when_find_exits_nonzero(self):
+        real_find = shutil.which("find")
+        self.assertIsNotNone(real_find)
+        path = self._shim("find", (
+            f'{real_find} "$@"\n'
+            'echo "find: late failure" >&2\n'
+            'exit 1\n'))
+        fifo = self.src / "a" / "docs" / "pipe"
+        os.mkfifo(fifo)
+        proc = self.refs(f"{self.src}/a/docs", PATH=path)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(f"holds a socket or FIFO ({fifo}), which read-only does not stop the agent using.",
+                      proc.stderr)
+        self.assertIn("find: late failure", proc.stderr)
+        self.assertNotIn("could not be scanned", proc.stderr)
+
+    def test_multiple_fifos_name_only_the_first(self):
+        # Three entries distinguish %% (drops from the first newline) from %
+        # (drops only the last line, which leaves two entries here).
+        fifos = [self.src / "a" / "docs" / name for name in ("one", "two", "three")]
+        for fifo in fifos:
+            os.mkfifo(fifo)
+        proc = self.refs(f"{self.src}/a/docs")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        match = re.search(r"holds a socket or FIFO \(([^)]*)\)", proc.stderr)
+        self.assertIsNotNone(match, proc.stderr)
+        expected = [str(fifo) for fifo in fifos]
+        self.assertIn(match.group(1), expected)
+        for other in expected:
+            if other != match.group(1):
+                self.assertNotIn(other, proc.stderr)
+
 
 _TIER_DIR_HARNESS = 'set -euo pipefail; source "$1"; sc_tier_config_dir "$2"; echo "went on"'
 _OPERATOR_HARNESS = (
@@ -3217,6 +3352,18 @@ class OperatorConfigTests(unittest.TestCase):
         (self.folder / "CLAUDE.md").symlink_to(creds / "identity.age")
         self.assertRefused(self.operator(),
                            f"{creds / 'identity.age'}: it lies inside the MCP secrets store ({creds}).")
+
+    def test_a_failing_find_refuses_a_present_operator_file(self):
+        path = self.write()
+        stub = self.root / "stub-bin"
+        stub.mkdir()
+        find_shim = stub / "find"
+        find_shim.write_text('#!/bin/sh\necho "find: broken" >&2; exit 2\n')
+        find_shim.chmod(0o755)
+        proc = self.operator(PATH=f"{stub}{os.pathsep}{os.environ['PATH']}")
+        self.assertRefused(proc, "could not be scanned for a socket or FIFO (find exited 2).",
+                           path=path)
+        self.assertIn("find: broken", proc.stderr)
 
     def test_the_read_only_mount_rules_hold(self):
         # A file under a runtime directory: what every read-only mount refuses.

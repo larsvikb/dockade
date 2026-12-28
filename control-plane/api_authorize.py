@@ -26,6 +26,10 @@ from pydantic import BaseModel
 
 router = APIRouter()
 
+#: The reason for refusing a port outside ``store.SQLITE_INTEGERS``. The value is not
+#: quoted: it can run to thousands of digits.
+PORT_OUT_OF_RANGE = "the port is outside the range the store can record"
+
 
 class AuthorizeRequest(BaseModel):
     host: str
@@ -89,16 +93,21 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
     # rows, the approvals row, and through that row the rule a persist writes. So the
     # class that DECIDED the request is the one recorded, by construction.
     client_class = policy._client_class(req.client)
-    # Before anything reads a field, and so before a hold slot is reserved: a field
-    # SQLite cannot bind would 500 the first query that took it, with no row written.
+    # Before policy is read or a hold slot reserved: a field SQLite cannot bind, text or
+    # port, would 500 the first query that took it, with no row written. ``port`` is what
+    # a refusal's row records, whichever check refuses: NULL for one that cannot bind.
+    port_fits = req.port is None or store._bindable(req.port)
+    port = req.port if port_fits else None
     if store._unencodable(req.host, req.proto, req.client, req.method, req.url,
                           req.stage):
         decision, reason, lease_card = "deny", store.UNENCODABLE, None
+    elif not port_fits:
+        decision, reason, lease_card = "deny", PORT_OUT_OF_RANGE, None
     else:
         decision, reason, lease_card = policy._ruling(req.host, client_class)
 
     if decision in ("allow", "deny"):
-        store._audit(decision, stage=req.stage, host=req.host, port=req.port,
+        store._audit(decision, stage=req.stage, host=req.host, port=port,
                      proto=req.proto, client=req.client, client_class=client_class,
                      method=req.method, url=req.url, approval_id=lease_card,
                      reason=reason)

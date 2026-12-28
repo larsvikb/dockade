@@ -1726,13 +1726,13 @@ def _assert_a_racing_write_stands(case, write):
             case.assertEqual(stored(), left)
 
 
-#: Path ids SQLite cannot bind (``store.SQLITE_INTEGERS``): the first past each end,
-#: and one far out. FastAPI hands any of them to a handler as an int, and before the
-#: guard each raised OverflowError in the query, a 500.
+#: Integers SQLite cannot bind (``store.SQLITE_INTEGERS``): the first past each end,
+#: and one far out. FastAPI hands any of them to a handler as an int, a path id or
+#: ``/authorize``'s port, and unguarded each raises OverflowError in the query, a 500.
 _OUT_OF_RANGE = (2**63, -2**63 - 1, 10**23)
 
 #: The ends of that range, which do bind: an id at either names no row, and is
-#: answered by the lookup as any unknown id is.
+#: answered by the lookup as any unknown id is; a port at either is recorded.
 _RANGE_ENDS = (2**63 - 1, -2**63)
 
 
@@ -10760,6 +10760,72 @@ class LoneSurrogateTests(_ToolBridgeTestCase):
                      f"{verb} for approval {approval_id} refused: it was raised by "
                      f"{CLASS_IP}, not by this caller — a leaked or guessed resume "
                      f"token; answered as unknown")])
+
+
+class AuthorizePortRangeTests(_CPTestCase):
+    """A port SQLite cannot bind is refused by ``/authorize`` as a lone surrogate is: an
+    audited policy deny, before policy or a hold slot is read. Its row has a NULL port,
+    since no row could hold the value. Any port that does bind is decided as usual."""
+
+    audits = True
+
+    def setUp(self):
+        super().setUp()
+        _set_rules([("allowed.example", "allow")])
+        self.sent = {"proto": "https", "client": CLASS_IP, "method": "GET",
+                     "url": "https://port.example/", "stage": "http"}
+
+    def _authorize(self, host, port):
+        """The answer, and the audit rows the request wrote."""
+        with cp.store._connect() as conn:
+            conn.execute("DELETE FROM audit")
+            conn.commit()
+        resp = cp.api_authorize.authorize(cp.api_authorize.AuthorizeRequest(
+            host=host, port=port, **self.sent))
+        with cp.store._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT kind, host, port, proto, client, client_class, method, url, "
+                "stage, approval_id, reason FROM audit")]
+        return (resp.decision, resp.reason, resp.refusal), rows
+
+    def _row(self, kind, host, port, reason):
+        return {"kind": kind, "host": host, "port": port, **self.sent,
+                "client_class": CLASS, "approval_id": None, "reason": reason}
+
+    def test_a_port_past_either_end_is_refused_before_policy_and_audited(self):
+        why = cp.api_authorize.PORT_OUT_OF_RANGE
+        # One host a rule allows and one that would be held. The mocks show the order:
+        # a guard after either call could still give this answer.
+        for host in ("allowed.example", "unmatched.example"):
+            for port in _OUT_OF_RANGE:
+                with (self.subTest(host=host, port=port),
+                      mock.patch.object(cp.policy, "_ruling") as ruling,
+                      mock.patch.object(cp.holds, "_reserve_hold") as reserve):
+                    answer, rows = self._authorize(host, port)
+                    self.assertEqual(answer, ("deny", why, "policy"))
+                    self.assertEqual(rows, [self._row("deny", host, None, why)])
+                    ruling.assert_not_called()
+                    reserve.assert_not_called()
+        with cp.store._connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM approvals").fetchone()[0], 0)
+
+    def test_a_port_at_either_end_and_no_port_are_decided_and_recorded(self):
+        why = f"allowed by rule (allowed.example for {CLASS})"
+        for port in (*_RANGE_ENDS, None):
+            with self.subTest(port=port):
+                answer, rows = self._authorize("allowed.example", port)
+                self.assertEqual(answer, ("allow", why, None))
+                self.assertEqual(rows, [self._row("allow", "allowed.example", port, why)])
+
+    def test_a_lone_surrogate_beside_such_a_port_is_one_deny(self):
+        why = cp.store.UNENCODABLE
+        for port in _OUT_OF_RANGE:
+            with self.subTest(port=port):
+                answer, rows = self._authorize("a" + _SURROGATE + ".example", port)
+                self.assertEqual(answer, ("deny", why, "policy"))
+                self.assertEqual(rows, [
+                    self._row("deny", f"a{_ESCAPED}.example", None, why)])
 
 
 class ToolFieldCapTests(_ToolBridgeTestCase):

@@ -61,7 +61,8 @@ SQLITE_INTEGERS = range(-2**63, 2**63)
 def _bindable(value: int) -> bool:
     """Whether ``value`` is an int that fits ``SQLITE_INTEGERS``. FastAPI hands a
     path id over as any int, and one that does not fit names no row, so a handler
-    answers it as its unknown id before the query would raise.
+    answers it as its unknown id before the query would raise. ``/authorize`` refuses
+    a port that does not fit, since no row could record it.
 
     Compared against the ends, not with ``in``: for anything but an int, a range's
     ``in`` walks every member, which for this range does not finish."""

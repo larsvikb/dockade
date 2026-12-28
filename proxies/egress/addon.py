@@ -41,6 +41,8 @@ Fail-closed, with one deliberate exception:
     Scoped to clients on ``EGRESS_LIFELINE_CIDRS`` (sandbox-net's sandbox pool),
     the agent class and the only client it is for — every cloud agent tier, so
     wider than Claude's alone, which DESIGN.md accepts. See ``_is_lifeline``.
+    The port gate runs before this check, so an ``EGRESS_CONNECT_PORTS`` without
+    443 refuses to start while the lifeline is on.
   - Every other host depends on the control plane. If it is unreachable or slow
     (timeout), the request is DENIED and audited locally — governed egress fails
     closed when the policy authority is down, which is the intended posture.
@@ -217,7 +219,9 @@ PERMANENT_HOSTS = _hosts("EGRESS_PERMANENT_HOSTS",
 # requests are for HTTP. Gate on it — otherwise an allowed host is reachable on
 # ANY port over a raw TCP tunnel (SSH, arbitrary TLS services, ...), widening
 # the channel well past what "allow example.com" is meant to grant. Override for
-# the rare host that legitimately serves HTTP(S) on a non-standard port.
+# the rare host that legitimately serves HTTP(S) on a non-standard port; an
+# override replaces the default rather than adding to it, so keep 443 in
+# EGRESS_CONNECT_PORTS while the lifeline is on (see ``_assert_lifeline_port``).
 def _ports(env: str, default: str) -> frozenset[int]:
     return frozenset(_parsed(env, p.strip(), _port, "a port number from 1 to 65535")
                      for p in os.environ.get(env, default).split(",") if p.strip())
@@ -334,11 +338,11 @@ _BLOCKED_CIDRS = FORBIDDEN_CIDRS + PRIVATE_CIDRS
 # Default mirrors sandbox-net's dynamic pool in docker-compose.yml, not its subnet:
 # the tool gateway, the git service and the llm are pinned below the pool, so a
 # process in any of them is not the agent and does not get its lifeline
-# (tests/test_topology.py holds the two together). Unlike EGRESS_FORBIDDEN_CIDRS there is no startup assertion,
-# because emptying this one fails the SAFE way: no client qualifies, the lifeline
-# is off, and every host — Anthropic's included — goes to the control plane and is
-# centrally audited. The cost of that is outage resilience, not containment, which
-# is why it is a knob rather than a guard.
+# (tests/test_topology.py holds the two together). Unlike EGRESS_FORBIDDEN_CIDRS,
+# emptying this one carries no startup assertion: it fails the SAFE way, since no
+# client qualifies, the lifeline is off, and every host — Anthropic's included —
+# goes to the control plane and is centrally audited. The cost of that is outage
+# resilience, not containment, which is why it is a knob rather than a guard.
 LIFELINE_CIDRS = _parse_cidrs("EGRESS_LIFELINE_CIDRS", "172.30.0.128/25")
 
 # WHO gets no egress, whatever policy says: the infra that shares a network with this
@@ -648,6 +652,30 @@ def _assert_guard_configured() -> None:
             "EGRESS_REFUSED_CLIENTS is empty — the infra containers that must never "
             "have egress would be decided by policy. Refusing to start (fail "
             f"closed). Set it to their addresses, e.g. {REFUSED_CLIENTS_DEFAULT}.")
+
+
+# The port the lifeline hosts' HTTPS is dialled on.
+LIFELINE_PORT = 443
+
+
+def _assert_lifeline_port() -> None:
+    """Fail CLOSED at startup if the CONNECT port list cannot carry the lifeline.
+
+    ``http_connect`` runs the port gate before ``_authorize`` (where ``_is_lifeline``
+    lives), so an ``EGRESS_CONNECT_PORTS`` without 443 cuts the lifeline with no
+    warning and breaks every other governed HTTPS host on 443 too. Called from
+    ``load()`` rather than at import because it relates three settings rather than
+    one value that does not parse. With either half of the lifeline empty nothing
+    local is promised, so any port list (empty included, which denies) starts."""
+    if PERMANENT_HOSTS and LIFELINE_CIDRS and LIFELINE_PORT not in ALLOWED_CONNECT_PORTS:
+        held = (f"holds {sorted(ALLOWED_CONNECT_PORTS)}" if ALLOWED_CONNECT_PORTS
+                else "is empty")
+        raise SystemExit(
+            f"EGRESS_CONNECT_PORTS {held} and does not include {LIFELINE_PORT}, "
+            "which the permanent lifeline requires (the list replaces the default "
+            "rather than adding to it). Refusing to start (fail closed). Add "
+            f"{LIFELINE_PORT} to EGRESS_CONNECT_PORTS, or empty "
+            "EGRESS_LIFELINE_CIDRS to run without the lifeline.")
 
 
 # Per-connection record of the authorized CONNECT authority, keyed by the client
@@ -971,9 +999,11 @@ def _fail_closed(stage: str, refuse):
 
 def load(loader) -> None:  # mitmproxy lifecycle hook
     # Refuse to start with the relay guard's CIDR check disabled or no client refused
-    # (fail closed) before announcing readiness. mitmproxy has already bound the
-    # listener by now; this exits before any of the addon's hooks is registered.
+    # (fail closed), or with a CONNECT port list that cuts the lifeline, before
+    # announcing readiness. mitmproxy has already bound the listener by now; this
+    # exits before any of the addon's hooks is registered.
     _assert_guard_configured()
+    _assert_lifeline_port()
     audit_error = _setup_audit_file()
     # The first line after the file opens, and one ingest skips (no ``central``): if
     # an earlier run left a torn record, this is what merges into it. Write a decision

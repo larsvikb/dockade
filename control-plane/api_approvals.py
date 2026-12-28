@@ -550,13 +550,12 @@ def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,
             status_code=400)
 
     actor = provenance._actor(request)
-    ask = holds._get_tool_ask(approval_id)
     if action in PIN_ACTIONS:
-        return _allow_pinned(approval_id, ask, fields, actor,
-                             leased=action == "allow_pinned_lease")
-    status = holds._resolve_tool_ask(
+        return _allow_pinned(approval_id, holds._get_tool_ask(approval_id), fields,
+                             actor, leased=action == "allow_pinned_lease")
+    ask = holds._resolve_tool_ask(
         approval_id, "allowed" if action == "allow" else "denied", actor)
-    if status is None:
+    if ask is None:
         # Lost a race, or the window elapsed before the click. The status says which,
         # since expired and already-decided ask different things of the operator.
         current = holds._get_tool_ask(approval_id)
@@ -577,7 +576,7 @@ def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,
                         + ("ran first, and its held result is discarded"
                            if ask["result_sha256"] is not None else "will not run"))
     return JSONResponse({"ok": True, "kind": "tool", "outcome": action,
-                         "status": status, "server": ask["server"],
+                         "status": ask["status"], "server": ask["server"],
                          "tool": ask["tool"]})
 
 
@@ -651,6 +650,8 @@ def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
              "detail": f"not pending ({current['status'] if current else 'unknown'})",
              "status": current["status"] if current else None}, status_code=409)
 
+    # Audit and answer from the row the write resolved, not the early read above.
+    ask = answer.ask
     named = ", ".join(sorted(chosen))
     now = time.time()
     # Which sandboxes the pin answers now, by prefix, never the whole id.
@@ -714,7 +715,7 @@ def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
                             f"{named} answers {reach} through pin {answer.pin_id} "
                             f"instead")
     return JSONResponse({"ok": True, "kind": "tool", "outcome": "allow",
-                         "status": answer.status, "server": ask["server"],
+                         "status": ask["status"], "server": ask["server"],
                          "tool": ask["tool"],
                          "pin": {"id": answer.pin_id, "fields": sorted(chosen),
                                  "created": answer.change == "created",

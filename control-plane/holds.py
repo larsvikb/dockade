@@ -1331,11 +1331,13 @@ def _refuse_tool(scope: str, limit: int, detail: str = "",
                    0.0, cap=cap)
 
 
-# What either ask lookup returns, and a withdrawal of the row it retired
-# (``_withdraw_tool_ask``). Of the sandbox id only whether there is one, which a timed
-# pin needs (``api_approvals._allow_pinned``), so the id is in no dict built from these.
-# Of a held result its size and hash, never its view: what they return reaches audit
-# rows and the gateway's answers, and the view is for the card alone.
+# What either ask lookup returns, a withdrawal of the row it retired
+# (``_withdraw_tool_ask``), and an answer of the row it resolved
+# (``_resolve_tool_ask``, ``_resolve_tool_ask_pinned``). Of the sandbox id only whether
+# there is one, which a timed pin needs (``api_approvals._allow_pinned``), so the id is
+# in no dict built from these. Of a held result its size and hash, never its view: what
+# they return reaches audit rows and the gateway's answers, and the view is for the
+# card alone.
 _ASK_COLUMNS = ("id, ts, server, tool, args_json, client, status, deadline, "
                 "resolved_at, claimed_at, schema_digest, "
                 "sandbox IS NOT NULL AS has_sandbox, result_bytes, result_sha256")
@@ -1390,22 +1392,25 @@ def _grant_lapsed(approval_id: str) -> bool:
     return row is not None
 
 
-def _resolve_tool_ask(approval_id: str, decision: str, actor: str) -> str | None:
-    """Record the human's answer. Returns the new status, or None if the ask was not
+def _resolve_tool_ask(approval_id: str, decision: str, actor: str) -> dict | None:
+    """Record the human's answer. Returns the answered ask, or None if the ask was not
     pending — already decided, expired, or never existed.
 
     Conditional on ``status='pending'`` inside the UPDATE rather than checked first,
     so two clicks on one card cannot both land: the second changes no row and reads
-    back as the non-transition it was."""
+    back as the non-transition it was. ``RETURNING`` hands back the row this call
+    answered, with its new status and the facts its audit row needs (size and hash of
+    a held result, unchanged by the UPDATE)."""
     if decision not in ("allowed", "denied"):
         return None
     with store._connect() as conn:
-        changed = conn.execute(
-            "UPDATE tool_approvals SET status=?, resolved_at=?, resolved_by=?, "
-            "result_view=NULL WHERE id=? AND status='pending'",
-            (decision, time.time(), actor, approval_id)).rowcount
+        row = conn.execute(
+            "UPDATE tool_approvals SET status=?, resolved_at=?, "  # noqa: S608
+            "resolved_by=?, result_view=NULL WHERE id=? AND status='pending' "
+            f"RETURNING {_ASK_COLUMNS}",
+            (decision, time.time(), actor, approval_id)).fetchone()
         conn.commit()
-    return decision if changed else None
+    return dict(row) if row is not None else None
 
 
 class PinnedAnswer(NamedTuple):
@@ -1424,7 +1429,8 @@ class PinnedAnswer(NamedTuple):
     which answers every sandbox. ``promoted`` says a timed pin of this card's sandbox
     became that permanent pin. ``revoked`` is the permanent pin a timed click deleted
     because it was made under other arguments of the tool, as its ``id`` and the
-    ``approval_id`` of its card, or None."""
+    ``approval_id`` of its card, or None. ``ask`` is the answered row when the answer
+    landed, None otherwise."""
     status: str | None
     refused: str | None
     pin_id: int | None
@@ -1434,6 +1440,7 @@ class PinnedAnswer(NamedTuple):
     sandbox: str | None = None
     promoted: bool = False
     revoked: dict | None = None
+    ask: dict | None = None
 
 
 def _rebind_refusal(conn, pin, ask, revoke: bool = False) -> str | None:
@@ -1482,7 +1489,9 @@ def _stale_pins(ask) -> list[dict]:
 def _resolve_tool_ask_pinned(approval_id: str, actor: str, pins_json: str,
                              lasts: float | None) -> PinnedAnswer:
     """Allow the ask and write its pin in ONE transaction, or do neither. ``lasts`` is
-    how many seconds the pin answers for, None for good.
+    how many seconds the pin answers for, None for good. ``PinnedAnswer.ask`` carries
+    the answered row returned by the UPDATE when the answer landed, so the caller
+    audits from what this write resolved.
 
     The tool's rule is read inside that transaction, and the pin is refused unless it
     is `ask`. A rule moved or revoked while the card was pending would otherwise get a
@@ -1569,10 +1578,11 @@ def _resolve_tool_ask_pinned(approval_id: str, actor: str, pins_json: str,
             if refused:
                 conn.rollback()
                 return PinnedAnswer(None, refused, None, None, None, None)
-            conn.execute(
-                "UPDATE tool_approvals SET status='allowed', resolved_at=?, "
-                "resolved_by=?, result_view=NULL WHERE id=? AND status='pending'",
-                (now, actor, approval_id))
+            answered = conn.execute(
+                "UPDATE tool_approvals SET status='allowed', "  # noqa: S608
+                "resolved_at=?, resolved_by=?, result_view=NULL "
+                f"WHERE id=? AND status='pending' RETURNING {_ASK_COLUMNS}",
+                (now, actor, approval_id)).fetchone()
             if revoke is not None:
                 conn.execute("DELETE FROM tool_pins WHERE id=?", (revoke["id"],))
             # What a written row answers: every sandbox for good, this card's for a
@@ -1614,7 +1624,8 @@ def _resolve_tool_ask_pinned(approval_id: str, actor: str, pins_json: str,
         "allowed", None, pin_id, change, expires_at, replaced, sandbox=scope or None,
         promoted=existing is not None and existing["sandbox"] != scope,
         revoked=(None if revoke is None
-                 else {"id": revoke["id"], "approval_id": revoke["approval_id"]}))
+                 else {"id": revoke["id"], "approval_id": revoke["approval_id"]}),
+        ask=dict(answered))
 
 
 def _claim_tool_ask(approval_id: str) -> dict | None:

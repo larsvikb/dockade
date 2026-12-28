@@ -5150,6 +5150,134 @@ class McpServerEditTests(_CPTestCase):
         self.assertEqual(resp.status_code, 404)
 
 
+class McpServerEnableCapTests(_CPTestCase):
+    """No more servers can be enabled than ``inventory.record`` accepts in one push:
+    past that it refuses every push, and nothing where the server was enabled says so.
+    The bound is rebound to ``CAP`` where the inventory defines it, so these fail if
+    the handler keeps a number of its own."""
+
+    CAP = 3
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(cp.inventory, "MAX_SERVERS", self.CAP)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _servers(self, enabled, disabled=1):
+        """Registers ``mcp-0`` and on, the first ``enabled`` of them enabled straight
+        in the store, so a test can start past the cap. Returns the names."""
+        names = [f"mcp-{n}" for n in range(enabled + disabled)]
+        for name in names:
+            _register(server=name)
+        with cp.store._connect() as conn:
+            conn.executemany("UPDATE mcp_servers SET enabled=1 WHERE server=?",
+                             [(name,) for name in names[:enabled]])
+            conn.commit()
+        return names
+
+    def _rows(self):
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM mcp_servers ORDER BY server")]
+
+    def _enabled(self):
+        return [r["server"] for r in self._rows() if r["enabled"]]
+
+    def _edit(self, server, **kw):
+        return cp.api_mcp.edit_mcp_server(
+            server, _edit_request(server=server, **kw), _FakeRequest())
+
+    def _refused(self, server, count, cap):
+        before = self._rows()
+        with mock.patch.object(cp.store, "_audit") as audited:
+            resp = _enable(server)
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.body, {
+            "ok": False,
+            "detail": f"server {server!r} was not enabled: {count} servers are "
+                      f"enabled already, and the gateway's inventory holds at most "
+                      f"{cap}. Disable another server first."})
+        self.assertEqual(self._rows(), before)
+        audited.assert_not_called()
+
+    def test_the_server_past_the_cap_is_refused(self):
+        self._servers(self.CAP)
+        self._refused("mcp-3", 3, 3)
+
+    def test_the_server_that_reaches_the_cap_is_enabled(self):
+        names = self._servers(self.CAP - 1)
+        self.assertEqual(_enable("mcp-2").status_code, 200)
+        self.assertEqual(self._enabled(), names)
+
+    def test_the_65th_server_is_refused(self):
+        # The number that ships, where the tests around this one rebind it.
+        with mock.patch.object(cp.inventory, "MAX_SERVERS", 64):
+            self._servers(63, disabled=2)
+            self.assertEqual(_enable("mcp-63").status_code, 200)
+            self._refused("mcp-64", 64, 64)
+
+    def test_disabling_one_makes_room_for_the_refused_one(self):
+        self._servers(self.CAP)
+        self._refused("mcp-3", 3, 3)
+        self.assertEqual(self._edit("mcp-0", enabled=False).status_code, 200)
+        self.assertEqual(_enable("mcp-3").status_code, 200)
+        self.assertEqual(self._enabled(), ["mcp-1", "mcp-2", "mcp-3"])
+
+    def test_at_the_cap_an_edit_that_enables_nothing_is_untouched(self):
+        self._servers(self.CAP)
+        header = {"auth_type": "header", "auth_header": "Authorization",
+                  "auth_template": "Bearer {secret}"}
+        for server, edit, changed in (
+                ("mcp-0", {"enabled": True, "port": 3000}, True),
+                ("mcp-1", {"enabled": True, **header}, True),
+                ("mcp-2", {"enabled": True}, False),
+                ("mcp-3", {"enabled": False, **header}, True)):
+            with self.subTest(server=server):
+                resp = self._edit(server, **edit)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.body["changed"], changed)
+        self.assertEqual(self._enabled(), ["mcp-0", "mcp-1", "mcp-2"])
+
+    def test_at_the_cap_a_bad_or_stale_enable_keeps_its_own_answer(self):
+        self._servers(self.CAP)
+        self.assertEqual(_enable("mcp-3", port=0).status_code, 400)
+        stale = _enable("mcp-3", expected_port=3000)
+        self.assertEqual(stale.status_code, 409)
+        self.assertIn("changed since", stale.body["detail"])
+
+    def test_a_store_past_the_cap_can_be_brought_back_under_it(self):
+        # A restored backup can hold more than the cap.
+        self._servers(self.CAP + 2)
+        self._refused("mcp-5", 5, 3)
+        self.assertEqual(self._edit("mcp-0", enabled=False).status_code, 200)
+        self._refused("mcp-5", 4, 3)
+
+    def test_no_other_enable_lands_between_the_count_and_the_write(self):
+        self._servers(self.CAP - 1, disabled=2)
+        # Built before the hook opens, so the only count it sees is the handler's.
+        req = _edit_request(enabled=True, server="mcp-2")
+        with _write_after_the_read(
+                "SELECT COUNT(*) FROM mcp_servers",
+                "UPDATE mcp_servers SET enabled=1 WHERE server=?",
+                ("mcp-3",)) as landed:
+            resp = cp.api_mcp.edit_mcp_server("mcp-2", req, _FakeRequest())
+        self.assertEqual(landed, [False])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(self._enabled(), ["mcp-0", "mcp-1", "mcp-2"])
+
+    def test_a_roster_at_the_cap_fits_the_inventory(self):
+        # Why registrations need no cap: a disabled server never reaches the push.
+        names = self._servers(0, disabled=self.CAP + 2)
+        for name in names[:self.CAP]:
+            self.assertEqual(_enable(name).status_code, 200)
+        roster = [s["server"] for s in cp.api_tool.tool_roster()]
+        self.assertEqual(roster, names[:self.CAP])
+        stored, _ = cp.inventory.record(
+            {"servers": {name: {"status": "ok", "tools": []} for name in roster}})
+        self.assertEqual(sorted(stored), roster)
+
+
 class McpServerStaleEditTests(_CPTestCase):
     """An edit writes every field of a server, so one made against a state that has
     since moved would put the move back. It carries the state it was made against and is

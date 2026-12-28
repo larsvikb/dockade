@@ -32,6 +32,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from typing import Literal, NamedTuple
 
 import ingest
@@ -779,6 +780,21 @@ def _push_error(updates: object, default_branch: object) -> str | None:
     return None
 
 
+def _are_subjects(value: object) -> bool:
+    return (isinstance(value, list) and len(value) <= PUSH_SUBJECTS_MAX
+            and all(_is_text(s, PUSH_SUBJECT_MAX) for s in value))
+
+
+def _are_paths(value: object) -> bool:
+    # A binary file has no line counts, so its two are null.
+    return (isinstance(value, list) and len(value) <= PUSH_PATHS_MAX
+            and all(isinstance(p, dict)
+                    and set(p) == {"path", "insertions", "deletions"}
+                    and _is_text(p["path"], PUSH_PATH_MAX)
+                    and all(p[k] is None or _is_count(p[k])
+                            for k in ("insertions", "deletions")) for p in value))
+
+
 def _push_detail_error(force: object, commits: object, subjects: object,
                        diffstat: object) -> str | None:
     """Why what a push says about its update cannot go on a card, or None. The shape
@@ -787,8 +803,7 @@ def _push_detail_error(force: object, commits: object, subjects: object,
         return "force is not true or false"
     if not _is_count(commits):
         return "the commit count is not a whole number"
-    if (not isinstance(subjects, list) or len(subjects) > PUSH_SUBJECTS_MAX
-            or not all(_is_text(s, PUSH_SUBJECT_MAX) for s in subjects)):
+    if not _are_subjects(subjects):
         return (f"the subjects are not a list of at most {PUSH_SUBJECTS_MAX} strings of "
                 f"at most {PUSH_SUBJECT_MAX} characters")
     if (not isinstance(diffstat, dict)
@@ -797,14 +812,7 @@ def _push_detail_error(force: object, commits: object, subjects: object,
                        for k in ("files", "insertions", "deletions"))):
         return ("the diffstat is not an object of files, insertions and deletions, each "
                 "a whole number, and paths")
-    paths = diffstat["paths"]
-    # A binary file has no line counts, so its two are null.
-    if (not isinstance(paths, list) or len(paths) > PUSH_PATHS_MAX
-            or not all(isinstance(p, dict)
-                       and set(p) == {"path", "insertions", "deletions"}
-                       and _is_text(p["path"], PUSH_PATH_MAX)
-                       and all(p[k] is None or _is_count(p[k])
-                               for k in ("insertions", "deletions")) for p in paths)):
+    if not _are_paths(diffstat["paths"]):
         return (f"the diffstat's paths are not a list of at most {PUSH_PATHS_MAX} "
                 f"objects of path, insertions and deletions, a path at most "
                 f"{PUSH_PATH_MAX} characters")
@@ -923,26 +931,44 @@ def _authorize_push(client: object, repo: object, updates: object,
     return PushAnswer(final, reason, refusal, approval_id, row["result_token"])
 
 
+def _stored_list(stored: bytes, well_formed: Callable[[object], bool]) -> list | None:
+    """A push row's stored list, or None unless it reads back as one the intake takes:
+    ``well_formed`` and no lone surrogate. Any list that parses is too weak a test: an
+    escaped surrogate fails ``GET /approvals``, and a NaN fails the page's parser on
+    the stream."""
+    value = policy._parse_stored(stored)
+    return value if well_formed(value) and not _any_unencodable(value) else None
+
+
+def _left_out(total: int, shown: list | None) -> int | None:
+    return None if shown is None else max(0, total - len(shown))
+
+
 def _list_push_holds() -> list[dict]:
     """Pending push cards, oldest first: the fourth builder behind the one queue.
 
     ``subjects_left`` and ``paths_left`` count what the sender cut from each list, so
-    the card can say what it does not show. ``requests`` is always 1, as nothing joins a
+    the card can say what it does not show. A list that cannot be read back
+    (``_stored_list``) is None, and so is its count: never an empty list, which would
+    say there is nothing to show. ``requests`` is always 1, as nothing joins a
     push. What ``resolve`` takes is ``api_approvals.PUSH_ACTIONS``, which grants nothing
     that outlives the push, so there is no pattern, class or lease to offer."""
     with store._connect() as conn:
+        # As BLOBs: TEXT that is not UTF-8 raises at the fetch, before any row is read.
         rows = conn.execute(
             "SELECT id, ts, repo, client, client_class, ref, old_sha, new_sha, force, "
-            "default_branch, commits, subjects, files, insertions, deletions, paths "
+            "default_branch, commits, CAST(subjects AS BLOB) AS subjects, files, "
+            "insertions, deletions, CAST(paths AS BLOB) AS paths "
             "FROM push_approvals WHERE status='pending' ORDER BY ts").fetchall()
     cards = []
     for row in rows:
         card = dict(row, kind="push", requests=1, force=bool(row["force"]),
                     branch=row["ref"][len(_HEADS):],
                     new_branch=store._ZERO_SHA_RE.fullmatch(row["old_sha"]) is not None,
-                    subjects=json.loads(row["subjects"]), paths=json.loads(row["paths"]))
-        card["subjects_left"] = max(0, card["commits"] - len(card["subjects"]))
-        card["paths_left"] = max(0, card["files"] - len(card["paths"]))
+                    subjects=_stored_list(row["subjects"], _are_subjects),
+                    paths=_stored_list(row["paths"], _are_paths))
+        card["subjects_left"] = _left_out(card["commits"], card["subjects"])
+        card["paths_left"] = _left_out(card["files"], card["paths"])
         cards.append(card)
     return cards
 
@@ -1441,7 +1467,7 @@ def _stale_pins(ask) -> list[dict]:
     whose arguments do not parse, which meet no pin."""
     if ask["schema_digest"] is None:
         return []
-    args = policy._parse_args(ask["args_json"])
+    args = policy._parse_stored(ask["args_json"])
     with store._connect() as conn:
         met = policy._pins_met(conn, ask["server"], ask["tool"], args, time.time(),
                                ask["sandbox"])

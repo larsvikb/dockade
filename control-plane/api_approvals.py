@@ -631,7 +631,7 @@ def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
             status_code=400)
     # Parsed again, so checked again: the depth at which the parser gives up may depend
     # on where it is called from.
-    args = policy._parse_args(ask["args_json"])
+    args = policy._parse_stored(ask["args_json"])
     if not isinstance(args, dict):
         return JSONResponse({"ok": False, "detail": policy.NOT_AN_OBJECT},
                             status_code=400)

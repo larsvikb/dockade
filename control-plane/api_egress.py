@@ -2,10 +2,10 @@
 """Standing egress policy — the rules, and the leases a card granted.
 
 Rules can be written, edited and revoked here directly, with no request behind them.
-The pattern is then caller-supplied, so it is validated (``policy._rule_error``) where
-a card's persist path picks from derived candidates. A lease can only be revoked
-here: a timed grant with no card behind it would be a standing rule somebody forgets
-they wrote.
+The pattern is then caller-supplied, so ``policy._rule_error`` is all that bounds it,
+where a card's persist must pass that and be one of the held host's candidates. A
+lease can only be revoked here: a timed grant with no card behind it would be a standing
+rule somebody forgets they wrote.
 """
 from __future__ import annotations
 
@@ -160,8 +160,9 @@ def create_rule(req: RuleCreateRequest, request: Request) -> JSONResponse:
     question something already asked, and without the two things that make a persist
     safe there:
 
-      - The pattern is not picked from ``policy._persist_candidates``, so
-        ``policy._rule_error`` does that job, wildcard floor included.
+      - The pattern is not picked from ``policy._persist_candidates``, so its breadth
+        is bounded only by the wildcard floor in ``policy._rule_error``, which a
+        persist passes too.
       - The class is not read off an approvals row, so it is checked against
         ``policy._class_names``. An unlisted class writes a rule that matches nothing
         while reading as policy in force.

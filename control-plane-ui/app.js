@@ -537,6 +537,8 @@ function start() {
       // What a persist may write, as the BACKEND will accept it. A backend that has
       // not been restarted into this change sends no options; fall back to the exact
       // host or repo, which is also what resolve() defaults to when no pattern is sent.
+      // An EMPTY list means no pattern of a malformed host can be a rule: the same
+      // fallback, which resolve() then refuses.
       options: (a.persist_options && a.persist_options.length)
         ? a.persist_options
         : [spec.fallbackOption(a)],
@@ -550,6 +552,12 @@ function start() {
     // here with the reason on it, the same "say it before the click" the conflict
     // preview does. `!== false` so a backend that predates the field behaves exactly
     // as it did: absent means allowed.
+    //
+    // One persist still leads to a refusal: a malformed host's, whose `persist_options`
+    // is empty. Disabling it would take telling an empty list from an absent one (the
+    // `options` fallback above merges them) and a tooltip of its own, since the one
+    // below is about an unclassified client; no payload field is missing. Left, because
+    // no real service has such a host and nothing is written.
     const persistable = a.persistable !== false;
     // Whether a LEASE can be granted for this request, which fails in exactly the same
     // case and for the same reason (`holds._classified`): a grant outliving the request
@@ -659,7 +667,8 @@ function start() {
       o.textContent = `${opt.pattern} — ${opt.scope}`;
       select.append(o);
     }
-    // Narrowest first from the backend, so the default selection is the safest one.
+    // Narrowest first from the backend, so the default selection is the safest one on
+    // offer: a wildcard when a malformed host's exact pattern was left out.
     select.selectedIndex = 0;
     select.addEventListener("change", () => renderPreview(entry));
     label.append(select);
@@ -676,6 +685,12 @@ function start() {
     cancel.textContent = "Cancel";
     cancel.addEventListener("click", () => cancelConfirm(entry));
     go.addEventListener("click", () => resolve(a, entry.action, select.value));
+    // `askPersist` moves focus here while the Enter that opened the panel may still be
+    // down, and its auto-repeat would click Confirm: a rule written with no second
+    // decision. Only Enter clicks on keydown; Space does on release.
+    go.addEventListener("keydown", e => {
+      if (e.repeat && e.key === "Enter") e.preventDefault();
+    });
     cactions.append(go, cancel);
 
     // Escape backs out, as a dialog-shaped thing should.

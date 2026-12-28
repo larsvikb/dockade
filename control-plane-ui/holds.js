@@ -35,10 +35,11 @@ import { durationWords, fmtStamp, fmtTime } from "./time.js";
 //
 // What differs between the ladder-shaped card kinds (egress and repo): what the card
 // is about, its action ladder, how a persist pattern is a wildcard and its warning,
-// the fallback option when an older payload omits `persist_options`, the noun a once
-// answer reports, and the tooltip when a client cannot be leased or persisted. A repo
-// card has no `allow_once`: one fetch is an advertisement GET followed by one or more
-// upload-pack POSTs, so a one-request allow does not fit.
+// the fallback option when `persist_options` is missing (an older payload) or empty (a
+// malformed host, whose persist the backend refuses), the noun a once answer reports,
+// and the tooltip when a client cannot be leased or persisted. A repo card has no
+// `allow_once`: one fetch is an advertisement GET followed by one or more upload-pack
+// POSTs, so a one-request allow does not fit.
 export const LADDER_KINDS = {
   egress: {
     subject: a => a.host || "an unnamed host",

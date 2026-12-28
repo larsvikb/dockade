@@ -445,9 +445,12 @@ def _list_pending() -> list[dict]:
         waiters = dict(_PENDING_WAITERS)
     # What each card carries beyond its row:
     #
-    #   ``persist_options``  exactly the patterns ``api_approvals.resolve`` accepts,
-    #       from the one candidate set beside the matcher, so the page cannot drift
-    #       into offering a pattern the backend rejects.
+    #   ``persist_options``  exactly the patterns ``api_approvals.resolve`` accepts: the
+    #       candidate set beside the matcher, filtered by the ``policy._rule_error`` it
+    #       runs, so the page offers none the backend rejects. ``allow`` stands for both
+    #       buttons: the verdict differs by action only on a one-label wildcard, which
+    #       is never a candidate. Empty for a host too malformed for any rule; the page
+    #       then falls back to the exact host, which resolve refuses.
     #   ``requests``  how many blocked requests one click decides: with duplicates
     #       grouped, "allow once" can grant several. At least 1 — a pending row always
     #       has a waiter in this process (``_expire_orphaned_holds`` retires any left
@@ -471,7 +474,8 @@ def _list_pending() -> list[dict]:
                  leasable=_classified(r["client_class"]),
                  persist_options=[{"pattern": p, "scope": policy._pattern_scope(p),
                                    "existing": rules.get((p, r["client_class"]))}
-                                  for p in policy._persist_candidates(r["host"])])
+                                  for p in policy._persist_candidates(r["host"])
+                                  if policy._rule_error(p, "allow") is None])
             for r in rows]
 
 

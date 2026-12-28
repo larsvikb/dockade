@@ -174,6 +174,78 @@ test("Escape backs out of the persist panel and sends nothing", TIMEOUT, async t
   assert.deepEqual(sent, []);
 });
 
+// The card of a malformed host whose exact pattern the backend left out, so the one
+// option, and the panel's default, is a wildcard.
+const WILD_ONLY = { ...backend.HOLDS[0], id: "egress-wild", host: "a b.example.com",
+  persist_options: [{ pattern: ".example.com", scope: "host + subdomains" }] };
+
+for (const [name, key] of [["Enter", "Enter"], ["Space", " "]]) {
+  test(`an Enter held on a persist button does not confirm; a fresh ${name} does`,
+       TIMEOUT, async t => {
+    const { page, helpers, sent } = await approvals(t);
+    await helpers.push([WILD_ONLY]);
+    await helpers.settle();
+    const card = page.locator('#pending .card[data-id="egress-wild"]');
+    const panel = card.locator(".confirm");
+    await card.locator('button[data-action="allow_persist"]').focus();
+    // Down again without an up is what a held key sends: `repeat` is set.
+    for (let i = 0; i < 3; i++) {
+      await page.keyboard.down("Enter");
+      await helpers.settle();
+      assert.deepEqual(sent, []);
+      assert.equal(await panel.isVisible(), true);
+    }
+    await page.keyboard.up("Enter");
+    const go = panel.locator("button.confirmgo");
+    assert.equal(await text(go), "Confirm — allow .example.com from now on");
+    assert.equal(await go.evaluate(b => b === document.activeElement), true);
+    // Held long enough to repeat, a fresh press still counts once.
+    await page.keyboard.down(key);
+    await page.keyboard.down(key);
+    await page.keyboard.up(key);
+    await helpers.settle();
+    assert.deepEqual(sent, [{ path: "/approvals/egress-wild/resolve",
+                              body: { action: "allow_persist",
+                                      pattern: ".example.com" } }]);
+  });
+}
+
+test("a held Tab still moves past Confirm", TIMEOUT, async t => {
+  const { page, egress, click } = await approvals(t);
+  await click(egress.locator('button[data-action="allow_persist"]'));
+  const panel = egress.locator(".confirm");
+  await panel.locator("select").focus();
+  await page.keyboard.down("Tab");
+  await page.keyboard.down("Tab");
+  await page.keyboard.up("Tab");
+  assert.equal(await panel.getByRole("button", { name: "Cancel" }).evaluate(
+    b => b === document.activeElement), true);
+});
+
+test("a persist with no option ends in the refusal, and the card can still be decided",
+     TIMEOUT, async t => {
+  const detail = "pattern 'foo$.com' cannot be a standing rule: not a hostname pattern";
+  let refusals = 1;
+  const { page, helpers, sent, click } = await approvals(t, {
+    answer: (method, path) =>
+      method === "POST" && path === "/approvals/egress-none/resolve" && refusals-- > 0
+        ? { status: 400, json: { ok: false, detail } } : null });
+  await helpers.push([{ ...backend.HOLDS[0], id: "egress-none", host: "foo$.com",
+                        persist_options: [] }]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-none"]');
+  await click(card.locator('button[data-action="allow_persist"]'));
+  await click(card.locator(".confirm button.confirmgo"));
+  assert.equal(await text(card.locator(".cardmsg")), `could not resolve: ${detail}`);
+  assert.equal(await card.locator(".confirm").isVisible(), false);
+  const once = card.locator('button[data-action="allow_once"]');
+  assert.equal(await once.isEnabled(), true);
+  await click(once);
+  assert.deepEqual(sent.map(s => s.body),
+                   [{ action: "allow_persist", pattern: "foo$.com" },
+                    { action: "allow_once" }]);
+});
+
 test("the pin panel starts with nothing ticked and nothing to confirm", TIMEOUT,
      async t => {
   const { tool, click } = await approvals(t);

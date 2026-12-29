@@ -335,10 +335,11 @@ export async function launch() {
 
 // A new context on `browser` with the page in it, served from `uiDir` and answered by
 // `backend`: `respond(method, path, body, query)` and optionally `answeredLast(method,
-// path)`, as backend.js exports them. `beforeNavigate` runs at the start of every
-// navigation but the first, before anything of it happens. `viewport` sizes the window
-// (1280 by 900 unless given), and `hash` is what `load` opens the page at ("" unless
-// given), so a test can load on a URL a link or a reload would.
+// path)`, as backend.js exports them. `beforeNavigate` runs on every navigation but the
+// first, once the old document is quiet and before anything else of the navigation
+// happens. `viewport` sizes the window (1280 by 900 unless given), and `hash` is what
+// `load` opens the page at ("" unless given), so a test can load on a URL a link or a
+// reload would.
 //
 // What the page did, since the last `take()`: `log` the events in order, `files` what
 // it loaded outside the queue and `unanswered` what it asked for and never got, both in
@@ -442,9 +443,14 @@ export async function openPage(browser, uiDir, { respond, answeredLast = () => f
     // For a step that checks what the page did with its answers before it ends.
     settle: () => queue.settle(),
     // Every navigation goes through here: `go` and whatever it does first run with no
-    // answer given, so a request the page makes in it goes unanswered by rule.
+    // answer given, so a request the page makes in it goes unanswered by rule. One made
+    // before it is answered first, by the wait for quiet: answers still flow during
+    // `beforeNavigate`, so without the wait its length would decide which reads get one.
     navigate: async go => {
-      if (loaded) await beforeNavigate();
+      if (loaded) {
+        await queue.settle();
+        await beforeNavigate();
+      }
       loaded = true;
       await queue.navigate(go);
     },

@@ -404,7 +404,8 @@ what the network and the clock would otherwise decide: the page's API requests a
 answered one at a time in the order it made them, unless a step names a read to answer
 after the rest, a step ends only once the page is quiet, and no answer arrives while
 time moves or the page navigates — a clock step waits for the answers asked for before
-it, runs its timers, and only then answers what they asked for. Settling between timers
+it, runs its timers, and only then answers what they asked for, and a navigation waits
+for them too, so only a read asked for inside it goes unanswered. Settling between timers
 would be closer to a browser, but Playwright's clock has no next-timer call to stop at.
 The price is what the oracle cannot see: a page bug that depends on the order answers
 arrive in, or on an answer landing mid-countdown, reads the same on both sides unless a

@@ -342,13 +342,8 @@ export const STEPS = [
   // retire is 89 to 95 s in. Its backoff, 16 s, outlasts the silence a retire waits
   // for, so the fifth stream is the last until that backoff ends, at 105 s or later:
   // just short of it, five streams, and the sixth once it passes. Where the fifth
-  // retire fell is read back, so the wait short of it is exact. Last in the run, since
-  // its clock moves far.
+  // retire fell is read back, so the wait short of it is exact.
   ["the stream goes silent, retired five times", async ({ page, clock }) => {
-    // After the reloads above the page clock runs at wall-clock pace (the stamps of
-    // their requests move), and these steps count the watchdog's ticks, so it is
-    // paused again first.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1));
     await page.evaluate(() => window.__harnessSilence(true));
     await clock(95000);
   }],
@@ -377,8 +372,8 @@ export const STEPS = [
     serveOutcomeWait();
     await load();
   }],
-  // At a fixed hour, since the reloads let the page clock run at wall-clock pace and
-  // the card's words carry times.
+  // At a fixed hour, since the stamps of the granted cards below are written against it
+  // (GRANT_AT) and the cards' words carry times.
   ["a tool ask arrives at a fixed hour", async ({ page, push }) => {
     await page.clock.pauseAt(GRANT_AT_MS);
     await push([{ ...HOLDS[1], id: "tool-g", ts: GRANT_AT - 5, deadline: GRANT_AT + 115 }]);

@@ -26,7 +26,9 @@
 //
 // The clock is paused at NOW from before the page loads (page.js), so the page's
 // one-second intervals, the fake stream's heartbeat first and the watchdog after it,
-// tick on NOW plus whole seconds, and every time below is counted from the load.
+// tick on NOW plus whole seconds, and every time below is counted from the load. The
+// last two tests are of the harness itself: that the pause outlives a reload, and which
+// reads a reload leaves unanswered. The first is here because it takes the heartbeats.
 
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
@@ -1233,4 +1235,35 @@ test("a constructor that throws at 45 s is tried once, and the button then reads
   assert.deepEqual(await notifyButtonShown(page), UNAVAILABLE_BUTTON);
   await tick(10000);
   assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
+});
+
+// ── the harness itself, across a reload ─────────────────────────────────────
+
+// Nothing pauses the clock again after a navigation: Playwright carries the pause into
+// the new document. playwright-core 1.63.0 did not, once an init script read the clock
+// (the heartbeats' setInterval) and the clock had been moved before the reload: the new
+// document's clock ran at wall-clock pace, and every later stamp and countdown differed
+// from run to run. A failure here after a bump is that behaviour back.
+test("the page clock stays paused across a reload", TIMEOUT, async t => {
+  const { page, helpers, tick } = await approvalPage(t);
+  await tick(1000);
+  await helpers.load();
+  await helpers.settle();
+  assert.equal(await page.evaluate(() => Date.now()), backend.NOW_MS + 1000);
+});
+
+// Opening Tools reads the pins, and so does each load (the pins tests above).
+test("a read asked for before a reload is answered, and one asked for inside it is not",
+     TIMEOUT, async t => {
+  const { page, helpers, answers } = await approvalPage(t);
+  assert.deepEqual(answers(PINS.read), [200]);
+
+  await page.click("#tab-tools");
+  await helpers.load();
+  await helpers.settle();
+  assert.deepEqual(answers(PINS.read), [200, 200, 200]);
+
+  await helpers.load(() => page.click("#tab-tools"));
+  await helpers.settle();
+  assert.deepEqual(answers(PINS.read), [200, 200, 200, 200]);
 });

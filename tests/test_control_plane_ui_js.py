@@ -1575,6 +1575,28 @@ console.log(JSON.stringify({
           bare: m.addedNotice(created),
         };
       })(),
+      // The notice for a saved edit, by the same cases as `added`.
+      saved: (() => {
+        const saved = { pattern: "api.example.com", action: "allow",
+                        client_class: "sandbox",
+                        previous: { pattern: "evil.example", action: "block" } };
+        return {
+          landed: m.savedNotice({ ...saved,
+            landing: "for client class sandbox, api.example.com: allowed by rule "
+                   + "(api.example.com for sandbox)",
+            landing_decisions: ["allow"] }),
+          denied: m.savedNotice({ ...saved,
+            landing: "for client class sandbox, api.example.com: blocked by rule "
+                   + "(.example.com for sandbox)",
+            landing_decisions: ["deny"] }),
+          apex_denied: m.savedNotice({ ...saved, pattern: ".example.com",
+            landing: "…", landing_decisions: ["deny", "allow"] }),
+          denied_block: m.savedNotice({ ...saved, action: "block",
+            landing: "…", landing_decisions: ["deny"] }),
+          bare: m.savedNotice(saved),
+          no_previous: m.savedNotice({ ...saved, previous: undefined }),
+        };
+      })(),
       edit: (() => {
         const rule = { id: 7, pattern: ".example.com", action: "allow",
                        client_class: "sandbox", source: "operator" };
@@ -3442,6 +3464,27 @@ class PageScriptTests(unittest.TestCase):
         self.assertEqual(bare["text"],
                          "Added the allow rule api.example.com for sandbox.")
         self.assertFalse(bare["bad"])
+
+    def test_the_saved_notice_shows_both_states_and_the_backends_landing(self):
+        s = self.probe["saturation"]["saved"]
+        both = "Saved: evil.example (block) is now api.example.com (allow) for sandbox."
+        self.assertEqual(s["landed"], {
+            "bad": False,
+            "text": f"{both} Now, for client class sandbox, api.example.com: allowed "
+                    f"by rule (api.example.com for sandbox)."})
+        # A body without the landing fields says only what was written.
+        self.assertEqual(s["bare"], {"bad": False, "text": both})
+        # Nor does one without `previous` throw, which would read as "Not saved".
+        self.assertIn("is now api.example.com (allow) for sandbox.",
+                      s["no_previous"]["text"])
+
+    def test_an_edit_into_an_allow_that_decides_nothing_is_a_bad_notice(self):
+        # As for a create, above.
+        s = self.probe["saturation"]["saved"]
+        self.assertEqual({case: notice["bad"] for case, notice in s.items()},
+                         {"landed": False, "denied": True, "apex_denied": False,
+                          "denied_block": False, "bare": False,
+                          "no_previous": False})
 
     def test_an_allow_preview_hedges_for_a_wider_block(self):
         # A block covering the same hosts is decided first, so a promised allow is

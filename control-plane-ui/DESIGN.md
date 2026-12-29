@@ -327,11 +327,12 @@ assert at the boundaries.
 worked out by hand from the harness's fixture and this spec: a push card's fields, its
 two answers and its unreadable lists, each persist pattern's
 preview against the select's value and the pattern its confirm sends, the confirm
-panels' cancel and confirm, the pins sent, both kinds of countdown, and what a card says
-once its resolve is answered. `tests/ui-harness/failing-state.test.js` drives the
-signals that something is wrong the same way: the approvals stream dropping, erring and
-going silent and the reconnect after each, the favicon lamp and conn text that follow
-it, the title and tab badges, the saturation banner: its levels, its decay by the
+panels' cancel and confirm, the pins sent, both kinds of countdown, what a card says
+once its resolve is answered, and a saved egress edit's notice.
+`tests/ui-harness/failing-state.test.js` drives the signals that something is
+wrong the same way: the approvals stream dropping, erring and going silent
+and the reconnect after each, the favicon lamp and conn text that follow it,
+the title and tab badges, the saturation banner: its levels, its decay by the
 clock, and what Dismiss sends and shows when the acknowledgement is recorded, recorded
 short or refused; and each list's stale vs failed views, for the decisions, policy,
 repo rules, live leases, live repo leases, tool rules and pins: a failed first read, a failed refresh that keeps its

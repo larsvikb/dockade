@@ -254,9 +254,10 @@ export function editPreview(rule, pattern, action, rules) {
                + `immediately, without being held for approval.`) };
 }
 
-// Whether the rule a 201 describes is an allow that decides nothing: a wider block
-// still denies everything it names (`landing_decisions`, one per subject the rule
-// names). False for a body without the field. For the egress and the repo notices.
+// Whether the rule a write's answer describes is an allow that decides nothing: a wider
+// block still denies everything it names (`landing_decisions`, one per subject the rule
+// names). False for a body without the field. For a create's 201, egress or repo, and a
+// saved egress edit's 200.
 export function allowDecidesNothing(body) {
   const decisions = Array.isArray(body.landing_decisions) ? body.landing_decisions : [];
   return body.action === "allow" && decisions.length > 0
@@ -275,6 +276,21 @@ export function addedNotice(body) {
     bad: allowDecidesNothing(b),
     text: `Added the ${b.action} rule ${b.pattern} for ${b.client_class}.`
         + (b.landing ? ` Now, ${b.landing}.` : ""),
+  };
+}
+
+// The notice for a saved edit, the 200 from `POST /api/egress/rules/{id}/edit` that
+// changed the rule. `landing` and `bad` are as in `addedNotice`.
+//
+// Names both states, as the audit row does — "saved" alone would not say which of the
+// two things an edit can change actually moved.
+export function savedNotice(body) {
+  const prev = body.previous || {};
+  return {
+    bad: allowDecidesNothing(body),
+    text: `Saved: ${prev.pattern} (${prev.action}) is now ${body.pattern} `
+        + `(${body.action}) for ${body.client_class}.`
+        + (body.landing ? ` Now, ${body.landing}.` : ""),
   };
 }
 
@@ -580,13 +596,7 @@ async function submitEdit(p) {
                          + `rule for ${body.client_class}; nothing was written.` };
       leaveEditMode();
     } else {
-      // Names both states, as the audit row does — "saved" alone would not say which
-      // of the two things an edit can change actually moved.
-      const prev = body.previous || {};
-      ruleNotice = { bad: false,
-                     text: `Saved: ${prev.pattern} (${prev.action}) is now `
-                         + `${body.pattern} (${body.action}) for `
-                         + `${body.client_class}.` };
+      ruleNotice = savedNotice(body);
       leaveEditMode();
     }
   } catch (e) {

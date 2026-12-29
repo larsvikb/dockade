@@ -426,7 +426,9 @@ const MCP_WRITES = [
 // A standing rule's create, edit and revoke, answered as ones that landed on the
 // fixture's rule. A create's answer follows its pattern: one already there
 // (`created: false`), one refused because a rule appeared under the form (409), and any
-// other written.
+// other written. An edit's landing follows its pattern and action: a block lands as a
+// deny, and so does an allow of `api.blocked.example`, which stands for a host under a
+// wider block; any other allow lands as an allow.
 const RULE_WRITES = [
   [/^\/api\/egress\/rules$/, body => (body.pattern === "refused.example"
     ? { status: 409, json: { ok: false, detail: "a rule for refused.example already "
@@ -435,9 +437,16 @@ const RULE_WRITES = [
   [/^\/api\/egress\/rules\/[^/]+\/revoke$/, () => ({ ok: true })],
   [/^\/api\/egress\/rules\/([^/]+)\/edit$/, (body, [, id]) => {
     const rule = RULES.find(r => String(r.id) === decodeURIComponent(id));
+    const underBlock = body.action === "allow" && body.pattern === "api.blocked.example";
+    const denied = underBlock || body.action !== "allow";
+    const decider = underBlock ? ".blocked.example" : body.pattern;
     return { ok: true, changed: true, pattern: body.pattern, action: body.action,
              client_class: rule.client_class,
-             previous: { pattern: rule.pattern, action: rule.action } };
+             previous: { pattern: rule.pattern, action: rule.action },
+             landing: `for client class ${rule.client_class}, ${body.pattern}: `
+                    + `${denied ? "blocked" : "allowed"} by rule (${decider} for `
+                    + `${rule.client_class})`,
+             landing_decisions: [denied ? "deny" : "allow"] };
   }],
 ];
 

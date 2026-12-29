@@ -470,9 +470,9 @@ let exportAnswer = "ok";
 export function answerExport(how) { exportAnswer = how; }
 
 // The servers read answering a new list, and a server edit refused because the server
-// changed while its confirm was open: the edit answers 409 and the servers read `rows`
-// from then on, never before, so a page showing them has read the list again since the
-// refusal. The tests' only.
+// changed after the row it was made from was read: the edit answers 409 and the servers
+// read `rows` from then on, never before, so a page showing them has read the list again
+// since the refusal. The tests' only.
 let serversAfterEdit = null;
 export function setServers(rows) { GETS["/api/mcp/servers"] = rows; }
 export function refuseServerEdit(rows) { serversAfterEdit = rows; }

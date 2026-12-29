@@ -158,10 +158,9 @@ export function serverEditPreview(row, desc, endpoint) {
 }
 
 // The server an edit was made against, which the backend refuses (409) if it has moved
-// since. Both bodies below take it from the row they are built on, `freshServer`'s: for
-// the edit form that is the row its confirm described; enable and disable ask nothing,
-// so there it is the row fetched just before the write, and only a change landing in
-// that gap is refused.
+// since. Both bodies below take it from the row they are built on: for the edit form
+// the one its confirm described, for enable the one the operator clicked, and for
+// disable the one fetched just before the write (`mountServers` says why they differ).
 export function serverExpected(row) {
   const auth = row.auth || {};
   const endpoint = row.endpoint || {};
@@ -891,9 +890,9 @@ function mountServers() {
     if (!row) return;
     const name = encodeURIComponent(row.server);
     const revoking = btn.classList.contains("revoke");
-    // What the button SAID, which is the operator's intent; the descriptor and endpoint
-    // sent with it come from the server as it is now (`freshServer`).
+    // What the button SAID, which is the operator's intent.
     const enable = !row.enabled;
+    const disabling = !revoking && !enable;
     if (revoking &&
         !window.confirm(
           `Revoke ${row.server}? The gateway stops dialling it, after one request ` +
@@ -902,7 +901,12 @@ function mountServers() {
       return;
     }
     btn.disabled = true;
-    if (!revoking) {
+    // Enabling widens and asks no confirm, so it sends the row that was clicked: a server
+    // reconfigured since (`serverExpected`'s fields) is refused, never enabled at an
+    // endpoint or auth the operator has not seen.
+    // Disabling narrows, so a stale row must not stop it, nor write its old
+    // configuration back: it sends the server as it is now.
+    if (disabling) {
       row = await freshServer(row.server);
       if (!row) return;
     }

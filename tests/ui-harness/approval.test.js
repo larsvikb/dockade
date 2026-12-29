@@ -1240,7 +1240,7 @@ test("rules that arrive before the servers show once the servers do", TIMEOUT,
   assert.equal(await text(page.locator("#toolrulecount")), "· 2 rules of 4");
 });
 
-// ── a server edit refused because the server changed under its confirm ───────
+// ── a server edit made while another tab changes the server ─────────────────
 
 // The fixture's servers with `change` made to the one named, as another tab makes it.
 const serversWith = (name, change) => fixture("/api/mcp/servers").map(s =>
@@ -1308,6 +1308,62 @@ test("a toggle refused with a 409 shows the server as it is now", TIMEOUT, async
   const cells = await serverRow(page, "mcp-notes").locator("td").allTextContents();
   assert.ok(cells.includes("enabled") && cells.includes(":3000/mcp"), cells.join(" | "));
   assert.equal(await text(toggle), "disable");
+});
+
+// Another tab's change, landed after the table was drawn: a new endpoint and descriptor.
+const MOVED = { endpoint: { port: 3000, path: "/moved" },
+                auth: { type: "header", header: "X-Api-Key", template: "{secret}" } };
+const MOVED_TARGET = { auth_type: "header", auth_header: "X-Api-Key",
+                       auth_template: "{secret}", port: 3000, path: "/moved" };
+const MOVED_EXPECTED = { expected_auth_type: "header", expected_auth_header: "X-Api-Key",
+                         expected_auth_template: "{secret}", expected_port: 3000,
+                         expected_path: "/moved" };
+
+test("enabling from an out-of-date row sends the row as shown, and the moved server only "
+     + "once it is on screen", TIMEOUT, async t => {
+  const { page, helpers, sent } = await mcpView(t);
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  const moved = serversWith("mcp-notes", MOVED);
+  backend.setServers(moved);
+  backend.refuseServerEdit(moved);
+  const row = serverRow(page, "mcp-notes");
+  const toggle = row.locator("button.toggle");
+  assert.ok((await row.locator("td").allTextContents()).includes(":8082/mcp"));
+  await toggle.click();
+  await helpers.settle();
+  assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-notes/edit", body: {
+    enabled: true, auth_type: "none", auth_header: null, auth_template: null,
+    port: 8082, path: "/mcp",
+    expected_enabled: false, expected_auth_type: "none", expected_auth_header: null,
+    expected_auth_template: null, expected_port: 8082, expected_path: "/mcp" } }]);
+  assert.deepEqual(asked, [`Could not update: ${backend.serverChanged("mcp-notes")}`]);
+  const cells = await row.locator("td").allTextContents();
+  assert.ok(cells.includes("disabled") && cells.includes(":3000/moved")
+            && cells.some(c => c.includes("X-Api-Key")), cells.join(" | "));
+  assert.equal(await text(toggle), "enable");
+
+  backend.refuseServerEdit(null);
+  await toggle.click();
+  await helpers.settle();
+  assert.deepEqual(sent.slice(1), [{ path: "/api/mcp/servers/mcp-notes/edit", body: {
+    enabled: true, ...MOVED_TARGET, expected_enabled: false, ...MOVED_EXPECTED } }]);
+  assert.equal(asked.length, 1);
+});
+
+test("disabling from an out-of-date row goes through as the server is now", TIMEOUT,
+     async t => {
+  const { page, helpers, sent } = await mcpView(t);
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  backend.setServers(serversWith("mcp-github", MOVED));
+  const row = serverRow(page, "mcp-github");
+  assert.ok((await row.locator("td").allTextContents()).includes(":8082/mcp"));
+  await row.locator("button.toggle").click();
+  await helpers.settle();
+  assert.deepEqual(asked, []);
+  assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-github/edit", body: {
+    enabled: false, ...MOVED_TARGET, expected_enabled: true, ...MOVED_EXPECTED } }]);
 });
 
 // ── run then ask in the Tools tab ───────────────────────────────────────────

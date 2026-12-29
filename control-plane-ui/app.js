@@ -1326,8 +1326,9 @@ function start() {
   // Once, not polled, and not on the stream's open either: the Tools tab must load while
   // the feed is down, for the reason the line above gives. Server registration changes
   // when an operator changes it, and each action refreshes after itself. Another tab
-  // can change it too, which is why a server write fetches it again first
-  // (`freshServer`) rather than trusting this copy.
+  // can change it too, so a save or a disable fetches it again first (`freshServer`),
+  // and an enable sends the row as shown, for the backend to refuse if the server has
+  // been reconfigured since.
   //
   // Tool rules and pins are the same kind of state and get the same treatment. The
   // INVENTORY is not: it changes because the gateway pushed, which happens without

@@ -374,7 +374,7 @@ class SessionTests(unittest.TestCase):
                           "clientInfo": {"name": "dockade-tool-gateway",
                                          "version": "0.1.0"}})
         self.assertNotIn("id", self.upstream.requests[2]["message"])
-        with mock.patch.object(self.discovery.urllib.request, "urlopen", urlopen):
+        with mock.patch.object(self.discovery.CONTROL_OPENER, "open", urlopen):
             self.assertEqual(self.discovery.push_inventory([result]), "")
         [payload] = pushed
         self.assertEqual([tool["name"] for tool in
@@ -538,7 +538,7 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(self.marked())
                 self.assertEqual(self.discovery.format_report([result]), [
                     f"tool-gateway: mcp-acme: NOT ENUMERATED — {status}"])
-                with mock.patch.object(self.discovery.urllib.request, "urlopen", urlopen):
+                with mock.patch.object(self.discovery.CONTROL_OPENER, "open", urlopen):
                     self.assertEqual(self.discovery.push_inventory([result]), "")
                 self._assert_no_part_of_the_id(json.dumps(pushed.pop()))
 
@@ -780,7 +780,7 @@ class SessionTests(unittest.TestCase):
                     self.upstream.stateless = False
                     for knob in knobs.keys() - {"stateless"}:
                         setattr(self.upstream, knob, DEFAULTS[knob])
-                with mock.patch.object(self.discovery.urllib.request, "urlopen", urlopen):
+                with mock.patch.object(self.discovery.CONTROL_OPENER, "open", urlopen):
                     self.assertEqual(self.discovery.push_inventory(results), "")
                 [body] = pushed
                 self.assertLess(len(body), cap)

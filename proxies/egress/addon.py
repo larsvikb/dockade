@@ -792,6 +792,13 @@ def _refused_client(client: str | None) -> str | None:
     return None
 
 
+#: The opener ``_post_authorize`` dials through: urlopen's default handlers with proxies
+#: off. Compose sets no proxy variable on this service, but a Docker client's `proxies`
+#: config injects them into every container, and an ``/authorize`` sent to that proxy
+#: would refuse every request but the lifeline's as "control-plane unreachable".
+_CONTROL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _post_authorize(payload: dict) -> dict:
     """Blocking POST to the control plane. Runs in a worker thread (see
     ``_authorize``), so blocking here is fine — it never touches the event
@@ -800,7 +807,7 @@ def _post_authorize(payload: dict) -> dict:
     req = urllib.request.Request(  # noqa: S310 (fixed internal URL)
         AUTHORIZE_URL, data=data,
         headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=CONTROL_TIMEOUT) as resp:  # noqa: S310 (fixed internal URL)
+    with _CONTROL_OPENER.open(req, timeout=CONTROL_TIMEOUT) as resp:
         return json.loads(resp.read().decode())
 
 

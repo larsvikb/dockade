@@ -22,6 +22,7 @@ import http.client
 import http.server
 import io
 import json
+import os
 import pathlib
 import re
 import socket
@@ -33,6 +34,7 @@ import time
 import tracemalloc
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 
 from _loader import load_control_plane, load_discovery, load_inventory
@@ -111,7 +113,7 @@ def _parse_error(body: bytes) -> str:
     raise AssertionError(f"{body!r} parsed")
 
 
-#: Each way the control plane can answer badly, by where real code raises it: urlopen
+#: Each way the control plane can answer badly, by where real code raises it: the dial
 #: for a status line that is not HTTP, the response's read for a connection reset or
 #: a body cut short, and the parse of the reply for one that is not JSON or is nested
 #: too deeply. Each with the text the reason quotes.
@@ -127,7 +129,7 @@ CONTROL_FAULTS = {
 
 @contextlib.contextmanager
 def control_plane_answering(discovery, *, reply=b"{}", on_open=None, on_read=None):
-    """``urllib.request.urlopen`` stood in for, answering ``reply`` or raising
+    """``CONTROL_OPENER.open`` stood in for, answering ``reply`` or raising
     ``on_open`` or ``on_read`` where real code would. It parses nothing itself, so a
     RecursionError can only come from the code under test."""
     @contextlib.contextmanager
@@ -141,9 +143,52 @@ def control_plane_answering(discovery, *, reply=b"{}", on_open=None, on_read=Non
             return reply
         yield mock.Mock(read=read)
 
-    with mock.patch("urllib.request.urlopen", urlopen), \
+    with mock.patch.object(discovery.CONTROL_OPENER, "open", urlopen), \
             mock.patch.object(discovery.json, "loads", _loads_recursing_on_marker()):
         yield
+
+
+@contextlib.contextmanager
+def inherited_proxy(port: int):
+    """The environment a Docker client's `proxies` config gives a container, naming the
+    proxy on loopback ``port``. Load the module under test INSIDE it: an opener reads
+    the variables when it is built. ``NO_PROXY`` goes, since a sandbox's covers
+    127.0.0.1, and so does urllib's cached opener, which a bare ``urlopen`` would reuse;
+    either would send a dial direct whatever the code under test does."""
+    url = f"http://127.0.0.1:{port}"
+    env = {name: value for name, value in os.environ.items()
+           if name.lower() != "no_proxy"}
+    env.update(http_proxy=url, HTTP_PROXY=url)
+    with mock.patch.dict(os.environ, env, clear=True), \
+            mock.patch.dict(sys.modules), \
+            mock.patch.object(urllib.request, "_opener", None):
+        yield
+
+
+def answering_on_loopback(test: unittest.TestCase, reply: bytes) -> tuple[int, list]:
+    """An HTTP server on loopback answering every request 200 with ``reply``, and the
+    list it records each request line in."""
+    seen: list[str] = []
+
+    class Answer(http.server.BaseHTTPRequestHandler):
+        def _answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.requestline)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        do_GET = do_POST = do_DELETE = _answer
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Answer)
+    test.addCleanup(server.server_close)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.shutdown)
+    return server.server_address[1], seen
 
 
 class ParseTests(unittest.TestCase):
@@ -2792,7 +2837,7 @@ class DeepSchemaPushTests(unittest.TestCase):
             sent.append(json.loads(request.data))
             yield mock.Mock(read=lambda: b'{"ok": true}')
 
-        with mock.patch("urllib.request.urlopen", urlopen):
+        with mock.patch.object(self.discovery.CONTROL_OPENER, "open", urlopen):
             self.assertEqual(self.discovery.push_inventory(results), "")
         return sent[0]
 
@@ -2989,6 +3034,34 @@ class PushInventoryReplyTests(unittest.TestCase):
             discovery.push_inventory(RESULTS)
 
 
+class ControlPlaneProxyTests(unittest.TestCase):
+    """The roster pull and the inventory push reach the control plane directly, whatever
+    proxy the container inherited."""
+
+    def _dialled(self, reply: bytes, call):
+        """What ``call(discovery)`` returned, and the request the control plane got,
+        after checking that the proxy got none."""
+        proxy_port, proxy_seen = answering_on_loopback(self, reply)
+        control_port, control_seen = answering_on_loopback(self, reply)
+        with inherited_proxy(proxy_port):
+            result = call(load_discovery(
+                {"GATEWAY_CONTROL_URL": f"http://127.0.0.1:{control_port}"}))
+        self.assertEqual(proxy_seen, [])
+        return result, control_seen
+
+    def test_fetch_roster_ignores_proxy_environment(self):
+        roster, seen = self._dialled(json.dumps([ENTRY]).encode(),
+                                     lambda discovery: discovery.fetch_roster())
+        self.assertEqual(seen, ["GET /tool/roster HTTP/1.1"])
+        self.assertEqual(roster, [ENTRY])
+
+    def test_push_inventory_ignores_proxy_environment(self):
+        failure, seen = self._dialled(b'{"ok": true}',
+                                      lambda discovery: discovery.push_inventory(RESULTS))
+        self.assertEqual(seen, ["POST /tool/inventory HTTP/1.1"])
+        self.assertEqual(failure, "")
+
+
 class EndSessionTests(unittest.TestCase):
     """``end_session`` sends a DELETE through the real ``_dial`` with every check a
     POST makes."""
@@ -3118,40 +3191,14 @@ class EndSessionTests(unittest.TestCase):
         self.assertEqual(sink_seen, [])
 
     def test_end_session_ignores_proxy_environment(self):
-        proxy_seen = []
-        target_seen = []
-
-        class Proxy(http.server.BaseHTTPRequestHandler):
-            def do_DELETE(self):
-                proxy_seen.append(self.path)
-                self.send_response(200)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *_args):
-                pass
-
-        class Target(http.server.BaseHTTPRequestHandler):
-            def do_DELETE(self):
-                target_seen.append(self.path)
-                self.send_response(200)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def log_message(self, *_args):
-                pass
-
-        proxy_port = self._listen(Proxy)
-        target_port = self._listen(Target)
-        discovery = self._load()
+        proxy_port, proxy_seen = answering_on_loopback(self, b"")
+        target_port, target_seen = answering_on_loopback(self, b"")
         entry = {**ENTRY, "endpoint": {"port": target_port, "path": "/mcp"}}
-        env = {"http_proxy": f"http://127.0.0.1:{proxy_port}",
-               "HTTP_PROXY": f"http://127.0.0.1:{proxy_port}"}
-        with mock.patch.dict("os.environ", env), \
+        with inherited_proxy(proxy_port), \
                 mock.patch("socket.getaddrinfo", _resolves_to("127.0.0.1")):
-            discovery.end_session(entry, {"Mcp-Session-Id": "sid-1"})
+            self._load().end_session(entry, {"Mcp-Session-Id": "sid-1"})
         self.assertEqual(proxy_seen, [])
-        self.assertEqual(target_seen, ["/mcp"])
+        self.assertEqual(target_seen, ["DELETE /mcp HTTP/1.1"])
 
     def test_end_session_redacts_escaped_and_long_session_id_in_errors(self):
         # Backslash, single/double quotes, and >60 chars: repr and slicing in _dial
@@ -3296,7 +3343,7 @@ class CredentialExpiryDiscoveryTests(unittest.TestCase):
             sent.update(json.loads(req.data.decode()))
             return io.BytesIO(b'{"ok": true}')
 
-        with mock.patch.object(self.discovery.urllib.request, "urlopen", fake_open):
+        with mock.patch.object(self.discovery.CONTROL_OPENER, "open", fake_open):
             err = self.discovery.push_inventory([
                 {"server": "mcp-valid", "status": "ok", "tools": []},
                 {"server": "mcp-none", "status": "ok", "tools": []},

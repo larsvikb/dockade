@@ -20,15 +20,19 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.server
 import io
 import ipaddress
 import json
+import os
 import pathlib
 import re
 import socket
+import sys
 import threading
 import time
 import unittest
+import urllib.request
 from typing import ClassVar
 from unittest import mock
 
@@ -106,6 +110,49 @@ def read(discovery, raw: str) -> dict:
                     else "application/json")
     return discovery.read_reply(Reply(raw, content_type), content_type, 1,
                                 lambda request: None)
+
+
+@contextlib.contextmanager
+def inherited_proxy(port: int):
+    """The environment a Docker client's `proxies` config gives a container, naming the
+    proxy on loopback ``port``. Load the module under test INSIDE it: an opener reads
+    the variables when it is built. ``NO_PROXY`` goes, since a sandbox's covers
+    127.0.0.1, and so does urllib's cached opener, which a bare ``urlopen`` would reuse;
+    either would send a dial direct whatever the code under test does."""
+    url = f"http://127.0.0.1:{port}"
+    env = {name: value for name, value in os.environ.items()
+           if name.lower() != "no_proxy"}
+    env.update(http_proxy=url, HTTP_PROXY=url)
+    with mock.patch.dict(os.environ, env, clear=True), \
+            mock.patch.dict(sys.modules), \
+            mock.patch.object(urllib.request, "_opener", None):
+        yield
+
+
+def answering_on_loopback(test: unittest.TestCase, reply: bytes) -> tuple[int, list]:
+    """An HTTP server on loopback answering every request 200 with ``reply``, and the
+    list it records each request line in."""
+    seen: list[str] = []
+
+    class Answer(http.server.BaseHTTPRequestHandler):
+        def _answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.requestline)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        do_GET = do_POST = do_DELETE = _answer
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Answer)
+    test.addCleanup(server.server_close)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.shutdown)
+    return server.server_address[1], seen
 
 
 class ExecutionTestCase(unittest.TestCase):
@@ -3275,6 +3322,23 @@ class ControlAnswerTests(unittest.TestCase):
                     self.ask()
 
 
+class ControlPlaneProxyTests(unittest.TestCase):
+    def test_ask_control_ignores_proxy_environment(self):
+        reply = b'{"decision": "allow"}'
+        proxy_port, proxy_seen = answering_on_loopback(self, reply)
+        control_port, control_seen = answering_on_loopback(self, reply)
+        with inherited_proxy(proxy_port):
+            # `execute` imports `discovery` by name, and one an earlier test left cached
+            # built its opener before the variables were set.
+            sys.modules.pop("discovery", None)
+            answer = load_execute(
+                {"GATEWAY_CONTROL_URL": f"http://127.0.0.1:{control_port}"}
+            )._ask_control("/tool/authorize", {"client": "c"})
+        self.assertEqual(proxy_seen, [])
+        self.assertEqual(control_seen, ["POST /tool/authorize HTTP/1.1"])
+        self.assertEqual(answer, {"decision": "allow"})
+
+
 class UnencodableRequestTests(unittest.TestCase):
     """A request too deep to encode was never sent, so it is not ``Unanswered``.
 
@@ -3287,7 +3351,7 @@ class UnencodableRequestTests(unittest.TestCase):
         marker = {"client": "too-deep"}
         with mock.patch.object(execute.json, "dumps",
                                _recursing_on(marker, json.dumps)), \
-                mock.patch.object(execute.urllib.request, "urlopen",
+                mock.patch.object(execute.discovery.CONTROL_OPENER, "open",
                                   side_effect=AssertionError("the request was sent")), \
                 self.assertRaises(execute.discovery.DiscoveryError) as caught:
             execute._ask_control("/tool/authorize", marker)

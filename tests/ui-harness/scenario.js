@@ -63,7 +63,7 @@ export const STEPS = [
     await toolCard(page).locator(".cactions button.confirmgo").nth(1).click();
   }],
 
-  ["persist resolved (the wildcard survives the cancel)", async ({ page }) => {
+  ["persist resolved (the cancel dropped the wildcard)", async ({ page }) => {
     await egressCard(page).locator('button[data-action="allow_persist"]').click();
     await egressCard(page).locator(".confirm button.confirmgo").click();
   }],

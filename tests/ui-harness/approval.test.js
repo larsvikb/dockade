@@ -136,7 +136,8 @@ test("the persist panel opens on the narrowest pattern", TIMEOUT, async t => {
 
 // ── the confirm panel: cancel, confirm, the pins sent ───────────────────────
 
-test("cancel keeps the pattern picked and sends nothing; confirm then sends it once",
+test("cancel drops the pattern picked and sends nothing; confirm then sends the exact "
+     + "host once",
      TIMEOUT, async t => {
   const { egress, sent, click, helpers } = await approvals(t);
   const persist = egress.locator('button[data-action="allow_persist"]');
@@ -153,16 +154,67 @@ test("cancel keeps the pattern picked and sends nothing; confirm then sends it o
   assert.deepEqual(sent, []);
 
   await click(persist);
-  assert.equal(await panel.locator("select").inputValue(), ".example.org");
+  assert.equal(await panel.locator("select").inputValue(), "registry.example.org");
   assert.equal(await text(panel.locator(".cwhat")),
-               "Writes a standing rule to allow .example.org — example.org and subdomains.");
+               "Writes a standing rule to allow registry.example.org — exact host.");
   // A double click on Confirm: the first sends, and the card takes no second, whether
   // because the panel is gone or because the card is already resolving.
   await panel.locator("button.confirmgo").dblclick();
   await helpers.settle();
   assert.deepEqual(sent, [{ path: "/approvals/egress-1/resolve",
-                            body: { action: "allow_persist", pattern: ".example.org" } }]);
+                            body: { action: "allow_persist",
+                                    pattern: "registry.example.org" } }]);
 });
+
+test("a failed persist reopens on the narrowest pattern, not the one that failed",
+     TIMEOUT, async t => {
+  const { egress, sent, click } = await approvals(t, {
+    answer: (method, path) => method === "POST" && path === "/approvals/egress-1/resolve"
+      ? { status: 500, json: { detail: "store unavailable" } } : null });
+  const persist = egress.locator('button[data-action="allow_persist"]');
+  const panel = egress.locator(".confirm");
+  await click(persist);
+  await panel.locator("select").selectOption(".example.org");
+  await click(panel.locator("button.confirmgo"));
+  assert.deepEqual(sent.map(s => s.body),
+                   [{ action: "allow_persist", pattern: ".example.org" }]);
+  assert.equal(await text(egress.locator(".cardmsg")),
+               "could not resolve: store unavailable");
+  await click(persist);
+  assert.equal(await panel.locator("select").inputValue(), "registry.example.org");
+  assert.equal(await text(panel.locator(".cwhat")),
+               "Writes a standing rule to allow registry.example.org — exact host.");
+});
+
+// A client the backend could not place can be granted nothing that outlives its request,
+// so its card is drawn with those buttons off. Each way a resolve can fail and leave the
+// card pending gives back the once buttons alone.
+for (const [how, answered, message] of [
+  ["a conflict 409", { status: 409, json: { conflict: true, detail: "rule exists" } },
+   /^rule exists$/],
+  ["a 500", { status: 500, json: { detail: "store unavailable" } },
+   /^could not resolve: store unavailable$/],
+  ["a dropped request", { abort: true }, /^request failed: /],
+]) {
+  test(`after ${how} an unclassified card's withheld buttons stay off`, TIMEOUT,
+       async t => {
+    const { page, helpers, sent, click } = await approvals(t, {
+      answer: (method, path) =>
+        method === "POST" && path === "/approvals/egress-unplaced/resolve"
+          ? answered : null });
+    await helpers.push([{ ...backend.HOLDS[0], id: "egress-unplaced",
+                          client_class: null, persistable: false, leasable: false }]);
+    await helpers.settle();
+    const card = page.locator('#pending .card[data-id="egress-unplaced"]');
+    const enabled = () => card.locator(".actions button").evaluateAll(
+      bs => bs.filter(b => !b.disabled).map(b => b.dataset.action).sort());
+    assert.deepEqual(await enabled(), ["allow_once", "deny_once"]);
+    await click(card.locator('button[data-action="deny_once"]'));
+    assert.deepEqual(sent.map(s => s.body), [{ action: "deny_once" }]);
+    assert.match(await text(card.locator(".cardmsg")), message);
+    assert.deepEqual(await enabled(), ["allow_once", "deny_once"]);
+  });
+}
 
 test("Escape backs out of the persist panel and sends nothing", TIMEOUT, async t => {
   const { egress, sent, click, helpers } = await approvals(t);

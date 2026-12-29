@@ -2672,6 +2672,47 @@ launch directory), and plain `agy` driven in a PTY inside a scratch git repo
 newly trusted workspace at the end and keeps existing non-existent entries in their
 original order rather than sorting or pruning them.
 
+**`mcp(gateway/*)` in plain `agy` (agy 1.6.4, 2026-12-29).** Measured in
+`antigravity-sandbox` (`agy --version` -> `1.6.4`), plain interactive `agy` without
+`--dangerously-skip-permissions`, using an isolated temporary `HOME` with
+`antigravity-oauth-token`, `credential-user-scope` and `mcp_config.json` copied mode
+`0600`, a scratch git workspace in `trustedWorkspaces`, driven via PTY, and
+onboarded once with telemetry unchecked:
+
+- *Control (`permissions.allow: ["read_file(/refs)"]`).* Prompting plain `agy` to
+  call `tasks__repos` produced the local permission prompt (`Allow calling this
+  tool?`, options `1. Yes, allow tool call` through `6. No, and always deny tool
+  'gateway/tasks__repos' (Persist to settings.json)`).
+- *With `mcp(gateway/*)` (`permissions.allow: ["read_file(/refs)",
+  "mcp(gateway/*)"]`).* Prompting plain `agy` to call `tasks__repos` ran with no
+  local prompt (`Allow calling this tool?` did not appear) and returned the
+  registry's repo list; the transcript confirmed the MCP tool call completed in
+  ~1 s and the model replied with the list. Prompting plain `agy` to run
+  `echo PROBE_446` via `run_command` still produced the local permission prompt
+  (`Requesting permission for: echo PROBE_446` / `Run this command?`). After exiting
+  cleanly with `/exit`, `~/.gemini/antigravity-cli/settings.json` kept
+  `"permissions": {"allow": ["read_file(/refs)", "mcp(gateway/*)"]}`,
+  `"enableTerminalSandbox": false`, `"agentMode": ""`, `"statusLine"`, and
+  `"trustedWorkspaces"`.
+- *Held call (2026-12-29).* In a follow-up run with the same isolated setup
+  (plain interactive `agy` without `--dangerously-skip-permissions`, `agy 1.6.4`,
+  `permissions.allow: ["read_file(/refs)", "mcp(gateway/*)"]`, PTY watched via
+  `transcript.jsonl`), prompting plain `agy` to call
+  `mcp-github__create_pull_request` (`owner="acme"`, `repo="widgets"`,
+  `head="probe-446"`, `base="main"`, `title="probe 446"`), then `resume_tool_call`
+  (`wait_seconds=0`), then `withdraw_tool_call`: `Allow calling this tool?` never
+  appeared on the PTY (`saw_prompt_ui=False`); `mcp-github__create_pull_request` was
+  held by the gateway and returned a `resume_token` (nothing ran);
+  `resume_tool_call` with
+  `wait_seconds=0` ran without a local prompt and returned `"Still waiting on a
+  human"`; `withdraw_tool_call` ran without a local prompt (returning `"A human
+  refused this request, so there was nothing left to withdraw"` because the operator
+  denied the card in the approval UI first). After `/exit`,
+  `~/.gemini/antigravity-cli/settings.json` kept `"permissions": {"allow":
+  ["read_file(/refs)", "mcp(gateway/*)"]}`, `"agentMode": ""`, `"statusLine"`, and
+  `"trustedWorkspaces"`; this run's rewrite dropped `"enableTerminalSandbox": false`,
+  as in the `1.5.16` and `1.5.31` entries above.
+
 ## Encrypted MCP secrets on tmpfs: host check on the reference machine
 
 On 2026-12-10 the maintainer ran the host check for #452 on the reference machine

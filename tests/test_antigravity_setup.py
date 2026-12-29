@@ -24,7 +24,7 @@ import time
 import unittest
 from pathlib import Path
 
-from _loader import load_task_registry
+from _loader import load_protocol, load_task_registry
 
 ROOT = Path(__file__).resolve().parents[1]
 TIER = ROOT / "antigravity-sandbox"
@@ -157,7 +157,7 @@ class HookTests(_Boot):
             self.assertIn("Operator settings -> merged: permissions, agentMode\n", proc.stdout)
             doc = json.loads(settings.read_text())
             self.assertEqual(doc["permissions"]["allow"],
-                             ["read_file(/refs)", "read_file(/data)"])
+                             ["read_file(/refs)", "mcp(gateway/*)", "read_file(/data)"])
             self.assertEqual(doc["agentMode"], "auto")
             self.assertIn("statusLine", doc)
             self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
@@ -448,8 +448,10 @@ class SettingsTests(unittest.TestCase):
         self.assertIs(self.SETTINGS["enableTerminalSandbox"], False)
         self.assertEqual(self.SETTINGS["agentMode"], "")
 
-    def test_the_only_rule_is_the_refs_read_allow(self):
-        self.assertEqual(self.SETTINGS["permissions"], {"allow": ["read_file(/refs)"]})
+    def test_the_only_rules_are_refs_and_gateway(self):
+        self.assertEqual(
+            self.SETTINGS["permissions"],
+            {"allow": ["read_file(/refs)", f"mcp({load_protocol().SERVER_NAME}/*)"]})
 
     def test_the_status_line_is_the_baked_script(self):
         # Where the Dockerfile bakes it is held in tests/test_sandbox_wiring.py.

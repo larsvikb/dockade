@@ -34,6 +34,10 @@ set -euo pipefail
 #       a read_file allow on /refs — the reference mounts read without an ask, as
 #         in every tier (DESIGN.md, "Reference mounts"); the mount's `:ro` is what
 #         keeps them read-only.
+#       mcp(gateway/*) in permissions.allow — removes plain agy's duplicate local
+#         prompt on gateway MCP calls while the gateway keeps auditing and
+#         enforcing allow/ask/deny per tool; mistake-prevention only, not
+#         containment.
 #       statusLine — the status line Claude's tier shows, from the root-owned
 #         /etc/antigravity/statusline.sh (sandbox-common/statusline.sh), which
 #         makes no network call. Cosmetic, as in claude-sandbox.

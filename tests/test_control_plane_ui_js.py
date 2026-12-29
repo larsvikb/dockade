@@ -1592,7 +1592,10 @@ console.log(JSON.stringify({
           // class — which is not a collision, because uniqueness is the pair.
           conflict: m.editPreview(rule, "evil.example", "allow",
             [rule, { id: 9, pattern: "evil.example", action: "block",
-                     client_class: "sandbox" }]),
+                     client_class: "sandbox", source: "operator" }]),
+          seed_conflict: m.editPreview(rule, "pypi.org", "block",
+            [rule, { id: 9, pattern: "pypi.org", action: "allow",
+                     client_class: "sandbox", source: "seed" }]),
           other_class: m.editPreview(rule, "evil.example", "allow",
             [rule, { id: 9, pattern: "evil.example", action: "block",
                      client_class: "mcp" }]),
@@ -3624,9 +3627,18 @@ class PageScriptTests(unittest.TestCase):
 
     def test_an_edit_onto_another_rule_is_a_conflict_and_not_a_merge(self):
         edit = self.probe["saturation"]["edit"]
-        self.assertFalse(edit["conflict"]["ok"])
-        self.assertTrue(edit["conflict"]["conflict"])
-        self.assertIn("Revoke", edit["conflict"]["text"])
+        # A seed rule cannot be revoked here, so a clash with one says how it changes.
+        for key, held, fix in (
+                ("conflict", "evil.example is already a standing BLOCK",
+                 "Revoke one of them first, or write a different pattern."),
+                ("seed_conflict", "pypi.org is already a standing ALLOW",
+                 f"{SEED_RULE_CHANGE} Or write a different pattern.")):
+            with self.subTest(key=key):
+                self.assertFalse(edit[key]["ok"])
+                self.assertTrue(edit[key]["conflict"])
+                self.assertEqual(edit[key]["text"],
+                                 f"{held} rule for sandbox, and nothing here merges two "
+                                 f"rules. {fix}")
         # And the same pattern in ANOTHER class is not one — uniqueness is the pair.
         self.assertTrue(edit["other_class"]["ok"])
         self.assertFalse(edit["other_class"]["conflict"])

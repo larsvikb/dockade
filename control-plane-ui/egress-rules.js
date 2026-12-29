@@ -225,10 +225,12 @@ export function editPreview(rule, pattern, action, rules) {
     r => r && String(r.id) !== String(rule.id) && r.pattern === p
       && (r.client_class || "") === clientClass) || null;
   if (clash) {
+    const fix = clash.source === "seed"
+      ? `${SEED_RULE_CHANGE} Or write a different pattern.`
+      : "Revoke one of them first, or write a different pattern.";
     return { ...base, conflict: true,
              text: `${p} is already a standing ${String(clash.action).toUpperCase()} `
-                 + `rule for ${clientClass}, and nothing here merges two rules. Revoke `
-                 + `one of them first, or write a different pattern.` };
+                 + `rule for ${clientClass}, and nothing here merges two rules. ${fix}` };
   }
   const subject = wild
     ? `${p} — that host and every subdomain of it, including ones that have never `

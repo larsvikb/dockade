@@ -341,7 +341,7 @@ const owner = {
   "grants.js": ["liveGrants", "grantStateText", "grantsNote"],
   "status.js": ["auditStatus", "rulesStatus", "toolRulesStatus", "toolPinsStatus",
                 "leasesStatus", "repoRulesStatus", "repoLeasesStatus"],
-  "list-status.js": ["pollStatus", "renderListStatus"],
+  "list-status.js": ["pollStatus", "renderListStatus", "answerOrder"],
   "escape.js": ["escapeNonAscii", "isHidden"],
   "holds.js": ["renderableHolds", "diffPending", "shouldSweep", "grantedStep",
                "toolRemaining", "toolOutcomeMessage", "pinPreview",
@@ -1820,6 +1820,26 @@ console.log(JSON.stringify({
     // whole rather than having labels picked out of it.
     not_leading: m.shortActor("unrecorded peer=10.9.9.9 via-ui=10.9.9.8"),
   },
+  // Each read's checks, in the order they are made: true is overtaken.
+  answer_order: (() => {
+    const reads = (n, order = m.answerOrder()) => Array.from({ length: n }, () => order());
+    const asked = (() => { const [a, b, c] = reads(3); return [a(), b(), c()]; })();
+    const late = (() => { const [a, b, c] = reads(3); return [b(), a(), c()]; })();
+    const repeated = (() => { const [a, b] = reads(2); return [b(), b(), a(), a()]; })();
+    const after = (() => {
+      const order = m.answerOrder();
+      const [a] = reads(1, order);
+      const first = a();
+      const [b, c] = reads(2, order);
+      return [first, c(), b()];
+    })();
+    const tables = (() => {
+      const [a] = reads(1);
+      const [, y] = reads(2);
+      return [y(), a()];
+    })();
+    return { asked, late, repeated, after, tables };
+  })(),
 }));
 """
 
@@ -4185,6 +4205,23 @@ class PageScriptTests(unittest.TestCase):
                 self.assertEqual(r[junk], 1)
         self.assertEqual(self.probe["saturation"]["repeats"]["no_row"], 1)
 
+    def test_answers_in_the_order_asked_are_all_used(self):
+        # The first while later reads are out: dropping it for that would freeze a list
+        # whose answers are slower than its poll.
+        self.assertEqual(self.probe["answer_order"]["asked"], [False, False, False])
+
+    def test_an_answer_a_later_read_overtook_is_dropped(self):
+        self.assertEqual(self.probe["answer_order"]["late"], [False, True, False])
+        self.assertEqual(self.probe["answer_order"]["after"], [False, False, True])
+
+    def test_a_reads_check_repeats_its_answer(self):
+        # So a render that throws after the check still lands in the catch as a failure.
+        self.assertEqual(self.probe["answer_order"]["repeated"],
+                         [False, False, True, True])
+
+    def test_two_tables_answer_orders_are_independent(self):
+        self.assertEqual(self.probe["answer_order"]["tables"], [False, False])
+
     def test_an_empty_list_and_a_failed_poll_no_longer_look_alike(self):
         """The filed defect, and the reason a bare empty state would not have fixed
         it. The header cannot disambiguate these either: `conn` reports the SSE
@@ -5933,6 +5970,69 @@ class McpRefreshSourceTests(unittest.TestCase):
         self.assertNotEqual(lookup, -1)
         self.assertLess(refreshed, guard.start())
         self.assertLess(guard.end(), lookup)
+
+
+class OvertakenAnswerSourceTests(unittest.TestCase):
+    """Every table's read drops an answer a later read overtook (`answerOrder` in
+    `list-status.js`) before it writes anything. The browser tests show the drop; this
+    holds the check's place, since a variable written ahead of it would be drawn later,
+    by something else."""
+
+    #: Reads without the check, each with its reason.
+    EXEMPT: ClassVar[dict[str, str]] = {
+        "refreshAudit": "its reads change with the filter and the page too: task 561",
+    }
+
+    #: From the top of the function to the check, comments and layout aside: nothing is
+    #: written but locals.
+    ASK_TO_CHECK = re.compile(
+        r"(?:let \w+(?:, \w+)*; )?"
+        r"const overtaken = (?P<order>\w+)\(\); "
+        r"try \{ "
+        r'const res = await fetch\("[^"]+"\); '
+        r"if \(!res\.ok\) throw new Error\(String\(res\.status\)\); "
+        r"(?P<parsed>(?:const )?\w+) = await res\.json\(\); "
+        r"if \(overtaken\(\)\) return; ")
+
+    def setUp(self):
+        self.reads = {
+            (module, name): _fn_body(js, f"{name}()", "")
+            for module, js in _module_texts().items()
+            for name in sorted(_exports(js)) if re.match(r"refresh[A-Z]", name)
+        }
+
+    def test_the_exemptions_are_reads_the_page_has(self):
+        self.assertLessEqual(set(self.EXEMPT), {name for _, name in self.reads})
+        self.assertGreater(len(self.reads), len(self.EXEMPT))
+
+    def test_each_read_checks_before_it_writes_and_first_in_its_catch(self):
+        orders = []
+        for (module, name), body in self.reads.items():
+            if name in self.EXEMPT:
+                continue
+            with self.subTest(read=name):
+                flat = " ".join(_code(body).split())
+                asked = self.ASK_TO_CHECK.match(flat)
+                self.assertIsNotNone(
+                    asked, f"{name} must take its check, then parse into a local, then "
+                           f"drop an overtaken answer before it writes anything")
+                parsed = asked["parsed"]
+                if not parsed.startswith("const "):
+                    self.assertRegex(flat, rf"^let (?:\w+, )*{parsed}\b[^;]*;",
+                                     f"{name} must parse its answer into a local")
+                self.assertNotRegex(flat[asked.end():], r"\bawait\b",
+                                    f"{name} must not wait after its check: a newer "
+                                    f"answer could be drawn meanwhile, then overwritten")
+                _, catch_body, _ = _poll_parts(body)
+                self.assertEqual(catch_body.splitlines()[0],
+                                 "    if (overtaken()) return;",
+                                 f"{name} must drop an overtaken failure first")
+                self.assertRegex(
+                    _module_texts()[module],
+                    rf"(?m)^const {asked['order']} = answerOrder\(\);$")
+                orders.append((module, asked["order"]))
+        self.assertEqual(len(orders), len(set(orders)),
+                         "two tables share one order, so each drops the other's answers")
 
 
 class FailedFlagRendererSourceTests(unittest.TestCase):

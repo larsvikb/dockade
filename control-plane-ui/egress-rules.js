@@ -11,7 +11,7 @@
  */
 
 import { html, setHtml } from "./dom.js";
-import { renderListStatus } from "./list-status.js";
+import { answerOrder, renderListStatus } from "./list-status.js";
 import { rulesStatus } from "./status.js";
 import { fmtStamp } from "./time.js";
 
@@ -306,6 +306,7 @@ let policyUnseen = false;  // policy changed while another view was showing
 // in list-status.js says what each pair means on screen).
 let rulesLoaded = false;
 let rulesFailed = false;
+const askRules = answerOrder();
 let rulesById = new Map();
 // Populated by refreshConfig in app.js, through receiveClientClasses, not by the
 // rules table: a class with no rules yet is exactly the one an operator most needs
@@ -322,6 +323,7 @@ function renderRulesStatus(rowCount) {
 
 export async function refreshRules() {
   let rows;
+  const overtaken = askRules();
   try {
     const res = await fetch("/api/egress/rules");
     // `res.ok` checked, not just the parse: a 4xx/5xx body would otherwise flow
@@ -329,6 +331,7 @@ export async function refreshRules() {
     // into something that renders as an empty but SUCCESSFUL policy.
     if (!res.ok) throw new Error(String(res.status));
     rows = await res.json();
+    if (overtaken()) return;
     // Inside the try, and before anything below the catch: a render that throws
     // (`html` refusing a value) is a failed refresh like any other, and leaves the
     // signature, the counts and `rulesById` describing the rows still on screen.
@@ -361,6 +364,7 @@ export async function refreshRules() {
           <td>${control}</td></tr>`;
     })}`);
   } catch (e) {
+    if (overtaken()) return;
     // A failed refresh keeps the rows and SAYS SO, rather than swallowing it as
     // "transient; next poll retries" — which it is, right up until it is not.
     // Three things stop here and none of them looked stopped: the table kept

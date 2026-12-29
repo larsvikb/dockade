@@ -2,7 +2,8 @@
 /* What a polled list says about itself: empty, stale, or not yet loaded, which render
  * identically and mean different things. One decision (`pollStatus`) and one renderer
  * (`renderListStatus`) for every list on every page, each list supplying only its
- * sentences (the approval page's are control-plane-ui/status.js).
+ * sentences (the approval page's are control-plane-ui/status.js). And which of a list's
+ * overlapping reads may speak for it (`answerOrder`).
  *
  * No DOM at import, so the unit tests import this file under node
  * (tests/test_control_plane_ui_js.py).
@@ -37,4 +38,24 @@ export function renderListStatus(el, s) {
   el.hidden = !s.show;
   el.textContent = s.text;
   el.className = "empty" + (s.level === "warn" ? " warn" : "");
+}
+
+// One list's reads, so that an answer a later read overtook is not drawn over it. Call
+// what this returns as a read is asked, and what that returns once it is answered or has
+// failed: true means a read asked later was answered first, so drop this one.
+//
+// By the order of answers, not "only the latest asked": with answers slower than the
+// poll, every read would have a later one out, and the list would freeze without saying
+// so. A read used and then asked again, as when its render threw, is still not overtaken.
+export function answerOrder() {
+  let asked = 0;
+  let used = 0;
+  return () => {
+    const mine = ++asked;
+    return () => {
+      if (mine < used) return true;
+      used = mine;
+      return false;
+    };
+  };
 }

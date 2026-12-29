@@ -6,7 +6,8 @@
 // and "Reconnect"), the saturation banner (control-plane/DESIGN.md, "Dismissal is
 // server-side, and it is a high-water mark"), and what each list says when its read
 // fails before or after one succeeded, stale vs failed (control-plane-ui/DESIGN.md,
-// "Empty vs. stale, on both polled lists"), the decisions' outage line and rows, for a
+// "Empty vs. stale, on both polled lists"), what stays on screen when an older read
+// answers after a newer one (the same section), the decisions' outage line and rows, for a
 // proxy failing closed (DESIGN.md, "Telling an outage denial from a policy denial"),
 // and the desktop notification: when an arrival raises one, when its hold's leaving
 // closes it, the button that asks for it, and the notice the stream raises once it has
@@ -82,12 +83,15 @@ function litLamps(href) {
 // "<method> <path>", was answered with. A request in `failingReads` is answered 503 for
 // as long as it is listed; a list's write shares its read's path, so the method is part
 // of what is listed.
+// `overtaking` makes the next read of its `request` answer last (`overtake`, below).
 const failingReads = new Set();
+let overtaking = null;
 const UNAVAILABLE = { status: 503, json: { detail: "upstream unavailable" } };
 async function approvalPage(t, { silent = false, hash = "", notify = null,
                                  beforeLoad = () => {} } = {}) {
   backend.reset();
   failingReads.clear();
+  overtaking = null;
   beforeLoad();
   const rulesReads = [];
   const acks = [];
@@ -95,14 +99,20 @@ async function approvalPage(t, { silent = false, hash = "", notify = null,
   const run = await openPage(browser, uiDir, {
     respond: (method, p, body, query) => {
       const request = `${method} ${p}`;
-      const answer = failingReads.has(request)
-        ? UNAVAILABLE : backend.respond(method, p, body, query);
+      const answer = failingReads.has(request) ? UNAVAILABLE
+        : (overtaking?.request === request && overtaking.answers.shift())
+          || backend.respond(method, p, body, query);
       requests.push([request, answer?.status]);
       if (method === "GET" && p === "/api/egress/rules") rulesReads.push(answer?.status);
       if (method === "POST" && p === "/api/saturation/ack") acks.push(body);
       return answer;
     },
-    answeredLast: backend.answeredLast,
+    answeredLast: (method, p) => {
+      if (overtaking?.request === `${method} ${p}` && !overtaking.held) {
+        return overtaking.held = true;
+      }
+      return backend.answeredLast(method, p);
+    },
   }, { hash });
   t.after(() => run.close());
   const { page, helpers } = run;
@@ -129,8 +139,38 @@ async function approvalPage(t, { silent = false, hash = "", notify = null,
     assert.equal(await page.locator(`#view-${view}`).isHidden(), false);
   };
   const answers = request => requests.filter(([r]) => r === request).map(([, s]) => s);
+  // Two overlapping reads of `request`, the older answered last: `askOlder` asks it,
+  // then `askNewer` whatever leads to the newer, which is answered `newer` and the older
+  // `older`. The older is held before the newer is asked, whatever the network does, and
+  // nothing is answered until both have run. Gives the reads' places in the order asked,
+  // in the order answered, so a test can assert the overtaking happened.
+  const overtake = async (request, { askOlder, askNewer, newer, older }) => {
+    const [method, p] = request.split(" ");
+    const isRead = r => r.method() === method && new URL(r.url()).pathname === p;
+    const asked = [];
+    const answered = [];
+    const onRequest = r => { if (isRead(r)) asked.push(r); };
+    const onResponse = r => {
+      if (isRead(r.request())) answered.push(asked.indexOf(r.request()));
+    };
+    page.on("request", onRequest);
+    page.on("response", onResponse);
+    overtaking = { request, answers: [newer, older], held: false };
+    // The queue's pause, which is all its `navigate` is.
+    await run.queue.navigate(async () => {
+      await askOlder();
+      await run.queue.allHeld();
+      await askNewer();
+      await run.queue.allHeld();
+    });
+    await helpers.settle();
+    overtaking = null;
+    page.off("request", onRequest);
+    page.off("response", onResponse);
+    return answered;
+  };
   return { page, helpers, lamp, conn, streams, silence, tick, act, show, rulesReads,
-           acks, answers };
+           acks, answers, overtake };
 }
 
 const LIVE = ["live", "up"];
@@ -765,6 +805,140 @@ test("the pins whose read on opening Tools fails read stale and keep their rows,
   await show("tools");
   assert.deepEqual(answers(PINS.read), [200, 503, 200]);
   assert.deepEqual(await listState(page, PINS), { status: null, rows: PINS.rows });
+});
+
+// ── an answer a later read overtook ────────────────────────────────────────
+
+// Two reads of one table are out and the older answers last: it is dropped, a list or a
+// failure, and the table keeps what the newer one said (control-plane-ui/DESIGN.md,
+// "Empty vs. stale, on both polled lists"). `was` is the list the page loaded with and
+// the older read answers; `now` is the newer's, one entry fewer, as after a revoke.
+// The decisions are not here: their reads change with the filter and page too.
+const fixture = p => backend.respond("GET", p, null, new URLSearchParams()).json;
+// `module` and `fn` are the page's own read. `rows` is how many `now` draws.
+const OVERTAKEN = [
+  { ...POLICY, module: "egress-rules.js", fn: "refreshRules",
+    was: backend.RULES, now: backend.RULES.slice(1), rows: 1 },
+  // Without files.pythonhosted.org, the cdn.example group: its summary and two members.
+  { ...LIVE_LEASES, module: "leases.js", fn: "refreshLeases",
+    was: fixture("/api/egress/leases"), now: fixture("/api/egress/leases").slice(1),
+    rows: 3 },
+  { ...REPO_RULES_LIST, module: "git.js", fn: "refreshRepoRules",
+    was: backend.REPO_RULES, now: backend.REPO_RULES.slice(1), rows: 1 },
+  { ...REPO_LEASES_LIST, module: "git.js", fn: "refreshRepoLeases",
+    was: [...backend.REPO_LEASES,
+          { ...backend.REPO_LEASES[0], id: 2, repo: "github.com/acme/gadgets" }],
+    now: backend.REPO_LEASES, rows: 1,
+    seed() { backend.setRepoLeases(this.was); } },
+  { name: "servers", read: "GET /api/mcp/servers", view: "tools",
+    status: "servers-empty", body: "servers", module: "mcp.js", fn: "refreshServers",
+    was: fixture("/api/mcp/servers"), now: fixture("/api/mcp/servers").slice(0, 1),
+    rows: 1 },
+  { ...TOOL_RULES, module: "mcp.js", fn: "refreshToolRules",
+    was: fixture("/api/mcp/rules"), now: fixture("/api/mcp/rules").slice(1), rows: 1 },
+  { ...PINS, module: "mcp.js", fn: "refreshToolPins",
+    was: fixture("/api/mcp/pins"), now: fixture("/api/mcp/pins").slice(1), rows: 1 },
+];
+// The page's own instance of the module, asked and not waited for.
+const askRead = (page, { module, fn }) => page.evaluate(
+  async ([m, f]) => { (await import(`/${m}`))[f](); }, [module, fn]);
+const OLDER_ANSWERS = [
+  ["list", was => ({ status: 200, json: was })],
+  ["failure", () => UNAVAILABLE],
+];
+
+for (const list of OVERTAKEN) {
+  for (const [what, older] of OLDER_ANSWERS) {
+    test(`an older ${what} that answers the ${list.name} last is dropped`, TIMEOUT,
+         async t => {
+      const { page, show, overtake, answers } = await approvalPage(t, {
+        beforeLoad: () => { if (list.seed) list.seed(); },
+      });
+      await show(list.view);
+      const before = answers(list.read).length;
+      const ask = () => askRead(page, list);
+      assert.deepEqual(await overtake(list.read, {
+        askOlder: ask, askNewer: ask,
+        newer: { status: 200, json: list.now }, older: older(list.was),
+      }), [1, 0]);
+      assert.deepEqual(answers(list.read).slice(before),
+                       [200, older(list.was).status]);
+      assert.deepEqual(await listState(page, list), { status: null, rows: list.rows });
+    });
+  }
+}
+
+// The inventory has no table of its own: it fills the tool picker, whose note says when
+// it did not refresh, and the servers' credential column.
+const INVENTORY = {
+  read: "GET /api/mcp/inventory", module: "mcp.js", fn: "refreshInventory",
+};
+for (const [what, older] of OLDER_ANSWERS) {
+  test(`an older ${what} that answers the inventory last is dropped`, TIMEOUT, async t => {
+    const { page, show, overtake, answers } = await approvalPage(t);
+    await show("tools");
+    const was = fixture("/api/mcp/inventory");
+    // list_commits gone, and a credential's expiry reported.
+    const now = { "mcp-github": { ...was["mcp-github"],
+                                  tools: ["get_me", "create_pull_request"],
+                                  credential: { expires_at: NOW_S + 86400 } } };
+    const state = async () => ({
+      tools: await page.locator("#toolrule-tool option").evaluateAll(
+        os => os.map(o => o.value).sort()),
+      stale: (await page.locator("#toolrule-note").textContent())
+        .includes("did not refresh"),
+      credential: await page.locator('#servers td[data-cred-server="mcp-github"]')
+        .getAttribute("class"),
+    });
+    assert.deepEqual(await state(), {
+      tools: ["create_pull_request", "get_me", "list_commits"], stale: false,
+      credential: "cred-unknown" });
+    const before = answers(INVENTORY.read).length;
+    const ask = () => askRead(page, INVENTORY);
+    assert.deepEqual(await overtake(INVENTORY.read, {
+      askOlder: ask, askNewer: ask,
+      newer: { status: 200, json: now }, older: older(was),
+    }), [1, 0]);
+    assert.deepEqual(answers(INVENTORY.read).slice(before), [200, older(was).status]);
+    assert.deepEqual(await state(), {
+      tools: ["create_pull_request", "get_me"], stale: false,
+      credential: "cred-valid" });
+  });
+}
+
+// The newer answer is what the page already shows, so nothing changed; drawn, the older
+// would count 2 and mark a change nobody made.
+test("an older rules answer that comes last leaves the Policy badge's count and sets no "
+     + "mark", TIMEOUT, async t => {
+  const { page, overtake } = await approvalPage(t, {
+    beforeLoad: () => backend.setRules(ADDED),
+  });
+  assert.deepEqual(await policyBadge(page), ["3", false]);
+  const ask = () => askRead(page, OVERTAKEN[0]);
+  assert.deepEqual(await overtake(POLICY.read, {
+    askOlder: ask, askNewer: ask,
+    newer: { status: 200, json: ADDED }, older: { status: 200, json: backend.RULES },
+  }), [1, 0]);
+  assert.deepEqual(await policyBadge(page), ["3", false]);
+});
+
+// The operator's own path: the 4 s poll is out when they revoke the block on
+// evil.example, the revoke's re-read answers without it, and the poll last, with it.
+test("a rule revoked while a poll is out does not come back when the poll answers last",
+     TIMEOUT, async t => {
+  const { page, helpers, show, overtake, answers } = await approvalPage(t);
+  await show("policy");
+  helpers.accept();
+  const patterns = () => page.locator("#rules tr td:nth-child(2)").allTextContents();
+  assert.deepEqual(await patterns(), [".pypi.org", "evil.example"]);
+  assert.deepEqual(await overtake(POLICY.read, {
+    askOlder: () => page.clock.runFor(4000),
+    askNewer: () => page.locator('#rules button.revoke[data-rule="2"]').click(),
+    newer: { status: 200, json: backend.RULES.slice(0, 1) },
+    older: { status: 200, json: backend.RULES },
+  }), [1, 0]);
+  assert.deepEqual(answers("POST /api/egress/rules/2/revoke"), [200]);
+  assert.deepEqual(await patterns(), [".pypi.org"]);
 });
 
 // ── the outage line and rows ────────────────────────────────────────────────

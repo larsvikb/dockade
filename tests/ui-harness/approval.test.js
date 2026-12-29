@@ -4,7 +4,8 @@
 // write and what the click then sends, the countdowns, and what a card says once its
 // resolve is answered; and the Tools view's tool rules table, which shows the rules of
 // the server picked in its form, and how the Tools tab's three tables fit a 390 px
-// window; and the notice a saved egress rule edit leaves. ui-diff's oracle is the
+// window; and the notice a saved egress rule edit leaves; and the server edit sent when a
+// newer read overtakes the one made for it. ui-diff's oracle is the
 // previous version of the page; this one's is the fixture in backend.js and the spec in
 // the page's comments, so every expected value below is worked out from those by hand
 // and none is copied from a run.
@@ -1231,19 +1232,31 @@ function bothServers() {
 // The page loaded at the Tools view on a reset backend, its GETs for the paths in `gets`
 // answered from there, every POST under /api/mcp/ recorded in `sent`, and every
 // GET's path in `answered` in the order it was answered. `last` names the GET answered
-// after every other one held.
+// after every other one held. `overtake(path, askOlder, askNewer, newer, older)` has two
+// reads of `path` overlap, the second asked once the first is held: the second is
+// answered first, with the list `newer`, and the first last, with `older`. It gives their
+// places in the order asked, in the order answered.
 async function mcpView(t, { gets = {}, last = null } = {}) {
   backend.reset();
   const sent = [];
   const answered = [];
+  let overtaking = null;
   const run = await openPage(browser, uiDir, {
     respond: (method, path, body, query) => {
       if (method === "GET") answered.push(path);
+      if (method === "GET" && overtaking?.path === path && overtaking.lists.length) {
+        return { status: 200, json: overtaking.lists.shift() };
+      }
       if (method === "POST" && path.startsWith("/api/mcp/")) sent.push({ path, body });
       if (method === "GET" && path in gets) return { status: 200, json: gets[path] };
       return backend.respond(method, path, body, query);
     },
-    answeredLast: (method, path) => method === "GET" && path === last,
+    answeredLast: (method, path) => {
+      if (method === "GET" && overtaking?.path === path && !overtaking.held) {
+        return overtaking.held = true;
+      }
+      return method === "GET" && path === last;
+    },
   }, { hash: "#tools" });
   t.after(() => run.close());
   const { page, helpers } = run;
@@ -1259,7 +1272,31 @@ async function mcpView(t, { gets = {}, last = null } = {}) {
     await page.selectOption("#toolrule-server", server);
     await helpers.settle();
   };
-  return { page, helpers, sent, answered, rows, ruleIds, pick };
+  const overtake = async (path, askOlder, askNewer, newer, older) => {
+    const isRead = r => r.method() === "GET" && new URL(r.url()).pathname === path;
+    const asked = [];
+    const order = [];
+    const onRequest = r => { if (isRead(r)) asked.push(r); };
+    const onResponse = r => {
+      if (isRead(r.request())) order.push(asked.indexOf(r.request()));
+    };
+    page.on("request", onRequest);
+    page.on("response", onResponse);
+    overtaking = { path, lists: [newer, older], held: false };
+    // The queue's pause, which is all its `navigate` is.
+    await run.queue.navigate(async () => {
+      await askOlder();
+      await run.queue.allHeld();
+      await askNewer();
+      await run.queue.allHeld();
+    });
+    await helpers.settle();
+    overtaking = null;
+    page.off("request", onRequest);
+    page.off("response", onResponse);
+    return order;
+  };
+  return { page, helpers, sent, answered, rows, ruleIds, pick, overtake };
 }
 
 const GITHUB_ROWS = [["mcp-github", "get_me", "allow"],
@@ -1440,6 +1477,22 @@ test("disabling from an out-of-date row goes through as the server is now", TIME
   assert.ok((await row.locator("td").allTextContents()).includes(":8082/mcp"));
   await row.locator("button.toggle").click();
   await helpers.settle();
+  assert.deepEqual(asked, []);
+  assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-github/edit", body: {
+    enabled: false, ...MOVED_TARGET, expected_enabled: true, ...MOVED_EXPECTED } }]);
+});
+
+// The toggle reads the server again before it writes (`freshServer`), and another read,
+// asked after that one, answers before it: the edit is built from the newer row.
+test("disabling whose own read a newer one overtook sends the edit from the newer row",
+     TIMEOUT, async t => {
+  const { page, sent, overtake } = await mcpView(t);
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  assert.deepEqual(await overtake("/api/mcp/servers",
+    () => serverRow(page, "mcp-github").locator("button.toggle").click(),
+    () => page.evaluate(async () => { (await import("/mcp.js")).refreshServers(); }),
+    serversWith("mcp-github", MOVED), fixture("/api/mcp/servers")), [1, 0, 2]);
   assert.deepEqual(asked, []);
   assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-github/edit", body: {
     enabled: false, ...MOVED_TARGET, expected_enabled: true, ...MOVED_EXPECTED } }]);

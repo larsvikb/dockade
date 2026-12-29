@@ -233,7 +233,8 @@ mistake-prevention/steering. See [`DESIGN.md`](DESIGN.md) and
 where the firewall cannot see or block them. Claude's is `WebSearch`, read-only and
 consciously left enabled. Not accepted, and still open: a request the agent writes
 itself with the Claude login can have Anthropic fetch a URL or call an MCP server it
-chose. agy's are `search_web`, `read_url_content`, remote agents and remote control,
+chose, and `claude --cloud` starts a cloud session, which runs code on Anthropic's side.
+agy's are `search_web`, `read_url_content`, remote agents and remote control,
 accepted for now with their reach stated. Each tier's table is in [`DESIGN.md` →
 "Server-side execution: accepted governance blind
 spots"](DESIGN.md#server-side-execution-accepted-governance-blind-spots).

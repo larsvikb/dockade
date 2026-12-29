@@ -172,6 +172,12 @@ than restated.
   by. It takes no exploit. Closing it is a choice between costs not yet compared. See
   "Server-side execution: accepted governance blind spots" in `DESIGN.md`.
 
+- **The Claude login can start a cloud session, which runs code outside the sandbox.**
+  `claude --cloud` runs the agent's prompt on an Anthropic-hosted VM, under a network
+  policy dockade does not set, and the agent reads the output back. It takes no exploit.
+  Only `--cloud` is measured; the CLI's other ways to start a remote run are not. See
+  "Server-side execution: accepted governance blind spots" in `DESIGN.md`.
+
 ## Out of scope
 
 These are **known and accepted**, each with its reasoning in a `DESIGN.md` — the

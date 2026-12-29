@@ -356,7 +356,10 @@ class WithholdingTests(unittest.TestCase):
         for case, bad, label in self.cases():
             with self.subTest(case):
                 self.assertEqual(self.surface.publish(self.roster(), self.results(bad)),
-                                 [("mcp-github", "bad", reasons[label])])
+                                 [("mcp-github", "bad",
+                                   f"its description or input schema holds "
+                                   f"{reasons[label]}, which the reply cannot carry. "
+                                   f"Calls to it are still decided by its rule")])
 
     def test_what_is_withheld_is_reported_in_a_stable_order(self):
         # Enumerated in reverse, so the report follows the names, not discovery.
@@ -403,6 +406,57 @@ class WithholdingTests(unittest.TestCase):
                         [])
                     self.assertEqual(self.proxied(),
                                      ["mcp-github__fine", "mcp-jira__search"])
+
+
+class UncallableToolTests(unittest.TestCase):
+    """A server called in revision 2026-07-28 has a tool with invalid `x-mcp-header`
+    annotations left out of the agent's list, as the revision has a client do."""
+
+    MODERN = frozenset({"mcp-github"})
+
+    def setUp(self):
+        self.surface = load_surface()
+
+    @staticmethod
+    def cases() -> dict:
+        deep: dict = {}
+        for _ in range(100_000):
+            deep = {"properties": {"a": deep}}
+        return {
+            "its input schema has an x-mcp-header that is no header name":
+                {"properties": {"a": {"type": "string", "x-mcp-header": "a b"}}},
+            "its input schema is more than 100 schemas deep, too deep to look for "
+            "x-mcp-header in": deep}
+
+    def publish(self, bad: dict, modern: frozenset, action: str = "allow") -> list:
+        return self.surface.publish(
+            WithholdingTests.roster(action),
+            WithholdingTests.results({"description": "Bad.", "inputSchema": bad}),
+            modern)
+
+    def test_it_alone_is_withheld_with_the_reason_and_keeps_its_schema(self):
+        for why, bad in self.cases().items():
+            for action in ("allow", "ask"):
+                with self.subTest(why, action=action):
+                    self.assertEqual(self.publish(bad, self.MODERN, action), [
+                        ("mcp-github", "bad",
+                         f"{why}, which MCP revision 2026-07-28 does not allow. Calls to "
+                         f"it are refused")])
+                    self.assertEqual(WithholdingTests.proxied(self),
+                                     ["mcp-github__fine", "mcp-jira__search"])
+                    self.assertIs(self.surface.served_schema("mcp-github", "bad"), bad)
+
+    def test_any_other_server_keeps_it(self):
+        bad = next(iter(self.cases().values()))
+        for modern in (frozenset(), frozenset({"mcp-jira"})):
+            with self.subTest(modern):
+                self.assertEqual(self.publish(bad, modern), [])
+                self.assertIn("mcp-github__bad", WithholdingTests.proxied(self))
+
+    def test_a_valid_annotation_stays_in_the_listing(self):
+        good = {"properties": {"a": {"type": "string", "x-mcp-header": "Region"}}}
+        self.assertEqual(self.publish(good, self.MODERN), [])
+        self.assertIn("mcp-github__bad", WithholdingTests.proxied(self))
 
 
 class NativeToolTests(unittest.TestCase):

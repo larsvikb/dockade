@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 
+import modern
 import protocol
 
 #: What joins a server name to a tool name in what the agent sees. The agent talks to
@@ -193,10 +194,12 @@ NATIVE_TOOLS = [{
         "required": ["resume_token"]}}]
 
 
-def curate(roster: list[dict], enumerated: dict[str, list[dict]]
+def curate(roster: list[dict], enumerated: dict[str, list[dict]],
+           modern_servers: frozenset[str] = frozenset()
            ) -> tuple[list[dict], list[tuple[str, str, str]]]:
     """The `tools/list` payload: every ruled-and-present tool, under its exposed name;
-    and ``(server, tool, why)`` for each such tool withheld as unsendable.
+    and ``(server, tool, why)`` for each such tool withheld, ``why`` a clause that also
+    says what becomes of a call to it.
 
     ``roster`` is the control plane's answer — enabled servers and their rules.
     ``enumerated`` is what each server said when the gateway dialled it. BOTH are
@@ -227,7 +230,15 @@ def curate(roster: list[dict], enumerated: dict[str, list[dict]]
     one"), so taking a server's sendable tools with it buys no safety, and a repaired
     schema would be one the server never published. Execution reads the unfiltered
     enumeration, so a withheld tool keeps its schema and a call to it is decided by
-    its rule."""
+    its rule.
+
+    AND ONLY IF CALLABLE. ``modern_servers`` are called in MCP revision 2026-07-28, where
+    a client must leave out a tool whose `x-mcp-header` annotations break the rules
+    (``modern.annotations``). A call to one is decided by its rule and, if that lets it
+    through, refused by ``execute._run`` for the same reason, unsent. Asked first, since
+    it also refuses a schema too deep to look through. The operator's inventory is not
+    made here and keeps the tool, so its rule never reads as one for a tool the server
+    lacks."""
     listing, withheld = [], []
     for entry in roster:
         server = entry.get("server") or ""
@@ -242,9 +253,19 @@ def curate(roster: list[dict], enumerated: dict[str, list[dict]]
                                       if action == "ask" else description),
                       "inputSchema": tool.get("inputSchema") or {"type": "object"}}
             try:
+                if server in modern_servers:
+                    modern.annotations(served["inputSchema"])
                 protocol.encode(served)
+            except modern.Unmirrorable as exc:
+                withheld.append((server, tool["name"],
+                                 f"{exc}, which MCP revision {modern.VERSION} does not "
+                                 f"allow. Calls to it are refused"))
+                continue
             except ValueError as exc:
-                withheld.append((server, tool["name"], _unsendable(exc)))
+                withheld.append((server, tool["name"],
+                                 f"its description or input schema holds "
+                                 f"{_unsendable(exc)}, which the reply cannot carry. "
+                                 f"Calls to it are still decided by its rule"))
                 continue
             listing.append(served)
     return sorted(listing, key=lambda tool: tool["name"]), sorted(withheld)
@@ -275,9 +296,10 @@ _LISTING: list[dict] = []
 _SERVERS: dict[str, dict] = {}
 
 
-def publish(roster: list[dict], results: list[dict]) -> list[tuple[str, str, str]]:
+def publish(roster: list[dict], results: list[dict],
+            modern_servers: frozenset[str] = frozenset()) -> list[tuple[str, str, str]]:
     """Record what this reconcile saw and rebuild the listing from it. Returns what
-    ``curate`` withheld as unsendable, for the caller to tell the operator.
+    ``curate`` withheld, for the caller to tell the operator.
 
     A server that could not be enumerated KEEPS its previous tools. The alternative —
     an unreachable server emptying out of the listing — would make a restarting
@@ -302,7 +324,7 @@ def publish(roster: list[dict], results: list[dict]) -> list[tuple[str, str, str
         if "tools" in result:
             enumerated[result["server"]] = result["tools"]
     # Built before either name is rebound, so a raise cannot leave the two out of step.
-    listing, withheld = curate(roster, enumerated)
+    listing, withheld = curate(roster, enumerated, modern_servers)
     _ENUMERATED = enumerated
     _LISTING = listing
     # The roster itself, kept because EXECUTION needs the auth descriptor and the

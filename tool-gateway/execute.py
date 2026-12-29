@@ -49,6 +49,11 @@ their size and hash and the dial's duration, and the gateway's own content file 
 the body — `outcomes.py` says where each goes and why), and returns them in a
 `protocol.EncodedResult` that `protocol.encode` splices verbatim into the reply. A
 server's own `resultType` is dropped first: `agent_modern.py` writes the gateway's.
+
+IN WHICH REVISION A SERVER IS CALLED is discovery's finding, never this module's: one
+``sessions.modern_servers`` names gets the call in the envelope of 2026-07-28, any other
+the request it always got. Whatever a call meets, it is sent ONCE, a refusal the spec
+would have a client correct and send again included: an approval buys one call.
 """
 from __future__ import annotations
 
@@ -67,6 +72,7 @@ from collections.abc import Callable
 import discovery
 import gateway_settings
 import held
+import modern
 import outcomes
 import protocol
 import surface
@@ -357,6 +363,71 @@ def parse_call(message: dict) -> tuple[dict, str]:
     return result, "tool-error" if result.get("isError") is True else "ok"
 
 
+def _post_enveloped(entry: dict, message: dict,
+                    deadline: discovery.Deadline) -> dict:
+    """The response to ``message``, a `tools/call`, sent once in revision 2026-07-28. An
+    error the server put in a 4xx is a response like any other: that is where the revision
+    has it put a request it rejects.
+
+    Raises ``DiscoveryError``, having sent nothing, for a call the envelope cannot carry:
+    the tool has no known schema, so which arguments its server wants in headers is not
+    known, or ``modern.enveloped`` refuses its schema or one of those arguments."""
+    schema = surface.served_schema(entry["server"], message["params"]["name"])
+    if schema is None:
+        raise discovery.DiscoveryError(
+            "nothing was sent, because the gateway has no schema for this tool to tell "
+            "which arguments its server wants repeated in headers")
+    try:
+        sent, headers = modern.enveloped(message, discovery.sessions.CLIENT_INFO, schema)
+    except modern.Unmirrorable as exc:
+        raise discovery.DiscoveryError(
+            f"nothing was sent, and sending the same call again will fail the same way: "
+            f"{exc}") from exc
+    try:
+        return discovery.post(entry, sent, deadline, headers)
+    except discovery.DiscoveryError as exc:
+        if exc.refusal is None:
+            raise
+        return {"error": exc.refusal}
+
+
+def _judged(result: dict, status: str) -> tuple[dict, str]:
+    """A result of a call in revision 2026-07-28, and its status, once what only that
+    revision puts in one is read and taken out.
+
+    `input_required` is a server that stopped to ask: the gateway declares no way to
+    answer and makes no second request, so it is an error result that repeats nothing the
+    server asked. Any other type but `complete` is one the spec has a client call invalid.
+
+    The server's name and version in `_meta` go, or a card would call every result of a
+    call run first partial (``_view``). A `structuredContent` that is no object becomes a
+    text block, as JSON: a client on an earlier revision takes only an object there, and a
+    result held for a client on one revision can be released to it on the other. One that
+    cannot be encoded stays, for ``recorded`` to refuse with its reason."""
+    kind = result.get("resultType", modern.COMPLETE)
+    if kind == modern.INPUT_REQUIRED:
+        return text_result(
+            "the server did not finish the call and asked for a further round trip, "
+            "which the gateway does not make. The call may have partly run.",
+            is_error=True), "tool-error"
+    if kind != modern.COMPLETE:
+        raise discovery.DiscoveryError(
+            "the call was sent and may have run, but its result is of a type the gateway "
+            "does not know")
+    meta = result.get("_meta")
+    if isinstance(meta, dict) and modern.META_SERVER in meta:
+        del meta[modern.META_SERVER]
+        if not meta:
+            del result["_meta"]
+    if not isinstance(result.get("structuredContent", {}), dict) \
+            and isinstance(result.setdefault("content", []), list):
+        with contextlib.suppress(ValueError, RecursionError):
+            text = protocol.encode(result["structuredContent"]).decode()
+            result["content"].append({"type": "text", "text": text})
+            del result["structuredContent"]
+    return result, status
+
+
 def _unencodable(exc: Exception) -> str:
     """The `why` for ``_unsendable`` when ``exc`` is what ``protocol.encode`` raised."""
     # `UnicodeEncodeError` first: it is a `ValueError`.
@@ -380,7 +451,8 @@ def _unsendable(status: str, why: str,
     Fixed sentences that never quote the result, so the substitute is encodable by
     construction. Not repaired and delivered instead: escaping or nulling the bad
     values, or reshaping the content, would hand the agent content the server did not
-    send. A server's own result can fail either way, and an rpc-error text quoting a
+    send. (``_judged`` moves one valid value to where every client reads it, and changes
+    none.) A server's own result can fail either way, and an rpc-error text quoting a
     server's string error can fail to encode (every other result is fixed text or
     carries no server-supplied string). Only a server's own result RAN, which the
     agent must hear: an approved write that landed is otherwise taken for one that did
@@ -414,10 +486,11 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
     The outcome audit lives HERE for the same reason, and it is what makes the record
     complete rather than best-effort: every path that runs a tool call passes through
     this function, so there is no way to run one without writing how it went. Every
-    RETURN below is audited, including the two that never reach the wire — a spent grant
-    that produced nothing is the gap this exists to close, so it cannot be the one case
-    that goes unrecorded. (``resume`` records the third such path, where the claim
-    succeeded and the approved arguments would not parse.)
+    RETURN below is audited, including those that never reach the wire (a server off the
+    roster, a call refused before it was sent) — a spent grant that produced nothing is
+    the gap this exists to close, so it cannot be the one case that goes unrecorded.
+    (``resume`` records one more such path, where the claim succeeded and the approved
+    arguments would not parse.)
 
     ``client``, ``resume_token``, ``call_token`` and ``disposition`` are carried only for
     that record — nothing about the call itself reads them. A ``resume_token`` marks a
@@ -427,7 +500,8 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
     caller holds rather than returns.
 
     The ARGUMENTS are the caller's to get right, and are sent as given: a default
-    substituted here would run something other than what the approval card showed. On
+    substituted here would run something other than what the approval card showed. A
+    header can repeat some of them (``modern.enveloped``) and changes none. On
     the resumption path they are the ones the human read, handed back by the claim
     rather than replayed from anything the agent sent."""
     # The record describes the result returned, on every path: its size, hash and
@@ -491,25 +565,30 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
             "transport-error",
             f"{server} is not on the gateway's current roster or its roster entry "
             f"could not be read")
+    # Asked once, so the reply is read in the revision the call was sent in.
+    enveloped = server in discovery.sessions.modern_servers()
     started = time.monotonic()
     try:
-        response = discovery.post(
-            entry,
-            {"jsonrpc": "2.0", "method": "tools/call",
-             "params": {"name": tool, "arguments": arguments}},
-            deadline=discovery.Deadline(CALL_TIMEOUT))
-        result, status = parse_call(response)
+        message = {"jsonrpc": "2.0", "method": "tools/call",
+                   "params": {"name": tool, "arguments": arguments}}
+        deadline = discovery.Deadline(CALL_TIMEOUT)
+        if enveloped:
+            result, status = _judged(
+                *parse_call(_post_enveloped(entry, message, deadline)))
+        else:
+            result, status = parse_call(
+                discovery.post(entry, message, deadline=deadline))
         # The gateway's to say, per revision: kept, a 2026-07-28 reply would hold two, and
         # the recorded hash would depend on it.
         result.pop("resultType", None)
     except discovery.DiscoveryError as exc:
-        # No usable reply FROM the server (unreached, lost after the connect, HTTP
-        # error, an answer that is not an MCP reply, timed out, or too large), told
-        # apart from a failure reported BY it. `exc.kind` carries whether it was
-        # `timeout`, `too-large` or `transport-error`; a `timeout` or `too-large` call
-        # may have landed upstream, and a `transport-error` after the connect may have
-        # landed too, with its reason saying so, whereas a refused connection cannot
-        # have.
+        # No usable reply FROM the server (never sent, unreached, lost after the
+        # connect, HTTP error, an answer that is not an MCP reply or of no type the
+        # gateway knows, timed out, or too large), told apart from a failure reported BY
+        # it. `exc.kind` carries whether it was `timeout`, `too-large` or
+        # `transport-error`; a `timeout` or `too-large` call may have landed upstream,
+        # and a `transport-error` after the connect may have landed too, with its reason
+        # saying so, whereas a refused connection cannot have.
         return recorded(
             text_result(f"could not call {tool} on {server}: {exc}", is_error=True),
             exc.kind, str(exc))

@@ -1016,6 +1016,29 @@ Measured 2026-11-21 in the tier-1 sandbox, against the reference Python SDK (PyP
 The spec says a server SHOULD answer a sessionless request with a 400, not that it
 must, so another server may refuse it another way.
 
+## The reference SDK's servers and MCP revision 2026-07-28
+
+Measured 2026-12-29 in the tier-1 sandbox (Python 3.13.5) on loopback, against the
+reference Python SDK's streamable-HTTP server, PyPI `mcp` 2.4.1 and 1.30.0, its own
+`Host` check off. One tool annotated a string and an integer argument with
+`x-mcp-header`. The requests came from the gateway's modules (`discovery.reconcile`,
+`execute._run`) except where curl is named.
+
+- **2.4.1, stateful:** `tools/list` with no session got 400, and the same request in the
+  envelope of 2026-07-28 got 200 with no session. Calls in the envelope got 200, their
+  arguments "Grüße" with a line break and a forged header after it, and text shaped like
+  the Base64 marker, each arriving as sent. `42.0` with the header `42` was accepted.
+- **2.4.1, stateless:** the request with no envelope got 200, for the list and for calls.
+- **1.30.0, stateful:** the envelope got 400, then `initialize` and a session worked. Its
+  refusal is JSON-RPC -32600 "Bad Request: Missing session ID" under the id
+  `"server-error"`, not the request's (curl).
+- **2.4.1's refusals** (curl) carry the request's id, as `application/json`: a missing
+  `Mcp-Param-*` header 400 with -32020, an unknown version 400 with -32022 and
+  `supported` `["2026-07-28"]` alone, though it serves the handshake too, and an unknown
+  method 404 with -32601.
+
+No server that speaks only 2026-07-28 was tried.
+
 ## What one tool reply costs the tool gateway in memory, by shape
 
 The figures behind the tool gateway's settable memory cap (DESIGN.md, "Resource limits —
@@ -1183,7 +1206,8 @@ included, are single readings too.
 **Where the extra memory probably goes, read from source at both tags and not
 profiled.** v2.x's diff handler returns the diff twice, as the text block and as typed
 output. The Go SDK marshals the typed copy into structured content, and the server
-then drops it for a client on a protocol older than 2026-07-28, which the gateway is.
+then drops it for a client on a protocol older than 2026-07-28, which the gateway is to a
+server that answers it without a session.
 v1.12.2 returned the text alone.
 
 **The v1.12.2 run's environment line above contradicts its own surface.** It records
@@ -1217,10 +1241,11 @@ instead says so. Memory is in the section above.
   9 rules for this server, all for listed tools, and its one pin, on
   `create_pull_request`, had not moved.
 - **Header annotations and calls.** `x-mcp-header` is on all 82 `owner` and `repo` fields.
-  The gateway sends no `Mcp-Param-*` header, and `get_file_contents` and `list_commits`
-  succeeded through it. So v2.0.2's check that such headers equal the body
-  (github/github-mcp-server#3454, read) does not refuse a call without them. That check
-  also bears on whether a header can override the body, which was not measured.
+  The gateway sends no `Mcp-Param-*` header to a server that answers without a session,
+  as this one does, and `get_file_contents` and `list_commits` succeeded through it. So
+  v2.0.2's check that such headers equal the body (github/github-mcp-server#3454, read)
+  does not refuse a call without them. That check also bears on whether a header can
+  override the body, which was not measured.
 - **The server issues no session and serves the gateway no output schema.** It answered
   `tools/list` sessionless, with `outputSchema` on none of the 48 tools. v2.0.0
   advertises them only to clients on protocol 2026-07-28 or later (read).

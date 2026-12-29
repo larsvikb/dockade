@@ -210,6 +210,7 @@ class ReconcilePacingTests(unittest.TestCase):
             entry_fault = staticmethod(load_discovery().entry_fault)
             sessions = types.SimpleNamespace(
                 retire=staticmethod(lambda _roster: None),
+                modern_servers=staticmethod(frozenset),
                 end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
@@ -324,6 +325,7 @@ class ReconcileSurvivalTests(unittest.TestCase):
             entry_fault = staticmethod(load_discovery().entry_fault)
             sessions = types.SimpleNamespace(
                 retire=staticmethod(lambda _roster: None),
+                modern_servers=staticmethod(frozenset),
                 end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
@@ -496,6 +498,7 @@ class ServerTextInTheReportTests(unittest.TestCase):
             format_report = staticmethod(real.format_report)
             sessions = types.SimpleNamespace(
                 retire=staticmethod(lambda _roster: None),
+                modern_servers=staticmethod(frozenset),
                 end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
@@ -523,8 +526,9 @@ class WithheldToolReportTests(unittest.TestCase):
     def setUp(self):
         self.out = io.StringIO()
 
-    def run_once(self, format_report=None, extra=()):
-        """``extra``: more tools, enumerated after the others and ruled allow."""
+    def run_once(self, format_report=None, extra=(), modern=frozenset()):
+        """``extra``: more tools, enumerated after the others and ruled allow.
+        ``modern``: the servers marked as called in revision 2026-07-28."""
         gateway = load_tool_gateway(GOOD)
         # A fresh surface: app.py's plain-name `surface` is shared module state.
         gateway.surface = load_surface()
@@ -537,6 +541,7 @@ class WithheldToolReportTests(unittest.TestCase):
             entry_fault = staticmethod(load_discovery().entry_fault)
             sessions = types.SimpleNamespace(
                 retire=staticmethod(lambda _roster: None),
+                modern_servers=staticmethod(lambda: modern),
                 end_all=staticmethod(lambda _timeout=None: None))
 
             @staticmethod
@@ -581,6 +586,21 @@ class WithheldToolReportTests(unittest.TestCase):
         self.assertNotIn("mcp-github__fine", printed)
         self.assertEqual(len(pushed), 1)
         printed.encode("utf-8")  # strict: the line carries none of the server's text
+
+    def test_a_tool_a_modern_server_annotates_wrongly_is_named_and_in_the_inventory(self):
+        extra = [{"name": "odd", "description": "Odd.", "inputSchema": {
+            "properties": {"a": {"type": "number", "x-mcp-header": "Secret-Name"}}}}]
+        [[pushed]] = self.run_once(extra=extra, modern=frozenset({"mcp-github"}))
+        [line] = [line for line in self.out.getvalue().splitlines() if "__odd" in line]
+        self.assertEqual(
+            line, "tool-gateway: mcp-github__odd is not in the agent's tool list: its "
+                  "input schema has x-mcp-header on a property that is no string, integer "
+                  "or boolean, which MCP revision 2026-07-28 does not allow. Calls to it "
+                  "are refused.")
+        self.assertIn("odd", [tool["name"] for tool in pushed["tools"]])
+        self.out = io.StringIO()
+        self.run_once(extra=extra)
+        self.assertNotIn("__odd", self.out.getvalue())
 
     def test_the_line_prints_even_when_the_report_raises(self):
         def raising(_results):

@@ -86,10 +86,12 @@ default-allow wearing a disguise.
 
 **The gateway declares no client capabilities upstream, so dockade's ask or deny is the
 only confirmation a call gets.** The `initialize` it sends a server that needs a session
-(`tool-gateway/sessions.py`) offers none, and no other request declares any. A server
-that confirms its own destructive tools by elicitation only for a client declaring that
-capability skips the confirmation, and one that elicits anyway is refused
-(`discovery._answer_to`). Either way no server's own "are you sure?" reaches a human:
+(`tool-gateway/sessions.py`) offers none, the envelope of 2026-07-28 says so on every
+request (`modern.enveloped`), and no other request declares any. A server that confirms
+its own destructive tools by elicitation only for a client declaring that capability skips
+the confirmation. One that elicits anyway is refused (`discovery._answer_to`); in
+2026-07-28, where it would ask in its result, the call ends as an error that repeats no
+question (`execute._judged`). Either way no server's own "are you sure?" reaches a human:
 the rule an operator wrote is what stands between the agent and the tool.
 
 **Upstream discovery sessions are ended off-thread, with expiry as the backstop.**
@@ -158,10 +160,12 @@ sent before it records the result, and the reply writes the gateway's ahead of t
 recorded bytes. So a reply never holds two, and the hash of a result does not depend on
 the revision: one held under one can be released under the other. This is the one way a
 handshake client's replies changed: it no longer sees a server's `resultType`, whose
-absence means `complete`. It also means that a server's `input_required`, a request for
-more before the call can finish, reaches the agent as `complete` and is recorded `ok`.
-Judging that word belongs to the gateway's upstream half, which does not do so yet
-(registry task 395).
+absence means `complete`. Whether the word is read before it is dropped depends on the
+server. From one the gateway calls in 2026-07-28 it is: `input_required`, a request for
+more before the call can finish, is recorded `tool-error`, and a type the gateway does not
+know `transport-error`. From any other it is not, since the call was not made in the
+revision that defines it: a server that says `input_required` there anyway reaches the
+agent as `complete` and is recorded `ok`.
 
 **The newer revision's list leaves out `x-mcp-header`.** A server marks an argument with
 it so that the client repeats the value in an `Mcp-Param-*` header, for a router between
@@ -174,6 +178,42 @@ a pin's digest is taken from, keeps what the server published.
 It follows policy, which an operator can change at any moment, so no lifetime can be
 promised for it. That a client lists again on 0 is not a given (`NOTES.md` → "Which MCP
 revision each agent CLI speaks, and what it does with 2026-07-28").
+
+## Two revisions upstream, and the server says which
+
+**The usual request first, then 2026-07-28, then the handshake.** Every round sends a
+server the request without a session that it always got, and nothing more unless that gets
+a 400. So a server that answers it sees the same bytes as before, and is not moved to the
+newer revision, which would gain nothing the gateway uses. After a 400 the newer revision
+goes before `initialize` because a server that speaks both would otherwise be given a
+session, and calls carry none. Only a refusal saying the server does not speak that
+revision (`sessions._not_modern`) leads on to `initialize`; a timeout, a 5xx, a 408 or a
+429 ends the round, since a session opened over a passing fault would be kept, and the
+newer revision not tried again while it lasts. The price is one more request whenever a
+session is opened. `sessions.py` holds the rules and the marks; `execute._run` only reads
+which servers are marked.
+
+**A call is sent once, whatever refuses it.** The spec has a client whose headers are
+refused read the tool list again and resend. The gateway does not: an approval buys one
+call, and a stale mark or schema is corrected by the next round. Until then calls to that
+server fail, and say why.
+
+**What an `x-mcp-header` costs.** In this revision a server may ask for an argument to be
+repeated in a header, so text the agent chose becomes a header under a name the server
+chose. `modern.py` bounds both; `discovery._exchange` refuses the one name that could
+still do harm, the header the server's credential travels in. A tool whose annotations
+break the spec's rules leaves the agent's list (`surface.curate`) and its calls are
+refused unsent, but it stays in the operator's inventory. An argument no header can carry
+refuses its call too. On a tool ruled `ask` that comes after the approval, which is then
+spent, as it is for arguments nested too deep to encode.
+
+**A server on this revision keeps no session, so it cannot tell sandboxes apart.** What
+state it has is named by a handle in the arguments, and two sandboxes that know a handle
+share what it names.
+
+**2025-11-25 is spoken on neither side.** `protocol.PROTOCOL_VERSIONS` stops at
+2025-06-18: the gateway uses nothing the later one adds, and a client asking for it is
+answered with 2025-06-18.
 
 ## What the tool list carries
 

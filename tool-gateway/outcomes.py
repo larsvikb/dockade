@@ -123,11 +123,15 @@ CONTENT_RECORD_MAX = gateway_settings.count(
 #:                    convention, since tool failures come back as results so the model
 #:                    can read them. THE 403 ABOVE LANDED HERE. A gateway that only
 #:                    recorded "did the HTTP call work" would have logged it as success.
+#:                    Also a server called in revision 2026-07-28 that stopped to ask
+#:                    for input: the call is unfinished and may have partly run.
 #:   rpc-error        a well-formed reply carrying a JSON-RPC `error` object: the
-#:                    request was rejected, as opposed to the tool having run and failed
+#:                    request was rejected, as opposed to the tool having run and failed.
+#:                    Read in a 4xx too from a server called in revision 2026-07-28
 #:   transport-error  no MCP answer at all — refused, never sent, lost after the
 #:                    connect (whose reason says the call may have run), HTTP error,
-#:                    unparseable — or one the gateway could not pass on
+#:                    unparseable, a result of no known type — or one the gateway could
+#:                    not pass on
 #:   too-large        the server sent, or announced, more than GATEWAY_REPLY_MAX bytes
 #:                    on the reply, and the gateway stopped reading. The request was
 #:                    sent and most likely ran; nothing of the reply reached the agent.

@@ -396,11 +396,37 @@ class DescriptionTests(unittest.TestCase):
                 self.assertIn(phrase, default)
                 self.assertNotIn(phrase, kept)
 
-    def test_claim_plan_fits_a_clients_up_front_cut_behind_the_ask_notice(self):
-        # Claude Code cuts a tool's description at 4096 characters when it loads the
-        # tool up front, and the gateway prepends ASK_NOTICE to a held tool's.
-        notice = load_surface().ASK_NOTICE
-        self.assertLessEqual(len(notice + self.described("claim_plan")), 4096)
+    # Claude Code's up-front MCP tool description cut, in UTF-16 code units, measured
+    # on 2.1.358 (NOTES.md, "Claude Code cuts an MCP tool description at 4096 characters
+    # up front, 16384 through tool search"). The smaller up-front limit, not the 16384
+    # tool-search limit: which route a session takes is the client's choice, so every
+    # description has to fit the smaller.
+    UP_FRONT_DESCRIPTION_CUT = 4096
+
+    def test_every_served_tool_fits_a_clients_up_front_cut(self):
+        # Pass the registry's `tools/list` reply through `surface.curate` with every
+        # tool ruled `ask` (the longest form, and the operator may rule any of them
+        # so), so everything the gateway adds around a description is counted, not
+        # only `ASK_NOTICE`.
+        listed = api.handle(rpc("tools/list"))["result"]["tools"]
+        surface = load_surface()
+        roster = [{"server": api.SERVER_NAME,
+                   "tools": [{"tool": name, "action": "ask"} for name in tools.TOOLS]}]
+        served, withheld = surface.curate(roster, {api.SERVER_NAME: listed})
+        self.assertEqual(withheld, [])
+        expected = {surface.exposed_name(api.SERVER_NAME, name) for name in tools.TOOLS}
+        self.assertEqual([t["name"] for t in served], sorted(expected))
+        limit = self.UP_FRONT_DESCRIPTION_CUT
+        for tool in served:
+            with self.subTest(tool=tool["name"]):
+                # `withheld == []` above guarantees no lone surrogates, so UTF-16-LE
+                # byte count halved matches the UTF-16 code units Claude Code cuts on.
+                length = len(tool["description"].encode("utf-16-le")) // 2
+                self.assertLessEqual(
+                    length, limit,
+                    f"{tool['name']} description is {length} UTF-16 code units as "
+                    f"served, over the {limit} limit; shorten the description or the "
+                    f"notice, and change the limit only on a new measurement")
 
     def test_claim_plan_says_what_a_decision_is_and_how_the_review_judges_them(self):
         said = " ".join(self.described("claim_plan").split())

@@ -499,6 +499,51 @@ sandbox's prefix. Whether the
 id also reaches the shared config volume (a transcript, a debug log), where a sibling
 could read it, is to be noted here when seen.
 
+## Claude Code cuts an MCP tool description at 4096 characters up front, 16384 through tool search
+
+Measured 2026-12-28 on Claude Code 2.1.358 (the version installed in the tier-1 image
+at the time; `claude-sandbox/Dockerfile` installs `latest`). Observed in the
+`/v1/messages` request body sent to a stand-in API, not read from binary strings.
+
+Setup: the real binary (`~/.local/share/claude/versions/2.1.358`, not the wrapper)
+under `env -i`, with a throwaway `HOME` and `CLAUDE_CONFIG_DIR` in `/tmp`,
+`ANTHROPIC_API_KEY=dummy`, `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`,
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and
+`-p hi --mcp-config <file> --strict-mcp-config --model <m> </dev/null` under
+`timeout 60`. One Python `ThreadingHTTPServer` on that port played both sides: an
+`http` MCP server at `/mcp` (`initialize`, `tools/list`) whose tools `t<n>` had a
+description of exactly `n` characters, and the messages API (a canned SSE reply),
+appending each `/v1/messages` body to a file. No proxy variables, no credentials, no
+shared config volume, no model call. For the deferred route, the canned first reply was
+a `tool_use` of `ToolSearch` with `select:mcp__gateway__t4096,...`; the next request
+then carried the loaded tools with `defer_loading: true`.
+
+Results:
+
+- **Up front (`ENABLE_TOOL_SEARCH=false`):** 4095 and 4096 arrived whole; 4097, 5000,
+  16384, 16385 and 20000 arrived as the first 4096 characters plus a 13-character
+  `… [truncated]` marker (its first character is a single ellipsis), 4109 in all.
+- **Through tool search (the default here; nothing in dockade sets
+  `ENABLE_TOOL_SEARCH`):** the first request held no gateway tool at all; after the
+  `ToolSearch` call, 4097, 16383 and 16384 arrived whole, and 16385 and 20000 were cut
+  to 16384 plus the marker. Same on `claude-sonnet-4-5`, `claude-opus-5-6` and
+  `claude-haiku-4-5`.
+- **`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` overrides the cut:** set to `100` up
+  front, descriptions were cut at 100 plus the marker. dockade does not set it.
+- **Unit:** UTF-16 code units, not bytes. 4096 two-byte characters passed and 4097
+  were cut; 2048 astral characters passed and 2049 were cut.
+- **Parameter descriptions are not cut:** 20000 characters arrived whole on both
+  routes.
+- **Hostname vs. `127.0.0.1`:** a server addressed by the container's hostname instead
+  of `127.0.0.1` (up front) was cut the same.
+- **Trusted-URL exemption (not measured):** reading the earlier Claude Code 2.1.318
+  binary showed the limit function returning
+  `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH ?? (deferred ? 16384 : 4096)`, with an
+  `http`/`sse` server on a trusted URL uncut (`Infinity`). That exemption was not
+  measured, and the gateway is not assumed to be on a trusted URL.
+- **Not measured:** `alwaysLoad`, `ENABLE_TOOL_SEARCH=auto`, an interactive session, a
+  claude.ai connector.
+
 ## A directory marketplace is used in place, and `settings.json` is the whole declaration
 
 Measured in-container on Claude Code 2.1.236, with a fixture marketplace

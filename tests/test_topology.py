@@ -625,6 +625,13 @@ def _mount_spellings(service: str) -> list[str]:
     return out
 
 
+def _volume_holders(volume: str) -> dict[str, list[str]]:
+    """The services that mount ``volume``, each with its mounts of it."""
+    found = {service: [m for m in _mount_spellings(service) if m.startswith(f"{volume}:")]
+             for service in _service_names()}
+    return {service: mounts for service, mounts in found.items() if mounts}
+
+
 def _volume_name(volume: str) -> str | None:
     """The ``name:`` docker sees for a top-level volume, or None."""
     volumes = _top("volumes")
@@ -2142,19 +2149,13 @@ class GitPushStreamWiringTests(unittest.TestCase):
     MOUNT = "/var/log/git-service"
     MIRROR = "/var/lib/git-service"
 
-    @staticmethod
-    def _holders(volume: str) -> dict[str, list[str]]:
-        found = {service: [m for m in _mount_spellings(service)
-                           if m.startswith(f"{volume}:")] for service in _service_names()}
-        return {service: mounts for service, mounts in found.items() if mounts}
-
     def test_one_service_writes_the_stream_and_one_reads_it(self):
-        self.assertEqual(self._holders("git-audit"), {
+        self.assertEqual(_volume_holders("git-audit"), {
             "git-service": [f"git-audit:{self.MOUNT}"],
             "control-plane": [f"git-audit:{self.MOUNT}:ro"]})
 
     def test_the_mirror_is_the_git_services_alone_where_it_looks_for_it(self):
-        self.assertEqual(self._holders("git-mirror"),
+        self.assertEqual(_volume_holders("git-mirror"),
                          {"git-service": [f"git-mirror:{self.MIRROR}"]})
         self.assertEqual(_git_default("GIT_MIRROR_DIR"), self.MIRROR)
         self.assertNotIn("GIT_MIRROR_DIR", _environment_of("git-service"))
@@ -2199,6 +2200,29 @@ class GitPushStreamWiringTests(unittest.TestCase):
     def test_the_mode_check_covers_the_write_tokens(self):
         recipe = (ROOT / "Makefile").read_text().split("\nsecrets-perm-check:", 1)[1]
         self.assertIn('"$(GIT_SECRETS)"/*.write', recipe.split("\n\n", 1)[0])
+
+
+class AuditStoreVolumeTests(unittest.TestCase):
+    """The volumes under the audit itself: ``control-state``, the store, and
+    ``egress-audit``, the proxy's stream into it. Whatever can write the store can
+    rewrite the audit unmarked (DESIGN.md, "What the audit proves, and against whom"),
+    and ingest stores the decisions a stream's lines claim, so who mounts each, and how,
+    is the property."""
+
+    def test_the_control_plane_alone_mounts_the_store(self):
+        self.assertEqual(list(_volume_holders("control-state")), ["control-plane"])
+
+    def test_the_proxy_writes_its_stream_and_the_control_plane_reads_it(self):
+        self.assertEqual(_volume_holders("egress-audit"), {
+            "egress-proxy": ["egress-audit:/var/log/egress"],
+            "control-plane": ["egress-audit:/var/log/egress:ro"]})
+
+    def test_a_volume_whose_name_only_starts_the_same_is_another(self):
+        text = _swap("    read_only: true\n",
+                     "    volumes:\n      - control-state-old:/x\n    read_only: true\n")(
+                         COMPOSE_TEXTS["mcp-servers.yml"])
+        with mock.patch.dict(COMPOSE_TEXTS, {"mcp-servers.yml": text}):
+            self.assertEqual(list(_volume_holders("control-state")), ["control-plane"])
 
 
 class ContentVolumeWiringTests(unittest.TestCase):
@@ -5442,6 +5466,26 @@ class ComposeFormTests(unittest.TestCase):
                "    volumes:\n      - type: volume\n        source: tool-audit\n"
                "        target: /x\n    read_only: true\n"),
          _rule(OutcomeStreamWiringTests, "test_nothing_else_touches_it")),
+        ("writable long-form egress-audit, :ro in a label", "docker-compose.yml",
+         _edits(_swap("      - egress-audit:/var/log/egress:ro\n",
+                      "      - type: volume\n        source: egress-audit\n"
+                      "        target: /var/log/egress\n"),
+                _swap("    volumes:\n      - control-state:",
+                      "    labels:\n      - egress-audit:/var/log/egress:ro\n"
+                      "    volumes:\n      - control-state:")),
+         _rule(AuditStoreVolumeTests,
+               "test_the_proxy_writes_its_stream_and_the_control_plane_reads_it")),
+        ("quoted egress-audit on a server", "mcp-servers.yml",
+         _swap("    read_only: true\n",
+               '    volumes:\n      - type: volume\n        source: "egress-audit"\n'
+               "        target: /x\n    read_only: true\n"),
+         _rule(AuditStoreVolumeTests,
+               "test_the_proxy_writes_its_stream_and_the_control_plane_reads_it")),
+        ("long-form control-state, read-only, on a server", "mcp-servers.yml",
+         _swap("    read_only: true\n",
+               "    volumes:\n      - type: volume\n        source: control-state\n"
+               "        target: /x\n        read_only: true\n    read_only: true\n"),
+         _rule(AuditStoreVolumeTests, "test_the_control_plane_alone_mounts_the_store")),
         ("long-form tool-content on the control plane", "docker-compose.yml",
          _swap("      - tool-audit:/var/log/tool-gateway:ro\n",
                "      - tool-audit:/var/log/tool-gateway:ro\n"

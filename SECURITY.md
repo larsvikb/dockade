@@ -70,7 +70,8 @@ Anything that **crosses a boundary the design claims to hold**:
 - **Defeating the audit record** — causing a governed request that is never logged,
   or forging, altering or suppressing audit rows. "Everything consequential is
   audited" is a stated invariant; a governed path that bypasses the log is a bug even
-  if the request itself was legitimate.
+  if the request itself was legitimate. This item stops at write access to the control
+  plane's store: see "The audit not being tamper-evident" under [Out of scope](#out-of-scope).
 - **Privilege escalation or escape inside a sandbox** — regaining dropped
   capabilities, defeating `no-new-privileges`, becoming root, or escaping the
   container.
@@ -207,6 +208,22 @@ report.
   `make secrets-unlock`. See `DESIGN.md`, "The ceiling on host-local forgery", for why code
   running as the operator counts as the operator, and `DESIGN.md`, "Where the material
   lives", for where the files are and what the encrypted store protects.
+- **The audit not being tamper-evident against whatever can write its store.** It is a
+  plain SQLite table: no chain, no signature, nothing that enforces append-only. So
+  whatever can already write the control plane's store can change or delete rows and
+  leave no mark, and can do the same to the rules and approvals beside them. Short of
+  the host, that is a compromised control-plane process, or someone who edits a snapshot
+  the operator later restores. Still in scope is any way for a sandbox, an MCP server or
+  another service to get that access or to reach a snapshot in the default backups
+  directory. So is any way to forge, alter or suppress a row without it, short of the
+  other entries in this list. A snapshot the operator puts where a sandbox can write,
+  such as inside a workspace, is accepted too: at launch, the launcher warns about one
+  named as `make backup` names it in the workspace's own `backups/`, does not look
+  elsewhere, and does not refuse. A break-in to the control plane is a finding; rewriting
+  the audit afterwards is not a second one. This entry does not settle the rows a
+  compromised egress proxy, tool gateway or git service causes through its own stream or
+  bridge, which need no access to the store. See `DESIGN.md`, "What the audit proves,
+  and against whom".
 - **The read-write workspace bind mount as a delayed path to host execution.**
   Anything the agent writes there — a git hook, a build script, `.envrc`, an editor
   task file, Claude Code project config such as a skill or `settings.local.json` —

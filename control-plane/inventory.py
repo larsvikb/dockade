@@ -40,8 +40,22 @@ import store
 #: would not send that" is not a bound. With tool names capped by ``policy._TOOL_RE``
 #: at 128 characters, these two numbers are what make the memory this can occupy a
 #: number someone can state rather than a function of what a server felt like saying.
+#: ``tool-gateway/discovery.py`` keeps a copy of ``MAX_TOOLS_PER_SERVER`` to bound each
+#: push before sending; tests/test_tool_discovery.py holds the two equal.
 MAX_SERVERS = 64
 MAX_TOOLS_PER_SERVER = 256
+
+#: The body cap for ``POST /tool/inventory``, sized from the two counts above: a tool
+#: is at most about 262 bytes as sent (128-character name, ``readOnlyHint``, 64-character
+#: digest and JSON punctuation), and the remainder covers the server's name, status,
+#: credential and ``omitted`` count. A plain constant rather than an env var: it
+#: follows from these two counts, and a lower value would refuse a full roster.
+MAX_BODY_BYTES = MAX_SERVERS * MAX_TOOLS_PER_SERVER * 320
+
+#: The most ``omitted`` tools a push may claim for one server before the control plane
+#: ignores the count as broken: above what even a 1 GiB reply of minimal tool entries
+#: could list, and well inside JavaScript's safe integer range.
+_MAX_OMITTED = 10**9
 
 #: What a tool's schema digest must look like to be kept: the gateway's
 #: ``discovery.schema_digest``, a SHA-256 in hex. Anything else is dropped, so the
@@ -96,7 +110,7 @@ def _clean_tools(raw: list) -> tuple[list[str], list[str], int, dict[str, str]]:
     that charset bounds, so such a tool is unreachable rather than ungoverned, and
     listing it in a picker would offer a choice that cannot be made. The COUNT is kept
     so the surface can say so instead of quietly showing fewer tools than the server
-    has.
+    has; ``record`` adds the gateway's own ``omitted`` count to it.
 
     ``readOnlyHint`` is carried and the rest of the annotation block is not. It is the
     one field a human picking rules actually reads, and it is a HINT — the server's own
@@ -244,6 +258,10 @@ def record(payload: dict) -> tuple[dict, list[tuple[str, str]]]:
                         f"server {name}: 'tools' is {type(body['tools']).__name__}, "
                         f"not a list")
                 tools, read_only, unnameable, digests = _clean_tools(body["tools"])
+                omitted = body.get("omitted")
+                if (isinstance(omitted, int) and not isinstance(omitted, bool)
+                        and 0 < omitted <= _MAX_OMITTED):
+                    unnameable += omitted
                 # A tool still exposed that arrived with no usable digest keeps its
                 # last one, as a server that could not be asked keeps its names:
                 # otherwise d1, then none, then d2 would read as a first digest and

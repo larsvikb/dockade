@@ -297,11 +297,13 @@ export function toolChoices(server, inventory, rules) {
   // picker with no explanation.
   if (status) parts.push(`The gateway says: ${status}`);
   if (unnameable) {
-    // Dropped by `inventory._clean_tools` because no rule could name them — so they
-    // are unreachable rather than ungoverned. Counted rather than passed over, so the
-    // list can say it is showing fewer tools than the server has.
-    parts.push(`${unnameable} name${unnameable === 1 ? "" : "s"} could not be written `
-             + `as a rule and ${unnameable === 1 ? "is" : "are"} not listed.`);
+    // Left out by the gateway's push or `inventory._clean_tools` because no rule
+    // could name the tool or because the server listed more than the per-server
+    // limit. Counted rather than passed over, so the list can say it is showing
+    // fewer tools than the server has.
+    parts.push(`${unnameable} tool${unnameable === 1 ? "" : "s"} `
+             + `${unnameable === 1 ? "was" : "were"} not listed (the name could not `
+             + `be written as a rule, or the server listed more than the limit).`);
   }
   const reshaped = ruled.filter(r => r.argsChanged).map(r => r.tool);
   if (reshaped.length) {

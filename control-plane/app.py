@@ -119,6 +119,7 @@ import api_views
 import env_numbers
 import holds
 import ingest
+import inventory
 import policy
 import store
 from fastapi import FastAPI, Request
@@ -211,7 +212,7 @@ _LOOPBACK_NETS = (
     ipaddress.ip_network("::1/128"),
 )
 
-#: The most any enforcer-facing listener accepts in one request body, in bytes.
+#: The default body cap for each enforcer-facing listener, in bytes.
 #: Each peer relays what the SANDBOX sent, and FastAPI parses the whole body into the
 #: request model before a handler can measure it (``holds.TOOL_ARGS_MAX`` applies
 #: only after, on the `ask` path). Uncapped, a few hundred megabytes of `args` was
@@ -222,7 +223,10 @@ _LOOPBACK_NETS = (
 #: is four short strings, or for a push what its card shows, which the caps beside
 #: ``holds.PUSH_REF_MAX`` keep under this one; the tool bridge carries complete tool
 #: arguments, already capped at the gateway's intake (``GATEWAY_BODY_MAX``), so this is
-#: the backstop behind that cap. Env vars, since they fail closed
+#: the backstop behind that cap. The tool listener's ``/tool/inventory`` route takes
+#: ``inventory.MAX_BODY_BYTES`` instead: it carries what the gateway bounded from every
+#: server rather than a sandbox's arguments, and a full roster of long names exceeds
+#: ``TOOL_BODY_MAX``. Env vars, since they fail closed
 #: (control-plane/DESIGN.md, "Hold bounds are fail-closed, so their values stay env vars").
 AUTHORIZE_BODY_MAX = env_numbers.count(
     "CONTROL_AUTHORIZE_BODY_MAX", "65536",
@@ -269,8 +273,12 @@ git_app = FastAPI(title="dockade control plane (git)",
                   openapi_url=None, docs_url=None, redoc_url=None)
 
 
-def _body_cap(cap: int):
-    """Middleware refusing a request body over ``cap`` BEFORE FastAPI reads it.
+def _body_cap(cap: int, paths: dict[str, int] | None = None):
+    """Middleware refusing a request body over its route's cap BEFORE FastAPI reads it.
+
+    ``cap`` applies to every path not in ``paths``; ``paths`` maps a path to a limit of
+    its own, for a route whose body is sized differently from the listener's other
+    routes (``/tool/inventory`` on ``tool_app``).
 
     Decided from ``Content-Length`` alone, and that is enough here where it would not
     be on the gateway's agent-facing listener: these listeners require every POST (or
@@ -285,10 +293,11 @@ def _body_cap(cap: int):
                 return JSONResponse(
                     {"detail": "Content-Length required on this listener"},
                     status_code=411)
-            if int(declared) > cap:
+            limit = paths.get(request.url.path, cap) if paths else cap
+            if int(declared) > limit:
                 return JSONResponse(
                     {"detail": f"request body of {declared} bytes exceeds the "
-                               f"{cap}-byte cap for this listener"},
+                               f"{limit}-byte cap for this route"},
                     status_code=413)
         return await call_next(request)
     return middleware
@@ -298,7 +307,8 @@ def _body_cap(cap: int):
 # management surface is the operator's, reached through the UI relay, and is not
 # what the sandbox can lean on.
 authorize_app.middleware("http")(_body_cap(AUTHORIZE_BODY_MAX))
-tool_app.middleware("http")(_body_cap(TOOL_BODY_MAX))
+tool_app.middleware("http")(_body_cap(
+    TOOL_BODY_MAX, {"/tool/inventory": inventory.MAX_BODY_BYTES}))
 git_app.middleware("http")(_body_cap(GIT_BODY_MAX))
 
 

@@ -3358,5 +3358,179 @@ class CredentialExpiryDiscoveryTests(unittest.TestCase):
                          {"expires_at": None, "unusable": True})
 
 
+class PushInventoryBoundTests(unittest.TestCase):
+    """The gateway bounds each server's share of the inventory push before sending,
+    so one server's tool list, long name, or annotation cannot cost the others."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.secrets = pathlib.Path(self.tmpdir.name)
+        self.discovery = load_discovery({"GATEWAY_SECRETS_DIR": str(self.secrets)})
+        self.inv = load_inventory()
+
+    def _push(self, results: list[dict]) -> bytes:
+        pushed = []
+
+        def fake_open(req, timeout=None):
+            pushed.append(req.data)
+            return contextlib.nullcontext(io.BytesIO(b'{"ok": true}'))
+
+        with mock.patch.object(self.discovery.CONTROL_OPENER, "open", fake_open):
+            self.assertEqual(self.discovery.push_inventory(results), "")
+        self.assertEqual(len(pushed), 1)
+        return pushed[0]
+
+    @staticmethod
+    def _tool(name: str, *, read_only: bool = False) -> dict:
+        return {"name": name, "annotations": {"readOnlyHint": read_only},
+                "inputSchema": {"type": "object"}}
+
+    def test_one_server_with_many_tools_cannot_cost_the_others(self):
+        # 45,000 tools serialize past inventory.MAX_BODY_BYTES (5 MiB) if untrimmed.
+        count = 45_000
+        body = self._push([
+            {"server": "mcp-acme", "status": "ok",
+             "tools": [self._tool(f"tool_{i}") for i in range(count)]},
+            {"server": "mcp-widgets", "status": "ok",
+             "tools": [self._tool("get_widget")]},
+        ])
+        self.assertLess(len(body), self.inv.MAX_BODY_BYTES)
+        servers = json.loads(body)["servers"]
+        self.assertEqual(len(servers["mcp-acme"]["tools"]),
+                         self.discovery.MAX_TOOLS_PER_SERVER)
+        self.assertEqual(servers["mcp-acme"]["omitted"],
+                         count - self.discovery.MAX_TOOLS_PER_SERVER)
+        self.assertEqual([t["name"] for t in servers["mcp-widgets"]["tools"]],
+                         ["get_widget"])
+        self.assertEqual(servers["mcp-widgets"]["omitted"], 0)
+
+    def test_one_server_with_an_oversized_tool_name_cannot_cost_the_others(self):
+        body = self._push([
+            {"server": "mcp-acme", "status": "ok",
+             "tools": [self._tool("x" * (self.inv.MAX_BODY_BYTES + 1))]},
+            {"server": "mcp-widgets", "status": "ok",
+             "tools": [self._tool("get_widget")]},
+        ])
+        self.assertLess(len(body), self.inv.MAX_BODY_BYTES)
+        servers = json.loads(body)["servers"]
+        self.assertEqual(servers["mcp-acme"]["tools"], [])
+        self.assertEqual(servers["mcp-acme"]["omitted"], 1)
+        self.assertEqual([t["name"] for t in servers["mcp-widgets"]["tools"]],
+                         ["get_widget"])
+
+    def test_a_large_annotation_stays_out_of_the_push(self):
+        big = "a" * (self.inv.MAX_BODY_BYTES + 1)
+
+        def post(entry, _message, _deadline=None):
+            if entry["server"] == "mcp-acme":
+                return response({"tools": [
+                    {"name": "huge_hint",
+                     "annotations": {"readOnlyHint": True, "blob": big},
+                     "inputSchema": {"type": "object"}}]})
+            return response({"tools": [self._tool("get_widget")]})
+
+        with mock.patch.object(self.discovery, "post", post):
+            results = self.discovery.reconcile_all([
+                {**ENTRY, "server": "mcp-acme", "tools": []},
+                {**ENTRY, "server": "mcp-widgets", "tools": []},
+            ])
+        body = self._push(results)
+        self.assertLess(len(body), self.inv.MAX_BODY_BYTES)
+        servers = json.loads(body)["servers"]
+        self.assertEqual(servers["mcp-acme"]["tools"][0]["annotations"],
+                         {"readOnlyHint": True})
+        self.assertEqual([t["name"] for t in servers["mcp-widgets"]["tools"]],
+                         ["get_widget"])
+
+    def test_names_are_checked_before_the_cut(self):
+        cap = self.discovery.MAX_TOOLS_PER_SERVER
+        bad = ([self._tool("bad name") for _ in range(cap)]
+               + [self._tool(" good "), self._tool("z" * 129), self._tool(""),
+                  self._tool("good\n")])
+        body = self._push([
+            {"server": "mcp-acme", "status": "ok",
+             "tools": [*bad, self._tool("good")]},
+        ])
+        entry = json.loads(body)["servers"]["mcp-acme"]
+        self.assertEqual([t["name"] for t in entry["tools"]], ["good"])
+        self.assertEqual(entry["omitted"], len(bad))
+
+    def test_duplicates_neither_crowd_out_nor_count(self):
+        cap = self.discovery.MAX_TOOLS_PER_SERVER
+        repeated = ([self._tool("t_0") for _ in range(cap + 5)]
+                    + [self._tool(f"t_{i}") for i in range(1, cap)]
+                    + [self._tool("t_0")])
+        body = self._push([
+            {"server": "mcp-acme", "status": "ok", "tools": repeated},
+            {"server": "mcp-bad-dups", "status": "ok",
+             "tools": [self._tool("bad name"), self._tool("bad name")]},
+        ])
+        servers = json.loads(body)["servers"]
+        self.assertEqual([t["name"] for t in servers["mcp-acme"]["tools"]],
+                         [f"t_{i}" for i in range(cap)])
+        self.assertEqual(servers["mcp-acme"]["omitted"], 0)
+        # Only already-kept names are skipped uncounted; unusable ones are counted.
+        self.assertEqual(servers["mcp-bad-dups"]["tools"], [])
+        self.assertEqual(servers["mcp-bad-dups"]["omitted"], 2)
+
+    def test_at_the_cap_nothing_is_omitted_and_one_more_is_one_omitted(self):
+        cap = self.discovery.MAX_TOOLS_PER_SERVER
+        body = self._push([
+            {"server": "mcp-exact", "status": "ok",
+             "tools": [self._tool(f"t_{i}") for i in range(cap)]},
+            {"server": "mcp-over", "status": "ok",
+             "tools": [self._tool(f"t_{i}") for i in range(cap + 1)]},
+            {"server": "mcp-down", "status": "unreachable"},
+        ])
+        servers = json.loads(body)["servers"]
+        self.assertEqual(len(servers["mcp-exact"]["tools"]), cap)
+        self.assertEqual(servers["mcp-exact"]["omitted"], 0)
+        self.assertEqual([t["name"] for t in servers["mcp-over"]["tools"]],
+                         [f"t_{i}" for i in range(cap)])
+        self.assertEqual(servers["mcp-over"]["omitted"], 1)
+        self.assertNotIn("tools", servers["mcp-down"])
+        self.assertNotIn("omitted", servers["mcp-down"])
+
+    def test_the_push_trim_leaves_list_tools_and_reconcile_whole(self):
+        cap = self.discovery.MAX_TOOLS_PER_SERVER
+        raw_tools = ([self._tool(f"t_{i}") for i in range(cap + 2)]
+                     + [self._tool("bad name")])
+        with mock.patch.object(self.discovery, "post",
+                               lambda *_a, **_kw: response({"tools": raw_tools})):
+            [result] = self.discovery.reconcile_all(
+                [{**ENTRY, "server": "mcp-acme", "tools": []}])
+        self.assertEqual(len(result["tools"]), len(raw_tools))
+        self.assertIn("bad name", "\n".join(self.discovery.format_report([result])))
+        entry = json.loads(self._push([result]))["servers"]["mcp-acme"]
+        self.assertEqual(len(entry["tools"]), cap)
+        self.assertEqual(entry["omitted"], 3)
+
+    def test_a_full_roster_fits_within_the_inventory_cap_and_records_cleanly(self):
+        results = []
+        for s in range(self.inv.MAX_SERVERS):
+            server = f"s{s:02d}-" + "a" * 59
+            self.assertEqual(len(server), 63)
+            (self.secrets / f"{server}.expiry").write_text(
+                json.dumps({"expires_at": "2099-01-01T00:00:00Z"}))
+            tools = [self._tool(f"t{t:03d}_" + "b" * 123, read_only=False)
+                     for t in range(self.discovery.MAX_TOOLS_PER_SERVER)]
+            self.assertEqual(len(tools[0]["name"]), 128)
+            results.append({"server": server, "status": "ok", "tools": tools})
+        body = self._push(results)
+        self.assertGreater(len(body), 2 * 1024 * 1024)
+        self.assertLessEqual(len(body), self.inv.MAX_BODY_BYTES)
+        stored, _ = self.inv.record(json.loads(body))
+        self.assertEqual(len(stored), self.inv.MAX_SERVERS)
+        for server, entry in stored.items():
+            with self.subTest(server=server):
+                self.assertEqual(len(entry["tools"]), self.inv.MAX_TOOLS_PER_SERVER)
+                self.assertEqual(entry["unnameable"], 0)
+
+    def test_max_tools_per_server_matches_inventory(self):
+        self.assertEqual(self.discovery.MAX_TOOLS_PER_SERVER,
+                         self.inv.MAX_TOOLS_PER_SERVER)
+
+
 if __name__ == "__main__":
     unittest.main()

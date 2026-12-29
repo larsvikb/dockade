@@ -196,7 +196,7 @@ operator sets a tool to run first, the gateway resolves it instead, by making th
 (`DESIGN.md`, "Run then ask"): the card then shows a cut of the result under the
 arguments, labelled as the server's reply, set as text and escaped first where a hidden
 character could reorder it, as the arguments are (`buildHeldResult` in
-`control-plane-ui/app.js`, `payloadHazards` with `result`). In a result a line break
+`control-plane-ui/holds.js`, `payloadHazards` with `result`). In a result a line break
 and a tab are layout and are left as they are; every other control is still a hazard.
 When the view is JSON (an object or array up to `RESULT_DEPTH_MAX`, `resultLayout` in
 `control-plane-ui/payload.js`), it is indented as the arguments are, whitespace only,
@@ -287,18 +287,25 @@ it in beside these, so the page imports it as `./time.js` like any other; the te
 A surface's DOM code sits in its own module below the pure half, and `start()` mounts
 it. Its `mount…()` functions look up its elements into module-level `let`s and wire
 its listeners, since a lookup at import would fail under node. When what a mounted
-surface drives still lives in `start()`'s locals (as `mountStream` receives `onOpen`
-and `onPending`), `mount…()` takes those callbacks as arguments so `start()` keeps its
-locals without adding exports. Its state lives in the
-module that writes it, and what other modules call is a named export, so a misspelling
-stops the page at link time, where the import test sees it, not at a click. A module
-that needs to know whether its view is up reads its section's `hidden`, which
-`showView` sets before the first refresh or poll runs, rather than keeping its own copy of the
-current view or being handed one: the page keeps one source of truth for it, and
-`app.js` gains no export. The one mistake this shape adds is a lookup left out of a
+surface drives still lives in `start()`'s locals (as `mountStream` receives `onOpen`,
+which calls `refreshConfig`), `mount…()` takes those callbacks as arguments so `start()`
+keeps its locals without adding exports. Its state lives in the module that writes it,
+and what other modules call is a named export, so a misspelling stops the page at link
+time, where the import test sees it, not at a click. A module that needs to know whether
+its view is up reads its section's `hidden`, which `showView` sets before the first
+refresh or poll runs, rather than keeping its own copy of the current view or being
+handed one: the page keeps one source of truth for it, and `app.js` gains no export.
+The one mistake this shape adds is a lookup left out of a
 mount, a name that resolves and holds `undefined`;
 `test_every_element_a_module_declares_is_looked_up_once_in_its_mount`
 (`PageChecks`, run for this page and the tasks page) is its guard.
+
+Modules may import each other in a cycle, as `holds.js` and `stream.js` do, so long as
+none reads another's `let` or `const` while it loads: only a mount or something it wired
+may. An imported function is safe to name at any time. Such a read throws, or silently
+copies a starting value, depending on which module the entry reaches first, so the page
+can load with it; `test_each_module_imports_as_the_page_s_entry` (`PageChecks`) makes it
+throw.
 
 Two cross-file couplings have no compiler between their ends, and a test stands in at
 each. The first asserts every `getElementById` in the page's modules matches an id in
@@ -330,7 +337,7 @@ alternative — making omission impossible — is what was done for `markStale` 
 `shouldSweep` keeps its primitive signature because that is what makes it cheap to
 assert at the boundaries.
 
-**`start()` has expected-value tests in a browser, and `make test` stays browser-free.**
+**The DOM code has expected-value tests in a browser, and `make test` stays browser-free.**
 `tests/ui-harness/approval.test.js` drives the approval page's cards against values
 worked out by hand from the harness's fixture and this spec: a push card's fields, its
 two answers and its unreadable lists, each persist pattern's
@@ -369,8 +376,10 @@ clock is real, where the others' is frozen: a frozen page against a live backend
 make every countdown wrong. So they wait for states and never for times, and the exact
 countdowns stay with the frozen clock.
 
-In `make test` `start()`'s DOM path has only the guards above and the free-name check
-below. Mutation testing is what showed the gap: every mutation in a pure helper was caught and every one inside `start()` survived.
+In `make test` the page's DOM code, in `start()` and in each module's mounted half, has
+only the source-level guards and the free-name check below. Mutation testing is what
+showed the gap: every mutation in a pure helper was caught and every one in the DOM code
+survived.
 
 What those tests guard against is bounded by what a frontend bug can and cannot do here. It **cannot** produce an
 out-of-policy rule: `resolve` validates the action against a fixed set and the pattern

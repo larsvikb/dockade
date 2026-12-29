@@ -5424,7 +5424,7 @@ class StreamWatchdogSourceTests(unittest.TestCase):
 
 class NotificationWiringSourceTests(unittest.TestCase):
     """The notification plumbing is DOM code, in holds.js's `mountNotify` half and in
-    `renderPending` in `start()`, so what the pure helpers cannot cover is asserted
+    its `renderPending`, so what the pure helpers cannot cover is asserted
     against the source, for the hold notices; the stream-down notice's wiring has its
     tests in a browser, `failing-state.test.js`.
 
@@ -5436,13 +5436,9 @@ class NotificationWiringSourceTests(unittest.TestCase):
     already default-denied, which is worse than the notification not existing."""
 
     def setUp(self):
-        self.src = APP_JS.read_text()
         self.holds = HOLDS_JS.read_text()
-        self.render = re.search(
-            r"\n  function renderPending\(list, withdrawn, grants, grantedCut\) "
-            r"\{[\s\S]*?\n  \}\n",
-            self.src)
-        self.assertIsNotNone(self.render, "renderPending is gone — renamed?")
+        self.render = _fn_body(self.holds,
+                               "renderPending(list, withdrawn, grants, grantedCut)", "")
 
     def test_permission_is_requested_only_from_a_click(self):
         asked = re.findall(r"Notification\.requestPermission\(",
@@ -5459,7 +5455,7 @@ class NotificationWiringSourceTests(unittest.TestCase):
         # `add` is diffPending's, so it is already empty for holds that survived a
         # stream reconnect — the cards map outlives the connection. Nothing else in
         # the page knows which approvals are NEW.
-        body = self.render.group(0)
+        body = self.render
         self.assertIn("notifyArrivals(add, list.length)", body)
         self.assertIn("pendingAnnouncement(add, list.length)", body)
 
@@ -5467,14 +5463,14 @@ class NotificationWiringSourceTests(unittest.TestCase):
         # In the `gone` loop, not in the resolve handler: the operator's own click is
         # the one departure they already know about. The two that matter are a resolve
         # from elsewhere and the expiry that default-denied.
-        gone = re.search(r"for \(const id of gone\) \{[\s\S]*?\n    \}", self.render.group(0))
+        gone = re.search(r"for \(const id of gone\) \{[\s\S]*?\n  \}", self.render)
         self.assertIsNotNone(gone, "the departure loop is gone — restructured?")
         self.assertIn("closeNotice(id)", gone.group(0))
 
     def test_the_first_render_primes_rather_than_notifies(self):
         self.assertRegex(self.holds, r"\nlet notifyPrimed = false;")
         self.assertIn("notifyPrimed = true", _fn_body(self.holds, "primeNotices()", ""))
-        self.assertIn("primeNotices()", self.render.group(0))
+        self.assertIn("primeNotices()", self.render)
 
     def test_the_secure_context_check_survives(self):
         """Dropping it does nothing visible on 127.0.0.1 — which is where this is
@@ -5626,10 +5622,10 @@ class LeaseTableSourceTests(unittest.TestCase):
         the obvious "safer" edit is to route it through `askPersist` like its
         neighbours, which would then 400: the confirm panel sends a `pattern` the lease
         path does not accept."""
-        # The card's code, which is still in `start()`.
-        cards = APP_JS.read_text()
+        # The card's code, in holds.js.
+        cards = HOLDS_JS.read_text()
         self.assertRegex(
-            cards,
+            _fn_body(cards, "buildLadderCard(a)", ""),
             r"action\.endsWith\(\"persist\"\)\s*\n\s*\?\s*askPersist\(a, action\)")
         self.assertNotRegex(cards, r"askPersist\(a, \"allow_lease\"\)")
 
@@ -5747,6 +5743,19 @@ class CreateRuleSourceTests(unittest.TestCase):
         self.assertIn('document.createElement("option")', options)
         self.assertIn("option.textContent = c", options)
         self.assertNotIn("setHtml(", options)
+
+    def test_the_hold_windows_are_handed_over_only_by_a_good_read(self):
+        """`receiveHoldConfig` reads fields off the answer, so an answer of `null` throws
+        in it. Inside the `try` that reaches the rule forms as a failed read; anywhere
+        else it goes uncaught, and a failed read would reach the cards' windows. What it
+        stores then shows on cards already drawn: the tick redraws the countdowns, but
+        nothing else rewords a lease button."""
+        config = _fn_body(APP_JS.read_text(), "refreshConfig()")
+        reads, _, _ = _poll_parts(config, "    ")
+        self.assertIn("receiveHoldConfig(c);", reads)
+        self.assertEqual(config.count("receiveHoldConfig("), 1)
+        receive = _fn_body(HOLDS_JS.read_text(), "receiveHoldConfig(c)", "")
+        self.assertRegex(receive, r"\n  leaseSeconds = [^\n]*\n  relabelLeaseButtons\(\);")
 
     def test_a_failed_config_read_keeps_the_last_classes(self):
         """`refreshConfig` hands the classes over in one call, and a read that threw
@@ -6399,16 +6408,16 @@ class ToolPolicySourceTests(unittest.TestCase):
 
 
 class PersistConflictSourceTests(unittest.TestCase):
-    """The confirm panel and the resolve handler live in `start()`. Both would fail
-    silently here — a disabled button that is never disabled, and a 409 handled as the
-    wrong kind of 409 — so both are asserted against the source."""
+    """The confirm panel and the resolve handler are DOM code in holds.js. Both would
+    fail silently here — a disabled button that is never disabled, and a 409 handled as
+    the wrong kind of 409 — so both are asserted against the source."""
 
     def setUp(self):
-        self.src = APP_JS.read_text()
+        self.src = HOLDS_JS.read_text()
+        self.resolve = _fn_body(self.src, "resolve(a, action, pattern, pins)", "")
 
     def test_a_conflicting_pattern_cannot_be_confirmed(self):
-        body = re.search(r"function renderPreview\(entry\)\s*\{(.*?)\n  \}",
-                         self.src, re.S).group(1)
+        body = _fn_body(self.src, "renderPreview(entry)", "")
         # Warned about AND disabled. The backend refuses it, so letting the click
         # through spends a round trip to arrive at the same place.
         self.assertIn("entry.confirmBtn.disabled = p.conflict", body)
@@ -6418,8 +6427,7 @@ class PersistConflictSourceTests(unittest.TestCase):
         # Focusing a disabled button drops focus to the body, stranding a keyboard
         # operator outside the panel that just opened — with Escape bound on the panel
         # and therefore no longer reaching anything.
-        body = re.search(r"function askPersist\(a, action\)\s*\{(.*?)\n  \}",
-                         self.src, re.S).group(1)
+        body = _fn_body(self.src, "askPersist(a, action)", "")
         self.assertRegex(body, r"entry\.confirmBtn\.disabled \?\s*entry\.select")
 
     def test_a_conflict_409_does_not_mark_the_card_stale(self):
@@ -6429,13 +6437,13 @@ class PersistConflictSourceTests(unittest.TestCase):
         # can choose again. Treating those as the first would retire a live card and
         # strand the request until it default-denies.
         head = "r.status === 409 && (d.conflict || d.pin_refused)"
-        conflict = re.search(re.escape(head) + r"\)\s*\{(.*?)\n      \}", self.src, re.S)
+        conflict = re.search(re.escape(head) + r"\)\s*\{(.*?)\n    \}", self.resolve, re.S)
         self.assertIsNotNone(conflict, "the conflict 409 is not distinguished")
         self.assertIn("disableActions(entry, false)", conflict.group(1))
         self.assertNotIn("markStale", conflict.group(1))
         # And the narrower branch must come FIRST, or the general one swallows it.
-        self.assertLess(self.src.index(head),
-                        self.src.index("} else if (r.status === 409) {"))
+        self.assertLess(self.resolve.index(head),
+                        self.resolve.index("} else if (r.status === 409) {"))
 
     def test_the_card_distinguishes_a_written_rule_from_one_already_there(self):
         # The old message said "standing rule" for both, on the reasoning that a
@@ -6446,23 +6454,24 @@ class PersistConflictSourceTests(unittest.TestCase):
         # first version of this checked only that the two phrases were present, and
         # survived a mutation routing `already_present` into the "written" branch —
         # which is the original defect, with the second string left unreachable.
-        self.assertRegex(self.src, r"d\.persisted \? ` · standing rule written")
+        self.assertRegex(self.resolve, r"d\.persisted \? ` · standing rule written")
         self.assertRegex(
-            self.src,
+            self.resolve,
             r"d\.already_present\s*\?\s*` · standing rule already in place")
 
 
 class WithdrawnDepartureSourceTests(unittest.TestCase):
     """Where the backend's word that an ask was withdrawn reaches a card. Both paths
-    live in `start()`, out of reach of the pure-helper probe, and each would fail
+    are DOM code in holds.js, out of reach of the pure-helper probe, and each would fail
     silently: the card would just keep today's hedge."""
 
     def setUp(self):
-        self.src = APP_JS.read_text()
+        self.src = HOLDS_JS.read_text()
 
     def test_the_no_longer_pending_409_reads_its_status(self):
-        branch = re.search(r"\} else if \(r\.status === 409\) \{(.*?)\n      \}",
-                           self.src, re.S)
+        branch = re.search(r"\} else if \(r\.status === 409\) \{(.*?)\n    \}",
+                           _fn_body(self.src, "resolve(a, action, pattern, pins)", ""),
+                           re.S)
         self.assertIsNotNone(branch, "the general 409 branch is gone")
         self.assertIn("markStale(entry, conflictDeparture(d.status))", branch.group(1))
 
@@ -6471,14 +6480,16 @@ class WithdrawnDepartureSourceTests(unittest.TestCase):
             STREAM_JS.read_text(),
             r'es\.addEventListener\("pending",\s*e => \{\s*heard\(\);\s*'
             r"onPendingHandler\(JSON\.parse\(e\.data\)\);")
-        handler = re.search(r"onPending:\s*d => \{[\s\S]*?\n    \},", self.src)
+        handler = re.search(r"onPending:\s*d => \{[\s\S]*?\n    \},", APP_JS.read_text())
         self.assertIsNotNone(handler, "the mountStream onPending handler is gone")
         self.assertIn("renderPending(renderableHolds(d.holds), new Set(d.withdrawn || []),",
                       handler.group(0))
 
     def test_only_a_tool_card_consults_the_withdrawn_set(self):
         # An egress hold cannot be withdrawn, so its departure takes no flag.
-        gone = re.search(r"for \(const id of gone\) \{[\s\S]*?\n    \}", self.src)
+        gone = re.search(r"for \(const id of gone\) \{[\s\S]*?\n  \}",
+                         _fn_body(self.src, "renderPending(list, withdrawn, grants, grantedCut)",
+                                  ""))
         self.assertIsNotNone(gone, "the departure loop is gone")
         tool, _, egress = gone.group(0).partition(": departure(")
         self.assertRegex(tool, r'entry\.kind === "tool"\s*\?\s*departure\(')
@@ -6487,8 +6498,8 @@ class WithdrawnDepartureSourceTests(unittest.TestCase):
 
 
 class DuplicateBadgeSourceTests(unittest.TestCase):
-    """The badge is only honest if it is LIVE, and the liveness lives in `start()`
-    where no unit test can reach it — so it is asserted against the source, the same
+    """The badge is only honest if it is LIVE, and the liveness lives in
+    holds.js's DOM half where no unit test can reach it — so it is asserted against the source, the same
     way the dismiss handler is.
 
     What could silently break: `renderPending` updates cards that are added or gone
@@ -6497,17 +6508,15 @@ class DuplicateBadgeSourceTests(unittest.TestCase):
     would leave the operator clicking a button labelled with a stale number."""
 
     def setUp(self):
-        self.src = APP_JS.read_text()
+        self.src = HOLDS_JS.read_text()
+        self.render = _fn_body(self.src,
+                               "renderPending(list, withdrawn, grants, grantedCut)", "")
 
     def test_the_count_is_refreshed_on_surviving_cards_not_only_new_ones(self):
-        body = re.search(
-            r"function renderPending\(list, withdrawn, grants, grantedCut\)\s*\{(.*?)\n  \}",
-            self.src, re.S)
-        self.assertIsNotNone(body, "renderPending not found — did it get renamed?")
         # Iterating the incoming list (not just `add`) is the whole point: `add` holds
         # only ids that were not already on screen.
-        self.assertRegex(body.group(1), r"for \(const a of list\)")
-        self.assertIn("setRequests(entry, a.requests)", body.group(1))
+        self.assertRegex(self.render, r"for \(const a of list\)")
+        self.assertIn("setRequests(entry, a.requests)", self.render)
 
     def _appended(self, fn):
         """The identifiers one card builder appends, in order.
@@ -6517,9 +6526,8 @@ class DuplicateBadgeSourceTests(unittest.TestCase):
         builder existed. The looser version did not report the tool card; it reported
         the egress card's badge as missing, which is the failure mode a source-text
         guard is worst at explaining."""
-        body = re.search(rf"function {fn}\(a\) \{{(.*?)\n  \}}", self.src, re.S)
-        self.assertIsNotNone(body, f"{fn} not found — did it get renamed?")
-        appended = re.search(r"el\.append\((.*?)\);", body.group(1), re.S)
+        appended = re.search(r"el\.append\((.*?)\);", _fn_body(self.src, f"{fn}(a)", ""),
+                             re.S)
         self.assertIsNotNone(appended, f"{fn} never appends its parts")
         return [p.strip() for p in appended.group(1).split(",")]
 
@@ -6550,8 +6558,7 @@ class DuplicateBadgeSourceTests(unittest.TestCase):
         # Which sandbox raised the ask, as the prefix claude-sandbox/tier-setup.sh
         # prints at boot: the backend serves no more of the id than that
         # (holds._list_tool_asks). A source guard, as the card's DOM is not run here.
-        body = re.search(r"function buildToolCard\(a\) \{(.*?)\n  \}", self.src,
-                         re.S).group(1)
+        body = _fn_body(self.src, "buildToolCard(a)", "")
         meta = re.search(r"meta\.textContent = \[(.*?)\]\s*\.filter\(Boolean\)",
                          body, re.S)
         self.assertIsNotNone(meta, "the tool card's meta line moved")
@@ -6564,8 +6571,8 @@ class DuplicateBadgeSourceTests(unittest.TestCase):
     def test_the_count_stops_moving_once_the_card_is_being_decided(self):
         # Rewriting the number under a click already in flight is the same lie in the
         # other direction: by then it is history, not what the button will do.
-        body = re.search(r"for \(const a of list\)\s*\{(.*?)\n    \}",
-                         self.src, re.S).group(1)
+        body = re.search(r"for \(const a of list\)\s*\{(.*?)\n  \}",
+                         self.render, re.S).group(1)
         self.assertIn('entry.state === "pending"', body)
         self.assertIn('entry.state === "confirming"', body)
 
@@ -7008,7 +7015,7 @@ class CodeOutsideLiteralsTests(unittest.TestCase):
 
 class CallSiteSourceTests(unittest.TestCase):
     """Two call sites whose argument or order the unit probes cannot see: the sweep's in
-    app.js and the dismiss handler's in saturation.js."""
+    holds.js and the dismiss handler's in saturation.js."""
 
     def test_the_sweep_call_site_passes_a_per_card_dwell(self):
         """`shouldSweep` grew a minimum dwell because the `expired — default-denied`
@@ -7017,7 +7024,7 @@ class CallSiteSourceTests(unittest.TestCase):
         behaviour intact — and means **dropping the argument at the call site silently
         restores the bug** with every unit test still passing, because they call the
         function directly. So the call site itself is asserted."""
-        js = APP_JS.read_text()
+        js = HOLDS_JS.read_text()
         calls = re.findall(r"shouldSweep\(([^)]*)\)", js)
         # The definition is the one mentioning its own parameter names; the rest are
         # real call sites.
@@ -7374,6 +7381,24 @@ class PageChecks:
         self.assertEqual(unknown, {},
                          "used by these functions and declared or imported nowhere")
 
+    def test_each_module_imports_as_the_page_s_entry(self):
+        """Modules here import each other in cycles, which is safe while none reads
+        another's `let` or `const` as it loads. Such a read throws or silently copies a
+        starting value, depending on which module the entry reaches first, so through
+        app.js alone it can pass. When the module being read is itself the entry, the one
+        that reads it, being among its imports, runs first and throws."""
+        if not _NODE:
+            if not _STRICT:
+                self.skipTest("node is not installed")
+            self.fail("node is not installed and DOCKADE_REQUIRE_TOOLS is set")
+        for path in sorted(_served_dir(self.UI_DIR).glob("*.js")):
+            with self.subTest(module=path.name):
+                # _NODE is absolute (shutil.which), no shell, a repo file's copy.
+                proc = subprocess.run(  # noqa: S603
+                    [_NODE, "--input-type=module", "-e", f'import "{path.as_uri()}";'],
+                    capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_every_element_a_module_declares_is_looked_up_once_in_its_mount(self):
         """A surface's elements live in module-level `let`s that its `mount…()`
         functions assign, because a lookup at import would fail under node. A lookup
@@ -7462,20 +7487,24 @@ class ApprovalPageTests(PageChecks, unittest.TestCase):
         self.assertIn("pending-empty", ids)  # the keyed-render empty state
         return ids
 
-    def test_only_stream_js_assigns_stream_state(self):
+    def test_only_the_module_that_owns_a_shared_state_assigns_it(self):
         # Assigning an imported binding fails only at run time (TypeError), which
-        # link-time import/export checks miss. Keep streamUp and pendingCount writable
-        # in stream.js alone, ignoring == / === comparisons.
-        assign = re.compile(
-            r"\b(?:streamUp|pendingCount)\s*(?:=(?!=)|[+-]=|\+\+|--)"
-            r"|(?:[+-]{2})\s*\b(?:streamUp|pendingCount)\b")
-        for name, js in self.texts().items():
-            if name == "stream.js":
-                continue
-            with self.subTest(module=name):
-                self.assertEqual(
-                    assign.findall(_code(js)), [],
-                    f"{name} assigns streamUp or pendingCount outside stream.js")
+        # link-time import/export checks miss. Each is written by its own module alone,
+        # ignoring == / === comparisons.
+        for name, owner in (("streamUp", "stream.js"), ("pendingCount", "holds.js")):
+            assign = re.compile(rf"\b{name}\s*(?:=(?!=)|[+-]=|\+\+|--)"
+                                rf"|(?:[+-]{{2}})\s*\b{name}\b")
+            for module, js in self.texts().items():
+                with self.subTest(state=name, module=module):
+                    code = _code(js)
+                    if module == owner:
+                        # Past its declaration's own starting value.
+                        self.assertTrue(
+                            assign.findall(code.replace(f"let {name} =", "")),
+                            "its owner never writes it")
+                    else:
+                        self.assertEqual(assign.findall(code), [],
+                                         f"assigned outside {owner}")
 
 
 @unittest.skipIf(not _NODE and not _STRICT,
@@ -7648,10 +7677,8 @@ class PinPanelSourceTests(unittest.TestCase):
     """The panel's DOM half, asserted against the source like the persist panel."""
 
     def setUp(self):
-        src = APP_JS.read_text()
-        self.src = src
-        self.panel = re.search(r"function buildPinConfirm\(entry, a, options\) \{(.*?)\n  \}",
-                               src, re.S).group(1)
+        self.src = HOLDS_JS.read_text()
+        self.panel = _fn_body(self.src, "buildPinConfirm(entry, a, options)", "")
 
     def test_values_are_text_and_spelled_out(self):
         self.assertNotIn("innerHTML", self.panel)
@@ -7671,12 +7698,11 @@ class PinPanelSourceTests(unittest.TestCase):
                       self.panel)
 
     def test_each_button_is_enabled_by_its_own_half_of_the_preview(self):
-        render = re.search(r"function renderPinPreview\(entry, a\) \{(.*?)\n  \}",
-                           self.src, re.S).group(1)
+        render = _fn_body(self.src, "renderPinPreview(entry, a)", "")
         self.assertIn("entry.confirmBtn.disabled = !p.permanentOk;", render)
         self.assertIn("entry.timedBtn.disabled = !p.timedOk;", render)
         # And the card's sandbox, which the timed text names, reaches every call.
-        calls = re.findall(r"pinPreview\(([^;]*)\);", self.src)
+        calls = re.findall(r"const p = pinPreview\(([^;]*)\);", self.src)
         self.assertEqual(len(calls), 3)
         for call in calls:
             self.assertTrue(call.rstrip().endswith("a.sandbox_prefix"), call)
@@ -7686,8 +7712,7 @@ class PinPanelSourceTests(unittest.TestCase):
         self.assertIn("cactions.append(goTimed, go, cancel)", self.panel)
 
     def test_the_panel_sits_below_the_buttons(self):
-        body = re.search(r"function buildToolCard\(a\) \{(.*?)\n  \}", self.src,
-                         re.S).group(1)
+        body = _fn_body(self.src, "buildToolCard(a)", "")
         parts = [p.strip() for p in
                  re.search(r"el\.append\((.*?)\);", body, re.S).group(1).split(",")]
         self.assertEqual(parts.index("entry.confirm"), parts.index("actions") + 1)
@@ -7933,8 +7958,7 @@ class RunFirstUiTests(unittest.TestCase):
                          {"ok": False, "danger": False, "text": ""})
 
     def test_the_card_attaches_the_result_between_the_arguments_and_the_clock(self):
-        body = re.search(r"function buildToolCard\(a\) \{(.*?)\n  \}", APP_JS.read_text(),
-                         re.S).group(1)
+        body = _fn_body(HOLDS_JS.read_text(), "buildToolCard(a)", "")
         parts = [p.strip() for p in
                  re.search(r"el\.append\((.*?)\);", body, re.S).group(1).split(",")]
         self.assertEqual(parts.index("held"), parts.index("details") + 1)
@@ -7943,18 +7967,18 @@ class RunFirstUiTests(unittest.TestCase):
         self.assertIn("ranFirst: Boolean(a.result),", body)
 
     def test_the_result_is_set_as_text_and_hidden_on_a_plain_card(self):
-        src = APP_JS.read_text()
-        fn = re.search(r"function buildHeldResult\(result\) \{(.*?)\n  \}", src,
-                       re.S).group(1)
+        fn = _fn_body(HOLDS_JS.read_text(), "buildHeldResult(result)", "")
         self.assertNotIn("innerHTML", fn)
         self.assertRegex(fn, r"if \(!result\) \{\s*box\.hidden = true;\s*return box;")
         self.assertIn("summary.textContent = words.summary;", fn)
         self.assertIn("note.textContent = words.note;", fn)
 
     def test_the_page_passes_the_card_kind_to_the_words(self):
-        src = APP_JS.read_text()
-        self.assertIn("toolOutcomeMessage(d, entry.ranFirst)", src)
-        self.assertIn("{ id: entry.id, pin: entry.pin, ranFirst: entry.ranFirst }", src)
+        src = HOLDS_JS.read_text()
+        self.assertIn("toolOutcomeMessage(d, entry.ranFirst)",
+                      _fn_body(src, "resolve(a, action, pattern, pins)", ""))
+        self.assertIn("{ id: entry.id, pin: entry.pin, ranFirst: entry.ranFirst }",
+                      _fn_body(src, "applyGranted(entry, now)", ""))
 
     def test_the_toggle_sends_the_flag_and_an_action_button_does_not(self):
         src = (UI_DIR / "mcp.js").read_text()
@@ -8358,10 +8382,16 @@ class PayloadHazardTests(unittest.TestCase):
         # Source-level, like the other DOM assertions in this file: escaped-first is
         # keyed on `danger`, the note appears for either tier, every card starts
         # open, dangerous or not, and both payloadTokens calls sit behind `indented`.
-        src = APP_JS.read_text()
-        self.assertRegex(src, r'const danger = hazards\.level === "danger"')
+        # Each copy of a line is asserted in its own function, and where one holds two,
+        # with the statement it governs.
+        src = HOLDS_JS.read_text()
+        card = _fn_body(src, "buildToolCard(a)", "")
+        row = _fn_body(src, "hazardRow(hazards, show, json = null)", "")
+        held = _fn_body(src, "buildHeldResult(result)", "")
+        for body in (card, row):
+            self.assertIn('const danger = hazards.level === "danger";', body)
         self.assertRegex(
-            src,
+            card,
             r"if \(disclosure\.indented\) \{\s*"
             r"const raw = payloadTokens\(a\.args_json, \{ breaks: true \}\);\s*"
             r"const escaped = payloadTokens\(hazards\.escaped\);\s*"
@@ -8370,25 +8400,29 @@ class PayloadHazardTests(unittest.TestCase):
             r"show = on => \{ pre\.textContent = on \? hazards\.escaped "
             r": a\.args_json; \};\s*\}",
         )
-        self.assertRegex(src, r"show\(danger\);")
-        self.assertRegex(src, r"box\.checked = checked")
-        self.assertRegex(src, r"onChange\(box\.checked\)")
-        self.assertRegex(src, r'check\("escaped", danger, show\)')
-        self.assertRegex(src, r"hazardRow\(hazards, show\)")
-        self.assertRegex(src, r"details\.open = true;")
-        self.assertRegex(src, r'if \(hazards\.level !== "none"\)')
+        self.assertIn("show(danger);", card)
+        self.assertIn("details.open = true;", card)
+        self.assertRegex(card, r'if \(hazards\.level !== "none"\) \{\s*'
+                               r"details\.append\(hazardRow\(hazards, show\)\);")
+        self.assertIn("box.checked = checked;", row)
+        self.assertIn("onChange(box.checked)", row)
+        self.assertRegex(row, r'if \(hazards\.level !== "none"\) \{\s*'
+                              r'const note = document\.createElement\("span"\);')
+        self.assertIn('if (hazards.level !== "none") '
+                      'row.append(check("escaped", danger, show));', row)
         # A held result: plain text when not JSON, indented via renderPayload with
         # escaped first at danger when JSON.
-        self.assertRegex(src, r"resultLayout\(view, Boolean\(result\.cut\)\)")
-        self.assertRegex(
-            src, r"payloadHazards\(view, \{ result: true, json: Boolean\(layout\) \}\)")
-        self.assertRegex(src, r"pre\.textContent = on \? hazards\.escaped : view")
-        self.assertRegex(src, r'show\(hazards\.level === "danger"\);')
-        self.assertRegex(src, r'let escapedOn = hazards\.level === "danger";')
-        self.assertRegex(
-            src, r"if \(rawOn\) pre\.textContent = escapedOn \? hazards\.escaped : view;")
-        self.assertRegex(
-            src, r"else renderPayload\(pre, escapedOn \? escapedIndented : indented\);")
+        self.assertIn("resultLayout(view, Boolean(result.cut))", held)
+        self.assertIn("payloadHazards(view, { result: true, json: Boolean(layout) })", held)
+        self.assertIn("pre.textContent = on ? hazards.escaped : view;", held)
+        self.assertIn('show(hazards.level === "danger");', held)
+        self.assertIn('if (hazards.level !== "none") box.append(hazardRow(hazards, show));',
+                      held)
+        self.assertIn('let escapedOn = hazards.level === "danger";', held)
+        self.assertIn("if (rawOn) pre.textContent = escapedOn ? hazards.escaped : view;",
+                      held)
+        self.assertIn("else renderPayload(pre, escapedOn ? escapedIndented : indented);",
+                      held)
 
 
 def _unindent(text: str) -> str:
@@ -8514,15 +8548,12 @@ class PayloadIndentTests(unittest.TestCase):
     def test_the_card_checks_the_payload_as_sent_and_indents_only_what_it_shows(self):
         # The newlines indenting adds are `Cc` characters: checked after indenting,
         # every payload would read as the danger tier and escape its line breaks.
-        src = APP_JS.read_text()
-        self.assertRegex(src, r"payloadHazards\(a\.args_json\)")
-        self.assertRegex(src, r"payloadDisclosure\(a\.args_json\)")
+        body = _fn_body(HOLDS_JS.read_text(), "buildToolCard(a)", "")
+        self.assertIn("payloadHazards(a.args_json)", body)
+        self.assertIn("payloadDisclosure(a.args_json)", body)
         # Both payloadTokens calls sit behind `disclosure.indented`; breaks in the raw
         # view only, because the escaped view is the exact bytes and the danger tier's
         # default.
-        card = re.search(r"function buildToolCard\(a\) \{(.*?)\n  \}", src, re.S)
-        self.assertIsNotNone(card, "buildToolCard not found")
-        body = card.group(1)
         self.assertEqual(len(re.findall(r"\bpayloadTokens\(", body)), 2)
         self.assertRegex(
             body,

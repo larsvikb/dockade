@@ -380,6 +380,21 @@ const GETS = {
   "/tasks-link": { url: "http://127.0.0.1:28091/" },
 };
 
+// Resolves scenario.js names by id, answered with something other than what was asked
+// for: a persist that contradicts a standing rule and a pin whose tool is no longer
+// ruled `ask`, both of which leave the approval pending, a fault of the backend's own,
+// and an answer that never arrives.
+const RESOLVES = {
+  "egress-conflict": { status: 409, json: {
+    ok: false, detail: "a standing rule for 'registry.example.org' already exists",
+    conflict: { pattern: "registry.example.org", action: "block",
+                client_class: "agent" } } },
+  "tool-unruled": { status: 409, json: {
+    ok: false, detail: "create_pull_request is no longer ruled ask", pin_refused: true } },
+  "egress-fault": { status: 503, json: { detail: "store unavailable" } },
+  "egress-lost": { abort: true },
+};
+
 function resolved(id, body) {
   const allow = body.action.startsWith("allow");
   const answer = { ok: true, id, outcome: allow ? "allow" : "deny" };
@@ -389,7 +404,10 @@ function resolved(id, body) {
   const push = [PUSH_HOLD, PUSH_HOLD_PLAIN, PUSH_HOLD_UNREADABLE].find(h => h.id === id);
   if (push) Object.assign(answer, { kind: "push", repo: push.repo, ref: push.ref });
   if (body.action.endsWith("_persist")) {
-    Object.assign(answer, { persisted: true, pattern: body.pattern });
+    // Nothing to write where the same rule is already in force.
+    const present = id === "egress-present";
+    Object.assign(answer, { persisted: !present, already_present: present,
+                            pattern: body.pattern });
   }
   if (body.action.endsWith("_lease")) {
     Object.assign(answer, { leased: true, lease_expires_at: NOW + 1800 });
@@ -473,9 +491,9 @@ const GIT_WRITES = [
 ];
 
 // What the scenario's last steps change: the rules read answering a new list or
-// failing, the config read dropped by the network, and the tool rules read answered
-// after every other. Each stays in force for the rest of the run once a step sets it,
-// which is why those steps come last.
+// failing, the config read answering new windows or dropped by the network, and the
+// tool rules read answered after every other. Each stays in force for the rest of the
+// run once a step sets it, which is why those steps come last.
 let rulesFailing = false;
 let configAborted = false;
 let toolRulesLast = false;
@@ -483,6 +501,7 @@ export function setRules(rows) { GETS["/api/egress/rules"] = rows; }
 export function setRepoRules(rows) { GETS["/api/git/rules"] = rows; }
 export function setRepoLeases(rows) { GETS["/api/git/leases"] = rows; }
 export function setInventory(inv) { GETS["/api/mcp/inventory"] = inv; }
+export function setConfig(change) { GETS["/api/config"] = { ...CONFIG, ...change }; }
 export function failRules() { rulesFailing = true; }
 export function abortConfig() { configAborted = true; }
 export function answerToolRulesLast() { toolRulesLast = true; }
@@ -525,6 +544,7 @@ let ackOverride = null;
 export function overrideResolve(change) { resolveOverride = change; }
 export function overrideAck(answer) { ackOverride = answer; }
 export function reset() {
+  GETS["/api/config"] = CONFIG;
   GETS["/api/egress/rules"] = RULES;
   GETS["/api/git/rules"] = [];
   GETS["/api/git/leases"] = [];
@@ -557,7 +577,7 @@ export function respond(method, path, body, query) {
   if (toolRulesLast) answered.push(`${method} ${path}`);
   if (path === "/api/config" && configAborted) return { abort: true };
   if (method === "GET" && path === "/api/config" && outcomeWait) {
-    return { status: 200, json: { ...CONFIG, tool_outcome_wait: OUTCOME_WAIT } };
+    return { status: 200, json: { ...GETS["/api/config"], tool_outcome_wait: OUTCOME_WAIT } };
   }
   if (method === "GET" && path === "/api/egress/rules" && rulesFailing) {
     return { status: 503, json: { detail: "upstream unavailable" } };
@@ -589,6 +609,7 @@ export function respond(method, path, body, query) {
   if (method === "POST" && resolve && resolve[1] === "tool-409") {
     return { status: 409, json: { ok: false, status: "withdrawn" } };
   }
+  if (method === "POST" && resolve && resolve[1] in RESOLVES) return RESOLVES[resolve[1]];
   if (method === "POST" && resolve) {
     const answer = resolved(decodeURIComponent(resolve[1]), body);
     return { status: 200, json: resolveOverride ? resolveOverride(answer) : answer };

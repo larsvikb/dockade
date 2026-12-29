@@ -1539,12 +1539,12 @@ class PatternValidationTests(unittest.TestCase):
     def test_a_persist_candidate_that_validates_is_already_normalized(self):
         """What a persist relies on when it runs ``_rule_error`` on a candidate without
         normalizing it first, and what the card relies on when it filters by one action
-        for both buttons. An IPv6 literal with a scope id is not sampled: its scope is
-        not checked."""
+        for both buttons."""
         well_formed = ("example.com", "api.example.com", "a.b.c.example.com",
-                       "localhost", "10.0.0.7")
+                       "localhost", "10.0.0.7", "2001:db8::1")
         malformed = ("a .", "a b.example.com", " .example.com", "a. .com", "a\n.b.com",
-                     "a..b", "foo$.com", "foo$.com.", "EX$.com", LONG_NAME, LONG_LABEL)
+                     "a..b", "foo$.com", "foo$.com.", "EX$.com", LONG_NAME, LONG_LABEL,
+                     "fe80::1%A .", "fe80::1%eth0", "2606:4700::1111%zz")
         for host in well_formed + malformed:
             for candidate in cp.policy._persist_candidates(host):
                 with self.subTest(host=host, pattern=candidate):
@@ -1638,6 +1638,59 @@ class PatternValidationTests(unittest.TestCase):
         # `.10.0.0.7` would be compared as a suffix and match nothing — inert again,
         # and it passes the label check, so it needs its own refusal.
         self.assertIsNotNone(cp.policy._rule_error(".10.0.0.7", "allow"))
+
+    def test_an_ipv6_scope_id_is_refused(self):
+        # `ipaddress` accepts any text after the `%`, so an address literal skips the
+        # label check with a space or a newline in it. An ordinary scope id goes too.
+        for pattern in ("fe80::1%a b", "fe80::1%a\nb", "fe80::1%$$", "[fe80::1%zz]",
+                        "fe80::1%eth0", "2606:4700::1111%zz"):
+            for action in ("allow", "block"):
+                with self.subTest(pattern=pattern, action=action):
+                    self.assertEqual(
+                        cp.policy._rule_error(cp.policy._normalize_pattern(pattern),
+                                              action),
+                        f"{pattern!r} has an IPv6 scope id (the part from '%'); write "
+                        f"the address without it")
+
+    def test_an_address_in_square_brackets_is_refused(self):
+        # For a well-formed request the proxy asks about the bare address, so even the
+        # balanced form would not match it.
+        for pattern in ("[2001:db8::1]", "[1.2.3.4]", "[::1", "::1]", "[[::1]]",
+                        "]1.2.3.4[", "1.2.3.4["):
+            for action in ("allow", "block"):
+                with self.subTest(pattern=pattern, action=action):
+                    self.assertEqual(
+                        cp.policy._rule_error(cp.policy._normalize_pattern(pattern),
+                                              action),
+                        f"{pattern!r} has square brackets; write the address without "
+                        f"them")
+
+    def test_a_bare_ipv6_address_is_a_valid_exact_pattern(self):
+        for pattern in ("2001:db8::1", "2001:db8:0:0:0:0:0:1", "::ffff:1.2.3.4"):
+            for action in ("allow", "block"):
+                with self.subTest(pattern=pattern, action=action):
+                    self.assertIsNone(cp.policy._rule_error(pattern, action))
+
+    def test_whatever_is_accepted_is_already_normalized(self):
+        """Over raw input, not only what today's callers send."""
+        for pattern in ("example.com", ".example.com", "10.0.0.7", "2001:db8::1",
+                        "2001:DB8::1", "::FFFF:1.2.3.4", "fe80::1%a ", "fe80::1%A",
+                        "fe80::1%a.", " example.com", "example.com ", "example.com.",
+                        ".example.com.", " 10.0.0.7", "10.0.0.7 ", "10.0.0.7.",
+                        " 2001:db8::1 ", "2001:db8::1.", "Example.com",
+                        ".EXAMPLE.com"):
+            for action in ("allow", "block"):
+                with self.subTest(pattern=pattern, action=action):
+                    if cp.policy._rule_error(pattern, action) is None:
+                        self.assertEqual(cp.policy._normalize_pattern(pattern), pattern)
+        # Not met by refusing everything: normalized, the upper-case address passes.
+        for action in ("allow", "block"):
+            with self.subTest(action=action):
+                self.assertEqual(
+                    cp.policy._rule_error("2001:DB8::1", action),
+                    "'2001:DB8::1' is not in the form rules are stored in (lower case)")
+                self.assertIsNone(cp.policy._rule_error(
+                    cp.policy._normalize_pattern("2001:DB8::1"), action))
 
     def test_an_unknown_action_is_refused(self):
         self.assertIsNotNone(cp.policy._rule_error("example.com", "hold"))
@@ -1822,6 +1875,11 @@ class CreateRuleTests(_CPTestCase):
         with cp.store._connect() as conn:
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM rules").fetchone()[0], 0)
+
+    def test_a_newline_inside_a_scope_id_is_refused_rather_than_stored_inert(self):
+        resp = _create("fe80::1%a\nb", "allow")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(_rules(), set())
 
     def test_the_opposite_action_is_a_conflict_not_a_replacement(self):
         """Nothing in this service replaces a rule. The dangerous direction is
@@ -2122,6 +2180,12 @@ class EditRuleTests(_CPTestCase):
     def test_a_newline_inside_a_label_is_refused_and_changes_nothing(self):
         rid = self._rule("example.com", "allow")
         resp = self._edit(rid, "example\n.com", "allow")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(_rules(), {("example.com", "allow")})
+
+    def test_a_newline_inside_a_scope_id_is_refused_and_changes_nothing(self):
+        rid = self._rule("example.com", "allow")
+        resp = self._edit(rid, "fe80::1%a\nb", "allow")
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(_rules(), {("example.com", "allow")})
 
@@ -3065,6 +3129,9 @@ class PersistCandidateTests(unittest.TestCase):
                 (LONG_LABEL, [".example.com"]),
                 ("foo$.com", []),
                 (LONG_NAME, []),
+                ("fe80::1%A .", []),
+                ("2606:4700::1111%zz", []),
+                ("2001:db8::1", ["2001:db8::1"]),
                 ("example.com", ["example.com", ".example.com"]),
                 ("a.b.c.example.com",
                  ["a.b.c.example.com", ".a.b.c.example.com", ".example.com"]),
@@ -3170,6 +3237,20 @@ class PersistPatternTests(_CPTestCase):
                             [r["id"] for r in cp.holds._list_pending()], [approval])
                     self.assertTrue(_resolve(approval, "allow_once").args[0]["ok"])
                     self.assertEqual(cp.holds._list_pending(), [])
+
+    def test_a_held_host_with_a_scope_id_is_refused_and_stays_pending(self):
+        # The first host's candidate also keeps a trailing space; the second is
+        # well-formed but for its scope id.
+        for host in ("fe80::1%A .", "2606:4700::1111%zz"):
+            for action in ("allow_persist", "deny_persist"):
+                with self.subTest(host=host, action=action):
+                    _clear_all()
+                    approval = _hold(host)
+                    resp = _resolve(approval, action)
+                    self.assertEqual(resp.kwargs.get("status_code"), 400)
+                    self.assertEqual(_rules(), set())
+                    self.assertEqual(
+                        [r["id"] for r in cp.holds._list_pending()], [approval])
 
     def test_the_refusal_names_the_pattern_and_the_reason(self):
         # Spelled out whole, so a reason the validator stops giving shows here.

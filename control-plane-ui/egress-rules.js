@@ -264,6 +264,24 @@ export function allowDecidesNothing(body) {
     && decisions.every(d => d === "deny");
 }
 
+// Whether the answer to an add leaves open that the rule landed, for the egress, tool
+// and repo forms alike. A 504 is the relay's word for a write it sent and got no answer
+// to; a 500 can follow the commit, which comes before the audit row; and a 2xx that does
+// not say `ok` was cut off in the body.
+export function addAnswerLost(res, body) {
+  return res.status === 504 || res.status === 500 || (res.ok && !body.ok);
+}
+
+// The notice for an add whose answer was lost, or whose fetch rejected, on the same
+// three forms. `rule` names the rule that was sent.
+export function maybeAddedNotice(rule) {
+  return {
+    bad: true,
+    text: `No clear answer came back, so the ${rule} may have been added. Check the `
+        + `list of rules before adding it again.`,
+  };
+}
+
 // The notice for a 201 from `POST /api/egress/rules`.
 //
 // Where the hosts land is the backend's sentence (`landing`), computed from the store
@@ -700,6 +718,7 @@ export function mountRules() {
     // NORMALIZED one, which is what will actually be stored.
     if (!window.confirm(`${p.text}\n\nAdd this ${p.verb} rule for ${p.pattern}?`)) return;
     ruleAddEl.disabled = true;
+    const sentRule = `${p.verb} rule ${p.pattern} for ${p.clientClass}`;
     try {
       const res = await fetch("/api/egress/rules", {
         method: "POST",
@@ -713,7 +732,9 @@ export function mountRules() {
                                client_class: p.clientClass }),
       });
       const body = await res.json().catch(() => ({}));
-      if (!res.ok || !body.ok) {
+      if (addAnswerLost(res, body)) {
+        ruleNotice = maybeAddedNotice(sentRule);
+      } else if (!res.ok) {
         // The backend's own sentence. The refusals worth reading rather than
         // collapsing into "failed" are 400 (a pattern this page did not mirror a check
         // for) and 409 (a rule appeared under us — the table on screen was stale).
@@ -732,8 +753,7 @@ export function mountRules() {
         rulePatternEl.value = "";
       }
     } catch (e) {
-      ruleNotice = { bad: true,
-                     text: "Not added: the control plane is unreachable." };
+      ruleNotice = maybeAddedNotice(sentRule);
     }
     ruleAddEl.disabled = false;
     renderRulePreview();

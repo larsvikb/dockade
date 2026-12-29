@@ -12,7 +12,8 @@
 
 import { refreshAudit } from "./audit.js";
 import { html, setHtml } from "./dom.js";
-import { allowDecidesNothing, markPolicyUnseen } from "./egress-rules.js";
+import { addAnswerLost, allowDecidesNothing, markPolicyUnseen, maybeAddedNotice }
+  from "./egress-rules.js";
 import { leaseCountdown, leaseRemaining } from "./leases.js";
 import { answerOrder, renderListStatus } from "./list-status.js";
 import { shortActor } from "./provenance.js";
@@ -342,6 +343,7 @@ export function mountGit() {
     if (!window.confirm(
       `${p.text}\n\nAdd this ${p.verb} repo rule for ${p.pattern}?`)) return;
     repoRuleAddEl.disabled = true;
+    const sentRule = `${p.verb} repo rule ${p.pattern} for ${p.clientClass}`;
     try {
       const res = await fetch("/api/git/rules", {
         method: "POST",
@@ -350,7 +352,9 @@ export function mountGit() {
                                client_class: p.clientClass }),
       });
       const body = await res.json().catch(() => ({}));
-      if (!res.ok || !body.ok) {
+      if (addAnswerLost(res, body)) {
+        repoRuleNotice = maybeAddedNotice(sentRule);
+      } else if (!res.ok) {
         repoRuleNotice = {
           bad: true,
           text: `Not added: ${body.detail || `the control plane answered ${res.status}`}`,
@@ -366,10 +370,7 @@ export function mountGit() {
         repoRulePatternEl.value = "";
       }
     } catch (e) {
-      repoRuleNotice = {
-        bad: true,
-        text: "Not added: the control plane is unreachable.",
-      };
+      repoRuleNotice = maybeAddedNotice(sentRule);
     }
     repoRuleAddEl.disabled = false;
     renderRepoRulePreview();

@@ -67,6 +67,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import (
     FileResponse,
+    JSONResponse,
     PlainTextResponse,
     Response,
     StreamingResponse,
@@ -407,6 +408,8 @@ async def proxy(path: str, request: Request) -> Response:
     try:
         resp = await _client.send(req, stream=True)
     except httpx.RequestError as exc:
+        if method == "POST" and not isinstance(exc, _NOT_SENT):
+            return _outcome_unknown(exc)
         # The backend is down, restarting, or unresolvable. Answer a clean 502 rather
         # than letting the exception surface as a 500 with a traceback.
         #
@@ -425,6 +428,21 @@ async def proxy(path: str, request: Request) -> Response:
                  if k.lower() not in _STRIP_RESP},
         background=BackgroundTask(resp.aclose),
     )
+
+
+# The errors httpx raises before a request is on the wire, so the only ones after which
+# a write is known not to have landed. Listed, so an error not named here counts as
+# sent. The tasks UI's relay makes the same split; tasks-ui/DESIGN.md has the reasoning.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _outcome_unknown(exc: Exception) -> JSONResponse:
+    """A write was sent and no answer came back, so it may have landed or not. JSON,
+    since the page shows a refused write's `detail`."""
+    return JSONResponse({"ok": False,
+                         "detail": f"the control plane did not answer a write it was "
+                                   f"sent ({type(exc).__name__}): it may have landed"},
+                        status_code=504)
 
 
 def main() -> None:

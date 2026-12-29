@@ -8,6 +8,7 @@
  * No DOM at import, so the unit tests import this file under node
  * (tests/test_control_plane_ui_js.py).
  */
+import { addAnswerLost, maybeAddedNotice } from "./egress-rules.js";
 import { escapeNonAscii } from "./escape.js";
 import { leaseCountdown, leaseRemaining } from "./leases.js";
 import { answerOrder, renderListStatus } from "./list-status.js";
@@ -1265,6 +1266,7 @@ function mountToolPolicy() {
     // below. Ruling a long tool list is mostly `deny` and `ask`, and neither should cost
     // a dialog.
     toolRuleAdd.disabled = true;
+    const sentRule = `${p.action} rule for ${p.tool} on ${p.server}`;
     try {
       const res = await fetch("/api/mcp/rules", {
         method: "POST", headers: { "content-type": "application/json" },
@@ -1273,7 +1275,9 @@ function mountToolPolicy() {
         // discipline the egress form follows for its pattern and class.
         body: JSON.stringify({ server: p.server, tool: p.tool, action: p.action }) });
       const body = await res.json().catch(() => ({}));
-      if (!res.ok || !body.ok) {
+      if (addAnswerLost(res, body)) {
+        toolNotice = maybeAddedNotice(sentRule);
+      } else if (!res.ok) {
         // Verbatim. The refusals worth reading rather than collapsing into "failed"
         // are 400 (a tool name this page did not mirror a check for), and 409 — a rule
         // appeared under us, so the table on screen was stale.
@@ -1292,7 +1296,7 @@ function mountToolPolicy() {
                            + `${body.action}s.` };
       }
     } catch (e) {
-      toolNotice = { bad: true, text: "Not added: the control plane is unreachable." };
+      toolNotice = maybeAddedNotice(sentRule);
     }
     toolRuleAdd.disabled = false;
     await refreshToolRules();

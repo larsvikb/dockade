@@ -1975,7 +1975,7 @@ class GitServicePlacementTests(unittest.TestCase):
         probe = _probe("git-service")
         self.assertIn("create_connection", probe)
         self.assertIn("GIT_BIND", probe)
-        self.assertNotIn("urlopen", probe)
+        self.assertNotIn("urllib", probe)
 
     def test_its_waits_outlast_the_holds_behind_them(self):
         # An advertisement may be held up to CONTROL_HOLD_TIMEOUT; the proxy may hold
@@ -4998,14 +4998,15 @@ def _rule(cls: type[unittest.TestCase], method: str) -> Callable[[], bool]:
 
 _TASKS_PROBE = ("        - python3\n        - -c\n        - >-\n"
                 "          import os, urllib.request as u;\n"
-                "          u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n"
-                "          os.environ['TASKS_AGENT_PORT']), timeout=3)\n")
+                "          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n"
+                "          (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']),"
+                " timeout=3)\n")
 
 
 def _probe_in_a_comment_after(item: str) -> Callable[[str], str]:
     """The tasks probe dialling nothing, the real one kept in a comment after an item."""
-    was = (" # u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'], "
-           "os.environ['TASKS_AGENT_PORT']))")
+    was = (" # u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' % "
+           "(os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']))")
     broken = ("        - python3\n        - -c\n        - >-\n"
               "          import socket; socket.create_connection(('127.0.0.1', 1), 3)\n")
     return _swap(_TASKS_PROBE, broken.replace(f"{item}\n", f"{item}{was}\n", 1))
@@ -5013,7 +5014,7 @@ def _probe_in_a_comment_after(item: str) -> Callable[[str], str]:
 
 #: The tasks probe's folded block, its header and first two lines.
 _TASKS_PROBE_HEAD = ("        - >-\n          import os, urllib.request as u;\n"
-                     "          u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n")
+                     "          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n")
 
 
 def _in_tasks_probe(new_head: str) -> Callable[[str], str]:
@@ -5041,8 +5042,9 @@ def _environment_as_list(text: str) -> str:
 _tasks_probe_as_a_string = _swap(
     "      test:\n        - CMD\n" + _TASKS_PROBE,
     "      test: >-\n        python3 -c \"import os, urllib.request as u;\n"
-    "        u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n"
-    "        os.environ['TASKS_AGENT_PORT']), timeout=3)\"\n")
+    "        u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n"
+    "        (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']),"
+    " timeout=3)\"\n")
 
 
 _LABEL_BLOCK_SCALAR = _swap("    name: sandbox-net\n    driver: bridge\n    internal: true\n",
@@ -5235,8 +5237,7 @@ class ComposeFormTests(unittest.TestCase):
     #: of the subset, so the parity tests read them too.
     ACCEPTED: ClassVar[list[tuple[str, str, Callable[[str], str]]]] = [
         ("blank line after a block's last", "docker-compose.yml",
-         _swap("          os.environ['TASKS_AGENT_PORT']), timeout=3)\n",
-               "          os.environ['TASKS_AGENT_PORT']), timeout=3)\n\n")),
+         _swap(_TASKS_PROBE, f"{_TASKS_PROBE}\n")),
         ("blank line after a literal block's last, at the end", "mcp-servers.yml",
          _swap('    command: ["http", "--listen-host", "0.0.0.0", "--port", "8082"]\n',
                "    command: |\n      http\n        --port 8082\n\n")),
@@ -5348,11 +5349,12 @@ class ComposeFormTests(unittest.TestCase):
          _rule(McpServerPlacementTests, "test_every_mcp_server_pins_its_address")),
         ("old probe in a comment", "docker-compose.yml",
          _swap("          import os, urllib.request as u;\n"
-               "          u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n"
-               "          os.environ['TASKS_AGENT_PORT']), timeout=3)\n",
+               "          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n"
+               "          (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']),"
+               " timeout=3)\n",
                "          import socket; socket.create_connection(('127.0.0.1', 1), 3)\n"
-               "        # was: u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],"
-               " os.environ['TASKS_AGENT_PORT']))\n"),
+               "        # was: u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %"
+               " (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']))\n"),
          _rule(TaskRegistryPlacementTests,
                "test_the_healthcheck_dials_the_agent_listener_where_it_binds")),
         ("quoted tool-audit on a server", "mcp-servers.yml",

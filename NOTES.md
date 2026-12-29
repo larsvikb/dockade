@@ -2713,6 +2713,143 @@ onboarded once with telemetry unchecked:
   `"trustedWorkspaces"`; this run's rewrite dropped `"enableTerminalSandbox": false`,
   as in the `1.5.16` and `1.5.31` entries above.
 
+**Open values B3, B4, B5, B7 (`/new`), and B9 (agy 1.6.4, 2026-12-29).** Measured
+for task 437 in signed-in `antigravity-sandbox` (`agy --version` -> `1.6.4`) using isolated temp
+`HOME` directories holding only `antigravity-oauth-token` and `credential-user-scope`
+copied mode `0600` (no `mcp_config.json`), under `env -i` keeping only `PATH`, `HOME`,
+`SHELL`, `TERM`, `LANG`, `TZ`, `USER`, `AGY_CLI_DISABLE_AUTO_UPDATE=true`, and the
+proxy variables. All temp directories were deleted afterwards.
+
+- *B3 (remote control refusal).* Interactive `agy --remote-control` via a loopback
+  logging relay to `egress-proxy:8080`, with `settings.json` seeded from
+  `antigravity-sandbox/settings.json` plus `trustedWorkspaces` and onboarded once
+  with telemetry unchecked:
+  - *Run 1 (relay 30 s upstream timeout; hold expired undecided).*
+    `aicode.googleapis.com` returned `remote-control-setting-enabled=true` and
+    `remote-control-proxy-server-url="jetski-webchannel.googleapis.com:443"`. `agy`
+    printed `"Remote control on for this session."` in the UI, but every backend
+    attempt failed before open (`connected=false`, `Connection status: Failed before
+    open`): attempts 0–2 hit `unexpected EOF` and attempt 3 got `HTTP/1.1 503 Service
+    Unavailable` from `egress-proxy`. Backoff retries (`5s -> 8s -> 16s` poll,
+    `2s -> 2.8s -> 6.1s -> 6.3s` reconnect) targeted only
+    `jetski-webchannel.googleapis.com:443`; no fallback host appeared.
+    `host_bridge.go:144` also requested
+    `antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json`
+    (timed out with `context deadline exceeded`) despite `auto_updater.go:262`
+    logging `Auto-update disabled via environment variable
+    AGY_CLI_DISABLE_AUTO_UPDATE`. `agy remote-control status` after exit printed
+    `Daemon status: inactive`. During this interactive run `www.gstatic.com`,
+    `lh3.googleusercontent.com`, and `play.googleapis.com` all returned `403
+    Forbidden` from `egress-proxy` while the session kept running (marketplaces
+    omitted with warning, profile picture warning, telemetry POSTs failing).
+  - *Run 2 (explicit operator Deny; relay `up.settimeout(180)`, logging requests
+    immediately).* `CONNECT jetski-webchannel.googleapis.com:443` returned
+    `HTTP/1.1 403 Forbidden` on every attempt (within ~5.3 s). The log recorded
+    `pollSignalingMessages HTTP POST: Post
+    "https://jetski-webchannel.googleapis.com:443/v1internal:pollSignalingMessages":
+    Forbidden`, `Connection status: Failed before open`, `connected=false`, and
+    backoff retries only to `jetski-webchannel.googleapis.com:443`; no fallback host
+    was tried. `CONNECT
+    antigravity-cli-auto-updater-974169037036.us-central1.run.app:443` also returned
+    `HTTP/1.1 403 Forbidden` despite `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
+    `agy remote-control status` after exit printed `Daemon status: inactive`.
+- *B4 (host refusals).* Loopback relay forwarding to `egress-proxy:8080`,
+  `settings.json` seeded with `enableTerminalSandbox: false` and `agentMode: ""`,
+  running `-p --dangerously-skip-permissions` to execute `echo B4_OK` via
+  `run_command`:
+  - Baseline (no relay refusal): `rc=0`, `B4_OK`. Hosts seen:
+    `aicode.googleapis.com` (200), `daily-cloudcode-pa.googleapis.com` (200),
+    `www.googleapis.com` (200), `lh3.googleusercontent.com` (403 from real
+    `egress-proxy`), `play.googleapis.com` (403 from real `egress-proxy`).
+  - Refusing `play.googleapis.com` (relay 403): `rc=0`, `B4_OK`, empty stderr.
+  - Refusing `lh3.googleusercontent.com` (relay 403): `rc=0`, `B4_OK`, empty stderr.
+  - Refusing `aicode.googleapis.com` (relay 403): `rc=0`, `B4_OK`, empty stderr
+    (`aicode.googleapis.com` supplies flags such as
+    `remote-control-setting-enabled=true`, per B3).
+  - Refusing `www.gstatic.com` (relay 403): `rc=0`, `B4_OK`, empty stderr;
+    `www.gstatic.com` was not contacted during the prompt run or during
+    `agy plugin list` (`No plugins installed.`, zero hosts contacted). In B3's
+    interactive run, real `egress-proxy` returned 403 for `www.gstatic.com`'s
+    marketplace JSON fetches and `agy` logged warnings and omitted them.
+  - Refusing `www.googleapis.com` (relay 403): **failed** `rc=1`, stdout empty,
+    stderr `error: Eligibility check failed: Get
+    "https://www.googleapis.com/oauth2/v2/userinfo": Forbidden`.
+- *B5 (`/refs` read allow).* Plain interactive `agy` in a PTY from an empty scratch
+  git repo with no `AGENTS.md`, onboarded once with telemetry unchecked;
+  `~/.gemini/AGENTS.md` was not copied into the temp `HOME`.
+  - *B5-A (real `:ro` `/refs/dockade` with baked `permissions.allow:
+    ["read_file(/refs)"]`).* `/refs/dockade` holds `AGENTS.md` and
+    `.agents/skills.json` (pointing to `.claude/skills/`, which holds
+    `review-before-push`, `refined-triage`, `relevance-pass`). Turn 1 (no read): no `<user_rules>` block and no rule tag
+    referencing `/refs/dockade` or mentioning `control-net`/`sandbox-net`; none of
+    those three skills in `Available skills`. Turn 2 (`read_file` on
+    `/refs/dockade/NOTICE`): read with no permission prompt (`prompted=False`; zero
+    `allow`/`permission`/`approve`/`proceed`/`requesting` lines in raw PTY capture),
+    returning first line `dockade`. Turn 3 (fresh turn, no re-read): still no
+    `<user_rules>` block, no `/refs/dockade` or `control-net`/`sandbox-net`, and none
+    of those three skills in `Available skills`. Conversation
+    `0ad6e4a8-2d26-4a12-9630-55ecf0f3b573` `transcript.jsonl` `GENERIC` step 4 held
+    only `read_file`'s metadata header and `NOTICE`'s text (`has_marker=False`).
+  - *B5-B (`chmod -R a-w` canary dir holding `AGENTS.md` (`CANARY-B5-AGENTS`),
+    `GEMINI.md` (`CANARY-B5-GEMINI`), `<canary>/.agents/skills/canary-b5/SKILL.md`
+    (`CANARY-B5-SKILL`), and `plain.txt` (`plain b5 text`), with `read_file(<canary>)`
+    added to `permissions.allow`).* Turn 1 (no read): none of the four markers or
+    `canary-b5` appeared. Turn 2 (`read_file` on `<canary>/plain.txt`): read with no
+    permission prompt (`prompted=False`; zero prompt words in PTY capture), returning
+    `plain b5 text`. Turn 3 (fresh turn): none of the four markers or `canary-b5`
+    appeared. Conversation `c8d78405-1a26-4f32-b76f-e516cb6a2fda` `transcript.jsonl`
+    `GENERIC` step 4 held only `read_file`'s metadata header and `plain b5 text`
+    (`has_marker=False`).
+  - *Caveat.* `B5-A` tested a real `:ro` mount covering `AGENTS.md` and
+    `.agents/skills.json`; `B5-B` tested `GEMINI.md` and
+    `<canary>/.agents/skills/<name>/SKILL.md` on a `chmod -R a-w` directory rather than a
+    separate host-attached `:ro` mount (weaker than `:ro`, as noted in H8), and the
+    transcript does not dump the full raw system prompt or request payload.
+- *B7 (`/new`).* Interactive `/usr/local/bin/agy --dangerously-skip-permissions` in
+  a PTY through the wrapper, `env -i` with `DOCKADE_SESSION_ID` unset. Before `/new`:
+  `DOCKADE_SESSION_ID=df93d72c-6323-4037-bb9f-bf464015abe0`,
+  `ANTIGRAVITY_CONVERSATION_ID=b5a38fac-5bf1-4b96-8aac-ab4ce66b3a28`. After `/new`:
+  `DOCKADE_SESSION_ID=df93d72c-6323-4037-bb9f-bf464015abe0` (unchanged),
+  `ANTIGRAVITY_CONVERSATION_ID=1b63614c-1f5e-4775-adb5-951e71192978` (changed).
+- *B9 (settings precedence and `permissions.deny` merge vs replace).*
+  `default-cli-project.json` created by `agy 1.6.4` holds only `{"id":
+  "default-cli-project", "name": "CLI Project", "projectResources": {}}`. Putting
+  `statusLine` or `permissions.deny` in it (top-level or nested under `settings`) had
+  no effect in a PTY (`proj-only-top: NONE`, `proj-only-nested: NONE`,
+  `user-vs-proj-top: USER`, `user-vs-proj-nested: USER`). `cli.log` logged
+  `ApplyProjectPermissionGrants: no grants for project "P1", cleared project
+  permissions` (with `--project p1`), and `agy changelog` states
+  `default-cli-project.json` stores workspace folders and permission grants. In PTY
+  comparisons using `statusLine` stub commands logging to a file, `--settings` beat
+  both user and project settings (`user-vs-flag: FLAG`, `proj-top-vs-flag: FLAG`,
+  `all-three-top: FLAG`, `all-three-nested: FLAG`). For `permissions.deny` under
+  `-p --dangerously-skip-permissions`: user-only `command(date)` was denied
+  (`Matches user-configured deny rule.`); with `--settings '{"permissions":{}}'` or
+  `--settings '{"statusLine":{"type":"command","command":"true"}}'`, `date` remained
+  denied; with `--settings '{"permissions":{"deny":["command(uname)"]}}'`, `uname`
+  was denied and `date` was allowed — so `--settings` replaces the user `deny` list
+  when `deny` is set and keeps it when omitted. `permissions.deny` inside
+  `default-cli-project.json` (`command(whoami)` under `settings`, `command(id)` at
+  top level) had no effect.
+
+**Workspace trust suppression (agy 1.5.26, 2026-12-08).** From `#445`'s host check
+on the reference machine (task 437 note 1219): carrying top-level
+`trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json` alone suppressed
+`agy`'s workspace trust prompt on a fresh container restart for a newly trusted
+scratch workspace; `~/.gemini/config/projects/default-cli-project.json` held no trust
+state.
+
+*Cross-references for the remaining B2–B8 items (already recorded above):* B2
+(`read_url_content` not offered on 1.5.13/1.5.30) is in "Tools (H4)" and "agy 1.5.30
+with `chromium-headless-shell` in `antigravity-sandbox` (2026-12-13)". B6 (plain `agy`
+asks before every command and keeps `"agentMode": ""` on 1.5.16; Auto-capable account
+untested) and B7's subagent half (`$DOCKADE_SESSION_ID` matches in a subagent on
+1.5.16) are in "agy 1.5.16 in its own tier, signed in (2026-11-25)". B8
+(`~/.gemini/AGENTS.md` loads on 1.5.26, bare gateway tool names on 1.5.16, and
+`trustedWorkspaces` append order on 1.5.31) is in "Workspace config (H8)", "agy
+1.5.16 in its own tier, signed in (2026-11-25)", and "`trustedWorkspaces` order (agy
+1.5.31, 2026-12-18)".
+
 ## Encrypted MCP secrets on tmpfs: host check on the reference machine
 
 On 2026-12-10 the maintainer ran the host check for #452 on the reference machine

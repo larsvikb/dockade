@@ -107,12 +107,15 @@ agy-yolo              # agy --dangerously-skip-permissions — a conscious opt-i
 - **Hosts to approve.** agy's Google hosts are held on first use like any other
   host. Approve each as an exact-host rule, never a `*.googleapis.com` wildcard:
   `daily-cloudcode-pa.googleapis.com` (the model; `--boundary-check` fails until it
-  has a persisted rule) and `oauth2.googleapis.com` (the sign-in). Every signed-in
-  run also asked for `aicode.googleapis.com`, `www.googleapis.com`,
-  `play.googleapis.com`, `lh3.googleusercontent.com` and `www.gstatic.com`, which were
-  not shown to be needed. Leave `jetski-webchannel.googleapis.com` (remote control)
-  and the `…us-central1.run.app` update host unapproved: the image turns updates off,
-  so a rebuild is the update.
+  has a persisted rule), `oauth2.googleapis.com` (the sign-in), and
+  `www.googleapis.com` (user info / eligibility check — failed without it on agy
+  1.6.4). `aicode.googleapis.com` (feature flags such as remote control),
+  `play.googleapis.com`, `lh3.googleusercontent.com`, and `www.gstatic.com` (plugin
+  marketplace catalogs) were not needed for prompts and commands (measured with `-p`
+  on agy 1.6.4; `aicode.googleapis.com` was refused by a test relay only). Leave `jetski-webchannel.googleapis.com` (remote control) and the
+  `…us-central1.run.app` update host unapproved: the image turns updates off, so a
+  rebuild is the update (`--remote-control` still requested the update host even with
+  auto-update disabled).
 - **Which account.** Everything agy sends, the workspace, `/refs` and gateway results
   included, goes to Google under the terms of the account you sign in with, and a
   personal account's terms may let Google use and review it. dockade checks nothing

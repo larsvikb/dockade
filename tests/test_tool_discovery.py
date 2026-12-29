@@ -186,6 +186,16 @@ class ParseTests(unittest.TestCase):
                 'data: {"jsonrpc":"2.0","id":1,"error":{"code":-32601}}')
         self.assertIn("-32601", str(caught.exception))
 
+    def test_a_sessionless_error_nested_past_the_recursion_limit_shows_a_placeholder(self):
+        deep = sys.getrecursionlimit() + 100
+        with self.assertRaises(self.discovery.DiscoveryError) as caught:
+            self.parse('data: {"jsonrpc":"2.0","id":1,"error":{"code":-32603,"data":'
+                       + "[" * deep + "]" * deep + "}}")
+        self.assertEqual(
+            str(caught.exception),
+            f"server returned an error: {{'code': -32603, 'data': "
+            f"{'[' * 19}'(nested too deeply to show)'{']' * 19}}}")
+
     def test_an_empty_reply_is_an_error(self):
         with self.assertRaises(self.discovery.DiscoveryError):
             self.parse("")
@@ -3151,7 +3161,7 @@ class EndSessionTests(unittest.TestCase):
         for label, status, reason, headers in (
                 ("500-reason", 500, f"bad {sid} here", ()),
                 ("302-location", 302, "Found",
-                 [("Location", f"http://127.0.0.1:9/{'p' * 80}/{sid}")])):
+                 [("Location", f"http://127.0.0.1:9/{'p' * 80}/{sid}/{'q' * 20}")])):
             with self.subTest(label):
                 class Answer(http.server.BaseHTTPRequestHandler):
                     def do_DELETE(self):
@@ -3174,6 +3184,8 @@ class EndSessionTests(unittest.TestCase):
                 self.assertIn(sid_hash, message)
                 self.assertNotIn("sid-a", message)
                 self.assertNotIn("z" * 10, message)
+                if status == 302:  # 120 characters of the Location, the hash counted
+                    self.assertTrue(message.endswith(f"/{sid_hash}/{'q' * 7}'"), message)
 
     def test_an_error_reply_naming_another_session_shows_the_sent_ones_hash(self):
         class Answer(http.server.BaseHTTPRequestHandler):
@@ -3200,13 +3212,17 @@ class EndSessionTests(unittest.TestCase):
         redact = self._load()._redact_session
         sid = "sid-a\\b\"c"
         digest = self._hash(sid)
-        self.assertEqual(redact(f"no {sid}, no {sid}", sid), f"no {digest}, no {digest}")
-        self.assertEqual(redact(json.dumps({"id": sid}), sid), f'{{"id": "{digest}"}}')
+        self.assertEqual(redact(f"no {sid}, no {sid}", sid, 200),
+                         f"no {digest}, no {digest}")
+        self.assertEqual(redact(f"no {sid}, no {sid}", sid, 8), f"no {digest[:5]}")
+        self.assertEqual(redact(json.dumps({"id": sid}), sid, 200),
+                         f'{{"id": "{digest}"}}')
         # Replaced once, though the hash of this id holds the id.
         self.assertIn("a", self._hash("a"))
-        self.assertEqual(redact("<a>", "a"), f"<{self._hash('a')}>")
+        self.assertEqual(redact("<a>", "a", 200), f"<{self._hash('a')}>")
         for none in (None, ""):
-            self.assertEqual(redact("unknown session", none), "unknown session")
+            self.assertEqual(redact("unknown session", none, 200), "unknown session")
+            self.assertEqual(redact("unknown session", none, 7), "unknown")
 
     @staticmethod
     def _hash(sid: str) -> str:

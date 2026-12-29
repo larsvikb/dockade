@@ -18,10 +18,11 @@ import json
 import sys
 import threading
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 
-from _loader import load_discovery
+from _loader import load_control_plane, load_discovery
 
 TOOLS = [{"name": "get_widget", "inputSchema": {"type": "object"},
           "annotations": {"readOnlyHint": True}}]
@@ -34,7 +35,7 @@ DEFAULTS = {"offer": None, "issue": "sid-0123456789abcdef", "init_error": False,
             "init_error_id": False, "init_status": None, "initialized_status": 202,
             "init_result": _BUILT, "init_reason": None, "init_body": None,
             "session_list_error": None, "session_list_body": None,
-            "session_list_raw": None}
+            "session_list_raw": None, "list_error": None}
 
 #: An id ``repr`` and JSON both escape, long enough for a cut to fall inside it.
 AWKWARD = "sid-a\\b'c\"d-" + "z" * 60
@@ -62,7 +63,8 @@ class _Server:
     under a known session), ``session_list_error`` (a JSON-RPC error answering it, every
     time), ``session_list_body`` (what answers it in place of a message: a Content-Type,
     the bytes and any headers), ``session_list_raw`` (bytes that answer it in place of
-    an HTTP reply), ``expire_after_init`` (every session forgotten once ``initialized``
+    an HTTP reply), ``list_error`` (a JSON-RPC error answering a ``tools/list`` while
+    ``stateless``), ``expire_after_init`` (every session forgotten once ``initialized``
     lands), ``ping`` (a ping sent on the stream of a ``tools/list`` under a session,
     held until answered), ``stall`` (seconds to wait before answering, keyed by step:
     ``list``, ``session-list``, ``initialize``, ``initialized``, ``answer``) and
@@ -86,6 +88,7 @@ class _Server:
         self.session_list_error = None
         self.session_list_body = None
         self.session_list_raw = None
+        self.list_error = None
         self.initialized_status = 202
         self.session_list_status = None
         self.delete_status = 200
@@ -237,6 +240,10 @@ class _Server:
             return
         if self.stateless:
             self.wait("list")
+            if self.list_error is not None:
+                handler.reply(200, {"jsonrpc": "2.0", "id": message["id"],
+                                    "error": self.list_error})
+                return
         elif sid is None:
             self.wait("list")
             handler.reply(400, {"jsonrpc": "2.0", "id": "server-error",
@@ -463,6 +470,15 @@ class SessionTests(unittest.TestCase):
                                  f"{REFUSED}; then server returned an error: "
                                  f"{{'code': -32603, 'message': 'boom'}}")
                 self.assertTrue(self.marked())
+                since = len(self.upstream.requests)
+                self.round()  # the session is kept
+                self.assertEqual(self.upstream.methods(since),
+                                 ["tools/list", "tools/list"])
+
+    def test_an_empty_json_rpc_error_under_a_session_is_still_one(self):
+        result = self._quoted(session_list_error={})
+        self.assertEqual(result["status"],
+                         f"{REFUSED}; then server returned an error: {{}}")
 
     def _quoted(self, premarked: bool = False, **knobs) -> dict:
         """The result of a round against a server issuing ``AWKWARD``, ``knobs`` turned
@@ -543,6 +559,10 @@ class SessionTests(unittest.TestCase):
                 (plain, json.dumps("p" * 180 + AWKWARD).encode()),
                 f"not an MCP reply — expected a JSON object, the server sent str: "
                 f"'\"{'p' * 180}{AWKWARD_HASH}\"'"),
+            "a long JSON string": (
+                (plain, json.dumps("p" * 300).encode()),
+                f"not an MCP reply — expected a JSON object, the server sent str: "
+                f"'\"{'p' * 199}'"),
             "prose, another id in the reply's header": (
                 (plain, prose.encode(), [("Mcp-Session-Id", "sid-other")]), shown),
         }
@@ -562,6 +582,11 @@ class SessionTests(unittest.TestCase):
             result["status"],
             f"{REFUSED}; then not an HTTP reply from mcp-acme; the request was sent and "
             f"may have run: BadStatusLine('{'p' * 85} {AWKWARD_HASH}\\r\\n')")
+        result = self._quoted(session_list_raw=b"p" * 300 + b"\r\n\r\n")
+        self.assertEqual(
+            result["status"],
+            f"{REFUSED}; then not an HTTP reply from mcp-acme; the request was sent and "
+            f"may have run: BadStatusLine('{'p' * 105}")
 
     def test_a_reply_cut_short_under_a_session_is_counted_and_not_quoted(self):
         body = f"no {AWKWARD}".encode()
@@ -580,6 +605,9 @@ class SessionTests(unittest.TestCase):
             "HTTP error": (
                 {"init_status": 500, "init_reason": f"no {AWKWARD}"},
                 f"initialize failed: HTTP 500 from mcp-acme — 'no {AWKWARD_HASH}'"),
+            "HTTP error, a long reason": (
+                {"init_status": 500, "init_reason": "p" * 100},
+                f"initialize failed: HTTP 500 from mcp-acme — '{'p' * 59}"),
             "JSON-RPC error": (
                 {"init_error": named, "init_error_id": True},
                 f"initialize was answered with an error: "
@@ -608,16 +636,79 @@ class SessionTests(unittest.TestCase):
         value = {f"k-{AWKWARD}": [AWKWARD, 1, 1.5, True, None, {"n": f"<{AWKWARD}>"}],
                  "other": "text"}
         before = copy.deepcopy(value)
-        self.assertEqual(redacted(value, AWKWARD), {
+        self.assertEqual(redacted(value, AWKWARD, 1000), {
             f"k-{AWKWARD_HASH}": [AWKWARD_HASH, 1, 1.5, True, None,
                                   {"n": f"<{AWKWARD_HASH}>"}],
             "other": "text"})
         self.assertEqual(value, before)
-        self.assertEqual(redacted(value, ""), value)
-        # With no id there is nothing to replace, and nothing is cut either.
-        self.assertEqual(redacted([[["x"]]], "", 1), [[["x"]]])
-        self.assertEqual(redacted([{"a": {}}, "x", 1], AWKWARD, 2),
-                         [{"a": "(nested too deeply to show)"}, "x", 1])
+        for sid in (None, ""):
+            self.assertEqual(redacted(value, sid, 1000), value)
+        for sid in (None, "", AWKWARD):  # the depth holds whether or not there is an id
+            self.assertEqual(redacted([{"a": {}}, "x", 1], sid, 1000, 2),
+                             [{"a": "(nested too deeply to show)"}, "x", 1])
+
+    def test_a_json_rpc_error_with_the_id_across_the_cut_shows_no_part_of_it(self):
+        # 200 characters of the error are shown, 29 of them before the message: the id
+        # starts at the 195th, so the cut falls inside it, and inside its hash.
+        error = {"code": -32603, "message": "p" * 165 + AWKWARD + " is gone"}
+        shown = f"{{'code': -32603, 'message': '{'p' * 165}{AWKWARD_HASH[:6]}"
+        for premarked in (False, True):
+            with self.subTest(premarked=premarked):
+                result = self._quoted(premarked, session_list_error=error)
+                self.assertEqual(result["status"],
+                                 f"{REFUSED}; then server returned an error: {shown}")
+        with self.subTest("initialize"):
+            result = self._quoted(init_error=error, init_error_id=True)
+            self.assertEqual(
+                result["status"],
+                f"{REFUSED}; then initialize was answered with an error: {shown}")
+
+    def test_an_oversized_error_from_one_server_leaves_the_others_in_the_push(self):
+        cap = load_control_plane().TOOL_BODY_MAX
+        error = {"code": -32603, "message": "x" * (cap + 1)}
+        shown = "{'code': -32603, 'message': '" + "x" * 171
+        healthy = _Server(self)
+        other = {**self.entry, "server": "mcp-widgets",
+                 "endpoint": {"port": healthy.port, "path": "/mcp"}}
+        cases = {
+            "sessionless": ({"stateless": True, "list_error": error},
+                            f"server returned an error: {shown}"),
+            "under a session": ({"session_list_error": error},
+                                f"{REFUSED}; then server returned an error: {shown}"),
+            "initialize": (
+                {"init_error": error},
+                f"{REFUSED}; then initialize was answered with an error: {shown}"),
+        }
+        for name, (knobs, status) in cases.items():
+            with self.subTest(name):
+                self.load(timeout="10")
+                self.upstream.sessions.clear()
+                healthy.sessions.clear()
+                pushed = []
+
+                def urlopen(request, timeout, pushed=pushed):
+                    pushed.append(request.data)
+                    return contextlib.nullcontext(io.BytesIO(b'{"ok": true}'))
+
+                try:
+                    for knob, value in knobs.items():
+                        setattr(self.upstream, knob, value)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        results = self.discovery.reconcile_all([self.entry, other])
+                finally:
+                    self.upstream.stateless = False
+                    for knob in knobs.keys() - {"stateless"}:
+                        setattr(self.upstream, knob, DEFAULTS[knob])
+                with mock.patch.object(self.discovery.urllib.request, "urlopen", urlopen):
+                    self.assertEqual(self.discovery.push_inventory(results), "")
+                [body] = pushed
+                self.assertLess(len(body), cap)
+                servers = json.loads(body)["servers"]
+                self.assertEqual(servers["mcp-acme"]["status"], status)
+                self.assertNotIn("tools", servers["mcp-acme"])
+                self.assertEqual(servers["mcp-widgets"]["status"], "ok")
+                self.assertEqual([tool["name"] for tool in
+                                  servers["mcp-widgets"]["tools"]], ["get_widget"])
 
     def test_a_failure_under_a_session_keeps_its_kind(self):
         self.load(timeout="1")
@@ -1398,6 +1489,163 @@ class SessionEndingTests(unittest.TestCase):
                     f"(a hash of its id) after {why}: not an HTTP reply from mcp-acme; "
                     f"the request was sent and may have run: BadStatusLine('no session "
                     f"{digest}\\r\\n'); left to the server to expire"])
+
+
+def _whole(value, sid: str | None):
+    """``value`` with every ``sid`` replaced by its hash, escaped form first, and nothing
+    cut: what a quote must be the front of."""
+    if isinstance(value, str) and sid:
+        digest = hashlib.sha256(sid.encode()).hexdigest()[:12]
+        for form in dict.fromkeys((json.dumps(sid)[1:-1], sid)):
+            value = value.replace(form, digest)
+        return value
+    if isinstance(value, dict):
+        return {_whole(key, sid): _whole(item, sid) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_whole(item, sid) for item in value]
+    return value
+
+
+class _CountedList(list):
+    """A list that counts the members iterated over."""
+
+    visited = 0
+
+    def __iter__(self):
+        for item in super().__iter__():
+            self.visited += 1
+            yield item
+
+
+class _CountedDict(dict):
+    """An object that counts the members iterated over."""
+
+    visited = 0
+
+    def items(self):
+        for item in super().items():
+            self.visited += 1
+            yield item
+
+
+class QuoteTests(unittest.TestCase):
+    """Redacting and cutting a server's text in one step. A quote must equal the text
+    redacted whole and then cut, at every cut, so no part of an id shows and nothing
+    else is lost, for work that does not grow with the text."""
+
+    LONG = "sid-" + "z" * 40
+
+    def setUp(self):
+        self.sessions = load_discovery().sessions
+
+    def test_a_text_is_what_replacing_everything_and_then_cutting_gives(self):
+        long, slash = self.LONG, "sid-0123456789\\"
+        cases = {
+            "one id, longer than its hash": (f"no {long} here", long),
+            "one id, shorter than its hash": ("no s-1 here", "s-1"),
+            "many ids, longer than the hash": (f"{long} " * 30, long),
+            "many ids, nothing between them": (long * 30, long),
+            "a one-character id filling the text": ("a" * 60, "a"),
+            "an id that overlaps itself": ("a" * 61, "aa"),
+            "an id cut short by the text's end": (f"no {long} or {long[:-1]}", long),
+            "an escaped id, in both forms": (
+                f"{AWKWARD} {json.dumps(AWKWARD)} {AWKWARD}", AWKWARD),
+            "an escaped form first": (f"{json.dumps(AWKWARD)} {AWKWARD}", AWKWARD),
+            "an id ending in a backslash, escaped": (json.dumps([slash, slash]), slash),
+            "an id ending in a backslash, as sent": (f"no {slash} or {slash}.", slash),
+            "no id in the text": ("nothing to see", long),
+            "no id": (f"no {long} here", None),
+            "an empty id": (f"no {long} here", ""),
+            "an empty text": ("", long),
+        }
+        for name, (text, sid) in cases.items():
+            whole = _whole(text, sid)
+            for shown in range(len(text) + len(whole) + 2):
+                with self.subTest(name, shown=shown):
+                    self.assertEqual(self.sessions._redact_text(text, sid, shown),
+                                     whole[:shown])
+
+    def test_an_id_at_the_cut_is_its_hash_or_out_of_sight(self):
+        digest = hashlib.sha256(self.LONG.encode()).hexdigest()[:12]
+        for before, shown in {
+                8: "p" * 8 + digest[:2],  # across the cut
+                9: "p" * 9 + digest[:1],  # starting on the last character shown
+                10: "p" * 10,             # starting right after it
+        }.items():
+            with self.subTest(before=before):
+                self.assertEqual(self.sessions._redact_text(
+                    "p" * before + self.LONG, self.LONG, 10), shown)
+
+    def _assert_quoted_as_whole(self, value, sid, shown):
+        self.assertEqual(str(self.sessions._redacted(value, sid, shown))[:shown],
+                         str(_whole(value, sid))[:shown])
+
+    def test_a_value_is_what_redacting_everything_then_formatting_and_cutting_gives(self):
+        long = self.LONG
+        value = {"code": -32603, "message": f"no {long}, {long}",
+                 "data": [{long: [long, 1, 1.5, True, None, "", {}, []]}, [[long]],
+                          {"live": False, "ids": [long, f"<{long}>"]}, "end"],
+                 "more": {"a": "", "b": {"c": "tail"}}}
+        for sid in (long, "z", None, ""):
+            for shown in range(1, len(str(value)) + 5):
+                with self.subTest(sid=sid, shown=shown):
+                    self._assert_quoted_as_whole(value, sid, shown)
+        for small in ("plain", long * 3, "", [1, 2, 3], ["a", "b", "c"], {"a": "b", "c": 1}):
+            for shown in range(1, 40):
+                with self.subTest(value=small, shown=shown):
+                    self._assert_quoted_as_whole(small, long, shown)
+
+    def test_a_key_starting_with_an_earlier_one_keeps_both_values(self):
+        # Cut to the room left, `codeword` would become `code` at one of these lengths
+        # and put its value at the front of the quote.
+        for length in range(150, 211):
+            value = {"code": -32603, "message": "m" * length, "codeword": 1}
+            for sid in (None, self.LONG):
+                with self.subTest(length=length, sid=sid):
+                    self._assert_quoted_as_whole(value, sid, 200)
+
+    def test_an_error_is_quoted_to_200_characters(self):
+        quoted = self.sessions.quoted_error
+        self.assertEqual(quoted({"message": "x" * 300}, None),
+                         "{'message': '" + "x" * 187)
+        # Quote marks, brackets and long numbers are cut too, though not counted.
+        self.assertEqual(quoted([10 ** 50] * 100, None), str([10 ** 50] * 100)[:200])
+        self.assertEqual(quoted("a" * 300, "a"),
+                         (hashlib.sha256(b"a").hexdigest()[:12] * 17)[:200])
+
+    def test_quoting_a_long_error_that_names_a_short_id_takes_little_memory(self):
+        for message in ("a" * 2_000_000, "a" + "b" * 2_000_000):
+            with self.subTest(message[:2]):
+                error = {"code": -32603, "message": message}
+                self.sessions.quoted_error(error, "a")
+                tracemalloc.start()
+                try:
+                    self.sessions.quoted_error(error, "a")
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 200_000)
+
+    def test_only_the_members_that_can_show_are_visited(self):
+        for item in (1, "", [], {}, "a"):
+            for sid in (None, "a"):
+                members = _CountedList([item] * 100_000)
+                named = _CountedDict((f"k{n}", item) for n in range(100_000))
+                with self.subTest(item=item, sid=sid):
+                    self.sessions.quoted_error(members, sid)
+                    self.sessions.quoted_error(named, sid)
+                    self.assertTrue(0 < members.visited <= 201, members.visited)
+                    self.assertTrue(0 < named.visited <= 201, named.visited)
+        members = _CountedList(["x" * 100] * 100)
+        self.sessions.quoted_error(members, None)
+        self.assertLessEqual(members.visited, 3)  # a string counts its length
+
+    def test_the_id_is_hashed_and_escaped_once_per_quote(self):
+        # Nothing bounds an id's length, so once per string would multiply it.
+        with mock.patch.object(self.sessions, "_mask",
+                               wraps=self.sessions._mask) as mask:
+            self.sessions.quoted_error([""] * 50, self.LONG)
+        self.assertEqual(mask.call_count, 1)
 
 
 if __name__ == "__main__":

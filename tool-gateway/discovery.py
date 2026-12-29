@@ -608,7 +608,7 @@ def _response(bodies: Iterable[str], request_id: int, on_request,
             # prose with no JSON at all, so the parse error is the symptom and the
             # prose is the diagnosis. Carry the prose.
             problem = problem or (f"not an MCP reply — the server said: "
-                                  f"{_redact_session(body, session_id)[:200]!r}")
+                                  f"{_redact_session(body, session_id, 200)!r}")
             continue
         if not isinstance(message, dict):
             # Valid JSON, wrong shape — a bare string, a list, null. Everything
@@ -618,7 +618,7 @@ def _response(bodies: Iterable[str], request_id: int, on_request,
             # outcome record, so an approved call that answered oddly left no row.
             problem = problem or (f"not an MCP reply — expected a JSON object, the "
                                   f"server sent {type(message).__name__}: "
-                                  f"{_redact_session(body, session_id)[:200]!r}")
+                                  f"{_redact_session(body, session_id, 200)!r}")
             continue
         ident = message.get("id")
         if "method" not in message:
@@ -684,7 +684,8 @@ def response_message(raw: bytes, request_id: int, *,
 def parse_tools(message: dict) -> list[dict]:
     """The tool list out of the response to ``tools/list``, as ``post`` returns it."""
     if "error" in message:
-        raise DiscoveryError(f"server returned an error: {message['error']}")
+        raise DiscoveryError("server returned an error: "
+                             f"{sessions.quoted_error(message['error'], None)}")
     result = message.get("result")
     tools = result.get("tools") if isinstance(result, dict) else None
     if not isinstance(tools, list):
@@ -1127,11 +1128,11 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
             f"{outcomes.printable(exc)[:_FAILURE_SHOWN]}")
 
 
-def _redact_session(text: str, session_id: str | None) -> str:
-    """Replace ``session_id`` with its short hash before slicing or ``repr`` so
-    neither escaping nor truncation leaves a fragment or escaped copy behind
-    (``sessions._redact_text``)."""
-    return sessions._redact_text(text, session_id)
+def _redact_session(text: str, session_id: str | None, shown: int) -> str:
+    """The first ``shown`` characters of ``text`` with ``session_id`` as its short hash,
+    replaced and cut in one step and before any ``repr``, so neither escaping nor
+    truncation leaves a fragment or escaped copy behind (``sessions._redact_text``)."""
+    return sessions._redact_text(text, session_id, shown)
 
 
 @contextlib.contextmanager
@@ -1210,13 +1211,13 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
                 finally:
                     exc.close()
                 if 300 <= code < 400:
-                    where = (f"to {_redact_session(location, session_id)[:120]!r}"
+                    where = (f"to {_redact_session(location, session_id, 120)!r}"
                              if location is not None else "with no Location")
                     raise DiscoveryError(
                         f"HTTP {code} from {server}, a redirect, not followed: its "
                         f"credential goes only to the address it was dialled on; it "
                         f"pointed {where}", status=code) from exc
-                reason = _redact_session(reason, session_id)
+                reason = _redact_session(reason, session_id, 60)
                 raise DiscoveryError(f"HTTP {code} from {server} — {reason!r:.60}",
                                      status=code) from exc
             if isinstance(exc, (urllib.error.URLError, OSError)):
@@ -1239,7 +1240,7 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
             # above. The server's text is last and capped. It is redacted in `args`, not
             # in a repr rebuilt from them: `IncompleteRead`'s own repr leaves out the
             # partial body its `args` hold.
-            exc.args = tuple(_redact_session(arg, headers.get("Mcp-Session-Id"))
+            exc.args = tuple(_redact_session(arg, headers.get("Mcp-Session-Id"), 120)
                              if isinstance(arg, str) else arg for arg in exc.args)
             raise DiscoveryError(
                 f"not an HTTP reply from {server}; the request was sent and may have "

@@ -2970,6 +2970,41 @@ untested) and B7's subagent half (`$DOCKADE_SESSION_ID` matches in a subagent on
 1.5.16 in its own tier, signed in (2026-11-25)", and "`trustedWorkspaces` order (agy
 1.5.31, 2026-12-18)".
 
+**agy's own CONNECTs to github.com (agy 1.6.4).** Measured by an agy session in the
+antigravity tier and reported through the operator; the report gave no date, and the
+runs were not reproduced for this entry. A loopback relay logged each CONNECT with its
+process and answered github.com with 403. Four workspaces, each with a trivial prompt
+and with a prompt that spawns a subagent, twice each (16 runs):
+
+- An empty directory outside git, and a git repo with no remote: no github.com CONNECT
+  in 8 runs.
+- The same repo with an `https://github.com/acme/widgets.git` origin, and dockade's
+  checkout with a `git@github.com:` origin: `CONNECT github.com:443` in all 8 runs. The
+  subagent runs made two, one at the parent's start and one at the subagent's. The
+  trivial runs made one, except one run that made two.
+- The process was `/opt/antigravity-cli/agy` itself, User-Agent `Go-http-client/1.1`,
+  with no git or curl child.
+- With every such CONNECT refused, all 16 runs exited 0 and the subagents worked. Longer
+  sessions and other agy features were not tested.
+- *Inferred, not proven:* the binary's strings include
+  `WorkspaceInitializationDataGit.repo_is_public` and `https://github.com/%s/%s`, so it
+  is probably a check of whether the repo is public. The path and method are inside TLS
+  and were not seen.
+
+The git service's rewrite does not catch it. In governed mode, given an IPv4-shaped
+`GIT_SERVICE_IP`, `sandbox-common/init-firewall.sh` writes `insteadOf` lines for
+`https://github.com/`, `git@github.com:` and `ssh://git@github.com/` into
+`/etc/gitconfig`, which only git applies. agy uses its own HTTP client, so the request
+reaches the egress proxy from the sandbox pool (`172.30.0.128/25`), as class `sandbox`.
+
+A `block` rule for `github.com`, class `sandbox`, refuses it without a card: `_decide`
+in `control-plane/policy.py` tries a class's blocks before its allows and leases.
+`_match` in `control-plane/policy.py` takes a bare pattern as that host alone and a
+leading-dot `.github.com` as the host and its subdomains, on a name that
+`_normalize_host` in `control-plane/policy.py` has lowercased and stripped of trailing
+dots. The git service's own upstream is class `git`, which the rule does not touch. The
+image does not pin agy, so this holds for the version named.
+
 ## Encrypted MCP secrets on tmpfs: host check on the reference machine
 
 On 2026-12-10 the maintainer ran the host check for #452 on the reference machine

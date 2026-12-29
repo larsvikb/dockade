@@ -789,16 +789,69 @@ ui-diff: ## Run a page's scenario (UI_DIFF_PAGE=approval|tasks) on UI_DIFF_BASE 
 	  exit 1
 	fi
 
+# The services' pinned Python packages, for a test that runs the services themselves.
+# `test_deps <requirements file>...` installs them the first time and whenever a file
+# changes, later runs fetching nothing, and sets `deps` to the directory for PYTHONPATH;
+# or it fails, with the reason in `why`.
+#
+# Under TEST_DEPS in a directory per interpreter and platform, because the host and the
+# container share this checkout and pydantic_core is compiled. `--target` and not a venv,
+# which cannot be renamed and links to one machine's python3. Installed beside its place
+# and moved in whole, as `make metrics` does and for its reasons.
+TEST_DEPS ?= .test-deps
+TEST_DEPS_PIP ?= python3 -m pip
+define TEST_DEPS_SH
+test_deps() {
+  deps="" why=""
+  # The install deletes a directory under TEST_DEPS, and make reads that from the
+  # environment too.
+  case "$(TEST_DEPS)" in
+    .test-deps|*/.test-deps) ;;
+    *) echo "TEST_DEPS must name a .test-deps directory, not '$(TEST_DEPS)'"; exit 2;;
+  esac
+  command -v python3 >/dev/null 2>&1 || { why="python3 is not installed"; return 1; }
+  tag=$$(python3 -c 'import sys, sysconfig; print(f"{sys.implementation.cache_tag}-{sysconfig.get_platform()}")') \
+    || { why="python3 does not run"; return 1; }
+  place="$(TEST_DEPS)/$$tag"
+  if cat "$$@" | cmp -s - "$$place/.requirements"; then deps=$$place; return 0; fi
+  $(TEST_DEPS_PIP) --version >/dev/null 2>&1 || { why="python3 has no pip"; return 1; }
+  echo "== installing $$* into $$place =="
+  # Chained, since a function called as a condition runs without `set -e`.
+  if (
+    mkdir -p "$(TEST_DEPS)" && new=$$(mktemp -d "$$place.new.XXXXXX") || exit 1
+    trap 'rm -rf "$$new"' EXIT
+    files=()
+    for f in "$$@"; do files+=(-r "$$f"); done
+    $(TEST_DEPS_PIP) install --quiet --disable-pip-version-check --no-deps \
+        --only-binary=:all: --target "$$new" "$${files[@]}" \
+      && cat "$$@" > "$$new/.requirements" || exit 1
+    # Another run may have installed the same meanwhile and be running on it: keep its.
+    # A check, not a lock, so two that finish together can still collide.
+    if cat "$$@" | cmp -s - "$$place/.requirements"; then exit 0; fi
+    # The stamp first, so a removal cut short leaves nothing that reads as installed.
+    rm -f "$$place/.requirements" && rm -rf "$$place" && mv "$$new" "$$place"
+  ); then deps=$$place; return 0; fi
+  why="pip could not install $$*"
+  return 1
+}
+endef
+
 # The approval page and the tasks page against expected values
 # (tests/ui-harness/approval.test.js and failing-state.test.js, which share the approval
-# page's served dir, and tests/ui-harness/tasks.test.js). Not part of
+# page's served dir, and tests/ui-harness/tasks.test.js), and the approval page on the
+# real services (tests/ui-harness/real-backend.test.js). Not part of
 # `check` or `test`, which stay browser-free: control-plane-ui/DESIGN.md says why. CI
 # runs it in its own job; `make ui-test DOCKADE_REQUIRE_TOOLS=1` is that job's command.
 # A missing node or browser SKIPs, and FAILs under DOCKADE_REQUIRE_TOOLS. An npm install
 # that fails, offline say, fails in either mode: the tools were there and the run was not.
+# The services' Python packages are the exception: without python3 or pip, or when their
+# install fails, only the file that needs them SKIPs (FAILs under DOCKADE_REQUIRE_TOOLS),
+# since the other three can still run and say something.
 # Each file runs whatever the ones before it came to, and the target fails if any did.
-ui-test: ## Run the approval and tasks pages' browser tests with expected values (needs node and a headless Chromium)
+UI_TEST_REQUIREMENTS ?= control-plane/requirements.txt control-plane-ui/requirements.txt
+ui-test: ## Run the approval and tasks pages' browser tests with expected values (needs node and a headless Chromium; python3 with pip for those on the real backend)
 	@$(UI_HARNESS_SH)
+	$(TEST_DEPS_SH)
 	miss() {
 	  if [ -n "$(REQUIRE_TOOLS)" ]; then
 	    echo "  FAIL: $$1, and DOCKADE_REQUIRE_TOOLS is set —"
@@ -826,6 +879,16 @@ ui-test: ## Run the approval and tasks pages' browser tests with expected values
 	node "$$harness/failing-state.test.js" "$$out/approval" || failed="$$failed failing-state"
 	echo "== ui-test: the tasks page, $$version =="
 	node "$$harness/tasks.test.js" "$$out/tasks" || failed="$$failed tasks"
+	echo "== ui-test: the approval page on the real backend, $$version =="
+	if test_deps $(UI_TEST_REQUIREMENTS); then
+	  node "$$harness/real-backend.test.js" "$$out/approval" "$$deps" \
+	    || failed="$$failed real-backend"
+	elif [ -n "$(REQUIRE_TOOLS)" ]; then
+	  echo "  FAIL: $$why, and DOCKADE_REQUIRE_TOOLS is set"
+	  failed="$$failed real-backend"
+	else
+	  echo "SKIP the real-backend tests ($$why)"
+	fi
 	if [ -n "$$failed" ]; then
 	  echo "== ui-test: failed on:$$failed =="
 	  exit 1

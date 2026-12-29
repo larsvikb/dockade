@@ -153,7 +153,9 @@ tab badges, saturation banner, stale vs failed list views, overtaken reads, desk
 notification and the decisions' outage line and rows, and the tasks page's layout and
 navigation, have expected-value tests in a browser, `make ui-test`
 (`tests/ui-harness/approval.test.js`, `tests/ui-harness/failing-state.test.js`,
-`tests/ui-harness/tasks.test.js`).
+`tests/ui-harness/tasks.test.js`). Those answer the page from a fake;
+`tests/ui-harness/real-backend.test.js`, in the same target, runs the approval page's
+approve, deny and pin on the real control plane and UI server.
 Elsewhere, where a mistake would be silent, the convention is a **source-level
 guard** — a test that reads that module and asserts the call site looks right. There
 are several to copy from.

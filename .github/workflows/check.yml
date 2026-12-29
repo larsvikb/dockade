@@ -9,19 +9,22 @@
 # the Python minor the service images are built FROM, set once as PYTHON_VERSION
 # below and held equal to their tags by tests/test_python_pin.py, and the
 # `egress-addon` job on the minor mitmproxy's image ships, read from
-# proxies/egress/Dockerfile, so CI tests on production's Python. A local `python3` of
-# another minor can pass a test that fails here. The second is STRICTNESS. Every stage
-# of the gate degrades to a SKIP when its tool is missing, which is correct on a dev
-# machine and a trap in CI: a runner without hadolint would print `SKIP hadolint` and
-# pass green. So DOCKADE_REQUIRE_TOOLS=1 is set for every job, turning a missing tool
+# proxies/egress/Dockerfile, so CI tests on production's Python. `ui-e2e`, whose
+# browser tests also run the two services themselves, reads the services' minor from
+# control-plane/Dockerfile. A local `python3` of another minor can pass a test that
+# fails here. The second is STRICTNESS. Every stage of the gate degrades to a SKIP
+# when its tool is missing, which is correct on a dev machine and a trap in CI: a
+# runner without hadolint would print `SKIP hadolint` and pass green. So
+# DOCKADE_REQUIRE_TOOLS=1 is set for every job, turning a missing tool
 # into a failure. See the REQUIRE_TOOLS comment in the Makefile.
 #
 # Split into four jobs on purpose. `checks` finishes in about a minute; `build`
 # compiles every image, among them the Debian-based sandbox tiers that apt-install
 # a whole toolchain. Running them in parallel means a shellcheck typo is not queued
 # behind a ten-minute image build. `ui-e2e` runs the approval page and the tasks page
-# in a headless browser against expected values (`make ui-test`), which `checks` leaves
-# out because `make test` is browser-free by decision (control-plane-ui/DESIGN.md).
+# in a headless browser against expected values (`make ui-test`), the approval page on
+# the real control plane too, which `checks` leaves out because `make test` is
+# browser-free by decision (control-plane-ui/DESIGN.md).
 # `egress-addon` runs the egress addon's tests again on the proxy's own Python, which
 # needs an interpreter of its own: `checks` has the services'.
 #
@@ -377,6 +380,25 @@ jobs:
         with:
           persist-credentials: false
 
+      # `make ui-test` runs the control plane and the approval UI, so on their Python.
+      # Derived where `checks` restates it, which tests/test_python_pin.py allows there
+      # alone: DESIGN.md's CI section says what that costs.
+      - name: Read the services' Python minor (control-plane/Dockerfile's FROM)
+        id: service-python
+        run: |
+          minor=$(sed -n 's/^FROM python:\([0-9]*\.[0-9]*\)-slim$/\1/p' control-plane/Dockerfile)
+          if [ -z "$minor" ]; then
+            echo "could not read FROM python:<X.Y>-slim from control-plane/Dockerfile," >&2
+            echo "refusing to run the services on whatever Python the runner has." >&2
+            exit 1
+          fi
+          echo "the services' Python: $minor"
+          echo "minor=$minor" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ steps.service-python.outputs.minor }}
+
       # The browser is the Chrome for Testing build the pinned playwright-core names,
       # downloaded through Playwright's CDN, so it moves only when the harness's
       # lockfile does, as hadolint moves only with claude-sandbox/Dockerfile. The
@@ -411,7 +433,16 @@ jobs:
       # on the window and the shell. A split verdict between the two is a finding
       # against a test; these lines are what tells the two runs apart.
       - name: Toolchain versions
+        env:
+          SERVICE_PYTHON: ${{ steps.service-python.outputs.minor }}
         run: |
+          python3 --version
+          minor=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+          if [ "$minor" != "$SERVICE_PYTHON" ]; then
+            echo "python3 is $minor, not the services' $SERVICE_PYTHON: the real-backend" >&2
+            echo "tests would run them on another Python than their images'." >&2
+            exit 1
+          fi
           node --version
           pkg=./tests/ui-harness/node_modules/playwright-core/package.json
           echo "playwright-core $(node -p "require('$pkg').version")"

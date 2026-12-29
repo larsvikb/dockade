@@ -31,6 +31,10 @@ which containers sit on both the sandbox network and mcp-net. ``DualHomedTests``
 it alone; ``LauncherDualHomedTests`` runs every launcher through to ``docker run`` on a
 clean stack, and to the refusal, with nothing run, with an offender.
 
+``sc_alloc_container_name`` earns it because its answer depends on how much ``docker
+ps`` has left to write when a match is found, which only a listing longer than a pipe
+holds can show.
+
 ``LauncherProxyEnvTests`` runs ``run-claude-sandbox.sh`` through to ``docker run``,
 with every ``docker`` call answered by the stub, to show the function's output
 reaches the container and its Tools line says what Claude's tool surface is.
@@ -1124,6 +1128,80 @@ _MOUNT_HARNESS = ('set -euo pipefail; source "$1"; sc_guard_workspace "$2"; '
                   'sc_workspace_mount "$SC_WORKSPACE"; printf "%s\\n" "$SC_WORKSPACE_MOUNT"')
 _MARKETPLACE_HARNESS = ('set -euo pipefail; source "$1"; sc_marketplaces "$2"; '
                         'printf "%s\\n" "${SC_MARKETPLACE_ARGS[@]}"')
+
+
+# Answers only a listing of every container's name: STUB_PS_FIRST, then about 1 MiB of
+# other names when STUB_PS_PAD is set, then STUB_PS_LAST. The padding is built here
+# because Linux caps an environment variable at 128 KiB. A write cut off by a reader
+# that left ends the stub by SIGPIPE, as it ends docker.
+_NAMES_STUB = r"""#!/bin/bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+[ "$*" = "ps -a --format {{.Names}}" ] || { echo "unexpected docker call: $*" >&2; exit 99; }
+if [ -n "$STUB_PS_FAIL" ]; then echo "stub: no daemon" >&2; exit 1; fi
+printf '%s' "$STUB_PS_FIRST" || exit 1
+if [ -n "$STUB_PS_PAD" ]; then
+    pad=$'acme-padding-padding-padding-padding-padding-padding-padding-pad\n'
+    for _ in {1..14}; do pad+=$pad; done
+    printf '%s' "$pad" || exit 1
+fi
+printf '%s' "$STUB_PS_LAST" || exit 1
+"""
+
+_NAME_HARNESS = ('set -euo pipefail; source "$1"; sc_alloc_container_name "$2"; '
+                 'printf "NAME=%s\\n" "$SC_CONTAINER_NAME"')
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class ContainerNameTests(unittest.TestCase):
+    """The name a launch takes, given the names already in use."""
+
+    def _alloc(self, first: str = "", last: str = "", *, pad: bool = False,
+               fail: bool = False) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "docker"
+            stub.write_text(_NAMES_STUB)
+            stub.chmod(0o755)
+            log = Path(tmp) / "calls.log"
+            log.touch()
+            env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}",
+                       STUB_LOG=str(log), STUB_PS_FIRST=first, STUB_PS_LAST=last,
+                       STUB_PS_PAD="1" if pad else "", STUB_PS_FAIL="1" if fail else "")
+            proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+                [_BASH, "-c", _NAME_HARNESS, "sc_alloc_container_name", str(LIB), "acme"],
+                capture_output=True, text=True, env=env, timeout=60)
+            # Once, and with -a: a stopped container holds its name too.
+            self.assertEqual(log.read_text().splitlines(), ["ps -a --format {{.Names}}"])
+            return proc
+
+    def assert_named(self, proc: subprocess.CompletedProcess[str], name: str) -> None:
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                         (0, f"NAME={name}\n", ""))
+
+    def test_taken_names_listed_before_a_long_rest_are_taken(self):
+        self.assert_named(self._alloc("acme\nacme-2\n", pad=True), "acme-3")
+
+    def test_a_taken_suffix_listed_before_a_long_rest_is_taken(self):
+        # The base comes last, so its own match reads the whole listing and only the
+        # suffix's can stop early.
+        self.assert_named(self._alloc("acme-2\n", "acme\n", pad=True), "acme-3")
+
+    def test_a_listing_that_fails_refuses_the_launch(self):
+        proc = self._alloc(fail=True)
+        self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+        self.assertEqual(proc.stderr, "stub: no daemon\nERROR: could not list the containers, "
+                                      "so no free name can be picked — not launching.\n")
+
+    def test_a_free_base_is_kept(self):
+        for listing in ("", "widgets\n"):
+            with self.subTest(listing=listing):
+                self.assert_named(self._alloc(listing), "acme")
+
+    def test_a_name_that_only_contains_the_base_or_a_suffix_is_not_it(self):
+        self.assert_named(self._alloc("my-acme\nacme-2\nacme-old\n"), "acme")
+        self.assert_named(self._alloc("acme\nmy-acme-2\nacme-20\n"), "acme-2")
+
+    def test_the_first_gap_in_the_suffixes_is_used(self):
+        self.assert_named(self._alloc("acme\nacme-2\nacme-3\nacme-5\n"), "acme-4")
 
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")

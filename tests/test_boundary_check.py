@@ -13,7 +13,8 @@ per-mode refusals, the relay probes, the operator UI probe and the tool gateway 
 meet ``getent`` and ``curl`` functions that answer by name and URL, and the
 working-directory probe tests a temporary directory's ``workspace/`` in place of
 ``/workspace/``, so no verdict depends on the machine running the test. One class reads
-the script's text instead: no line pipes into a ``grep`` that stops reading early.
+text instead, this script's with the Makefile's and every other shell script's: no line
+pipes into a ``grep`` that stops reading early.
 """
 from __future__ import annotations
 
@@ -954,15 +955,42 @@ def _early_exit_grep_pipes(script: str) -> list[str]:
             if any(_STOPS_EARLY.match(word) for word in match.group(1).split())]
 
 
-class NoPipeIntoEarlyExitGrepTests(unittest.TestCase):
-    """The script runs under pipefail, so a producer piped into a grep that exits at
-    its first match dies of SIGPIPE when it is still writing, and the pipeline reads
-    a present match as absent: the reported false "did NOT 403". Most of those sites
-    are probes no test lifts (the control-plane, control-net, metadata and mapped
-    403 checks), so the shape itself is what is held: matches read here-strings."""
+def _pipefail_sources(root: Path) -> list[str]:
+    """``root``'s Makefile and every ``*.sh`` in the root and one directory down, by glob so a
+    new script is read unregistered. A ``host-check-*.sh`` is a review's untracked
+    scratch script, not the repo's."""
+    return ["Makefile", *sorted(str(path.relative_to(root))
+                                for pattern in ("*.sh", "*/*.sh")
+                                for path in root.glob(pattern)
+                                if not path.name.startswith("host-check-"))]
 
-    def test_the_script_pipes_into_no_grep_that_stops_early(self):
-        self.assertEqual(_early_exit_grep_pipes(SCRIPT), [])
+
+class NoPipeIntoEarlyExitGrepTests(unittest.TestCase):
+    """boundary-check.sh, the launchers and the Makefile's recipes run under pipefail,
+    so a producer piped into a grep that exits at its first match dies of SIGPIPE when
+    it is still writing, and the pipeline reads a present match as absent: a false
+    "did NOT 403", a taken container name read as free. Many of those sites are ones no
+    test runs (boundary-check.sh's control-plane, control-net, metadata and mapped 403
+    checks), so the shape itself is what is held, in every script whatever its options:
+    matches read here-strings."""
+
+    def test_no_script_or_recipe_pipes_into_a_grep_that_stops_early(self):
+        sources = _pipefail_sources(ROOT)
+        for expected in ("Makefile", "sandbox-lib.sh", "run-claude-sandbox.sh",
+                         "run-opencode-sandbox.sh", "run-antigravity-sandbox.sh",
+                         "sandbox-common/boundary-check.sh"):
+            self.assertIn(expected, sources)
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(_early_exit_grep_pipes((ROOT / source).read_text()), [])
+
+    def test_a_new_script_is_read_and_a_reviews_host_check_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "acme").mkdir()
+            for name in ("new.sh", "acme/new.sh", "host-check-task-1-acme.sh", "notes.md"):
+                (root / name).touch()
+            self.assertEqual(_pipefail_sources(root), ["Makefile", "acme/new.sh", "new.sh"])
 
     def test_each_early_exit_option_is_found(self):
         for line in ("if printf '%s' \"$x\" | grep -q '403'; then",

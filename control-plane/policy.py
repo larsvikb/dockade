@@ -101,8 +101,10 @@ def _client_class(client: str | None) -> str:
     """Which policy class the peer address ``client`` belongs to.
 
     Everything that cannot be placed — a missing address, a malformed one, an address
-    in no configured range — is UNCLASSIFIED, and every one of those is a hold rather
-    than an error. A caller that cannot be identified gets governed, not exempted."""
+    in no configured range — is UNCLASSIFIED rather than an error: a caller that cannot
+    be identified gets governed, not exempted. The enforcer routes refuse a missing
+    address before policy is read (``store.NO_CLIENT``); the class is for its audit
+    row."""
     if not client:
         return UNCLASSIFIED
     try:

@@ -2155,6 +2155,26 @@ safe" do nothing here. `loop.add_signal_handler` installs through asyncio's own
 registered before `serve()` never fires. Removing one changed neither the timing
 nor the log — it was inert code that read as load-bearing.
 
+## uvicorn serves a request whose connection was reset, with no peer address
+
+Measured 2026-12-29 on uvicorn 0.58.0, the version `tool-gateway/requirements.txt` then
+pinned, over loopback and not a Docker bridge.
+
+uvicorn takes the peer from `getpeername()`, in `get_remote_addr`, and gives None when
+that raises `OSError`. A caller that sends its request and then resets the connection
+(`SO_LINGER` 0) leaves the queued bytes readable and the peer gone, so the request is
+served with `request.client` None. That was 300 of 300 reset connections, and 0 of 300
+closed normally. `getpeername()` alone, with no uvicorn, failed on 50 of 50 and 0 of 50.
+
+Through the tool gateway and the control plane of `6604a23`, with a per-client cap of 4,
+6 normal calls and then 6 reset ones to a tool set to `ask` raised 4 cards for 127.0.0.1
+and 6 with no client. The caller never receives the resume token on a connection it
+reset, and no route to claiming such an ask was found.
+
+It is not every reset: in the same calls against a control plane that refuses a missing
+client, one of the 6 reset ones kept its address. mitmproxy 12.3.2 kept the address on
+100 CONNECTs, 50 of them reset.
+
 ## Starlette's router and a trailing newline
 
 Measured 2026-12-27 on CPython 3.13.5 and uvicorn 0.58.0, raw GETs over a socket to the

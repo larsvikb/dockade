@@ -241,7 +241,7 @@ def _reserve_hold(approval_id: str, event: threading.Event,
         if sum(_PENDING_WAITERS.values()) >= MAX_WAITERS:
             return refuse("global waiters", MAX_WAITERS)
 
-        if (client is not None and MAX_WAITERS_PER_CLIENT > 0
+        if (MAX_WAITERS_PER_CLIENT > 0
                 and _client_waiters_locked(client) >= MAX_WAITERS_PER_CLIENT):
             return refuse(f"client {client} waiters", MAX_WAITERS_PER_CLIENT)
 
@@ -260,7 +260,7 @@ def _reserve_hold(approval_id: str, event: threading.Event,
         if len(_PENDING_EVENTS) >= MAX_PENDING:
             return refuse("global cards", MAX_PENDING)
 
-        if (client is not None and MAX_PENDING_PER_CLIENT > 0
+        if (MAX_PENDING_PER_CLIENT > 0
                 and sum(1 for c in _PENDING_CLIENT.values() if c == client)
                 >= MAX_PENDING_PER_CLIENT):
             return refuse(f"client {client} cards", MAX_PENDING_PER_CLIENT)
@@ -541,11 +541,11 @@ def _authorize_repo(client: str | None, repo: str, service: str,
     ``stage`` which request of the fetch this is (``REPO_STAGES``). Every answer is
     audited, with the repo.
 
-    Refused at once, each an audited deny: a field with a lone surrogate, any service
-    but ``REPO_SERVICE``, an unknown stage, a repo ``policy._normalize_repo`` refuses,
-    and an unclassified client. That last raises no card, because the only answers a
-    card offers it are denials: a lease and a rule both need a class, and a repo card
-    has no allow-once.
+    Refused at once, each an audited deny: a field with a lone surrogate, no client at
+    all, any service but ``REPO_SERVICE``, an unknown stage, a repo
+    ``policy._normalize_repo`` refuses, and an unclassified client. That last raises no
+    card, because the only answers a card offers it are denials: a lease and a rule both
+    need a class, and a repo card has no allow-once.
 
     Otherwise ``policy._repo_ruling`` decides. What it leaves undecided is HELD on
     ``advertise``, blocking until a human answers or ``HOLD_TIMEOUT`` default-denies,
@@ -576,6 +576,8 @@ def _authorize_repo(client: str | None, repo: str, service: str,
 
     if why_not == store.UNENCODABLE:
         return refused(why_not)
+    if store._no_client(client):
+        return refused(store.NO_CLIENT)
     if service != REPO_SERVICE:
         push = ("; the git service refused this push before its own question"
                 if service == "git-receive-pack" else "")
@@ -859,14 +861,14 @@ def _authorize_push(client: object, repo: object, updates: object,
     service read from the objects it received. Every answer is audited, with the repo,
     under a reason that opens with the update.
 
-    Refused at once with no card, each an audited deny: a lone surrogate anywhere, a
-    repo ``policy._normalize_repo`` refuses, everything ``_push_error`` names, whatever
-    any other field claims, and a field ``_push_detail_error`` cannot read. The fields
-    are typed ``object`` so that a wrongly typed one is that audited deny, not a 422
-    with no row.
+    Refused at once with no card, each an audited deny: a lone surrogate anywhere, no
+    client at all, a repo ``policy._normalize_repo`` refuses, everything ``_push_error``
+    names, whatever any other field claims, and a field ``_push_detail_error`` cannot
+    read. The fields are typed ``object`` so that a wrongly typed one is that audited
+    deny, not a 422 with no row.
 
-    Everything else is HELD: no rule, lease or class answers a push. So an unclassified
-    client gets a card, unlike a fetch's: allow-once needs no class. The same push asked
+    Everything else is HELD: no rule, lease or class answers a push. So an address in
+    no class gets a card, unlike a fetch's: allow-once needs no class. The same push asked
     again while its card is pending is refused, naming it (``_reserve_hold``)."""
     peer = client if isinstance(client, str) else None
     client_class = policy._client_class(peer)
@@ -886,7 +888,9 @@ def _authorize_push(client: object, repo: object, updates: object,
 
     if bad_text:
         return refused(store.UNENCODABLE)
-    if client is not None and not _is_text(client, PUSH_CLIENT_MAX):
+    if store._no_client(client):
+        return refused(store.NO_CLIENT)
+    if not _is_text(client, PUSH_CLIENT_MAX):
         return refused(f"the client is not a string of at most {PUSH_CLIENT_MAX} "
                        f"characters")
     error = (why_not or _push_error(updates, default_branch)
@@ -1284,14 +1288,14 @@ def _register_tool_ask(server: str, tool: str, args: object,
 
         if len(pending) >= MAX_TOOL_PENDING:
             return _refuse_tool("global tool asks", MAX_TOOL_PENDING)
-        if client is not None and MAX_TOOL_PENDING_PER_CLIENT > 0:
+        if MAX_TOOL_PENDING_PER_CLIENT > 0:
             # Withdrawn WHILE PENDING only (``resolved_by`` NULL): an approved ask
             # withdrawn later already cost a human decision, which paces it.
             # ``resolved_at`` on such a row is the moment of the withdrawal.
             cooling = []
             if TOOL_WITHDRAW_COOLDOWN > 0:
                 cooling = [r["resolved_at"] for r in conn.execute(
-                    "SELECT resolved_at FROM tool_approvals WHERE client=? "
+                    "SELECT resolved_at FROM tool_approvals WHERE client IS ? "
                     "AND status='withdrawn' AND resolved_by IS NULL "
                     "AND resolved_at > ? ORDER BY resolved_at",
                     (client, now - TOOL_WITHDRAW_COOLDOWN))]

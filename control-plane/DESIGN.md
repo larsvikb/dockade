@@ -28,6 +28,16 @@ the erosion this dimension exists to stop, reintroduced through the approval flo
 `allow_once` still works, so an operator is never stuck; the card says so before the
 click rather than after.
 
+**No address at all is refused.** The per-client caps count the address and an ask's
+ownership compares it, so without one the caps would bound nobody and any caller that
+names none would own an ask that has none. A sandbox can cause such a request, by
+resetting its connection to the tool gateway (`NOTES.md`, "uvicorn serves a request
+whose connection was reset, with no peer address"). Every enforcer route that carries a
+client therefore answers a missing or empty one with an audited deny, before policy or a
+cap is read and without acting on an ask. The reason is `store.NO_CLIENT`, except on a
+claim, a withdrawal or a result report whose token names no ask: that is answered and
+recorded as any unknown token or operator's id is.
+
 **Existing rules were backfilled to the agent's class, and that is what they meant.**
 They were approved while the proxy had one client population. Widening them to every
 client would have granted the whole accumulated allowlist to `mcp-net`; narrowing

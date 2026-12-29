@@ -1501,6 +1501,16 @@ def _unencodable(*values: object) -> bool:
 UNENCODABLE = "a request field holds a lone surrogate, which has no UTF-8 form"
 
 
+def _no_client(client: object) -> bool:
+    """Whether an enforcer's request names no client: absent, null or empty."""
+    return client is None or client == ""
+
+
+#: The reason an enforcer route gives for refusing such a request: see
+#: control-plane/DESIGN.md, "Client classes, where the control plane applies them".
+NO_CLIENT = "the request names no client address"
+
+
 #: What ends or rewrites a terminal line: C0 and C1 controls, DEL, the Unicode line
 #: and paragraph separators, and the surrogates, which UTF-8 has no form for: printing
 #: one raises or, under surrogateescape, writes a raw byte. The gateway's outcome

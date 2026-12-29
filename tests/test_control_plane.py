@@ -1023,9 +1023,10 @@ class LeaseDecisionTests(unittest.TestCase):
     def test_a_padded_lease_host_still_matches_itself(self):
         # The consequence of leaving whitespace alone, stated rather than left to be
         # discovered: a lease is stored in the same shape `_decide` computes, so even
-        # the odd padded host equals itself. Unreachable in practice — mitmproxy will
-        # not hand over a CONNECT authority with a space in it — and defined anyway,
-        # because "matched by equality" is only safe if both sides agree exactly.
+        # the odd padded host equals itself. Rare but reachable: mitmproxy (12.3.2)
+        # hands over no hostname padded in a CONNECT authority, but does one from a
+        # plain-HTTP Host header folded onto a second line. "Matched by equality" is
+        # only safe if both sides agree exactly.
         _set_leases([(" api.example.com", 300)])
         self.assertEqual(cp.policy._decide(" api.example.com", CLASS)[0], "allow")
         self.assertEqual(cp.policy._decide("api.example.com", CLASS)[0], "hold")

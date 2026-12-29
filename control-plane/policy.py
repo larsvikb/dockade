@@ -192,8 +192,14 @@ def _persist_candidates(host: str) -> list[str]:
     Known limitation, stated rather than hidden: with no public-suffix list the
     two-label suffix of ``example.co.uk`` is ``.co.uk``, which grants far more than it
     appears to. That is why the UI shows the chosen pattern VERBATIM in a confirm step
-    instead of describing it, and why a human picks."""
-    exact = (host or "").strip().lower().strip(".")
+    instead of describing it, and why a human picks.
+
+    A host padded with whitespace yields nothing. ``_decide`` keeps the padding, so a
+    rule for the trimmed name would never decide the request it was raised for."""
+    name = _normalize_host(host)
+    if name != name.strip():
+        return []
+    exact = name.strip(".")
     if not exact:
         return []
     out = [exact]

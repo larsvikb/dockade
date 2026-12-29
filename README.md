@@ -346,8 +346,10 @@ marketplaces*).
 An `env` entry becomes an environment variable in every session, so a name that looks
 like a credential (a word ending in `TOKEN`, `SECRET`, `KEY`, `PASSWORD`, ...) draws a
 warning at boot: a write-capable credential must never be in the sandbox. It is a
-warning, not a refusal, and the entry is merged. Like everything in a settings file,
-none of this is a security control. Design: DESIGN.md, "Operator customization".
+warning, not a refusal, and the entry is merged. Claude's settings keys that run a
+command to supply a credential, such as `apiKeyHelper` or `awsCredentialExport`, draw
+the same kind of warning and are merged. Like everything in a settings file, none of
+this is a security control. Design: DESIGN.md, "Operator customization".
 
 ## Java in the sandbox
 

@@ -1299,8 +1299,9 @@ def _init_db() -> None:
                 -- one card, so the UI can put an outcome on the card that produced
                 -- it. The rows that carry a card's id:
                 --   - an egress or repo hold's hold row, its joined duplicates, its
-                --     final row, and the boot-sweep deny standing in for a final row
-                --     a dead process never wrote;
+                --     final row, and the deny standing in for a final row never
+                --     written: the boot sweep's after a dead process, or the one for
+                --     a card whose last request failed;
                 --   - a push hold's rows, the same three, a push refused because
                 --     that card already asks about the same update, and the
                 --     upstream result ingest credits to an allowed card

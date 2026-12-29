@@ -16019,6 +16019,63 @@ class PushHoldTests(_PushCase):
             self._ask()
         self.assertEqual(cp.holds._GROUPS, {})
 
+    def _assert_retired(self):
+        [row] = _push_rows()
+        self.assertEqual(row["status"], "expired")
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual([r for r in self._audit() if r["kind"] == "deny"], [
+            {"kind": "deny", "stage": "git-push", "host": "github.com", "repo": REPO,
+             "client": CLASS_IP, "client_class": CLASS, "actor": None,
+             "approval_id": row["id"], "reason": f"{self.WORDS}: {ABANDONED}"}])
+        self.assertEqual(_push_cards(), [])
+        self.assertEqual(cp.holds._PENDING_EVENTS, {})
+        self.assertEqual(cp.holds._GROUPS, {})
+        self.assertEqual(self._owed(), 0)
+
+    def test_a_failed_hold_audit_retires_the_card(self):
+        with _hold_audit_fails(), self.assertRaises(sqlite3.OperationalError):
+            self._ask()
+        self._assert_retired()
+
+    def test_a_failed_expiry_retires_the_card(self):
+        cp.holds.HOLD_TIMEOUT = 0.05
+        with _one_expiry_fails("push_approvals"), \
+                self.assertRaises(sqlite3.OperationalError):
+            self._ask()
+        self._assert_retired()
+
+    def test_a_failed_push_gives_its_slot_back_before_its_card_is_retired(self):
+        # So a retiring write that fails too cannot leak the slot.
+        registered = []
+
+        def retire(*args, **fields):
+            registered.append(dict(cp.holds._PENDING_EVENTS))
+
+        with mock.patch.object(cp.holds, "_retire_abandoned_card", retire), \
+                _hold_audit_fails(), self.assertRaises(sqlite3.OperationalError):
+            self._ask()
+        self.assertEqual(registered, [{}])
+
+    def test_a_push_allowed_before_the_failure_keeps_its_answer(self):
+        cp.holds.HOLD_TIMEOUT = 0.05
+        with _one_expiry_fails("push_approvals",
+                               "UPDATE push_approvals SET status='allowed'"), \
+                self.assertRaises(sqlite3.OperationalError):
+            self._ask()
+        self.assertEqual([r["status"] for r in _push_rows()], ["allowed"])
+        self.assertEqual([r["kind"] for r in self._audit()], ["hold"])
+
+    def test_a_push_that_ends_normally_retires_nothing(self):
+        with mock.patch.object(cp.holds, "_retire_abandoned_card") as retire:
+            for action in cp.api_approvals.PUSH_ACTIONS:
+                with self._held() as (card, _):
+                    _resolve(card["id"], action)
+            cp.holds.HOLD_TIMEOUT = 0.05
+            self.assertEqual(self._ask().refusal, "unanswered")
+        self.assertEqual(sorted(r["status"] for r in _push_rows()),
+                         ["allowed", "denied", "expired"])
+        retire.assert_not_called()
+
     def test_the_answer_closes_the_card_before_its_waiter_wakes(self):
         for action in cp.api_approvals.PUSH_ACTIONS:
             with (self.subTest(action=action),

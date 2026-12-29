@@ -25,6 +25,10 @@ export const STEPS = [
   ["opened from the inbox", async ({ page }) => {
     await page.click('#inbox button[data-task="3"]');
   }],
+  // A tree with no way to the moves in its strip takes this as doing nothing.
+  ["gone to its moves", async ({ page }) => {
+    if (await page.$("#task-moves")) await page.click("#task-moves");
+  }],
   ["its earlier plans", async ({ page }) => {
     await page.click('#task-detail button[data-page="plans"]');
   }],

@@ -935,7 +935,7 @@ export const TASKS_POLL_MS = 15000;
 
 let tasksDown, tasksUp, tasksRepo, tasksState, tasksSearch, tasksBody, tasksEmpty,
   tasksOlder, tasksNewest, taskCountEl, taskDetail, listView, taskView, taskBack,
-  listNotice, inboxEl, inboxEmpty,
+  taskMoves, listNotice, inboxEl, inboxEmpty,
   inboxCountEl, viewInbox, viewClaims, viewAll, viewRepos, inboxView, claimsSection,
   allView, reposSection,
   flaggedEl, flaggedLineEl,
@@ -973,6 +973,7 @@ let listScroll = 0;        // the list's scroll offset when a task was opened fr
 let appliedIndex = 0;      // the index stamped on the history entry the page last followed
 let shownTask = null;      // the task drawn on the page
 let shownHeld = null;      // and what the page holds with it: its timeline and plans
+let jumped = false;        // the last click went to the moves: `dropSecondClick`
 let draws = 0;             // how many times a task was drawn: what a poll's answer checks
 let noticeSlot = null;     // the line atop the detail that says the task changed
 let writing = null;        // the write in flight: one at a time
@@ -2230,6 +2231,7 @@ async function showTask(id) {
     failed.className = "empty warn";
     failed.textContent = `Could not load task #${id}.`;
     taskDetail.replaceChildren(failed);
+    taskMoves.hidden = true;
     return;
   }
   if (openTask !== id) return;
@@ -2346,6 +2348,7 @@ function drawTask(task, held) {
   timelineTable.appendChild(timelineBody);
   taskDetail.appendChild(timelineTable);
   taskDetail.appendChild(noteForm(task));
+  taskMoves.hidden = false;
   markAnswers();
   markWriting();
 }
@@ -2399,6 +2402,9 @@ function movesBlock(task) {
   const block = document.createElement("div");
   const head = document.createElement("h3");
   head.textContent = "Moves";
+  // Where `goToMoves` lands: focusable by it, and no stop of the Tab key's.
+  head.dataset.movesHead = "1";
+  head.tabIndex = -1;
   block.appendChild(head);
   if (task.claim) {
     const holder = document.createElement("div");
@@ -3168,6 +3174,7 @@ function enterTask() {
   if (!listView.hidden) listScroll = window.scrollY;
   listView.hidden = true;
   taskView.hidden = false;
+  taskMoves.hidden = true;   // until this task is drawn
   window.scrollTo(0, 0);
 }
 function enterList() {
@@ -3175,6 +3182,28 @@ function enterList() {
   taskView.hidden = true;
   listView.hidden = false;
   window.scrollTo(0, listScroll);
+}
+
+// To the moves, by the strip's control: their heading MOVES_TOP from the window's top,
+// or lower where the page ends first, and focused, so the next Tab is on the first move.
+// On an unscrolled page the control sits lower than once the strip sticks, so the detail
+// comes under the pointer that clicked it: right under the strip, approve would, and at
+// this height no move does.
+const MOVES_TOP = 180;
+function goToMoves() {
+  const head = taskDetail.querySelector("[data-moves-head]");
+  window.scrollTo(0, window.scrollY + head.getBoundingClientRect().top - MOVES_TOP);
+  head.focus();
+  jumped = true;
+}
+// A double-click on that control, whose second click lands wherever the scroll left the
+// pointer, in the detail or on the strip: its mousedown would take the focus off the
+// heading, and its click work a fold or a choice.
+function dropSecondClick(ev) {
+  if (ev.detail <= 1) jumped = false;
+  if (!jumped) return;
+  ev.preventDefault();
+  ev.stopPropagation();
 }
 
 // The line atop the list that says the hash named a task the page could not open,
@@ -3335,6 +3364,7 @@ export function mountTasks() {
   listView = document.getElementById("list-view");
   taskView = document.getElementById("task-view");
   taskBack = document.getElementById("task-back");
+  taskMoves = document.getElementById("task-moves");
   listNotice = document.getElementById("list-notice");
   inboxEl = document.getElementById("inbox");
   inboxEmpty = document.getElementById("inbox-empty");
@@ -3428,6 +3458,10 @@ export function mountTasks() {
     if (task !== null) goTo(view, task);
   });
   taskBack.addEventListener("click", backToList);
+  taskMoves.addEventListener("click", goToMoves);
+  taskView.addEventListener("mousedown", dropSecondClick);
+  // Captured, so before the detail's own handler and the back control's.
+  taskView.addEventListener("click", dropSecondClick, true);
   document.addEventListener("keydown", ev => {
     if (escGoesBack(ev)) backToList();
   });

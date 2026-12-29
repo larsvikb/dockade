@@ -2402,6 +2402,43 @@ Measured in a live `agy` 1.5.26 session in `/workspace/dockade` (2026-12-08):
 `CLAUDE.md` was not auto-loaded into session rules; only `~/.gemini/AGENTS.md` appeared
 under `user_rules` until `CLAUDE.md` was read explicitly.
 
+Measured in a signed-in `antigravity-sandbox` container (`agy` 1.6.4, 2026-12-29):
+subdirectory `AGENTS.md`, `GEMINI.md` and `CLAUDE.md` files were not loaded when a
+session started at the repo root read a plain file beside them. A scratch git repo
+(`mktemp -d /tmp/agy-686-XXXXXX`, actually `/tmp/agy-686-K21i9X`, `git init -q`,
+deleted afterwards) isolated the two filenames in separate sibling directories: root
+`AGENTS.md` (`Baseline root marker: CANARY-ROOT-686`), `sub-agents/AGENTS.md` (`Subdir
+AGENTS marker: CANARY-A-AGENTS-686`) beside `sub-agents/file.txt`,
+`sub-gemini/GEMINI.md` (`Subdir GEMINI marker: CANARY-B-GEMINI-686`) beside
+`sub-gemini/file.txt`, and negative control `other/CLAUDE.md` (`Subdir CLAUDE marker:
+CANARY-C-CLAUDE-686`) beside `other/file.txt`; each `file.txt` held plain text only.
+One conversation (`1ffe6799-b57c-4519-8f5d-0fb4ba4af1f1`) ran from the scratch root via
+`/usr/local/bin/agy --dangerously-skip-permissions --output-format stream-json -p …`
+(turn 1) and `--conversation 1ffe6799-b57c-4519-8f5d-0fb4ba4af1f1` (turns 2–5), with
+the container's signed-in `HOME` and `env -i` keeping only `PATH`, `HOME`, `SHELL`,
+`TERM`, `LANG`, `TZ`, `USER`, `AGY_CLI_DISABLE_AUTO_UPDATE=true` and the proxy
+variables (`HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `NO_PROXY`,
+`no_proxy`). The scratch path was not in `trustedWorkspaces` in
+`~/.gemini/antigravity-cli/settings.json` (which held only existing `/workspace/`
+entries) before or after turn 1; print mode with `--dangerously-skip-permissions`
+loaded root `AGENTS.md` anyway and did not rewrite `settings.json`. Per turn: turn 1
+(no read) reported `CANARY-ROOT-686` yes and `A`, `B`, `C` no; turn 2 (`read_file` on
+`sub-agents/file.txt`) returned its plain text and reported `CANARY-ROOT-686` yes in
+`<RULE[/tmp/agy-686-K21i9X/AGENTS.md]>` with `A`, `B`, `C` no in both tool output and
+loaded rules; turn 3 (`read_file` on `sub-gemini/file.txt`) and turn 4 (`read_file` on
+`other/file.txt`) each returned plain text and reported root yes and `A`, `B`, `C` no;
+turn 5 (no re-read, checking `<user_rules>`) reported `CANARY-ROOT-686` yes
+(`<RULE[/tmp/agy-686-K21i9X/AGENTS.md]>`) and `A`, `B`, `C` no. In the conversation's
+`transcript.jsonl`, every `read_file` tool entry (steps 5, 10, 15, type `GENERIC`)
+held only `read_file`'s metadata header (`Created At:`, `Completed At:`,
+`Showing lines 1-1 of 1`) and the plain file text, and every `SYSTEM_MESSAGE` entry
+(steps 3, 8, 13, 18) carried no canary or `<RULE[` text. Because the transcript does
+not dump the full raw system prompt or request payload, the absence of `A`, `B` and `C`
+inside `<user_rules>` rests on the model's report across all five turns, corroborated
+by those tool and system events. Not measured: deeper nesting, co-located `AGENTS.md`
+and `GEMINI.md` precedence, non-`read_file` tools (such as `cat` via `run_command`),
+and starting without `--dangerously-skip-permissions`.
+
 **MCP.** `~/.gemini/config/mcp_config.json` with one server, `"url":
 "http://172.30.0.11:8100/mcp"` (the gateway, without the `X-Dockade-Sandbox` header):
 `agy mcp list` showed it enabled, and the model listed the gateway's tools

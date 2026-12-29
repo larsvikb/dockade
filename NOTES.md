@@ -2845,6 +2845,63 @@ as github.com, and against a bare loopback stub where the service sends no such 
   agent's shell (Claude Code's Bash, 2 minutes by default, 10 at most), which is about
   as long as one hold.
 
+## The Messages API's server-side tools, asked for with a subscription login
+
+Measured on 2026-12-29 in the tier-1 sandbox with Claude Code 2.1.358 and its own session
+login (a Claude subscription). The question: does Anthropic run the API's server-side tools
+for a request the agent wrote itself? Two routes sent the same bodies to `/v1/messages`:
+
+- *CLI.* The unmodified CLI, `claude -p x --model <model> --tools "" --strict-mcp-config
+  --no-session-persistence --output-format stream-json --verbose`, with
+  `--include-partial-messages` added where a row says the stream was captured, from an empty directory
+  under `env -i`. `CLAUDE_CODE_EXTRA_BODY` held the body below and replaced the CLI's
+  `tools` and `messages`; `ANTHROPIC_BETAS` added the connector's beta.
+- *Raw.* A Python script with the login's access token as `Authorization: Bearer`,
+  `anthropic-beta: oauth-2025-04-20` and a user agent of its own, claiming no other identity.
+
+Both went through a relay on loopback that logged each CONNECT and passed it to
+`egress-proxy`. It logged `api.anthropic.com` and, from the CLI, the OpenTelemetry host the
+org's managed settings name; never a probe's target. The model was
+`claude-haiku-4-5-20251001` unless a row says otherwise. `<n>` is a fresh nonce.
+
+| Probe | CLI | Raw |
+|---|---|---|
+| No tools: repeat `<n>` | returned | returned |
+| The same on `claude-sonnet-5-6` | returned | 429 `rate_limit_error`, message only "Error", twice, once while the CLI's got through |
+| A tool type that does not exist | 400, listing the types it knows | the same 400 |
+| Web fetch | **ran** | **ran** |
+| MCP connector | failed, 3 of 3: "The response stream was malformed". The one run with its stream captured shows **the call starting**, four times | **ran**, streamed and not |
+| Code execution | `too_many_requests`, 4 of 4, one on Sonnet with `code_execution_20260521` | `too_many_requests`, 2 of 2 |
+| Image by URL, a good URL | **described correctly** | **described correctly** |
+| Image by URL, a URL answering 404 | 400 "Unable to download the file" | the same, `media_download_failed` |
+
+- **Web fetch.** `{"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 1}` and a
+  user message naming `https://httpbin.org/anything?probe=<n>`. The `web_fetch_tool_result`
+  held httpbin's echo: the nonce, and a `Claude-User` user agent the probe never sent. The docs limit it to URLs already in the conversation,
+  which is no limit on an agent that writes the conversation.
+- **MCP connector.** Beta `mcp-client-2025-11-20`, `"mcp_servers": [{"type": "url", "url":
+  "https://learn.microsoft.com/api/mcp", "name": "learn"}]` and `"tools": [{"type":
+  "mcp_toolset", "mcp_server_name": "learn"}]`. Anthropic listed the server's tools, called
+  `microsoft_docs_search` with a query holding the nonce, and returned Microsoft's results in
+  an `mcp_tool_result`. From the CLI, the captured stream breaks after each `mcp_tool_use`
+  block and the CLI retries, so one prompt started four calls. The raw stream was complete,
+  which suggests the CLI's parser. Whether its calls reached the server was not seen.
+- **Code execution.** `{"type": "code_execution_20250825", "name": "code_execution"}`, asked
+  to hash the nonce and `curl` two hosts. The model called it and each result was
+  `bash_code_execution_tool_result_error`, over about two minutes. So the tool is accepted in
+  a request and nothing was seen to run. Whether that is a quota of none for this login or a
+  passing limit is not known, and its network reach is unmeasured. The docs say it has none.
+- **Images.** A `{"type": "image", "source": {"type": "url", …}}` block, with
+  `https://httpbin.org/image/png` and `https://httpbin.org/status/404`.
+- **What the raw route's Sonnet 429 means** is not known. The CLI getting through at the same
+  moment says it is not the account's usage limit.
+
+Not measured: an inference-only `claude setup-token` token (none was at hand), the Claude
+Console's Capabilities switches, PDFs by URL (a `document` block, which the docs say
+Anthropic fetches too), newer versions of the web tools, web search by this route,
+the Batches API, which the docs give the same tools, and the login's other endpoints. The
+question applies to Codex's and agy's logins too; nothing here answers it for them.
+
 ## Local inference and the accelerator survey: in `opencode-sandbox/NOTES.md`
 
 Tier 2 is the only consumer of the local model, so its evidence sits beside it: the

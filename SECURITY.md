@@ -78,8 +78,10 @@ Anything that **crosses a boundary the design claims to hold**:
   any credential the design says stays *outside* the sandbox, somewhere it should not
   be.
 - **A tool call that evades the MCP gateway's policy.** The gateway is the only
-  path from a sandbox to a third-party tool, and it holds the servers' credentials
-  so the sandbox never does. In scope: a `tools/call` that runs without a decision
+  path dockade gives a sandbox to a third-party tool, and it holds the servers'
+  credentials so the sandbox never does. (Anthropic's own MCP connector is a known way
+  around it: see [Known open findings](#known-open-findings).) In scope: a
+  `tools/call` that runs without a decision
   from the control plane, a tool the curated list does not offer, an approved call
   re-run or run with arguments other than the ones the human read, a
   `resume_tool_call` that redeems another client's ask, a `withdraw_tool_call` that
@@ -124,9 +126,9 @@ Anything that **crosses a boundary the design claims to hold**:
 Distinct from [Out of scope](#out-of-scope): those are accepted and will not change.
 These are **known, not accepted, and not yet fixed** — each is waiting on a design
 decision, a test environment, or a change riskier than the defect itself. They are
-published so a reporter does not spend a weekend rediscovering one, and because they
-are all readable from the source anyway; listing them costs nothing that is not
-already given away by the code.
+published so a reporter does not spend a weekend rediscovering one, and because each is
+readable from the source, or follows from a vendor's public documentation and one
+request; listing them costs little that is not already given away.
 
 A report that **deepens** one of these is welcome and useful — a working exploit, a
 consequence wider than described here, or a case the note misses. A report that
@@ -158,6 +160,14 @@ than restated.
   can arrive between the two and inherit an outcome it did not wait for. Bounded: a
   joiner is identical by group key, and a deny is fail-safe. The gap and the reason it
   is tolerated are at the `_close_group_locked` call site in `control-plane/api_approvals.py`.
+
+- **The Claude login can have Anthropic's servers reach out for the agent.** A
+  `/v1/messages` request the agent writes itself, with the login in its config volume, is
+  accepted with the API's web fetch, its MCP connector and images by URL. Anthropic then
+  dials a URL the agent chose, with data it wrote, and the answer comes back over the
+  inference host: the proxy sees only inference, and the connector passes the MCP gateway
+  by. It takes no exploit. Closing it is a choice between costs not yet compared. See
+  "Server-side execution: accepted governance blind spots" in `DESIGN.md`.
 
 ## Out of scope
 

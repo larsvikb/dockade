@@ -739,8 +739,9 @@ captured on entering edit mode (`editingExpected` in
 The MCP server edit writes every field of the server, so it carries every field as the
 page last read it (`serverExpected` in `control-plane-ui/mcp.js`). For the edit form
 that is the row its confirm described, fetched again just before it. Enable and disable
-ask no confirm: they send the row fetched just before the write, so only a change
-landing in that gap is refused.
+ask no confirm. Enable widens, so it sends the row on screen, and a change to any of
+those fields since is refused. Disable narrows, so it sends the row fetched just before
+the write, and only a change to them landing in that gap is refused.
 
 `audit.KINDS` gains `edit`, and the row carries **both** states. That is the whole
 difference from what it replaces: the record now says what a rule was, not only what it

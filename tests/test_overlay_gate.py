@@ -70,6 +70,26 @@ def _read_pty_until(master: int, marker: bytes, timeout: float = 10.0) -> bytes:
     return bytes(buf)
 
 
+def _wait_until_reading(proc: subprocess.Popen[bytes], timeout: float = 10.0) -> None:
+    """Wait until the gate, whose prompt has been read, sleeps in its ``read``.
+
+    The prompt alone is not enough: a signal that lands between it and bash blocking
+    in ``read`` can have its trap wait until ``read`` returns, and nothing is typed. The
+    gate runs nothing between the two, so its first sleep after the prompt is the read.
+    """
+    deadline = time.monotonic() + timeout
+    state = ""
+    while time.monotonic() < deadline:
+        state = subprocess.run(  # noqa: S603 (fixed argv)
+            ["ps", "-o", "stat=", "-p", str(proc.pid)],  # noqa: S607 (from PATH: its place differs by OS)
+            capture_output=True, text=True, timeout=10, check=False,
+        ).stdout.strip()
+        if state.startswith("S"):
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"the gate did not block in read; last state from ps: {state!r}")
+
+
 def _drain_pty(master: int, timeout: float = 5.0) -> bytes:
     deadline = time.monotonic() + timeout
     buf = bytearray()
@@ -1080,6 +1100,7 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
                     self.fix.base_env(), stdout_pipe=False,
                 ) as (proc, master, _):
                     _read_pty_until(master, b"[y/N] ")
+                    _wait_until_reading(proc)
                     os.killpg(proc.pid, sig)
                     rc = proc.wait(timeout=10)
                     _drain_pty(master)
@@ -1147,6 +1168,7 @@ printf 'TRAPS_OK\n'
             self.fix.base_env(), stdout_pipe=False,
         ) as (proc3, master, _):
             _read_pty_until(master, b"[y/N] ")
+            _wait_until_reading(proc3)
             os.killpg(proc3.pid, signal.SIGTERM)
             self.assertEqual(proc3.wait(timeout=10), 143)
             _drain_pty(master)

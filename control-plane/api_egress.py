@@ -298,12 +298,14 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request) -> JSONRespo
             "WHERE pattern=? AND client_class=? AND id<>?",
             (pattern, row["client_class"], rule_id)).fetchone()
         if clash is not None:
+            fix = (f"{_SEED_RULE_CHANGE} Or write a different pattern."
+                   if clash["source"] == "seed" else "Revoke one of them first.")
             return JSONResponse(
                 {"ok": False,
                  "detail": f"another standing rule already covers {pattern!r} for "
                            f"client class {row['client_class']!r} and "
                            f"{clash['action']}s it; nothing here merges two rules. "
-                           f"Revoke one of them first.",
+                           f"{fix}",
                  "conflict": {"id": clash["id"], "pattern": pattern,
                               "action": clash["action"], "source": clash["source"],
                               "client_class": row["client_class"]}},

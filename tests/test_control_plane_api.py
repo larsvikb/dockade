@@ -2210,6 +2210,24 @@ class EditRuleTests(_CPTestCase):
                                     ("other.example", "allow")})
         self.assertIn(str(keep), json.dumps(resp.body))
 
+    def test_the_clash_names_the_fix_that_works_for_the_other_rule(self):
+        # The UI shows `detail` verbatim. A seed rule cannot be revoked here, so a clash
+        # with one says how it changes instead.
+        self._rule("evil.example", "block")
+        self._rule("pypi.org", "allow", source="seed")
+        rid = self._rule("other.example", "allow")
+        for pattern, held, action, fix in (
+                ("evil.example", "block", "allow", "Revoke one of them first."),
+                ("pypi.org", "allow", "block",
+                 f"{SEED_RULE_CHANGE} Or write a different pattern.")):
+            with self.subTest(pattern=pattern):
+                resp = self._edit(rid, pattern, action)
+                self.assertEqual(resp.status_code, 409)
+                self.assertEqual(
+                    resp.body["detail"],
+                    f"another standing rule already covers '{pattern}' for client class "
+                    f"'{CLASS}' and {held}s it; nothing here merges two rules. {fix}")
+
     def test_changing_only_the_action_does_not_collide_with_itself(self):
         """The bug the ``id<>?`` clause exists for: the row being edited already holds
         the target pattern, so a naive uniqueness check refuses every action flip."""

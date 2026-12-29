@@ -4211,6 +4211,30 @@ def _poll_paths(body: str, indent: str = "  ") -> tuple[str, str]:
     return failure, success
 
 
+def _poll_parts(body: str, indent: str = "  ") -> tuple[str, str, str]:
+    """A poll's `try` block, its `catch (e)` block and the tail after the catch closes
+    at `indent`, with whole-line `//` comments and blank lines dropped so a commented
+    word neither satisfies nor trips a guard. Statements before `try {` are allowed.
+    Raises when the shape is not there, so a guard never passes by reading nothing."""
+    lines = [line for line in body.splitlines()
+             if line.strip() and not line.lstrip().startswith("//")]
+    start = next((i for i, line in enumerate(lines)
+                  if line == f"{indent}try {{"), None)
+    mid = (next((i for i in range(start + 1, len(lines))
+                 if lines[i] == f"{indent}}} catch (e) {{"), None)
+           if start is not None else None)
+    end = (next((i for i in range(mid + 1, len(lines))
+                 if lines[i] == f"{indent}}}"), None)
+           if mid is not None else None)
+    if end is None:
+        raise AssertionError(
+            "no `try { ... } catch (e) { ... }` at function indent — the poll "
+            "changed shape, and the guards that read it would read the wrong code")
+    return ("\n".join(lines[start + 1:mid]),
+            "\n".join(lines[mid + 1:end]),
+            "\n".join(lines[end + 1:]))
+
+
 _ARGS_PROBE = r"""
 import { pathToFileURL } from "node:url";
 const m = await import(pathToFileURL(`${process.env.DOCKADE_UI_DIR}/mcp.js`).href);
@@ -5719,33 +5743,183 @@ class ServerWriteSourceTests(unittest.TestCase):
                 self.assertIn("refreshServers();", refused.group(1))
 
 
-class ServerAndInventoryRefreshSourceTests(unittest.TestCase):
-    """The servers and inventory refreshes in `mcp.js` keep their last list on a
-    failure and set a flag the view words as "did not refresh". Each flag is set once,
-    and the servers' failure path renders a list spelled differently from the success
-    path's, so the whole function can be searched for each."""
+class McpRefreshSourceTests(unittest.TestCase):
+    """The four MCP refreshes in `mcp.js` keep their last list on a failure, set a
+    flag the view words as "did not refresh", and render after the flag is written.
+    Each poll is split into its `try`, `catch` and tail (`_poll_parts`) so a reset
+    moved below the catch, a render moved into the try or dropped, or an early exit
+    after the flag write cannot slip past a whole-function search."""
+
+    # (fn, flag, loaded, data, render, reason)
+    TAIL_POLLS = (
+        ("refreshToolRules()", "toolRulesFailed", "toolRulesLoaded", "toolRules",
+         "renderToolPolicy();",
+         'an empty tool policy reads as "every call is denied" — rendering it after '
+         "a failed poll would state the opposite of what is in force"),
+        ("refreshInventory()", "inventoryFailed", None, "inventory",
+         "renderToolPolicy();",
+         "a failed poll must not empty the picker"),
+        ("refreshToolPins()", "toolPinsFailed", "toolPinsLoaded", "toolPins",
+         "renderToolPins(toolPins);",
+         'an empty pins list reads as "no call is answered without a card"'),
+    )
 
     def setUp(self):
-        src = MCP_JS.read_text()
-        self.servers = _fn_body(src, "refreshServers()", "")
-        self.inventory = _fn_body(src, "refreshInventory()", "")
+        self.src = MCP_JS.read_text()
 
-    def test_a_failed_servers_refresh_keeps_the_list_and_says_so(self):
+    def _assert_common(self, fn: str, flag: str, try_body: str,
+                       catch_body: str) -> tuple[re.Match[str], re.Match[str]]:
+        ok = re.search(r"\bif\s*\(!res\.ok\)\s*throw\b", try_body)
+        read = re.search(r"\bres\.(?:json|text|blob|arrayBuffer)\s*\(", try_body)
+        self.assertIsNotNone(ok, f"{fn} must check res.ok before reading the body")
+        self.assertIsNotNone(read, f"{fn} no longer reads the response body")
+        self.assertLess(ok.start(), read.start(),
+                        f"{fn} must check res.ok before reading the body")
+
+        reset = re.search(rf"\b{flag}\s*=\s*false\b", try_body)
+        self.assertIsNotNone(reset, f"{fn} must clear {flag} in its try block")
+
+        set_flag = re.search(rf"\b{flag}\s*=\s*true\b", catch_body)
+        self.assertIsNotNone(set_flag, f"{fn} must set {flag} in its catch block")
+        self.assertNotRegex(catch_body, rf"\b{flag}\s*=\s*false\b",
+                            f"{fn} must not clear {flag} in its catch block")
+        self.assertNotRegex(catch_body[set_flag.end():], rf"\b{flag}\s*=(?!=)",
+                            f"{fn} must not reassign {flag} after setting it")
+        self.assertNotRegex(
+            catch_body[:set_flag.start()],
+            r"(?m)^    (?:return|throw)\b|;\s*(?:return|throw)\b",
+            f"{fn} must not exit unconditionally before setting {flag}")
+        return reset, set_flag
+
+    def test_the_tail_polls_render_the_failure_and_keep_the_last_list(self):
+        for fn, flag, loaded, data, render, reason in self.TAIL_POLLS:
+            with self.subTest(poll=fn):
+                try_body, catch_body, tail = _poll_parts(_fn_body(self.src, fn, ""))
+                reset, set_flag = self._assert_common(fn, flag, try_body, catch_body)
+                self.assertNotRegex(try_body[reset.end():], r"\b(?:return|throw)\b",
+                                    f"{fn} must not exit after clearing {flag}")
+                self.assertNotRegex(catch_body[set_flag.end():], r"\b(?:return|throw)\b",
+                                    f"{fn} must not exit after setting {flag}")
+                if loaded:
+                    self.assertRegex(try_body, rf"\b{loaded}\s*=\s*true\b",
+                                     f"{fn} must mark {loaded} on success")
+                    self.assertNotRegex(catch_body, rf"\b{loaded}\s*=",
+                                        f"{fn} must not change {loaded} on failure")
+                self.assertNotRegex(catch_body, rf"\b{data}\b", reason)
+                self.assertNotRegex(tail, rf"\b{flag}\s*=",
+                                    f"{fn} must not assign {flag} after the catch")
+                self.assertNotRegex(tail, r"\b(?:return|throw)\b",
+                                    f"{fn} must not exit before its tail render")
+                tail_lines = tail.splitlines()
+                self.assertTrue(tail_lines, f"{fn} must render after its try/catch")
+                self.assertEqual(tail_lines[-1], f"  {render}",
+                                 f"{fn} must end with {render} at function indent")
+
+    def test_refresh_servers_sets_its_flag_before_rendering_each_branch(self):
         # The flag also stops `freshServer` acting on a stale copy; the kept list is
         # what the warning sits above.
-        self.assertIn("serversFailed = true", self.servers)
-        self.assertIn("renderServers([...serversByName.values()])", self.servers)
+        try_body, catch_body, tail = _poll_parts(
+            _fn_body(self.src, "refreshServers()", ""))
+        reset, set_flag = self._assert_common(
+            "refreshServers()", "serversFailed", try_body, catch_body)
+        self.assertEqual(tail, "", "refreshServers renders in both branches")
 
-    def test_a_recovered_servers_refresh_clears_the_warning(self):
-        self.assertIn("serversFailed = false", self.servers)
+        ok_render = re.search(r"(?m)^    renderServers\(", try_body)
+        self.assertIsNotNone(ok_render, "refreshServers try must render servers")
+        self.assertLess(reset.start(), ok_render.start(),
+                        "refreshServers try must clear serversFailed before rendering")
+        self.assertNotRegex(try_body[reset.end():ok_render.start()],
+                            r"\b(?:return|throw)\b",
+                            "refreshServers try must not exit between clearing "
+                            "serversFailed and rendering")
 
-    def test_a_failed_inventory_poll_keeps_the_picture_and_says_so(self):
-        self.assertIn("inventoryFailed = true", self.inventory)
-        self.assertNotRegex(self.inventory, r"catch[\s\S]*?inventory\s*=\s*\{\}",
-                            "a failed poll must not empty the picker")
+        render_call = "renderServers([...serversByName.values()])"
+        err_render_match = re.search(rf"(?m)^    {re.escape(render_call)};", catch_body)
+        self.assertIsNotNone(err_render_match,
+                             "refreshServers catch must re-render the kept servers")
+        err_render = err_render_match.start()
+        self.assertLess(set_flag.start(), err_render,
+                        "refreshServers catch must set serversFailed before rendering")
+        self.assertNotRegex(catch_body[set_flag.end():err_render],
+                            r"\b(?:return|throw)\b",
+                            "refreshServers catch must not exit between setting "
+                            "serversFailed and rendering")
+        rest = catch_body[:err_render] + catch_body[err_render_match.end():]
+        self.assertNotRegex(rest, r"\bserversByName\b",
+                            "refreshServers catch must mention serversByName only in "
+                            "the render call")
 
-    def test_a_recovered_inventory_poll_clears_the_warning(self):
-        self.assertIn("inventoryFailed = false", self.inventory)
+    def test_fresh_server_refuses_a_stale_copy_after_a_failed_refresh(self):
+        body = _fn_body(self.src, "freshServer(server)", "")
+        refreshed = body.find("await refreshServers();")
+        guard = re.search(r"if\s*\(\s*serversFailed\s*\)\s*\{[^}]*\breturn\s+null;",
+                          body, re.S)
+        lookup = body.find("serversByName.get(")
+        self.assertNotEqual(refreshed, -1)
+        self.assertIsNotNone(guard,
+                             "freshServer must return null when refreshServers failed")
+        self.assertNotEqual(lookup, -1)
+        self.assertLess(refreshed, guard.start())
+        self.assertLess(guard.end(), lookup)
+
+
+class FailedFlagRendererSourceTests(unittest.TestCase):
+    """Every top-level `let …Failed = false` in `control-plane-ui/*.js` is mapped to
+    the renderer that words it, so a renderer cannot pass another list's flag, drop
+    its own read site, or gain an unguarded list."""
+
+    # (module, flag, renderer_sig, helper)
+    STATUS_RENDERERS = (
+        ("audit.js", "auditFailed", "renderAuditStatus(rowCount, filtered)",
+         "auditStatus"),
+        ("egress-rules.js", "rulesFailed", "renderRulesStatus(rowCount)",
+         "rulesStatus"),
+        ("leases.js", "leasesFailed", "renderLeasesStatus(rowCount)",
+         "leasesStatus"),
+        ("git.js", "repoRulesFailed", "renderRepoRulesStatus(rowCount)",
+         "repoRulesStatus"),
+        ("git.js", "repoLeasesFailed", "renderRepoLeasesStatus(rowCount)",
+         "repoLeasesStatus"),
+        ("mcp.js", "toolRulesFailed", "renderToolRules()", "toolRulesStatus"),
+        ("mcp.js", "toolPinsFailed", "renderToolPins(rows)", "toolPinsStatus"),
+    )
+    INLINE_RENDERERS = (
+        ("mcp.js", "serversFailed", "renderServers(rows)"),
+        ("mcp.js", "inventoryFailed", "renderToolPicker()"),
+    )
+
+    def test_every_declared_failed_flag_is_in_the_table(self):
+        declared = {
+            (path.name, name)
+            for path in sorted(UI_DIR.glob("*.js"))
+            for name in re.findall(r"^let\s+(\w+Failed)\s*=\s*false\b",
+                                   path.read_text(), re.M)
+        }
+        expected = ({(mod, flag) for mod, flag, _, _ in self.STATUS_RENDERERS}
+                    | {(mod, flag) for mod, flag, _ in self.INLINE_RENDERERS})
+        self.assertEqual(declared, expected)
+
+    def test_each_status_renderer_passes_only_its_own_flag(self):
+        for mod, flag, sig, helper in self.STATUS_RENDERERS:
+            with self.subTest(renderer=sig):
+                body = _fn_body((UI_DIR / mod).read_text(), sig, "")
+                self.assertEqual(set(re.findall(r"\b\w*Failed\b", body)), {flag})
+                self.assertRegex(body, rf"\b{helper}\([^,]+,\s*{flag}\s*,")
+
+    def test_the_inline_renderers_word_only_their_own_flag(self):
+        src = MCP_JS.read_text()
+        servers = _fn_body(src, "renderServers(rows)", "")
+        self.assertEqual(set(re.findall(r"\b\w*Failed\b", servers)), {"serversFailed"})
+        self.assertRegex(
+            servers,
+            r"serversEmpty\.hidden\s*=\s*!\(\s*serversFailed\s*\|\|\s*rows\.length\s*===\s*0\s*\)")
+        self.assertRegex(servers, r"serversEmpty\.textContent\s*=\s*serversFailed\s*\?")
+
+        picker = _fn_body(src, "renderToolPicker()", "")
+        self.assertEqual(set(re.findall(r"\b\w*Failed\b", picker)), {"inventoryFailed"})
+        self.assertRegex(
+            picker,
+            r"toolRuleNote\.textContent\s*=[^;]*?:\s*inventoryFailed\s*\?")
 
 
 class ToolPolicySourceTests(unittest.TestCase):
@@ -5806,19 +5980,6 @@ class ToolPolicySourceTests(unittest.TestCase):
                 self.assertNotIn("innerHTML", body)
                 self.assertNotIn("setHtml(", body)
                 self.assertIn("textContent", body)
-
-    def test_a_failed_refresh_keeps_the_rules_and_reports_the_staleness(self):
-        # An empty tool policy is a sentence meaning "every call is denied". Rendering
-        # it because a poll failed would state the opposite of what is in force, on the
-        # one table that says what the gateway lets through.
-        self.assertIn("toolRulesFailed = true", self.poll)
-        self.assertNotRegex(self.poll, r"catch[\s\S]*?toolRules\s*=\s*\[\]",
-                            "a failed poll must not blank the table")
-        self.assertRegex(self.poll, r"if\s*\(!res\.ok\)\s*throw")
-
-    def test_a_recovered_poll_clears_the_warning(self):
-        self.assertIn("toolRulesFailed = false", self.poll)
-        self.assertIn("toolRulesLoaded = true", self.poll)
 
     def test_the_form_does_not_ask_again_for_what_the_preview_already_said(self):
         """The add form has no confirm step, and that is a decision rather than a
@@ -7112,7 +7273,6 @@ class PinnedAllowTableSourceTests(unittest.TestCase):
     def setUp(self):
         src = MCP_JS.read_text()
         self.rows = _fn_body(src, "renderToolPins(rows)", "")
-        self.poll = _fn_body(src, "refreshToolPins()", "")
 
     def test_the_values_are_set_as_text_and_from_the_stored_form(self):
         # Agent-authored values, so never markup, and never a parsed-and-restringified
@@ -7121,21 +7281,6 @@ class PinnedAllowTableSourceTests(unittest.TestCase):
         self.assertNotIn("setHtml(", self.rows)
         self.assertIn("pinText(row.pins_json)", self.rows)
         self.assertNotIn("JSON.stringify", self.rows)
-
-    def test_a_refused_poll_is_not_rendered_as_no_pins(self):
-        self.assertIn("if (!res.ok) throw", self.poll)
-
-    def test_a_failed_refresh_keeps_the_pins_and_reports_the_staleness(self):
-        # The flag is what makes the kept rows read as stale rather than current; each
-        # assignment occurs once, so the whole poll can be searched for it.
-        self.assertIn("toolPinsFailed = true", self.poll)
-        # An empty list would say no call is answered without a card.
-        self.assertNotRegex(self.poll, r"catch[\s\S]*?toolPins\s*=\s*\[\]",
-                            "a failed poll must not blank the table")
-
-    def test_a_recovered_poll_clears_the_warning(self):
-        self.assertIn("toolPinsFailed = false", self.poll)
-        self.assertIn("toolPinsLoaded = true", self.poll)
 
     def test_a_timed_pins_cell_carries_its_deadline_for_the_tick(self):
         self.assertIn("leftCell.dataset.expires = String(row.expires_at)", self.rows)

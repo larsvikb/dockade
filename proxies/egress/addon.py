@@ -522,44 +522,57 @@ def _forbidden_reason(host: str) -> str | None:
     rule or human approval overrides it, so neither can turn the proxy into an SSRF
     pivot to the instance-metadata service, the Docker host, or the internal network.
     Cheapest first: a forbidden hostname, a literal forbidden IP, a name DNS cannot
-    encode, then a name that RESOLVES into a forbidden range. The hooks run the two
-    halves separately — ``_forbidden_static`` before the port gate,
-    ``_forbidden_resolved`` only after policy allowed the name — and this is the two
-    joined, for callers that want the whole verdict in one place.
+    encode, a name over ``_MAX_NAME_LENGTH``, then a name that RESOLVES into a
+    forbidden range. The hooks run the two halves separately —
+    ``_forbidden_static`` before the port gate, ``_forbidden_resolved`` only after
+    policy allowed the name — and this is the two joined, for callers that want the
+    whole verdict in one place.
 
-    Every check runs against the NORMALIZED destination (lowercased, trailing FQDN
-    dot and IPv6 brackets stripped) and, in ``_blocked_cidr``, against the v4
-    address that an IPv4-embedding IPv6 literal actually dials — so the guard is
-    not spellable-around with ``[::ffff:172.31.0.2]``.
+    Every check but the length runs against the NORMALIZED destination (lowercased,
+    trailing FQDN dots and IPv6 brackets stripped) and, in ``_blocked_cidr``,
+    against the v4 address that an IPv4-embedding IPv6 literal actually dials — so
+    the guard is not spellable-around with ``[::ffff:172.31.0.2]``. The length
+    is measured on the name as received, because that is what policy and the
+    approval card get: a short name followed by thousands of dots is short once
+    normalized.
 
-    Three of these are DETERMINISTIC guarantees — the exact-hostname match, the
-    literal-IP-in-CIDR match and the encoding check decide from the request alone.
-    The fourth (resolve step) is BEST-EFFORT defense-in-depth: it depends on a DNS lookup, so it is
-    subject to a TOCTOU/rebind gap (mitmproxy re-resolves when it dials) and to
-    resolution failure. That is acceptable here ONLY because it is not the
-    load-bearing control. Reaching the control plane is prevented first by network
-    topology (the sandbox has no route to any control network) and by the local
-    port gate (the control plane listens on :8090, :8091, :8092 and :8093;
-    CONNECT/HTTP are gated to :443/:80), so a rebound name is dialed on a port nothing serves — and
-    if all of that failed, the API-surface split leaves this container able to
-    reach an /authorize listener and nothing else. See proxies/egress/DESIGN.md
-    "Control-plane relay guard". The startup ``_assert_guard_configured`` refuses
-    to run with the CIDR check disabled, so this is never silently off."""
+    All but the last are DETERMINISTIC guarantees — the exact-hostname match, the
+    literal-IP-in-CIDR match, the encoding check and the length check decide from
+    the request alone. The last (resolve step) is BEST-EFFORT defense-in-depth: it
+    depends on a DNS lookup, so it is subject to a TOCTOU/rebind gap (mitmproxy
+    re-resolves when it dials) and to resolution failure. That is acceptable here
+    ONLY because it is not the load-bearing control. Reaching the control plane is
+    prevented first by network topology (the sandbox has no route to any control
+    network) and by the local port gate (the control plane listens on :8090, :8091,
+    :8092 and :8093; CONNECT/HTTP are gated to :443/:80), so a rebound name is
+    dialed on a port nothing serves — and if all of that failed, the API-surface
+    split leaves this container able to reach an /authorize listener and nothing
+    else. See proxies/egress/DESIGN.md "Control-plane relay guard". The startup
+    ``_assert_guard_configured`` refuses to run with the CIDR check disabled, so
+    this is never silently off."""
     return _forbidden_static(host) or _forbidden_resolved(host)
+
+
+# DNS's limit on a whole name in text form, not counting the root's trailing dot. It is
+# held against characters, so a name the hooks left in Unicode can be longer encoded.
+_MAX_NAME_LENGTH = 253
 
 
 def _forbidden_static(host: str) -> str | None:
     """The deterministic half of ``_forbidden_reason``: a forbidden hostname, a
-    literal forbidden IP, or a name DNS cannot encode, decided from the request
-    alone. No DNS, so it is cheap enough to run before the port gate, so a
-    probe at the control plane is refused for what it is and not for the port it
-    picked.
+    literal forbidden IP, a name DNS cannot encode, or one over
+    ``_MAX_NAME_LENGTH``, decided from the request alone. No DNS, so it is cheap
+    enough to run before the port gate, so a probe at the control plane is refused
+    for what it is and not for the port it picked.
 
     The encoding check is the one Python makes before handing the name to the
     resolver: ``getaddrinfo`` encodes a ``str`` host with the ``idna`` codec and
     raises ``UnicodeError`` for an empty or over-long label or a character IDNA
     refuses. Checked here so such a name is refused without being put to policy,
-    where it could raise a card."""
+    where it could raise a card.
+
+    That check bounds each label, not the whole name. The length check does, so a
+    name of many short labels cannot reach policy and fill a card's title."""
     h = _unbracket((host or "").lower()).rstrip(".")
     if h in FORBIDDEN_HOSTS:
         return f"forbidden destination host {host} (control plane)"
@@ -570,6 +583,11 @@ def _forbidden_static(host: str) -> str | None:
         h.encode("idna")
     except UnicodeError:
         return f"destination {host} is not a resolvable hostname"
+    # Not ``h``, which has lost every trailing dot (see ``_forbidden_reason``).
+    length = len((host or "").removesuffix("."))
+    if length > _MAX_NAME_LENGTH:
+        return (f"destination name is {length} characters long, over DNS's limit "
+                f"of {_MAX_NAME_LENGTH}")
     return None
 
 

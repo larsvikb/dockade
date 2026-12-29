@@ -984,6 +984,51 @@ class FailClosedTests(unittest.TestCase):
         self.assertIsNotNone(flow.response)
         posted.assert_not_called()
 
+    def test_a_name_at_dns_s_length_limit_passes_and_one_over_is_refused(self):
+        """Literal lengths, so a changed constant fails; every label is within 63
+        characters, so the encoding check is not what refuses."""
+        longest = ".".join(["a" * 63] * 3 + ["b" * 61])
+        self.assertEqual(len(longest), 253)
+        self.assertIsNone(addon._forbidden_static(longest))
+        self.assertIsNone(addon._forbidden_static(None))
+        # The root's trailing dot does not count.
+        self.assertIsNone(addon._forbidden_static(longest + "."))
+        for name in (longest + "b", longest + "b."):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    addon._forbidden_static(name),
+                    "destination name is 254 characters long, over DNS's limit of 253")
+
+    def test_the_length_is_measured_before_trailing_dots_are_stripped(self):
+        """Policy and the card get the name with its dots, so the dots count."""
+        dots = "." * 40000
+        self.assertIn("over DNS's limit", addon._forbidden_static("example.com" + dots))
+        # A forbidden host or address keeps its own reason, whatever its length.
+        self.assertIn("forbidden destination host",
+                      addon._forbidden_static("control-plane" + dots))
+        self.assertIn("forbidden destination IP",
+                      addon._forbidden_static("169.254.169.254" + dots))
+
+    def test_an_over_long_name_is_refused_by_both_hooks_before_policy(self):
+        name = ".".join(["a" * 63] * 3 + ["b" * 62])
+        self.assertEqual(len(name), 254)
+        for flow, hook in ((_connect_flow(name), addon.http_connect),
+                           (_http_flow("example.com", name, scheme="http", port=80),
+                            addon.request)):
+            with self.subTest(hook=hook.__name__), \
+                 mock.patch.object(addon.socket, "getaddrinfo", side_effect=_unencodable), \
+                 mock.patch.object(addon, "_post_authorize") as posted, \
+                 mock.patch.object(addon, "_audit") as audited:
+                run(hook(flow))
+                self.assertIsNotNone(flow.response)
+                posted.assert_not_called()
+                audited.assert_called_once()
+                decision, fields = audited.call_args[0][0], audited.call_args[1]
+                self.assertEqual(decision, "deny")
+                self.assertEqual(fields["host"], name)
+                self.assertIn("over DNS's limit", fields["reason"])
+                self.assertFalse(fields["central"])
+
     def test_any_exception_in_http_connect_denies_and_audits(self):
         flow = _connect_flow("example.com", cid="boom-connect")
         with mock.patch.object(addon, "_forbidden", side_effect=RuntimeError("boom")), \

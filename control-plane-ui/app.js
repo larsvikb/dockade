@@ -460,8 +460,7 @@ function start() {
 
   function askPin(a) {
     const entry = cards.get(a.id);
-    // No boxes means nothing to pin. The button is disabled for that, but an error
-    // path re-enables the whole action row (`disableActions`).
+    // No boxes means nothing to pin, which the button is disabled for.
     if (!entry || entry.state !== "pending" || !entry.pinBoxes.length) return;
     entry.state = "confirming";
     entry.el.classList.add("confirming");
@@ -549,7 +548,11 @@ function start() {
   };
 
   function buildCard(a) {
-    return (CARD_BUILDERS[a.kind] || buildLadderCard)(a);
+    const entry = (CARD_BUILDERS[a.kind] || buildLadderCard)(a);
+    // The buttons the builder left enabled: the only ones `disableActions` switches, so
+    // one withheld for good stays off when a cancel or a failed click gives the rest back.
+    entry.offered = [...entry.actions.querySelectorAll("button")].filter(b => !b.disabled);
+    return entry;
   }
 
   function buildLadderCard(a) {
@@ -725,9 +728,6 @@ function start() {
       o.textContent = `${opt.pattern} — ${opt.scope}`;
       select.append(o);
     }
-    // Narrowest first from the backend, so the default selection is the safest one on
-    // offer: a wildcard when a malformed host's exact pattern was left out.
-    select.selectedIndex = 0;
     select.addEventListener("change", () => renderPreview(entry));
     label.append(select);
 
@@ -808,6 +808,11 @@ function start() {
     // The action row is disabled while the panel is open, so the only live buttons are
     // Confirm and Cancel — a stray second click cannot fire a different action.
     disableActions(entry, true);
+    // Narrowest first from the backend, so the default selection is the safest one on
+    // offer: a wildcard when a malformed host's exact pattern was left out. Set on every
+    // opening, so a pattern picked before a cancel or a failed persist is not still
+    // chosen under the focused Confirm.
+    entry.select.selectedIndex = 0;
     renderPreview(entry);
     entry.confirm.hidden = false;
     // Focus lands on the pattern select when Confirm is disabled by a conflict —
@@ -833,7 +838,7 @@ function start() {
   }
 
   function disableActions(entry, off) {
-    entry.actions.querySelectorAll("button").forEach(b => { b.disabled = off; });
+    entry.offered.forEach(b => { b.disabled = off; });
   }
 
   // Takes the whole `{text, dwellMs}` from `departure()` rather than the two

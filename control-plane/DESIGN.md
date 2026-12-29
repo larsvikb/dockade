@@ -449,7 +449,9 @@ sandbox's egress — a strictly worse failure than the one being prevented. The 
 settle it: a global cap of zero legitimately means "refuse everything" and a per-client
 zero legitimately disables that cap, so a naive ordering assertion would refuse to boot
 on two documented settings. `_warn_on_dead_caps` therefore exempts zeros and prints
-beside the caps line that `_bootstrap` already emits.
+beside the caps line that `_bootstrap` already emits. A value outside its setting's range
+(`control-plane/env_numbers.py`) refuses to boot all the same: a dead cap is two
+meaningful values in a wrong relation, and that one has no meaning to run on.
 
 ## The audit views
 

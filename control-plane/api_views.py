@@ -5,10 +5,10 @@ saturation ack, moves what the banner displays and touches no evidence.
 """
 from __future__ import annotations
 
-import os
 import time
 
 import audit
+import env_numbers
 import holds
 import policy
 import store
@@ -20,7 +20,10 @@ router = APIRouter()
 
 # How many recent matching rows /api/audit folds into its grouped view
 # (``audit.grouped``). The slice rides the ``audit_ts`` index.
-AUDIT_GROUP_SCAN = int(os.environ.get("CONTROL_AUDIT_GROUP_SCAN", "5000"))
+AUDIT_GROUP_SCAN = env_numbers.count(
+    "CONTROL_AUDIT_GROUP_SCAN", "5000",
+    "How many audit rows the grouped view folds; 0 would empty it.",
+    low=1, high=env_numbers.SQLITE_INT_MAX)
 
 
 # The reason the egress proxy writes when it denies because it could not reach THIS

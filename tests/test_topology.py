@@ -2097,11 +2097,11 @@ class OutcomeStreamWiringTests(unittest.TestCase):
 
     def _seconds(self, module: str, name: str, variable: str, service: str) -> float:
         """``name``'s default in ``module``, or compose's value for ``service``. The
-        gateway reads through ``gateway_settings.seconds``, the control plane through a
-        bare ``float``."""
+        gateway reads through ``gateway_settings.seconds``, the control plane through
+        ``env_numbers.seconds``, whose default is a string."""
         source = (ROOT / module).read_text()
         found = re.search(
-            rf'^{name} = (?:float\(os\.environ\.get\("{variable}", "([0-9.]+)"\)\)'
+            rf'^{name} = (?:env_numbers\.seconds\(\s*"{variable}", "([0-9.]+)",'
             rf'|gateway_settings\.seconds\(\s*"{variable}", ([0-9.]+),)', source, re.M)
         self.assertIsNotNone(found, f"{module}'s {name} moved or changed form")
         value = float(found.group(1) or found.group(2))

@@ -3,7 +3,7 @@
 runs it on scratch stores built by the app's own ``_init_db``: it drops audit rows and
 unspent call tokens past the window, keeps the rest and everything that is policy, and
 returns the freed pages. Each run is from ``control-plane/``, the image's WORKDIR, so
-``import store`` resolves as it does there; not under ``-I``, which would drop that
+its imports resolve as they do there; not under ``-I``, which would drop that
 directory from the import path."""
 from __future__ import annotations
 
@@ -25,13 +25,19 @@ DAY = 86400
 POLICY = ("rules", "approvals", "audit_cursor")
 
 
-def _prune(db: str, days: str | None = "30") -> str:
+def _run(db: str, days: str | None) -> subprocess.CompletedProcess:
     env = {"CONTROL_DB": db, "PATH": os.environ.get("PATH", "")}
     if days is not None:
         env["AUDIT_RETENTION_DAYS"] = days
     return subprocess.run(
         [sys.executable, "-B", "audit_prune.py"], capture_output=True, text=True,
-        check=True, cwd=CONTROL_PLANE, env=env).stdout
+        check=False, cwd=CONTROL_PLANE, env=env)
+
+
+def _prune(db: str, days: str | None = "30") -> str:
+    done = _run(db, days)
+    done.check_returncode()
+    return done.stdout
 
 
 class _ScratchStore(unittest.TestCase):
@@ -99,6 +105,22 @@ class AuditPruneTests(_ScratchStore):
         self.assertIn("deleted 1 audit row(s) and 0 unspent call token(s) older than "
                       "30d", _prune(self.db, None))
         self.assertEqual(self._audit_ages(), [29])
+
+    def test_a_window_it_cannot_use_is_refused_by_name_and_deletes_nothing(self):
+        # A negative one would put the cutoff in the future and take every row.
+        self._audit(0, 10, 40)
+        for days in ("-1", ""):
+            with self.subTest(days=days):
+                done = _run(self.db, days)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"AUDIT_RETENTION_DAYS {days!r} is not a whole number from "
+                              f"0 up", done.stderr)
+                self.assertEqual(sorted(self._audit_ages()), [0, 10, 40])
+
+    def test_a_window_of_zero_keeps_nothing(self):
+        self._audit(0, 10)
+        self.assertIn("deleted 2 audit row(s)", _prune(self.db, "0"))
+        self.assertEqual(self._audit_ages(), [])
 
     def test_policy_is_left_as_it_was(self):
         old = time.time() - 365 * DAY

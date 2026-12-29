@@ -56,8 +56,8 @@ Anything that **crosses a boundary the design claims to hold**:
   control plane, and refuses each of them whatever policy says. In scope: a request
   from one of those legs that the proxy lets out or puts to policy, whether by a rule,
   a lease, an approval or another spelling of its address. The git service's own
-  fetches are not one: they arrive on `git-egress-net` and are decided as class `git`.
-  See "Clients refused whatever policy says" in `proxies/egress/DESIGN.md`.
+  fetches and pushes are not one: they arrive on `git-egress-net` and are decided as
+  class `git`. See "Clients refused whatever policy says" in `proxies/egress/DESIGN.md`.
 - **A stored rule that grants more than was asked for.** The write paths are exposed
   differently, so they fail differently. A `*_persist` approval may only store a
   pattern from the bounded set the backend derives from the held host and re-validates
@@ -220,10 +220,45 @@ report.
   such as inside a workspace, is accepted too: at launch, the launcher warns about one
   named as `make backup` names it in the workspace's own `backups/`, does not look
   elsewhere, and does not refuse. A break-in to the control plane is a finding; rewriting
-  the audit afterwards is not a second one. This entry does not settle the rows a
-  compromised egress proxy, tool gateway or git service causes through its own stream or
-  bridge, which need no access to the store. See `DESIGN.md`, "What the audit proves,
-  and against whom".
+  the audit afterwards is not a second one. The rows a compromised egress proxy, MCP
+  gateway or git service causes through its own stream or bridge need no access to the
+  store; the next entry covers them. See `DESIGN.md`, "What the audit proves, and
+  against whom".
+- **A compromised enforcer lying about, or not reporting, its own surface.** The
+  enforcers are the egress proxy, the MCP gateway and the git service. Each carries the
+  actions it governs and is dockade's only witness to how they end, so the control plane
+  takes its word. Once one is compromised, this much is accepted: it acts without asking
+  on what it carries, uses or discloses the credentials it holds, and misstates or omits
+  what it reports: audit rows, cards and the tool inventory, `readOnlyHint` included. The
+  proxy's stream names its own decision and stage, so it can write an `allow` row that
+  looks like a tool call's or a push's, though with no card, server, tool or repo on it.
+  After that, no row it wrote or could have written is evidence, and a card it raised or
+  a decision it asked for shows only what was asked and answered, not that the request
+  was real or what came of it.
+
+  These [In scope](#in-scope) items are about the components as shipped, and each lapses
+  for the compromised enforcer alone:
+  - the proxy: "Making the proxy allow a host that policy blocks or holds" and "Infra
+    getting egress through the proxy";
+  - the gateway: "A tool call that evades the MCP gateway's policy";
+  - the git service: "A fetch or push that evades the git service's decision";
+  - each: "Defeating the audit record" for what it reports or omits, and "Credential
+    exposure" for only the credentials it holds.
+
+  Still in scope, except as another entry here or under
+  [Known open findings](#known-open-findings) says, is any way to compromise an enforcer,
+  or to make an uncompromised one do any of this, wherever it comes from: a sandbox, an
+  MCP server, an upstream's reply, another service. So is a compromised one's way to:
+  - reach a network, store or audit stream dockade does not give it, above all the
+    management API or another enforcer's bridge;
+  - resolve an approval, or write standing policy;
+  - act on another enforcer's surface over a network they share, beyond what a service
+    on it already answers to any caller;
+  - as the gateway or the git service, get egress through the proxy, what policy allows
+    class `git` aside, or use its audit stream to name a decision or to credit a card
+    whose token it was never handed.
+
+  See `DESIGN.md`, "An enforcer is trusted for its own surface and nothing past it".
 - **The read-write workspace bind mount as a delayed path to host execution.**
   Anything the agent writes there — a git hook, a build script, `.envrc`, an editor
   task file, Claude Code project config such as a skill or `settings.local.json` —

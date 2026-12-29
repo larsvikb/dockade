@@ -13902,17 +13902,18 @@ class BodyCapTests(unittest.TestCase):
     (411) rather than read to find out its size."""
 
     class _Request:
-        def __init__(self, method="POST", headers=None):
+        def __init__(self, method="POST", headers=None, path="/"):
             self.method = method
             self._headers = {k.lower(): v for k, v in (headers or {}).items()}
             self.headers = types.SimpleNamespace(get=self._headers.get)
+            self.url = types.SimpleNamespace(path=path)
 
     @staticmethod
     async def _reached(_request):
         return "REACHED-THE-APP"
 
-    def _run(self, cap, **kw):
-        return asyncio.run(cp._body_cap(cap)(self._Request(**kw), self._reached))
+    def _run(self, cap, paths=None, **kw):
+        return asyncio.run(cp._body_cap(cap, paths)(self._Request(**kw), self._reached))
 
     def test_a_body_within_the_cap_reaches_the_app(self):
         self.assertEqual(self._run(100, headers={"content-length": "100"}),
@@ -13921,6 +13922,7 @@ class BodyCapTests(unittest.TestCase):
     def test_a_body_over_the_cap_is_refused_with_413(self):
         resp = self._run(100, headers={"content-length": "101"})
         self.assertEqual(resp.status_code, 413)
+        self.assertIn("100-byte cap for this route", resp.body["detail"])
 
     def test_a_post_without_a_length_is_refused_with_411(self):
         for headers in ({}, {"content-length": "abc"}, {"content-length": "-1"}):
@@ -13934,12 +13936,14 @@ class BodyCapTests(unittest.TestCase):
     def test_the_caps_are_sized_to_their_peers(self):
         # An egress question is a host, a port and a URL; a git question is four
         # short strings; the tool bridge carries a tool call's complete arguments
-        # behind the gateway's own megabyte cap.
+        # behind the gateway's own megabyte cap; /tool/inventory carries a full
+        # bounded roster across MAX_SERVERS.
         self.assertEqual(cp.AUTHORIZE_BODY_MAX, 64 * 1024)
         self.assertEqual(cp.GIT_BODY_MAX, 64 * 1024)
         self.assertEqual(cp.TOOL_BODY_MAX, 2 * 1024 * 1024)
         self.assertGreater(cp.TOOL_BODY_MAX, 1024 * 1024,
                            "the tool bridge must accept what the gateway lets through")
+        self.assertEqual(cp.inventory.MAX_BODY_BYTES, 5 * 1024 * 1024)
 
     def test_every_enforcer_app_registers_body_cap_at_its_own_limit(self):
         # Load a fresh app module with distinct caps so swapping e.g.
@@ -13981,6 +13985,30 @@ class BodyCapTests(unittest.TestCase):
                 self.assertEqual(
                     asyncio.run(mw(self._Request(), self._reached)).status_code,
                     411)
+        # /tool/inventory on tool_app takes inventory.MAX_BODY_BYTES; other paths
+        # (and /tool/inventory/ with a trailing slash) stay capped at TOOL_BODY_MAX.
+        [(_kind, tool_mw)] = probe.tool_app.__dict__["middlewares"]
+        inv_cap = probe.inventory.MAX_BODY_BYTES
+        self.assertEqual(
+            asyncio.run(tool_mw(
+                self._Request(path="/tool/inventory",
+                              headers={"content-length": str(inv_cap)}),
+                self._reached)),
+            "REACHED-THE-APP")
+        inv_over = asyncio.run(tool_mw(
+            self._Request(path="/tool/inventory",
+                          headers={"content-length": str(inv_cap + 1)}),
+            self._reached))
+        self.assertEqual(inv_over.status_code, 413)
+        self.assertIn(f"{inv_cap}-byte cap for this route", inv_over.body["detail"])
+        for other_path in ("/tool/authorize", "/tool/inventory/"):
+            with self.subTest(path=other_path):
+                over = asyncio.run(tool_mw(
+                    self._Request(path=other_path,
+                                  headers={"content-length": "223"}),
+                    self._reached))
+                self.assertEqual(over.status_code, 413)
+                self.assertIn("222-byte cap for this route", over.body["detail"])
         self.assertEqual(probe.app.__dict__.get("middlewares", []), [])
 
 

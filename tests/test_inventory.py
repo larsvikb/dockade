@@ -78,6 +78,57 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(seen["tools"], ["fine"])
         self.assertEqual(seen["unnameable"], 2)
 
+    def test_omitted_adds_to_the_unnameable_count(self):
+        self.inv.record({"servers": {"s": {
+            "status": "ok",
+            "tools": [{"name": "fine"}, {"name": "not a tool name"}],
+            "omitted": 4,
+        }}})
+        seen = self.inv.snapshot()["s"]
+        self.assertEqual(seen["tools"], ["fine"])
+        self.assertEqual(seen["unnameable"], 5)
+
+    def test_omitted_at_its_ceiling_is_kept(self):
+        self.inv.record({"servers": {"s": {
+            "status": "ok",
+            "tools": [{"name": "fine"}],
+            "omitted": self.inv._MAX_OMITTED,
+        }}})
+        self.assertEqual(self.inv.snapshot()["s"]["unnameable"], self.inv._MAX_OMITTED)
+
+    def test_invalid_omitted_adds_nothing_and_stores_the_push(self):
+        cases = (
+            ("absent", {}),
+            ("zero", {"omitted": 0}),
+            ("negative", {"omitted": -3}),
+            ("bool", {"omitted": True}),
+            ("string", {"omitted": "4"}),
+            ("float", {"omitted": 4.0}),
+            ("over ceiling", {"omitted": self.inv._MAX_OMITTED + 1}),
+        )
+        for label, extra in cases:
+            with self.subTest(label=label):
+                self.inv.record({"servers": {"s": {
+                    "status": "ok",
+                    "tools": [{"name": "fine"}, {"name": "not a tool name"}],
+                    **extra,
+                }}})
+                seen = self.inv.snapshot()["s"]
+                self.assertEqual(seen["tools"], ["fine"])
+                self.assertEqual(seen["unnameable"], 1)
+
+    def test_omitted_is_ignored_on_a_non_enumerated_entry(self):
+        self.inv.record({"servers": {"never": {
+            "status": "unreachable", "omitted": 9}}})
+        self.assertEqual(self.inv.snapshot()["never"]["unnameable"], 0)
+        self.inv.record({"servers": {"was": {
+            "status": "ok",
+            "tools": [{"name": "fine"}, {"name": "not a tool name"}]}}})
+        self.assertEqual(self.inv.snapshot()["was"]["unnameable"], 1)
+        self.inv.record({"servers": {"was": {
+            "status": "unreachable", "omitted": 9}}})
+        self.assertEqual(self.inv.snapshot()["was"]["unnameable"], 1)
+
     def test_a_server_name_that_is_not_a_dns_label_is_skipped(self):
         # The key becomes a lookup against `mcp_servers`, whose names are held to this
         # shape at registration. A push naming something else describes nothing.

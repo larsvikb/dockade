@@ -65,6 +65,7 @@ from collections.abc import Callable, Iterable, Iterator
 import gateway_settings
 import outcomes
 import sessions
+import surface
 
 #: Where each request's id comes from: one per request for the gateway's lifetime, so
 #: no two requests in a session share one. The spec forbids a reused id, and a server
@@ -1363,7 +1364,8 @@ def list_tools(entry: dict) -> tuple[list[dict], dict[str, int]]:
     # it by. Annotations that are not an object read as no read-only claim, the
     # conservative reading, and the tool is kept for the schema's reason above. Both
     # are counted, so the report says the server sent something this could not read.
-    # Names are not held to TOOL_RE here: the control plane drops and counts those.
+    # Names are not held to TOOL_RE here: the push (_pushable_tools) and the control
+    # plane drop and count those.
     tools, malformed, dropped = [], 0, 0
     for tool in parse_tools(response):
         name = tool.get("name") if isinstance(tool, dict) else None
@@ -1633,6 +1635,44 @@ def schema_digest(schema) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+#: The most tools one server may send in an inventory push. A second copy of
+#: ``inventory.MAX_TOOLS_PER_SERVER`` in control-plane/inventory.py (two images, no
+#: shared module), held equal by tests/test_tool_discovery.py.
+MAX_TOOLS_PER_SERVER = 256
+
+
+def _pushable_tools(tools: list[dict]) -> tuple[list[dict], int]:
+    """The tools worth putting in an inventory push, and how many were left out.
+
+    Filtered in the server's order, with names checked against ``surface.TOOL_RE``
+    before the ``MAX_TOOLS_PER_SERVER`` cut so unusable names cannot crowd out good
+    ones:
+
+    - a name already kept is skipped, uncounted, as the control plane does;
+    - a name outside ``surface.TOOL_RE`` (at most 128 characters) is left out and
+      counted, because no rule could name it;
+    - past ``MAX_TOOLS_PER_SERVER`` kept tools, the rest are left out and counted.
+
+    Only the push is trimmed: ``list_tools``, the log report and the agent-facing
+    surface see the whole list, and ``_as_claim`` is unchanged."""
+    kept: list[dict] = []
+    seen: set[str] = set()
+    omitted = 0
+    for tool in tools:
+        name = tool["name"]
+        if name in seen:
+            continue
+        if not surface.TOOL_RE.fullmatch(name):
+            omitted += 1
+            continue
+        if len(kept) >= MAX_TOOLS_PER_SERVER:
+            omitted += 1
+            continue
+        seen.add(name)
+        kept.append(tool)
+    return kept, omitted
+
+
 def _as_claim(tools: list[dict]) -> list[dict]:
     """What a person choosing a rule reads: the name, the server's read-only claim,
     and a digest of the arguments.
@@ -1661,17 +1701,20 @@ def push_inventory(results: list[dict]) -> str:
     A server that could not be enumerated is still sent, carrying its status and NO
     tool list. That is the difference between "this server exposes nothing" and "we
     could not ask", and an operator needs the second one said out loud — it is the
-    state that otherwise surfaces as a 401 reading like a policy problem."""
-    payload = {"servers": {
-        r["server"]: (
-            {"status": r["status"], "tools": _as_claim(r["tools"]),
-             "credential": _credential_claim(r["server"])}
-            if "tools" in r
-            else {"status": r["status"],
-                  "credential": _credential_claim(r["server"])}
-        )
-        for r in results
-    }}
+    state that otherwise surfaces as a 401 reading like a policy problem.
+
+    An enumerated server's tool list is bounded by ``_pushable_tools``, and carries
+    ``omitted`` with how many tools it left out, so one server cannot take the whole
+    batch past the inventory route's body cap."""
+    servers = {}
+    for r in results:
+        entry = {"status": r["status"], "credential": _credential_claim(r["server"])}
+        if "tools" in r:
+            tools, omitted = _pushable_tools(r["tools"])
+            entry["tools"] = _as_claim(tools)
+            entry["omitted"] = omitted
+        servers[r["server"]] = entry
+    payload = {"servers": servers}
     request = urllib.request.Request(  # noqa: S310 - fixed http:// scheme, not user input
         f"{CONTROL_URL}/tool/inventory",
         data=json.dumps(payload).encode(),

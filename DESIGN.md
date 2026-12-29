@@ -2294,6 +2294,12 @@ and never descriptions, which nothing bounds. Two distinctions are load-bearing
 enough to name: a server that could not be enumerated keeps its last known surface
 rather than reading as one that exposes nothing, and a tool whose name falls outside
 `_TOOL_RE` is dropped but counted, because no rule could ever be written for it.
+Because every server travels in one push body, the gateway bounds each server's share
+before sending (`_pushable_tools`: names checked against `surface.TOOL_RE` before the
+`MAX_TOOLS_PER_SERVER` cut, with duplicates skipped uncounted and the rest reported as
+`omitted`), and `/tool/inventory` takes a body cap sized from `MAX_SERVERS` and
+`MAX_TOOLS_PER_SERVER` (`inventory.MAX_BODY_BYTES`) rather than `TOOL_BODY_MAX`; the
+control plane still enforces both bounds itself.
 **A tool's arguments cross as a digest, and only as one.** `schema_digest` in
 `tool-gateway/discovery.py` hashes the `inputSchema` without its prose, and the claim
 carries the hash and none of the schema, so it adds no server-authored text to the

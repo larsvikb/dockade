@@ -461,6 +461,8 @@ console.log(JSON.stringify({
                     status: "secret missing", seen_at: 2 },
       "mcp-quiet": { tools: [], read_only: [], unnameable: 0, enumerated: true,
                      status: "", seen_at: 3 },
+      "mcp-many": { tools: [], read_only: [], unnameable: 3, enumerated: true,
+                    status: "", seen_at: 4 },
     };
     const rules = [
       { id: 1, server: "mcp-github", tool: "issue_read", action: "allow" },
@@ -475,6 +477,7 @@ console.log(JSON.stringify({
       github,
       cold,
       quiet: m.toolChoices("mcp-quiet", inventory, rules),
+      many_omitted: m.toolChoices("mcp-many", inventory, rules),
       unreported: m.toolChoices("mcp-new", inventory, rules),
       none_picked: m.toolChoices("", inventory, rules),
       // A rule on a server nobody has enumerated must NOT be reported absent: the
@@ -2119,11 +2122,20 @@ class PageScriptTests(unittest.TestCase):
         self.assertIn("Pick a server", tp["none_picked"]["note"])
 
     def test_the_names_it_could_not_store_are_counted_not_dropped_silently(self):
-        # `inventory._clean_tools` drops a name outside `policy._TOOL_RE` because no
-        # rule could name it. Showing fewer tools than the server has, without saying
-        # so, is the failure that count exists to prevent.
-        self.assertIn("1 name could not be written as a rule",
-                      self.probe["toolpolicy"]["github"]["note"])
+        # The gateway's push and `inventory._clean_tools` leave out a name outside
+        # `policy._TOOL_RE` and tools past the per-server limit. Showing fewer tools
+        # than the server has, without saying so, is what that count prevents.
+        one = self.probe["toolpolicy"]["github"]["note"]
+        many = self.probe["toolpolicy"]["many_omitted"]["note"]
+        self.assertIn(
+            "1 tool was not listed (the name could not be written as a rule, "
+            "or the server listed more than the limit).", one)
+        self.assertIn(
+            "3 tools were not listed (the name could not be written as a rule, "
+            "or the server listed more than the limit).", many)
+        self.assertNotIn("256", one)
+        self.assertNotIn("256", many)
+        self.assertNotIn("not listed", self.probe["toolpolicy"]["quiet"]["note"])
 
     def test_only_allow_is_flagged_as_the_loosening_direction(self):
         # `ask` and `deny` both leave a call unable to proceed on its own, so neither

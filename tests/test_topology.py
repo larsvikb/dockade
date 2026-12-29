@@ -3195,6 +3195,40 @@ class ProxyOutlastsTheHoldWindowTests(unittest.TestCase):
             f"CONTROL_HOLD_TIMEOUT")
 
 
+class AuthorizePoolCoversHoldCapsTests(unittest.TestCase):
+    """The proxy's authorize pool must stay large enough for the control plane's holds.
+
+    ``_AUTHORIZE_EXECUTOR`` holds up to ``AUTHORIZE_WORKERS`` concurrent ``/authorize``
+    calls, and ``CONTROL_MAX_WAITERS`` caps how many requests the control plane holds
+    at once across all clients and surfaces. Keeping the pool at least twice the cap
+    leaves half of it for fast allows and denies when every hold slot is taken by
+    egress requests. The two settings live in different images, so compose and source
+    cannot check each other."""
+
+    def _max_waiters(self) -> float:
+        override = _environment_of("control-plane").get("CONTROL_MAX_WAITERS")
+        if override is None:
+            return ProxyOutlastsTheHoldWindowTests._default(
+                HOLDS, "CONTROL_MAX_WAITERS", "control-plane/holds.py")
+        self.assertRegex(
+            override, r"^[0-9]+$",
+            f"control-plane sets CONTROL_MAX_WAITERS={override!r} in compose, which "
+            f"this guard cannot compare as an integer against AUTHORIZE_WORKERS — "
+            f"inline the value or teach this test the form")
+        return float(override)
+
+    def test_the_authorize_pool_is_at_least_twice_the_global_waiter_cap(self):
+        m = re.search(r"^AUTHORIZE_WORKERS = (\d+)$", ADDON, re.MULTILINE)
+        self.assertIsNotNone(m, "no AUTHORIZE_WORKERS in proxies/egress/addon.py")
+        workers = int(m[1])
+        cap = self._max_waiters()
+        self.assertGreaterEqual(
+            workers, 2 * cap,
+            f"AUTHORIZE_WORKERS ({workers}) is less than twice CONTROL_MAX_WAITERS "
+            f"({cap:g}), so held /authorize calls could take more than half the proxy's "
+            f"authorize pool — raise AUTHORIZE_WORKERS or lower CONTROL_MAX_WAITERS")
+
+
 class LongUrlFitsTheAuthorizeBodyCapTests(unittest.TestCase):
     """The longest URL the egress proxy sends must fit the control plane's body cap.
 

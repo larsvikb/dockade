@@ -139,9 +139,15 @@ The egress proxy is now a **control-plane client** rather than a static-allowlis
 enforcer: on every connection it calls `POST /authorize {host, ...}`, which
 returns the decision **and** records the audit row in one call — so policy and
 audit share the round-trip, and there is no client-side cache (an operator rule
-edit applies to the very next connection). The call runs in a worker thread
-so it never blocks mitmproxy's event loop, and the egress image gains no new
-dependency. The canonical allow policy now lives at `policies/egress-allowlist.txt`
+edit applies to the very next connection). The call runs in a dedicated thread
+pool (`_AUTHORIZE_EXECUTOR`, sized by `AUTHORIZE_WORKERS` in `addon.py`, with no
+new dependency) rather than asyncio's default executor, so it never blocks
+mitmproxy's event loop. The pool is at least twice `CONTROL_MAX_WAITERS`
+(`tests/test_topology.py` holds the ratio), keeping half for fast decisions when
+every hold slot is taken, and leaving the default executor free for the
+lifeline's DNS lookups (`_forbidden`'s resolve and mitmproxy's dial) so neither
+held calls nor a hung control plane can delay it. The canonical allow policy now
+lives at `policies/egress-allowlist.txt`
 (the control plane seeds SQLite from it on first boot, idempotently); the proxy
 no longer bakes or reads an allowlist file. Two deliberate properties: (1) the
 **permanent lifeline** (Anthropic API/auth) is allowed by a *local* check in the

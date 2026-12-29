@@ -1434,6 +1434,60 @@ class ControlPlaneStatusTests(unittest.TestCase):
                                  rf"^control-plane unreachable, fail-closed .*{status}")
 
 
+class AuthorizePoolTests(unittest.TestCase):
+    """Held ``/authorize`` calls stay in their own pool and never pin the default
+    executor that the lifeline's lookups need."""
+
+    def tearDown(self):
+        addon._conn_authority.clear()
+
+    def test_lifeline_completes_while_authorize_pool_is_full(self):
+        workers = addon.AUTHORIZE_WORKERS
+        release = threading.Event()
+        entered = []
+
+        def stuck(payload):
+            entered.append(threading.get_ident())
+            release.wait(30)
+            return {"decision": "deny", "reason": "held"}
+
+        async def scenario():
+            from concurrent.futures import ThreadPoolExecutor
+            asyncio.get_running_loop().set_default_executor(
+                ThreadPoolExecutor(max_workers=2))
+            held = []
+            try:
+                for i in range(workers + 1):
+                    flow = _connect_flow("example.com", cid=f"held-{i}")
+                    held.append(asyncio.ensure_future(addon.http_connect(flow)))
+                for _ in range(200):
+                    if len(entered) >= workers:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)  # let any extra call past the cap enter
+                self.assertEqual(
+                    len(entered), workers,
+                    "authorize pool did not hold at AUTHORIZE_WORKERS")
+                lifeline = _connect_flow(
+                    "api.anthropic.com", cid="lifeline", peer=SANDBOX_PEER)
+                await asyncio.wait_for(addon.http_connect(lifeline), 2)
+                self.assertIsNone(lifeline.response)
+                self.assertEqual(
+                    addon._conn_authority.get("lifeline"), "api.anthropic.com")
+            finally:
+                release.set()
+                for task in held:
+                    task.cancel()
+                await asyncio.gather(*held, return_exceptions=True)
+
+        with mock.patch.object(addon, "_post_authorize", side_effect=stuck), \
+             mock.patch.object(
+                 addon.socket, "getaddrinfo",
+                 return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]) as resolved:
+            run(scenario())
+        resolved.assert_called_once_with("api.anthropic.com", None)
+
+
 class ClientDisconnectedTests(unittest.TestCase):
     def test_authority_is_dropped(self):
         addon._conn_authority["c9"] = "example.com"

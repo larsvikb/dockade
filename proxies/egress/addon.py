@@ -90,10 +90,11 @@ is just a slow allow/deny — the connection waits, then proceeds or is refused.
 That is why CONTROL_TIMEOUT is long (see below); it does not weaken fail-closed.
 A refusal takes one of two shapes, by whether anyone decided it (``_deny``).
 
-The call runs in a worker thread (``asyncio.to_thread`` + stdlib ``urllib``), so
-it never blocks mitmproxy's event loop and the egress image needs no extra
-dependency. Port gating stays local (this is an HTTP/S proxy; a raw CONNECT to a
-non-443 port would carry arbitrary TCP regardless of host policy).
+The call runs in a worker thread of its own pool (``_AUTHORIZE_EXECUTOR`` + stdlib
+``urllib``), so it never blocks mitmproxy's event loop or fills the default executor
+the lifeline's lookups need, and the egress image needs no extra dependency. Port
+gating stays local (this is an HTTP/S proxy; a raw CONNECT to a non-443 port would
+carry arbitrary TCP regardless of host policy).
 
 Later: MITM / body-level audit is a per-domain option — enabled by NOT setting
 ``ignore_connection`` for a chosen domain (needs our CA on the box).
@@ -101,6 +102,7 @@ Later: MITM / body-level audit is a per-domain option — enabled by NOT setting
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import functools
 import ipaddress
 import json
@@ -800,6 +802,23 @@ def _refused_client(client: str | None) -> str | None:
     return None
 
 
+#: Workers for ``/authorize`` calls, kept separate from asyncio's default executor.
+#: ``_forbidden``'s resolve and mitmproxy's own dial (``asyncio.open_connection`` in
+#: ``proxy/server.py``) both run name lookups on the default executor; if held
+#: ``/authorize`` calls or a hung control plane used it too, they would fill it on a
+#: small host and queue the permanent lifeline behind them.
+#:
+#: Sized at twice the control plane's global waiter cap (``CONTROL_MAX_WAITERS``, 16),
+#: so with every hold slot taken by egress requests, half the pool still carries fast
+#: allows and denies. ``tests/test_topology.py`` holds it to that ratio against both
+#: the source default and any compose override, so it is a constant rather than an env
+#: var. It also matches the ceiling of the default executor's ``min(32, cpus + 4)``,
+#: staying under the control plane's own thread pool.
+AUTHORIZE_WORKERS = 32
+_AUTHORIZE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=AUTHORIZE_WORKERS, thread_name_prefix="egress-authorize")
+
+
 #: The opener ``_post_authorize`` dials through: urlopen's default handlers with proxies
 #: off. Compose sets no proxy variable on this service, but a Docker client's `proxies`
 #: config injects them into every container, and an ``/authorize`` sent to that proxy
@@ -855,7 +874,8 @@ async def _authorize(host: str, *, stage: str, client: str | None = None,
                          f"{len(url)} characters in all]")
     payload = {"host": host, "stage": stage, "client": client, **fields}
     try:
-        resp = await asyncio.to_thread(_post_authorize, payload)
+        resp = await asyncio.get_running_loop().run_in_executor(
+            _AUTHORIZE_EXECUTOR, _post_authorize, payload)
     except urllib.error.HTTPError as e:
         if 400 <= e.code <= 499:
             # The control plane answered, and refused the question itself, so asking it

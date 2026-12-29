@@ -495,11 +495,10 @@ def _reconcile_once(enumerated, reachable, deadline, credentials=None):
             # entry is a change.
             readable = [entry for entry in roster
                         if discovery.entry_fault(entry) is None]
-            for server, tool, why in surface.publish(readable, results):
+            for server, tool, why in surface.publish(
+                    readable, results, discovery.sessions.modern_servers()):
                 print(f"tool-gateway: {surface.exposed_name(server, tool)} is not in "
-                      f"the agent's tool list: its description or input schema holds "
-                      f"{why}, which the reply cannot carry. Calls to it are still "
-                      f"decided by its rule.", flush=True)
+                      f"the agent's tool list: {why}.", flush=True)
             for line in discovery.format_report(results):
                 print(line, flush=True)
             # Pushed on the same trigger as the report, because they are the same

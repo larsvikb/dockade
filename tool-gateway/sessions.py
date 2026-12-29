@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Which servers need a session, and discovery's session with each.
+"""Which servers need a session, discovery's session with each, and which servers speak
+MCP revision 2026-07-28, which has none.
 
 A streamable-HTTP server may issue sessions: it answers `initialize` with an
 `Mcp-Session-Id` and refuses a later request that lacks one, with a 400 (NOTES.md, "A
@@ -10,12 +11,23 @@ discovery's request without a session, exactly as to any other server, and on a 
 opens a session and sends it again under that. A server that does so is MARKED, read by
 ``marked``, for calls to follow.
 
+BEFORE A SESSION IS OPENED, THE NEWER REVISION IS TRIED: the same request once in the
+envelope of 2026-07-28 (`modern.py`), since a server may refuse the gateway's usual
+request with a 400 and answer that one (NOTES.md, "The reference SDK's servers and MCP
+revision 2026-07-28"), and one that speaks only that revision has no session to open. A
+result marks the server MODERN (``modern_servers``), and `execute.py` then sends its
+calls in the envelope too; a refusal that is not the revision's own goes on to
+`initialize`; anything else fails the round (``_in_envelope``). The two marks exclude
+each other. The modern one is cleared by an answer to the usual request, by a session
+opened, and by the server leaving the roster, not by an endpoint change. Setting and
+clearing it are each a log line.
+
 The 400 is a SHOULD in the spec, so a server that refuses a sessionless request in
 another way is not detected: it fails its round as any refused request does. And a 400
 for another reason is taken for the same signal: mcp-github answers a badly formatted
-credential with one (NOTES.md, "Driving the server by hand"), so it is then sent an
-`initialize` with the same header, refused alike, and the round's status reads the 400
-twice, "HTTP 400 ...; then initialize failed: HTTP 400 ...".
+credential with one (NOTES.md, "Driving the server by hand"), so it is then sent the
+envelope and an `initialize` with the same header, refused alike, and the round's status
+reads the 400 twice, "HTTP 400 ...; then initialize failed: HTTP 400 ...".
 
 Discovery's session with a server is kept across rounds, so none is opened per round.
 A session ends with a DELETE, queued to one daemon ender thread (off the caller's
@@ -32,10 +44,11 @@ what an error quotes of a refused or malformed reply, or of a protocol version
 `initialize` offers that the gateway does not speak; and what is logged of a request the
 server sends on a call's stream, a failure to answer it included. The id is the one the
 request went under or, if it went under none, the one its own reply issues; for a
-server's request, the call's in the same way. It is found as sent or JSON-escaped
-(``_redact_text``), but not where decoded JSON holds it as a number (``_redacted``). A
-JSON-RPC error is such a quote when it answers `initialize` or a request under a
-session; one that answers any other request is quoted with no id replaced.
+server's request, the call's in the same way. A request in the envelope goes under none.
+It is found as sent or JSON-escaped (``_redact_text``), but not where decoded JSON holds
+it as a number (``_redacted``). A JSON-RPC error is such a quote when it answers
+`initialize`, a request under a session or discovery's in the envelope; one that answers
+any other request is quoted with no id replaced.
 
 Nothing else a server sends is searched, so it may show an id: any other session's, such
 as the kept one's in the answer to a round's first `tools/list` or to a tool call; a
@@ -57,6 +70,7 @@ import time
 from collections.abc import Callable
 from typing import NamedTuple
 
+import modern
 import outcomes
 import protocol
 
@@ -65,7 +79,8 @@ import protocol
 #: an id is still sent back once, as issued, in the DELETE that ends it.
 _SESSION_ID_RE = re.compile(r"[!-~]+")
 
-#: Who the gateway says it is in `initialize`, which the spec requires of a client.
+#: Who the gateway says it is in `initialize`, which the spec requires of a client, and
+#: in the envelope of 2026-07-28.
 CLIENT_INFO = {"name": "dockade-tool-gateway", "version": protocol.SERVER_VERSION}
 
 #: How much of a server's counter-offered version a refusal quotes, after repr.
@@ -104,6 +119,9 @@ _COND = threading.Condition(_LOCK)
 _DRAINED = threading.Condition(_LOCK)
 #: The servers known to need a session.
 _MARKED: set[str] = set()
+#: The servers known to speak revision 2026-07-28 and to refuse the gateway's usual
+#: request.
+_MODERN: set[str] = set()
 #: Discovery's session with each server.
 _SESSIONS: dict[str, _Session] = {}
 #: Sessions waiting for the ender thread to DELETE: (server, session, reason).
@@ -121,6 +139,34 @@ def marked(server: str) -> bool:
     with a 400, and then issued one."""
     with _LOCK:
         return server in _MARKED
+
+
+def modern_servers() -> frozenset[str]:
+    """The servers to call in revision 2026-07-28: each refused discovery's request
+    without a session with a 400, and answered it in that revision's envelope."""
+    with _LOCK:
+        return frozenset(_MODERN)
+
+
+def _mark_modern(server: str) -> None:
+    """``server`` answered in the envelope: marked, and no longer as needing a session."""
+    with _LOCK:
+        _MARKED.discard(server)
+        known = server in _MODERN
+        _MODERN.add(server)
+    if not known:
+        print(f"tool-gateway: {outcomes.printable(server)}: speaks MCP revision "
+              f"{modern.VERSION}, in which it is now listed and called", flush=True)
+
+
+def _unmark_modern(server: str, why: str) -> None:
+    """Clear ``server``'s modern mark, if it has one, saying ``why``, a fixed phrase."""
+    with _LOCK:
+        if server not in _MODERN:
+            return
+        _MODERN.discard(server)
+    print(f"tool-gateway: {outcomes.printable(server)}: no longer called in MCP revision "
+          f"{modern.VERSION}: {why}", flush=True)
 
 
 def _headers(session: _Session) -> dict[str, str]:
@@ -361,8 +407,8 @@ def retire(roster: list) -> None:
 
     Receives every entry with a string ``server`` (not only those ``entry_fault``
     passes), so a rules-only change — including malformed rules — ends nothing and
-    keeps the mark. A server no entry names loses its mark and has its session ended;
-    one whose ``endpoint`` or ``auth`` differs has its session ended and keeps its
+    keeps the marks. A server no entry names loses either mark and has its session
+    ended; one whose ``endpoint`` or ``auth`` differs has its session ended and keeps its
     mark. Never raises on a non-object entry or malformed ``endpoint``/``auth``."""
     present = {
         entry["server"]: entry
@@ -372,6 +418,7 @@ def retire(roster: list) -> None:
     with _LOCK:
         for server in list(_MARKED - present.keys()):
             _MARKED.discard(server)
+        gone = sorted(_MODERN - present.keys())
         for server in list(_SESSIONS):
             entry = present.get(server)
             if entry is None:
@@ -386,6 +433,8 @@ def retire(roster: list) -> None:
                     reason = ("its endpoint changed"
                               if endpoint_changed else "its auth changed")
                     _enqueue_locked(server, session, reason)
+    for server in gone:
+        _unmark_modern(server, "it left the roster")
 
 
 def end_all(timeout: float = END_ALL_CAP) -> None:
@@ -436,25 +485,28 @@ def request(server: str, entry: dict, message: dict, sessionless, exchange, ende
             error) -> dict:
     """The response to ``message``, sent to ``server`` the way it needs.
 
-    ``sessionless()`` sends it without a session, as the gateway always has, and
-    returns the response; ``exchange(message, headers, notification, expected_tag,
-    issued=None)`` sends a message with ``headers`` added and returns the response
-    (None for a ``notification``), the reply's session id, and the HMAC tag of the
-    auth header it built; if ``issued`` is given and the reply carries one, it is
-    called with that id once the headers are in and before the body is read. ``ender(entry, headers, budget)`` sends the DELETE that ends a session.
-    Both dialers raise ``error``, whose ``status`` is the HTTP status of a refusal and
-    whose ``credential_changed`` marks a dial stopped because the credential no longer
-    matched ``expected_tag``. Every call of the round is under the caller's one
-    deadline; ``ender`` builds its own.
+    ``sessionless()`` sends it without a session, as the gateway always has, and returns
+    the response; ``exchange(message, headers, notification, expected_tag, issued=None,
+    enveloped=False)`` sends a message with ``headers`` added and returns the response
+    (None for a ``notification``), the reply's session id, and the HMAC tag of the auth
+    header it built; if ``issued`` is given and the reply carries one, it is called with
+    that id once the headers are in and before the body is read; ``enveloped`` says the
+    message is in revision 2026-07-28. ``ender(entry, headers, budget)`` sends the
+    DELETE that ends a session. Both dialers raise ``error``, whose ``status`` is the
+    HTTP status of a refusal, whose ``refusal`` is the JSON-RPC error in one of an
+    ``enveloped`` message, and whose ``credential_changed`` marks a dial stopped because
+    the credential no longer matched ``expected_tag``. Every call of the round is under
+    the caller's one deadline; ``ender`` builds its own.
 
-    Sessionless first, every round, a marked server's too: an answer clears the mark
+    Sessionless first, every round, a marked server's too: an answer clears either mark
     and forgets the session with no DELETE. A 400 sends ``message`` under the session
-    kept from an earlier round (ending it and opening another if the credential
-    changed before sending), or under one opened now (``_open``). A 404 under a kept
-    session (the server expired it) forgets it with no DELETE and opens another; under
-    one opened this round it fails the round. Any other 4xx under a session forgets
-    the session with no DELETE, not the mark. Any other failure, sessionless or not,
-    leaves both as they were. At most five requests.
+    kept from an earlier round (ending it if the credential changed before sending). With
+    none kept, or none left, it is sent in the envelope (``_in_envelope``), and where that
+    is refused under a session opened now (``_open``). A 404 under a kept session (the
+    server expired it) forgets it with no DELETE and goes on in the same way; under one
+    opened this round it fails the round. Any other 4xx under a session forgets the
+    session with no DELETE, not the mark. Any other failure, sessionless or not, leaves
+    both as they were. At most six requests.
 
     A round that fails after the 400 raises an ``error`` leading with the 400, then
     what failed, with that failure's ``kind``; a JSON-RPC error answering ``message``
@@ -468,6 +520,7 @@ def request(server: str, entry: dict, message: dict, sessionless, exchange, ende
         first = exc
     else:
         _unmark(server)
+        _unmark_modern(server, "it answered a request made without it")
         return response
     try:
         response = _under_session(server, entry, message, exchange, ender, error, first)
@@ -480,11 +533,12 @@ def request(server: str, entry: dict, message: dict, sessionless, exchange, ende
 
 def _under_session(server: str, entry: dict, message: dict, exchange, ender, error,
                    first) -> dict:
-    """``message`` under discovery's session with ``server``, opening one if none is
-    kept, replacing it if its credential changed, and opening another if the kept one
-    has expired."""
+    """``message`` under discovery's session with ``server``. With none kept, its
+    credential changed or itself expired, ``message`` in the envelope, and under a session
+    opened now only if the envelope is refused."""
     with _LOCK:
         kept = _SESSIONS.get(server)
+    reason = None
     if kept is not None:
         try:
             return _send(server, kept, message, exchange, error,
@@ -492,16 +546,69 @@ def _under_session(server: str, entry: dict, message: dict, exchange, ender, err
         except error as exc:
             if exc.credential_changed:
                 _end_session(server, kept, "its credential changed")
-                reopened = _open(server, entry, exchange, ender, error, first,
-                                 reason="credential")
-                return _send(server, reopened, message, exchange, error)
-            if exc.status != 404:
+                reason = "credential"
+            elif exc.status == 404:
+                reason = "expired"
+            else:
                 raise
-        return _send(server, _open(server, entry, exchange, ender, error, first,
-                                   reason="expired"),
-                     message, exchange, error)
-    return _send(server, _open(server, entry, exchange, ender, error, first),
+    response = _in_envelope(server, message, exchange, error)
+    if response is not None:
+        return response
+    return _send(server, _open(server, entry, exchange, ender, error, first,
+                               reason=reason),
                  message, exchange, error)
+
+
+def _in_envelope(server: str, message: dict, exchange, error) -> dict | None:
+    """The response to ``message`` sent once in revision 2026-07-28, the server marked as
+    speaking it, or None if it does not, so `initialize` is next.
+
+    A result that is `complete`, or does not say, is the only answer that marks it. A
+    refusal is one that says it does not speak it (``_not_modern``). Anything else raises
+    ``error`` and opens nothing: were a passing fault read as an older server, a session
+    opened on one that speaks both would be kept, and the envelope not tried again while
+    it lasts."""
+    sent, headers = modern.enveloped(message, CLIENT_INFO)
+    what = f"{message['method']} in revision {modern.VERSION}"
+    try:
+        response, session_id, _tag = exchange(sent, headers, False, None, enveloped=True)
+    except error as exc:
+        if _not_modern(exc):
+            return None
+        raise error(f"{what} failed: {exc}", kind=exc.kind) from exc
+    if "error" in response:
+        raise error(f"{what} was answered with an error: "
+                    f"{quoted_error(response['error'], session_id)}")
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise error(f"{what} was answered with no result")
+    kind = result.get("resultType", modern.COMPLETE)
+    if kind != modern.COMPLETE:
+        shown = _redacted(kind, session_id, _VERSION_SHOWN)
+        raise error(f"{what} was answered with a result of type "
+                    f"{shown!r:.{_VERSION_SHOWN}}, not a complete one")
+    _mark_modern(server)
+    return response
+
+
+def _not_modern(exc) -> bool:
+    """Whether a failed request in the envelope says the server does not speak that
+    revision: a 4xx, as the spec has it, even one whose body was too large or was lost
+    before its end, with two exceptions. A 408 or a 429 is about the moment. An error of
+    the revision's own (``modern.ERRORS``) comes from a server that speaks it, unless it
+    is the one listing the versions the server does take and a handshake revision is
+    among them. A 4xx whose body was not whole by the deadline has no status here: it
+    says nothing, and leaves the round no time for `initialize`."""
+    if exc.status is None or not 400 <= exc.status < 500 or exc.status in (408, 429):
+        return False
+    refusal = exc.refusal or {}
+    code = refusal.get("code")
+    if not isinstance(code, int) or code not in modern.ERRORS:
+        return True
+    data = refusal.get("data")
+    supported = data.get("supported") if isinstance(data, dict) else None
+    return (code == modern.UNSUPPORTED_VERSION and isinstance(supported, list)
+            and any(version in supported for version in protocol.PROTOCOL_VERSIONS))
 
 
 def _send(server: str, session: _Session, message: dict, exchange, error,
@@ -537,7 +644,7 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     """A new session with ``server``: `initialize`, offering no client capabilities
     and the newest of ``protocol.PROTOCOL_VERSIONS``, then `notifications/initialized`
     under the session it issued. Kept, and the server marked, only once both pass and
-    the table is still open (``_CLOSED`` is False).
+    the table is still open (``_CLOSED`` is False); a modern mark is then cleared.
 
     An `initialize` answered with no session id says the server needs none: it is
     unmarked with no DELETE, nothing more is sent, and the round fails with ``first``,
@@ -604,6 +711,7 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
         if not _CLOSED:
             _SESSIONS[server] = session
             _MARKED.add(server)
+    _unmark_modern(server, "it refused a request made in it, and opened a session")
     if reason == "expired":
         verb, tail = "re-opened", ", the last having expired"
     elif reason == "credential":

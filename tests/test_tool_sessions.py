@@ -4,8 +4,10 @@
 Through the real ``reconcile``, ``list_tools`` and ``post``, and urllib over loopback,
 against a hand-written stand-in that answers as the reference SDK was measured to
 (NOTES.md, "A stateful MCP server refuses a request without its session"): a request
-without a session gets a 400, ``initialize`` issues one, an unknown session gets a
-404. getaddrinfo is patched to loopback, as in tests/test_tool_discovery.py.
+without a session gets a 400, ``initialize`` issues one, an unknown session gets a 404.
+Its ``era`` says whether it also, or only, speaks revision 2026-07-28 (NOTES.md, "The
+reference SDK's servers and MCP revision 2026-07-28"). getaddrinfo is patched to
+loopback, as in tests/test_tool_discovery.py.
 """
 from __future__ import annotations
 
@@ -38,6 +40,13 @@ DEFAULTS = {"offer": None, "issue": "sid-0123456789abcdef", "init_error": False,
             "session_list_error": None, "session_list_body": None,
             "session_list_raw": None, "list_error": None, "answer_raw": None}
 
+#: What a request in the envelope of 2026-07-28 is recorded as.
+ENVELOPE = "envelope tools/list"
+
+#: The requests of a round that opens a session on a server speaking only the handshake.
+OPENING = ["tools/list", ENVELOPE, "initialize", "notifications/initialized",
+           "tools/list"]
+
 #: An id ``repr`` and JSON both escape, long enough for a cut to fall inside it.
 AWKWARD = "sid-a\\b'c\"d-" + "z" * 60
 AWKWARD_HASH = hashlib.sha256(AWKWARD.encode()).hexdigest()[:12]
@@ -49,8 +58,14 @@ REFUSED = "HTTP 400 from mcp-acme — 'Bad Request'"
 class _Server:
     """A stand-in streamable-HTTP MCP server on loopback: threaded, HTTP/1.1, each
     reply SSE. Stateful unless ``stateless`` is set. Every POST is recorded, with its
-    method (None for an answer to a request the server sent), its session headers and
-    its parsed body.
+    method (None for an answer to a request the server sent, ``ENVELOPE`` for a
+    ``tools/list`` in the envelope), its session headers and its parsed body.
+
+    ``era``: `handshake` refuses the envelope as it does any request without a session;
+    `dual` answers it as well as serving sessions; `modern` answers nothing else. The
+    last two hold each header of the envelope to the body. ``envelope`` answers it in
+    place of either, always: a status, the JSON-RPC message's own members, if any, and
+    any headers; or the bytes that answer it in place of an HTTP reply.
 
     Knobs, read per request: ``issue`` (a session id, or None to issue none), ``offer``
     (the version ``initialize`` counter-offers; None echoes the request's),
@@ -70,8 +85,9 @@ class _Server:
     ``tools/list`` while ``stateless``), ``expire_after_init`` (every session forgotten
     once ``initialized`` lands), ``ping`` (a ping sent on the stream of a ``tools/list``
     under a session, held until answered), ``stall`` (seconds to wait before answering,
-    keyed by step: ``list``, ``session-list``, ``initialize``, ``body``,
-    ``initialized``, ``answer``) and ``delay`` (the same for every step)."""
+    keyed by step: ``list``, ``envelope``, ``refusal`` (after ``envelope``'s bytes),
+    ``session-list``, ``initialize``, ``body``, ``initialized``, ``answer``) and
+    ``delay`` (the same for every step)."""
 
     WAIT = 5
 
@@ -80,6 +96,8 @@ class _Server:
         self.deletes: list[dict] = []
         self.sessions: set[str] = set()
         self.stateless = False
+        self.era = "handshake"
+        self.envelope = None
         self.issue = "sid-0123456789abcdef"
         self.offer = None
         self.init_result = _BUILT
@@ -113,6 +131,8 @@ class _Server:
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 message = json.loads(raw)
                 method = message.get("method")
+                if self.headers.get("MCP-Protocol-Version") == "2026-07-28":
+                    method = f"envelope {method}"
                 sid = self.headers.get("Mcp-Session-Id")
                 with upstream.changed:
                     upstream.requests.append({
@@ -205,6 +225,15 @@ class _Server:
                 return
             handler.reply(202)
             return
+        if method.startswith("envelope "):
+            self.wait("envelope")
+            self.answer_envelope(handler, message)
+            return
+        if self.era == "modern":
+            self.wait("list")
+            handler.reply(400, {"jsonrpc": "2.0", "id": message.get("id"), "error": {
+                "code": -32602, "message": "params._meta must carry the envelope"}})
+            return
         if method == "initialize":
             self.wait("initialize")
             if self.init_reason is not None:
@@ -291,6 +320,35 @@ class _Server:
         handler.reply(200, {"jsonrpc": "2.0", "id": message["id"],
                             "result": {"tools": TOOLS}})
 
+    def answer_envelope(self, handler, message):
+        if isinstance(self.envelope, bytes):
+            handler.wfile.write(self.envelope)
+            handler.wfile.flush()
+            self.wait("refusal")
+            return
+        if self.envelope is not None:
+            status, members, *headers = self.envelope
+            handler.reply(status, None if members is None else {
+                "jsonrpc": "2.0", "id": message["id"], **members}, headers)
+            return
+        if self.era == "handshake":
+            handler.reply(400, {"jsonrpc": "2.0", "id": "server-error",
+                                "error": {"code": -32600,
+                                          "message": "Bad Request: Missing session ID"}})
+            return
+        meta, sent = message["params"]["_meta"], handler.headers
+        if (sent.get("Mcp-Session-Id") is not None
+                or sent["Mcp-Method"] != message["method"]
+                or sent["MCP-Protocol-Version"]
+                != meta["io.modelcontextprotocol/protocolVersion"]
+                or meta["io.modelcontextprotocol/clientCapabilities"] != {}):
+            handler.reply(400, {"jsonrpc": "2.0", "id": message["id"],
+                                "error": {"code": -32020, "message": "mismatch"}})
+            return
+        handler.reply(200, {"jsonrpc": "2.0", "id": message["id"], "result": {
+            "resultType": "complete", "tools": TOOLS, "ttlMs": 0,
+            "cacheScope": "private"}})
+
     def stream_with_ping(self, handler, message):
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream")
@@ -370,19 +428,17 @@ class SessionTests(unittest.TestCase):
             return Accepted(b'{"ok": true}')
 
         result, lines = self.round()
-        self.assertEqual(self.upstream.methods(),
-                         ["tools/list", "initialize", "notifications/initialized",
-                          "tools/list"])
+        self.assertEqual(self.upstream.methods(), OPENING)
         self.assertEqual(result["status"], "ok")
         self.assertEqual([tool["name"] for tool in result["tools"]], ["get_widget"])
         self.assertTrue(self.marked())
         self.assertEqual(lines, [self.opened()])
-        initialize = self.upstream.requests[1]["message"]
+        initialize = self.upstream.requests[2]["message"]
         self.assertEqual(initialize["params"],
                          {"protocolVersion": "2025-06-18", "capabilities": {},
                           "clientInfo": {"name": "dockade-tool-gateway",
                                          "version": "0.1.0"}})
-        self.assertNotIn("id", self.upstream.requests[2]["message"])
+        self.assertNotIn("id", self.upstream.requests[3]["message"])
         with mock.patch.object(self.discovery.CONTROL_OPENER, "open", urlopen):
             self.assertEqual(self.discovery.push_inventory([result]), "")
         [payload] = pushed
@@ -394,8 +450,8 @@ class SessionTests(unittest.TestCase):
         self.round()
         result, lines = self.round()
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(self.upstream.methods(4), ["tools/list", "tools/list"])
-        self.assertEqual(self.upstream.requests[5]["session"], "sid-0123456789abcdef")
+        self.assertEqual(self.upstream.methods(5), ["tools/list", "tools/list"])
+        self.assertEqual(self.upstream.requests[6]["session"], "sid-0123456789abcdef")
         self.assertEqual(lines, [])
 
     def test_a_404_on_a_kept_session_opens_another(self):
@@ -405,9 +461,7 @@ class SessionTests(unittest.TestCase):
         result, lines = self.round()
         self._drain_with_logs()
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(self.upstream.methods(4),
-                         ["tools/list", "tools/list", "initialize",
-                          "notifications/initialized", "tools/list"])
+        self.assertEqual(self.upstream.methods(5), ["tools/list", *OPENING])
         self.assertEqual(self.upstream.requests[-1]["session"], "sid-second")
         self.assertEqual(lines, [self.opened("re-opened", "sid-second")])
         self.assertTrue(self.marked())
@@ -418,13 +472,12 @@ class SessionTests(unittest.TestCase):
         result, _lines = self.round()
         self.assertEqual(result["status"],
                          f"{REFUSED}; then HTTP 404 from mcp-acme — 'Not Found'")
-        self.assertEqual(len(self.upstream.requests), 4)
+        self.assertEqual(len(self.upstream.requests), 5)
         self.assertTrue(self.marked())
         self.upstream.expire_after_init = False
         self.round()
         # The session that drew the 404 was not kept.
-        self.assertEqual(self.upstream.methods(4)[:3],
-                         ["tools/list", "initialize", "notifications/initialized"])
+        self.assertEqual(self.upstream.methods(5), OPENING)
 
     def _drain_with_logs(self) -> list[str]:
         out = io.StringIO()
@@ -439,8 +492,8 @@ class SessionTests(unittest.TestCase):
         result, lines = self.round()
         self._drain_with_logs()
         self.assertEqual(result["status"], REFUSED)
-        self.assertEqual(self.upstream.methods(4),
-                         ["tools/list", "tools/list", "initialize"])
+        self.assertEqual(self.upstream.methods(5),
+                         ["tools/list", "tools/list", ENVELOPE, "initialize"])
         self.assertFalse(self.marked())
         self.assertEqual(lines, [])
         self.assertEqual(self.upstream.deletes, [])
@@ -462,12 +515,12 @@ class SessionTests(unittest.TestCase):
         result, _lines = self.round()
         self._drain_with_logs()
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(self.upstream.methods(4), ["tools/list"])
+        self.assertEqual(self.upstream.methods(5), ["tools/list"])
         self.assertFalse(self.marked())
         self.assertEqual(self.upstream.deletes, [])
         self.upstream.stateless = False
         self.round()
-        self.assertEqual(self.upstream.methods(5)[:2], ["tools/list", "initialize"])
+        self.assertEqual(self.upstream.methods(6), OPENING)
 
     def test_a_json_rpc_error_under_a_session_leads_with_the_400(self):
         for premarked in (False, True):
@@ -821,7 +874,7 @@ class SessionTests(unittest.TestCase):
         self.upstream.stall = {}
         result, _lines = self.round()
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(self.upstream.methods(6), ["tools/list", "tools/list"])
+        self.assertEqual(self.upstream.methods(7), ["tools/list", "tools/list"])
 
     def test_a_sessionless_timeout_keeps_the_mark_and_the_session(self):
         self.load(timeout="1")
@@ -833,7 +886,7 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(self.marked())
         self.upstream.stall = {}
         self.round()
-        self.assertEqual(self.upstream.methods(5), ["tools/list", "tools/list"])
+        self.assertEqual(self.upstream.methods(6), ["tools/list", "tools/list"])
 
     def test_a_4xx_under_a_kept_session_forgets_it_and_keeps_the_mark(self):
         for status in (400, 401, 499):
@@ -850,9 +903,7 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(self.marked())
                 self.assertEqual(self.upstream.deletes, [])
                 self.round()
-                self.assertEqual(self.upstream.methods(6)[:3],
-                                 ["tools/list", "initialize",
-                                  "notifications/initialized"])
+                self.assertEqual(self.upstream.methods(7), OPENING)
 
     def test_a_5xx_under_a_kept_session_keeps_it(self):
         self.round()
@@ -863,7 +914,7 @@ class SessionTests(unittest.TestCase):
                          f"'Internal Server Error'")
         self.assertTrue(self.marked())
         self.round()
-        self.assertEqual(self.upstream.methods(6), ["tools/list", "tools/list"])
+        self.assertEqual(self.upstream.methods(7), ["tools/list", "tools/list"])
 
     def test_a_sessionless_refusal_other_than_400_opens_no_session(self):
         for status in (401, 404):
@@ -914,8 +965,8 @@ class SessionTests(unittest.TestCase):
         on_ascii = "an id not visible ASCII"
         on_initialized = "notifications/initialized failed"
         on_body = "initialize's reply could not be read"
-        chunk1 = b": " + b"p" * 28 + b"\n\n"
-        chunk2 = b"data: " + b"q" * 40 + b"\n\n"
+        chunk1 = b": " + b"p" * 124 + b"\n\n"
+        chunk2 = b"data: " + b"q" * 150 + b"\n\n"
         streamed = (
             f"HTTP/1.1 200 OK\r\nMcp-Session-Id: {sid}\r\n"
             f"Content-Type: text/event-stream\r\n"
@@ -927,9 +978,10 @@ class SessionTests(unittest.TestCase):
             f"HTTP/1.1 200 OK\r\nMcp-Session-Id: {sid}\r\n"
             f"Content-Type: application/json\r\n"
             f"Content-Length: 10\r\n\r\n{{ab".encode())
-        too_large = ("initialize failed: the reply from mcp-acme passed 64 bytes "
+        too_large = ("initialize failed: the reply from mcp-acme passed 256 bytes "
                      "and was not read further; the request was sent and may have run")
-        caps = {"declared cap": 64, "streamed cap": 64}
+        # Room for the refusals before `initialize`, whose bodies are read too.
+        caps = {"declared cap": 256, "streamed cap": 256}
         cases = {
             "counter-offer": ({"offer": "2099-01-01"}, spoken.format("'2099-01-01'"),
                               (sid, offered, on_version)),
@@ -974,7 +1026,7 @@ class SessionTests(unittest.TestCase):
                 "initialize failed: empty reply — not an MCP response",
                 (sid, offered, on_body)),
             "declared cap": (
-                {"init_body": ("application/json", b"x" * 65)},
+                {"init_body": ("application/json", b"x" * 257)},
                 too_large,
                 (sid, offered, on_body)),
             "streamed cap": (
@@ -1047,8 +1099,7 @@ class SessionTests(unittest.TestCase):
                             f"(a hash of its id) (a failed handshake: {which})"])
                     since = len(self.upstream.requests)
                     self.round()
-                    self.assertEqual(self.upstream.methods(since)[:2],
-                                     ["tools/list", "initialize"])
+                    self.assertEqual(self.upstream.methods(since), OPENING)
 
     def test_exchange_skips_issued_callback_without_a_session_header(self):
         self.upstream.stateless = True
@@ -1124,6 +1175,7 @@ class SessionTests(unittest.TestCase):
                 for r in self.upstream.requests]
         under = ("sid-0123456789abcdef", "2025-03-26")
         self.assertEqual(sent, [("tools/list", None, None),
+                                (ENVELOPE, None, "2026-07-28"),
                                 ("initialize", None, None),
                                 ("notifications/initialized", *under),
                                 ("tools/list", *under),
@@ -1168,6 +1220,333 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(lines, [self.opened("re-opened", "sid-second")])
         self.assertEqual(len(delete_lines), 1)
         self.assertIn(hashlib.sha256(b"sid-second").hexdigest()[:12], delete_lines[0])
+
+
+class EnvelopeTests(unittest.TestCase):
+    """Which servers discovery lists in revision 2026-07-28, and which it goes on to
+    open a session with. A mark is what sends a server's calls in the envelope."""
+
+    SPEAKS = ("tool-gateway: mcp-acme: speaks MCP revision 2026-07-28, in which it is now "
+              "listed and called")
+    FAILED = f"{REFUSED}; then tools/list in revision 2026-07-28 "
+
+    setUp = SessionTests.setUp
+    load = SessionTests.load
+    round = SessionTests.round
+    marked = SessionTests.marked
+
+    def modern(self) -> bool:
+        return "mcp-acme" in self.discovery.sessions.modern_servers()
+
+    @staticmethod
+    def cleared(why: str) -> str:
+        return ("tool-gateway: mcp-acme: no longer called in MCP revision 2026-07-28: "
+                + why)
+
+    def test_a_server_that_answers_the_envelope_is_listed_with_no_session(self):
+        for era in ("modern", "dual"):
+            with self.subTest(era):
+                self.load(timeout="3")
+                self.upstream.requests.clear()
+                self.upstream.era = era
+                result, lines = self.round()
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual([tool["name"] for tool in result["tools"]],
+                                 ["get_widget"])
+                self.assertEqual(self.upstream.methods(), ["tools/list", ENVELOPE])
+                self.assertEqual(lines, [self.SPEAKS])
+                self.assertTrue(self.modern())
+                self.assertFalse(self.marked())
+                # The next round is the same two requests, and says nothing.
+                _result, lines = self.round()
+                self.assertEqual(self.upstream.methods(2), ["tools/list", ENVELOPE])
+                self.assertEqual(lines, [])
+
+    def test_the_request_in_the_envelope_is_exactly_this(self):
+        self.upstream.era = "modern"
+        self.round()
+        request = self.upstream.requests[1]
+        self.assertEqual(request["message"], {
+            "jsonrpc": "2.0", "method": "tools/list", "id": request["message"]["id"],
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "dockade-tool-gateway", "version": "0.1.0"},
+                "io.modelcontextprotocol/clientCapabilities": {}}}})
+        headers = {name.lower(): value for name, value in request["headers"]}
+        self.assertEqual({name: value for name, value in headers.items()
+                          if name.startswith("mcp-")},
+                         {"mcp-protocol-version": "2026-07-28",
+                          "mcp-method": "tools/list"})
+        self.assertEqual(headers["authorization"], "Bearer token-1")
+
+    def test_a_result_that_does_not_say_its_type_is_complete(self):
+        self.upstream.envelope = (200, {"result": {"tools": TOOLS}})
+        self.assertEqual(self.round()[0]["status"], "ok")
+        self.assertTrue(self.modern())
+
+    def test_a_kept_session_is_used_with_no_envelope(self):
+        self.round()
+        self.upstream.era = "dual"
+        result, _lines = self.round()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.upstream.methods(5), ["tools/list", "tools/list"])
+        self.assertFalse(self.modern())
+        # Expired, it is not replaced: the envelope comes first, and is answered.
+        self.upstream.sessions.clear()
+        result, lines = self.round()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.upstream.methods(7), ["tools/list", "tools/list", ENVELOPE])
+        self.assertEqual(lines, [self.SPEAKS])
+        self.assertTrue(self.modern())
+        self.assertFalse(self.marked())
+
+    def test_a_changed_credential_ends_the_session_and_tries_the_envelope(self):
+        self.round()
+        self.upstream.era = "dual"
+        self.discovery.read_secret = lambda server: "token-2"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.discovery.reconcile(self.entry)
+            self.assertTrue(self.discovery.sessions._drain(5.0))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.upstream.methods(5), ["tools/list", ENVELOPE])
+        self.assertEqual(len(self.upstream.deletes), 1)
+        self.assertTrue(self.modern())
+
+    def test_a_refusal_that_is_not_the_revisions_own_goes_on_to_the_handshake(self):
+        def refused(code, **error):
+            return {"error": {"code": code, "message": "no", **error}}
+
+        version = -32022
+        for name, answer in {
+                "no body": (400, None), "404": (404, None), "405": (405, None),
+                "401": (401, None), "499": (499, None),
+                "another code": (400, refused(-32600)),
+                "a code that is no number": (400, refused([-32020])),
+                "a handshake revision offered": (400, refused(
+                    version, data={"supported": ["2027-01-01", "2025-06-18"]})),
+                "the oldest offered": (400, refused(
+                    version, data={"supported": ["2024-11-05"]}))}.items():
+            with self.subTest(name):
+                self.load(timeout="3")
+                self.upstream.requests.clear()
+                self.upstream.envelope = answer
+                result, _lines = self.round()
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(self.upstream.methods(), OPENING)
+                self.assertTrue(self.marked())
+                self.assertFalse(self.modern())
+
+    def test_any_other_failure_opens_nothing_and_the_next_round_marks_the_server(self):
+        def refused(code, **error):
+            return {"error": {"code": code, "message": "no", **error}}
+
+        def http(status, phrase, said=""):
+            return f"failed: HTTP {status} from mcp-acme — '{phrase}'{said}"
+
+        for name, answer, reason in (
+                ("mismatch", (400, refused(-32020)), http(
+                    400, "Bad Request", ": {'code': -32020, 'message': 'no'}")),
+                ("capability", (400, refused(-32021)), http(
+                    400, "Bad Request", ": {'code': -32021, 'message': 'no'}")),
+                ("version", (400, refused(-32022)), http(
+                    400, "Bad Request", ": {'code': -32022, 'message': 'no'}")),
+                ("version, data no object", (400, refused(-32022, data=["2025-06-18"])),
+                 http(400, "Bad Request", ": {'code': -32022, 'message': 'no', "
+                      "'data': ['2025-06-18']}")),
+                ("version, no list", (400, refused(
+                    -32022, data={"supported": "2025-06-18"})),
+                 http(400, "Bad Request", ": {'code': -32022, 'message': 'no', "
+                      "'data': {'supported': '2025-06-18'}}")),
+                ("version, none shared", (400, refused(
+                    -32022, data={"supported": ["2025-11-25"]})),
+                 http(400, "Bad Request", ": {'code': -32022, 'message': 'no', "
+                      "'data': {'supported': ['2025-11-25']}}")),
+                ("mismatch listing one", (400, refused(
+                    -32020, data={"supported": ["2025-06-18"]})),
+                 http(400, "Bad Request", ": {'code': -32020, 'message': 'no', "
+                      "'data': {'supported': ['2025-06-18']}}")),
+                ("408", (408, None), http(408, "Request Timeout")),
+                ("429", (429, None), http(429, "Too Many Requests")),
+                ("500", (500, refused(-32600)), http(500, "Internal Server Error")),
+                ("an error in a 200", (200, refused(-32600)),
+                 "was answered with an error: {'code': -32600, 'message': 'no'}"),
+                ("no result", (200, {"result": None}), "was answered with no result"),
+                ("input required", (200, {"result": {"resultType": "input_required"}}),
+                 "was answered with a result of type 'input_required', not a complete "
+                 "one"),
+                ("null type", (200, {"result": {"resultType": None, "tools": TOOLS}}),
+                 "was answered with a result of type None, not a complete one"),
+                ("unknown type", (200, {"result": {"resultType": "x" * 99}}),
+                 f"was answered with a result of type '{'x' * 59}, not a complete one")):
+            with self.subTest(name):
+                self.load(timeout="3")
+                self.upstream.requests.clear()
+                self.upstream.era, self.upstream.envelope = "dual", answer
+                result, lines = self.round()
+                self.assertEqual(result["status"], self.FAILED + reason)
+                self.assertNotIn("tools", result)
+                self.assertEqual(self.upstream.methods(), ["tools/list", ENVELOPE])
+                self.assertEqual(lines, [])
+                self.assertFalse(self.modern() or self.marked())
+                self.upstream.envelope = None
+                self.assertEqual(self.round()[0]["status"], "ok")
+                self.assertTrue(self.modern())
+
+    @staticmethod
+    def unread(status: int, length: int = 64) -> bytes:
+        """A refusal ``length`` bytes long by its header, cut off after three."""
+        return (f"HTTP/1.1 {status} Refused\r\nContent-Length: {length}\r\n\r\n"
+                f"{{\"e").encode()
+
+    def test_a_refusal_that_cannot_be_read_whole_still_goes_on_to_the_handshake(self):
+        head = b"HTTP/1.1 400 Refused\r\n"
+        for name, answer in {
+                "cut short": self.unread(400),
+                "cut in a chunk": head + b"Transfer-Encoding: chunked\r\n\r\n40\r\n{",
+                "too large by its length": self.unread(400, 4097),
+                "too large as read": head + b"\r\n" + b" " * 4097}.items():
+            with self.subTest(name):
+                self.load(timeout="3")
+                self.upstream.requests.clear()
+                self.upstream.envelope = answer
+                with mock.patch.object(self.discovery, "REPLY_MAX", 4096):
+                    self.opens_a_session()
+
+    def opens_a_session(self) -> None:
+        result, _lines = self.round()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.upstream.methods(), OPENING)
+        self.assertTrue(self.marked())
+        self.assertFalse(self.modern())
+
+    def test_a_refusal_lost_to_a_reset_still_goes_on_to_the_handshake(self):
+        # Raised by a stand-in: a real reset can also discard the headers unread.
+        with mock.patch.object(self.discovery, "_refusal",
+                               side_effect=ConnectionResetError(104, "reset")):
+            self.opens_a_session()
+
+    def test_an_unreadable_refusal_about_the_moment_opens_nothing(self):
+        for status in (408, 429):
+            for length in (64, 4097):
+                with self.subTest(status=status, length=length):
+                    self.load(timeout="3")
+                    self.upstream.requests.clear()
+                    self.upstream.envelope = self.unread(status, length)
+                    with mock.patch.object(self.discovery, "REPLY_MAX", 4096):
+                        result, _lines = self.round()
+                    self.assertTrue(result["status"].startswith(self.FAILED))
+                    self.assertEqual(self.upstream.methods(), ["tools/list", ENVELOPE])
+                    self.assertFalse(self.modern() or self.marked())
+
+    def test_a_refusal_whose_body_outlasts_the_deadline_ends_the_round(self):
+        self.load(timeout="1")
+        self.upstream.envelope = self.unread(400)
+        self.upstream.stall = {"refusal": 3}
+        with self.assertRaises(self.discovery.DiscoveryError) as caught:
+            self.discovery.list_tools(self.entry)
+        self.assertEqual((caught.exception.kind, caught.exception.status),
+                         ("timeout", None))
+        self.assertEqual(self.upstream.methods(), ["tools/list", ENVELOPE])
+        self.assertFalse(self.marked())
+
+    def test_a_timeout_opens_nothing_and_keeps_its_kind(self):
+        self.load(timeout="1")
+        self.upstream.era = "dual"
+        self.upstream.stall = {"envelope": 2}
+        with self.assertRaises(self.discovery.DiscoveryError) as caught:
+            self.discovery.list_tools(self.entry)
+        self.assertEqual(str(caught.exception),
+                         f"{self.FAILED}failed: no complete reply from mcp-acme within "
+                         f"1.0s")
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertEqual(self.upstream.methods(), ["tools/list", ENVELOPE])
+
+    def test_a_failure_leaves_a_modern_mark(self):
+        self.upstream.era = "modern"
+        self.round()
+        self.upstream.envelope = (500, None)
+        self.round()
+        self.assertTrue(self.modern())
+
+    def test_an_id_a_refusal_or_an_answer_issues_is_quoted_as_its_hash(self):
+        sid = "sid-0123456789abcdef"
+        digest = hashlib.sha256(sid.encode()).hexdigest()[:12]
+        for status, members in (
+                (400, {"error": {"code": -32020, "message": f"under {sid}"}}),
+                (200, {"error": {"code": -32020, "message": f"under {sid}"}}),
+                (200, {"result": {"resultType": f"under {sid}"}})):
+            with self.subTest(status=status, members=members):
+                self.upstream.envelope = (status, members, ("Mcp-Session-Id", sid))
+                result, _lines = self.round()
+                self.assertNotIn(sid, result["status"])
+                self.assertIn(f"under {digest}", result["status"])
+
+    def test_a_long_refusal_is_quoted_to_the_cap(self):
+        error = {"code": -32020, "message": "x" * 5000}
+        self.upstream.envelope = (400, {"error": error})
+        result, _lines = self.round()
+        self.assertEqual(
+            result["status"],
+            f"{self.FAILED}failed: HTTP 400 from mcp-acme — 'Bad Request': "
+            f"{str(error)[:200]}")
+
+    def test_a_sessionless_answer_clears_the_modern_mark(self):
+        self.upstream.era = "dual"
+        self.round()
+        self.upstream.stateless = True
+        self.upstream.era = "handshake"
+        _result, lines = self.round()
+        self.assertEqual(lines, [self.cleared("it answered a request made without it")])
+        self.assertFalse(self.modern())
+        # A server with no mark to lose has nothing said of it.
+        _result, lines = self.round()
+        self.assertEqual(lines, [])
+
+    def test_an_opened_session_clears_the_modern_mark(self):
+        self.upstream.era = "dual"
+        self.round()
+        self.upstream.era = "handshake"
+        result, lines = self.round()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(lines[0], self.cleared(
+            "it refused a request made in it, and opened a session"))
+        self.assertFalse(self.modern())
+        self.assertTrue(self.marked())
+
+    def test_leaving_the_roster_clears_the_modern_mark_and_an_endpoint_change_does_not(
+            self):
+        self.upstream.era = "modern"
+        self.round()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions.retire(
+                [{**self.entry, "endpoint": {"port": 1, "path": "/other"}}])
+        self.assertTrue(self.modern())
+        self.assertEqual(out.getvalue(), "")
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions.retire([])
+        self.assertEqual(out.getvalue(), self.cleared("it left the roster") + "\n")
+        self.assertFalse(self.modern())
+
+    def test_the_longest_round_is_six_requests_under_one_deadline(self):
+        self.load(timeout="2")
+        self.round()
+        self.upstream.sessions.clear()
+        given = []
+        real = self.discovery._exchange
+
+        def exchange(entry, message, deadline=None, *rest, **more):
+            given.append(deadline)
+            return real(entry, message, deadline, *rest, **more)
+
+        with mock.patch.object(self.discovery, "_exchange", exchange):
+            result, _lines = self.round()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.upstream.methods(5), ["tools/list", *OPENING])
+        self.assertEqual(len(given), 6)
+        self.assertEqual(len({id(deadline) for deadline in given}), 1)
 
 
 class SessionEndingTests(unittest.TestCase):
@@ -1340,6 +1719,7 @@ class SessionEndingTests(unittest.TestCase):
         # Old session was never sent tools/list after rotation.
         sent = [(r["method"], r["session"]) for r in self.upstream.requests[since:]]
         self.assertEqual(sent, [("tools/list", None),
+                                (ENVELOPE, None),
                                 ("initialize", None),
                                 ("notifications/initialized", "sid-new"),
                                 ("tools/list", "sid-new")])

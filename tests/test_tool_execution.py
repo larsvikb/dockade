@@ -2116,6 +2116,385 @@ CLIENT = "172.30.0.5"
 OTHER_CLIENT = "172.30.0.6"
 
 
+class EnvelopedCallTests(ExecutionTestCase):
+    """A call to a server marked as speaking MCP revision 2026-07-28, and one to a server
+    that is not, through the real ``discovery.post`` and urllib over loopback. The server
+    records every request, so "sent once" and "not sent" are what it saw."""
+
+    SCHEMA: ClassVar[dict] = {"type": "object", "properties": {
+        "region": {"type": "string", "x-mcp-header": "Region"},
+        "n": {"type": "integer"}}}
+
+    def setUp(self):
+        super().setUp()
+        self.discovery = self.execute.discovery
+        self.discovery.post = self._real_post
+        self.requests: list[dict] = []
+        self.status, self.members = 200, {"result": self.plain()}
+        self.raw: bytes | None = None
+        self.missing = 0
+        self.stall = 0.0
+        test = self
+
+        class Answer(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                message = json.loads(raw)
+                test.requests.append({"raw": raw, "message": message,
+                                      "headers": list(self.headers.items())})
+                body = test.raw if test.raw is not None else json.dumps(
+                    {"jsonrpc": "2.0", "id": message["id"], **test.members}).encode()
+                self.send_response(test.status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body) + test.missing))
+                self.end_headers()
+                self.wfile.flush()
+                time.sleep(test.stall)
+                with contextlib.suppress(OSError):
+                    self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+        server.daemon_threads = True
+        server.block_on_close = False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+        self.roster = [{**ROSTER[0], "endpoint": {"port": self.port, "path": "/mcp"},
+                        "auth": {"type": "header", "header": "Authorization",
+                                 "template": "Bearer {secret}"}}]
+        self.publish(self.SCHEMA)
+        self.rows: list[dict] = []
+        self.marked = {"mcp-github"}
+        for patched in (
+                mock.patch.object(self.discovery.sessions, "_MODERN", self.marked),
+                mock.patch.object(self.discovery, "MCP_NET",
+                                  ipaddress.ip_network("127.0.0.0/8")),
+                mock.patch.object(self.discovery, "read_secret",
+                                  lambda _server: "the-token"),
+                mock.patch.object(
+                    self.execute.outcomes, "record",
+                    lambda status, server, tool, reason=None, wire=None, **_more:
+                    self.rows.append({"status": status, "reason": reason, "wire": wire})),
+                mock.patch("socket.getaddrinfo", lambda host, port, *_a, **_k:
+                           [(2, 1, 6, "", ("127.0.0.1", port))])):
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    @staticmethod
+    def plain(**members) -> dict:
+        return {"resultType": "complete", "content": [{"type": "text", "text": "hi"}],
+                "isError": False, **members}
+
+    def publish(self, schema: dict, tool: str = "get_issue") -> None:
+        self.execute.surface.publish(self.roster, [{**RESULT, "tools": [
+            {"name": tool, "description": "", "inputSchema": schema}]}])
+
+    def run_call(self, arguments: object = None, tool: str = "get_issue"
+                 ) -> tuple[dict, dict]:
+        """The result the agent gets, and the one row written."""
+        self.rows.clear()
+        self.requests.clear()
+        self.answer = {"decision": "allow", "reason": "ok"}
+        result = self.execute.call(f"mcp-github__{tool}", arguments or {}, None)
+        [row] = self.rows
+        self.assertEqual(row["wire"], result.wire)
+        return json.loads(result.wire), row
+
+    def refused_unsent(self, why: str, arguments: object = None,
+                       tool: str = "get_issue") -> None:
+        result, row = self.run_call(arguments, tool)
+        self.assertEqual(self.requests, [])
+        self.assertEqual((row["status"], row["reason"]), ("transport-error", why))
+        self.assertEqual(result, {"content": [
+            {"type": "text", "text": f"could not call {tool} on mcp-github: {why}"}],
+            "isError": True})
+
+    def test_a_marked_server_is_called_once_with_headers_that_match_the_body(self):
+        arguments = {"region": "Grüße\r\nX-Evil: 1", "n": 42}
+        result, row = self.run_call(arguments)
+        [request] = self.requests
+        self.assertEqual(request["message"], {
+            "jsonrpc": "2.0", "id": request["message"]["id"], "method": "tools/call",
+            "params": {"name": "get_issue", "arguments": arguments, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "dockade-tool-gateway", "version": "0.1.0"},
+                "io.modelcontextprotocol/clientCapabilities": {}}}})
+        headers = [(name.lower(), value) for name, value in request["headers"]]
+        self.assertEqual(sorted(name for name, _value in headers), [
+            "accept", "accept-encoding", "authorization", "connection", "content-length",
+            "content-type", "host", "mcp-method", "mcp-name", "mcp-param-region",
+            "mcp-protocol-version", "user-agent"])
+        sent = dict(headers)
+        self.assertEqual(
+            (sent["mcp-protocol-version"], sent["mcp-method"], sent["mcp-name"],
+             self.execute.modern.decode_value(sent["mcp-param-region"]),
+             sent["authorization"], sent["host"]),
+            ("2026-07-28", "tools/call", "get_issue", arguments["region"],
+             "Bearer the-token", f"mcp-github:{self.port}"))
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(result, {"content": [{"type": "text", "text": "hi"}],
+                                  "isError": False})
+
+    def test_any_other_server_gets_the_request_it_always_got(self):
+        self.marked.clear()
+        self.run_call({"region": "us-west1"})
+        [request] = self.requests
+        self.assertEqual(
+            request["raw"],
+            b'{"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_issue", '
+            b'"arguments": {"region": "us-west1"}}, "id": %d}'
+            % request["message"]["id"])
+        self.assertEqual(request["headers"], [
+            ("Accept-Encoding", "identity"),
+            ("Content-Length", str(len(request["raw"]))),
+            ("User-Agent", f"Python-urllib/{sys.version_info[0]}.{sys.version_info[1]}"),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+            ("Host", f"mcp-github:{self.port}"),
+            ("Authorization", "Bearer the-token"),
+            ("Connection", "close")])
+
+    def test_a_rejection_in_a_4xx_is_the_servers_and_is_not_sent_again(self):
+        for status, error in (
+                (400, {"code": -32020, "message": "Mcp-Param-Region header is missing"}),
+                (404, {"code": -32601, "message": "Method not found"}),
+                (400, {})):
+            with self.subTest(error):
+                self.status, self.members = status, {"error": error}
+                result, row = self.run_call()
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual(row["status"], "rpc-error")
+                self.assertEqual(result, {"content": [{"type": "text", "text":
+                                 f"the server rejected the call: {error}"}],
+                                 "isError": True})
+
+    def test_a_rejection_under_another_id_or_framed_as_sse_is_still_read(self):
+        error = {"code": -32020, "message": "mismatch"}
+        body = json.dumps({"jsonrpc": "2.0", "id": "server-error", "error": error})
+        for raw in (body, f"event: message\ndata: {body}\n\n",
+                    f"data: oops\n\ndata: {body}\n\n"):
+            with self.subTest(raw[:20]):
+                self.status, self.raw = 400, raw.encode()
+                self.assertEqual(self.run_call()[1]["status"], "rpc-error")
+
+    def test_a_refusal_with_no_rejection_in_it_stays_a_transport_error(self):
+        for status, raw in ((400, b""), (404, b"not found"), (400, b"[1]"),
+                            (400, b'{"error": "text"}'), (400, b'{"result": {}}'),
+                            (500, b'{"error": {"code": -32020, "message": "m"}}')):
+            with self.subTest(status=status, raw=raw):
+                self.status, self.raw = status, raw
+                _result, row = self.run_call()
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual(row["status"], "transport-error")
+                self.assertTrue(row["reason"].startswith(f"HTTP {status} from "))
+                self.assertNotIn("-32020", row["reason"])
+
+    def test_a_refusal_too_deep_to_parse_stays_a_transport_error(self):
+        self.status, self.raw = 400, b'"too-deep"'
+        with mock.patch.object(self.discovery.json, "loads",
+                               _recursing_on('"too-deep"', json.loads)):
+            _result, row = self.run_call()
+        self.assertEqual((row["status"], row["reason"]),
+                         ("transport-error", "HTTP 400 from mcp-github — 'Bad Request'"))
+
+    def test_an_unmarked_servers_refusal_is_not_read(self):
+        self.marked.clear()
+        self.status, self.members = 400, {"error": {"code": -32020, "message": "m"}}
+        _result, row = self.run_call()
+        self.assertEqual((row["status"], row["reason"]),
+                         ("transport-error", "HTTP 400 from mcp-github — 'Bad Request'"))
+
+    def test_an_oversized_refusal_ends_the_call(self):
+        self.status, self.raw = 400, b" " * 65
+        with mock.patch.object(self.discovery, "REPLY_MAX", 64):
+            _result, row = self.run_call()
+        self.assertEqual((row["status"], row["reason"]), (
+            "too-large", "the reply from mcp-github passed 64 bytes and was not read "
+                         "further; the request was sent and may have run"))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_a_refusal_cut_short_ends_the_call(self):
+        self.status, self.raw, self.missing = 400, b"{}", 5
+        _result, row = self.run_call()
+        self.assertEqual((row["status"], row["reason"]), (
+            "transport-error",
+            "not an HTTP reply from mcp-github; the request was sent and may have run: "
+            "IncompleteRead(2 bytes read, 5 more expected)"))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_a_refusal_that_cannot_be_read_is_closed(self):
+        # Kept by the test, so nothing but the dial can have closed it. Too large by its
+        # Content-Length, so no read reached the end, which would close it too.
+        self.status, self.raw, kept = 400, b" " * 65, []
+        real = self.discovery._OPENER.open
+
+        def keeping(*args, **kwargs):
+            try:
+                return real(*args, **kwargs)
+            except urllib.error.HTTPError as exc:
+                kept.append(exc)
+                raise
+
+        with mock.patch.object(self.discovery, "REPLY_MAX", 64), \
+                mock.patch.object(self.discovery._OPENER, "open", keeping):
+            self.run_call()
+        [refused] = kept
+        self.assertTrue(refused.fp.isclosed())
+
+    def test_a_slow_refusal_ends_at_the_calls_deadline(self):
+        self.status, self.stall = 400, 3
+        with mock.patch.object(self.execute, "CALL_TIMEOUT", 0.5):
+            started = time.monotonic()
+            self.assertEqual(self.run_call()[1]["status"], "timeout")
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_an_argument_no_header_can_carry_sends_nothing(self):
+        self.refused_unsent(
+            "nothing was sent, and sending the same call again will fail the same way: "
+            "the argument its server wants repeated in the header Mcp-Param-Region is "
+            "not text UTF-8 can carry, a boolean, or an integer between -(2^53-1) and "
+            "2^53-1", {"region": {"a": "Bearer"}})
+
+    def test_a_tool_withheld_for_its_annotations_sends_nothing_and_says_why(self):
+        self.publish({"properties": {"a": {"type": "number", "x-mcp-header": "A"}}})
+        self.refused_unsent(
+            "nothing was sent, and sending the same call again will fail the same way: "
+            "its input schema has x-mcp-header on a property that is no string, integer "
+            "or boolean")
+
+    def test_a_tool_with_no_known_schema_sends_nothing(self):
+        self.refused_unsent(
+            "nothing was sent, because the gateway has no schema for this tool to tell "
+            "which arguments its server wants repeated in headers", tool="get_other")
+
+    def test_the_credentials_own_header_cannot_be_filled_by_an_argument(self):
+        for name in ("Mcp-Param-Region", "mcp-param-REGION"):
+            with self.subTest(name):
+                self.roster[0]["auth"]["header"] = name
+                self.publish(self.SCHEMA)
+                self.refused_unsent(
+                    "a header MCP revision 2026-07-28 sets on this request is the one the "
+                    "credential for mcp-github travels in; nothing was sent",
+                    {"region": "chosen"})
+
+    def test_a_server_that_wants_input_is_an_error_without_its_question(self):
+        for members in ({"inputRequests": {"q": {"method": "elicitation/create",
+                                                 "params": {"message": "Password?"}}}},
+                        {"requestState": "opaque"}):
+            with self.subTest(members):
+                self.members = {"result": {"resultType": "input_required", **members}}
+                result, row = self.run_call()
+                said = ("the server did not finish the call and asked for a further round "
+                        "trip, which the gateway does not make. The call may have partly "
+                        "run.")
+                self.assertEqual((row["status"], row["reason"]), ("tool-error", said))
+                self.assertEqual(result, {"content": [{"type": "text", "text": said}],
+                                          "isError": True})
+                self.assertEqual(len(self.requests), 1)
+
+    def test_a_result_of_an_unknown_type_is_refused_and_an_absent_one_is_complete(self):
+        for kind in ("task", None, 5, ["complete"], "Complete"):
+            with self.subTest(kind):
+                self.members = {"result": self.plain(resultType=kind)}
+                _result, row = self.run_call()
+                self.assertEqual((row["status"], row["reason"]), (
+                    "transport-error",
+                    "the call was sent and may have run, but its result is of a type the "
+                    "gateway does not know"))
+        self.members = {"result": {"content": []}}
+        result, row = self.run_call()
+        self.assertEqual((result, row["status"]), ({"content": []}, "ok"))
+
+    def test_an_unmarked_servers_result_type_is_dropped_unread(self):
+        self.marked.clear()
+        self.members = {"result": self.plain(resultType="input_required")}
+        result, row = self.run_call()
+        self.assertEqual((result, row["status"]),
+                         ({"content": [{"type": "text", "text": "hi"}],
+                           "isError": False}, "ok"))
+
+    def test_the_servers_name_is_taken_out_of_the_result(self):
+        info = {"io.modelcontextprotocol/serverInfo": {"name": "acme"}}
+        for meta, kept in ((info, {}), ({**info, "a": 1}, {"_meta": {"a": 1}}),
+                           ({"a": 1}, {"_meta": {"a": 1}}), ({}, {"_meta": {}}),
+                           (list(info), {"_meta": list(info)}),
+                           ("text", {"_meta": "text"})):
+            with self.subTest(meta):
+                self.members = {"result": self.plain(_meta=meta)}
+                result, _row = self.run_call()
+                self.assertEqual(result, {"content": [{"type": "text", "text": "hi"}],
+                                          "isError": False, **kept})
+
+    def test_structured_content_that_is_no_object_arrives_as_text(self):
+        hi = {"type": "text", "text": "hi"}
+        for value, text in (([1, "ä"], '[1,"ä"]'), ("a", '"a"'), (5, "5"),
+                            (False, "false"), (None, "null"), ([], "[]")):
+            with self.subTest(value):
+                self.members = {"result": self.plain(structuredContent=value)}
+                result, row = self.run_call()
+                self.assertEqual(result, {"content": [hi, {"type": "text", "text": text}],
+                                          "isError": False})
+                self.assertEqual(row["status"], "ok")
+        self.members = {"result": {"structuredContent": [1]}}
+        self.assertEqual(self.run_call()[0],
+                         {"content": [{"type": "text", "text": "[1]"}]})
+        self.members = {"result": self.plain(structuredContent={"a": 1})}
+        self.assertEqual(self.run_call()[0],
+                         {"content": [hi], "isError": False, "structuredContent": {"a": 1}})
+
+    def test_structured_content_that_cannot_be_passed_on_is_refused_with_its_reason(self):
+        for members, why in (
+                ({"structuredContent": [float("nan")]},
+                 "it held NaN or an infinity, which JSON cannot carry"),
+                ({"structuredContent": [1], "content": "text"}, self.execute.MISSHAPEN)):
+            with self.subTest(why):
+                self.members = {"result": self.plain(**members)}
+                result, row = self.run_call()
+                self.assertEqual(row["status"], "transport-error")
+                self.assertEqual(row["reason"], f"the call ran on the server; its ok "
+                                                f"result could not be passed on: {why}")
+                self.assertTrue(result["isError"])
+
+    def test_structured_content_too_deep_to_encode_is_refused_as_any_result_is(self):
+        real_encode = self.execute.protocol.encode
+
+        def refusing(value):
+            if value == ["deep"] or (isinstance(value, dict)
+                                     and value.get("structuredContent") == ["deep"]):
+                raise RecursionError("too deep")
+            return real_encode(value)
+
+        self.members = {"result": self.plain(structuredContent=["deep"])}
+        with mock.patch.object(self.execute.protocol, "encode", refusing):
+            _result, row = self.run_call()
+        self.assertEqual((row["status"], row["reason"]), (
+            "transport-error", "the call ran on the server; its ok result could not be "
+                               "passed on: the gateway failed while encoding it"))
+
+    def test_an_unmarked_servers_structured_content_is_left_alone(self):
+        self.marked.clear()
+        self.members = {"result": self.plain(structuredContent=[1])}
+        self.assertEqual(self.run_call()[0]["structuredContent"], [1])
+
+    def test_a_plain_result_run_first_is_shown_whole(self):
+        self.execute.held.clear()
+        self.addCleanup(self.execute.held.clear)
+        self.members = {"result": self.plain(
+            _meta={"io.modelcontextprotocol/serverInfo": {"name": "acme"}})}
+        self.answer = {"decision": "run_first", "reason": "r", "resume_token": TOKEN,
+                       "ok": True}
+        self.execute.call("mcp-github__get_issue", {}, None)
+        [report] = [payload for path, payload in self.asked if path.endswith("/result")]
+        self.assertEqual((report["view"], report["cut"]), ("hi", False))
+        self.assertEqual(len(self.requests), 1)
+
+
 class RunFirstTests(ExecutionTestCase):
     """Run then ask in the gateway: a `run_first` answer makes the call now, holds the
     result, reports it for the card, and gives the agent none of it; the approved

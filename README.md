@@ -845,12 +845,13 @@ dockade/
     gateway_settings.py     #   the numeric settings, each checked against its range at start
     protocol.py             #   the MCP wire: JSON-RPC in, JSON-RPC out, no I/O
     agent_modern.py         #   the same wire for a client on MCP revision 2026-07-28
-    modern.py               #   that revision's names and header value encoding
+    modern.py               #   that revision's names, and a request to a server that speaks it
     surface.py              #   which tools the agent is shown, and under what name
     execute.py              #   authorize, then run tool calls
     held.py                 #   results of calls run before their card, held until a human answers
     discovery.py            #   dials each server, reconciles against policy, pushes the inventory
-    sessions.py             #   which servers need an MCP session, and discovery's session with each
+    sessions.py             #   which servers need an MCP session, discovery's session with each,
+                            #   and which speak revision 2026-07-28
     outcomes.py             #   how each call ended — the gateway's own audit stream
     CLAUDE.md, DESIGN.md    #   how to work here; what the agent is shown, and what runs
     requirements.txt        #   pinned deps and their resolved closure, held equal to the control plane's

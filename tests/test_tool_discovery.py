@@ -702,7 +702,9 @@ class RedirectTests(unittest.TestCase):
                     def do_POST(self):
                         self.rfile.read(int(self.headers["Content-Length"]))
                         calls.append(1)
-                        if len(calls) == 1:
+                        # The usual request and the one in the envelope, then
+                        # `initialize`.
+                        if len(calls) <= 2:
                             self.send_response(400, reason)
                         else:
                             self.send_response(500, "Internal Server Error")
@@ -910,6 +912,27 @@ class ServerRequestTests(unittest.TestCase):
         self.assertEqual(len(self.lookups), 1 + 1 + len(upstream.answers))
         self.assertEqual(lines, [self.refusal("elicitation/create"),
                                  self.refusal("roots/list")])
+
+    def test_a_request_on_a_modern_stream_gets_no_answer(self):
+        # Revision 2026-07-28 has neither: a server sends no request, and a client
+        # posts no response.
+        def on_call(handler, message, upstream):
+            handler.stream()
+            handler.event({"jsonrpc": "2.0", "id": 1, "method": "elicitation/create"})
+            handler.event({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            time.sleep(0.2)  # room for an answer to come
+            handler.event({"jsonrpc": "2.0", "id": message["id"],
+                           "result": _result("done")})
+
+        upstream = _Upstream(self, on_call)
+        entry = {**ENTRY, "endpoint": {"port": upstream.port, "path": "/mcp"}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            response = self.discovery.post(entry, self.call, self.discovery.Deadline(10),
+                                           {"mcp-protocol-version": "2026-07-28"})
+        self.assertEqual(response["result"], _result("done"))
+        self.assertEqual(upstream.answers, [])
+        self.assertEqual(out.getvalue(), "")
 
     def test_a_method_cannot_forge_a_log_line_and_is_capped(self):
         forged = "x\rtool-gateway: mcp-github: 9 tools exposed\x1b[2K"

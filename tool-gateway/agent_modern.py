@@ -22,9 +22,10 @@ import protocol
 SUPPORTED = (modern.VERSION, *protocol.PROTOCOL_VERSIONS)
 
 #: Every result says it is final. A held call is: it is a finished result that carries a
-#: resume token. So does a server's `input_required`, whose own `resultType`
-#: `execute._run` drops: nothing upstream judges it yet.
-_COMPLETE = {"resultType": "complete"}
+#: resume token. So is what `execute._run` makes of a server's `input_required`: an error
+#: result, if the gateway calls that server in this revision, and otherwise the server's
+#: result with the word dropped, unread.
+_COMPLETE = {"resultType": modern.COMPLETE}
 
 #: The methods whose ``params`` name what they act on, and the field `Mcp-Name` repeats.
 _NAMED = {"tools/call": "name"}

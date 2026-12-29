@@ -66,6 +66,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import ClassVar, NamedTuple
+from unittest import mock
 
 from test_launcher_run_flags import launchers
 from test_topology import _top
@@ -1122,6 +1123,12 @@ class ClaudePluginLauncherWiringTests(unittest.TestCase):
             self.assertIn("-> claude-sandbox-operator (reused)", reused.stdout)
 
 
+# After `source`: _sc_real_dir fails for $FAIL_DIR, a directory whose earlier checks
+# already need the permission `cd` does, so nothing on disk can make it fail there.
+_FAIL_REAL_DIR = (
+    'eval "_real$(declare -f _sc_real_dir)"; _sc_real_dir() { '
+    'if [[ "$2" == "$FAIL_DIR" ]]; then _SC_REAL_DIR=""; return 1; fi; _real_sc_real_dir "$@"; }; ')
+_WALK_HARNESS = 'set -euo pipefail; source "$1"; _sc_walk_path "$2"'
 _GUARD_HARNESS = ('set -euo pipefail; source "$1"; sc_guard_workspace "$2"; '
                   'printf "%s\\n" "$SC_WORKSPACE"')
 _MOUNT_HARNESS = ('set -euo pipefail; source "$1"; sc_guard_workspace "$2"; '
@@ -1639,6 +1646,137 @@ class WorkspaceGuardTests(unittest.TestCase):
         self.assertRefused(self.guard(dotfiles), self._CONFIG)
         self.assertAllowed(self.guard(dotfiles, ALLOW_UNSAFE_WORKSPACE="1"))
 
+    # A name may hold a newline, and $(...) drops a trailing one. Each `v\n` or `odd\n`
+    # below has a sibling without it, the directory a lossy read would take instead.
+
+    def walk(self, path, **env_over) -> list[str]:
+        proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [_BASH, "-c", _WALK_HARNESS, "_sc_walk_path", str(LIB), str(path)],
+            capture_output=True, text=True, env={**os.environ, **env_over}, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(proc.stdout.endswith("\0"), proc.stdout)
+        return proc.stdout[:-1].split("\0")
+
+    def test_the_walk_keeps_newlines_in_paths_and_link_targets(self):
+        base = self.root / "walk"
+        (base / "a\nb").mkdir(parents=True)
+        (base / "t\n").mkdir()
+        (base / "t").mkdir()
+        (base / "a\nb" / "l").symlink_to("../t\n")
+        prefix = [f"dir {p}" for p in (*reversed(base.parents[:-1]), base)]
+        self.assertEqual(self.walk(f"{base}/a\nb/l/gone\n/./x\n/../y\n"), [
+            *prefix, f"dir {base}/a\nb", f"link {base}/a\nb/l", f"dir {base}/t\n",
+            f"stop {base}/t\n/gone\n", f"end {base}/t\n/gone\n/y\n"])
+        self.assertEqual(self.walk("/"), ["end /"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory anyway")
+    def test_a_directory_that_cannot_be_entered_stops_the_walk(self):
+        locked = self.root / "locked"
+        locked.mkdir(mode=0)
+        self.addCleanup(locked.chmod, 0o755)
+        self.assertEqual(self.walk(locked / "x")[-2:], [f"stop {locked}", f"end {locked}/x"])
+
+    def test_a_link_that_cannot_be_read_stops_the_walk(self):
+        link = self.root / "l"
+        link.symlink_to(self.drive)
+        stubs = self.root / "bin"
+        stubs.mkdir()
+        # It prints a target too, so only its status says not to follow it.
+        (stubs / "readlink").write_text("#!/bin/sh\necho /etc\nexit 1\n")
+        (stubs / "readlink").chmod(0o755)
+        records = self.walk(link / "x", PATH=f"{stubs}{os.pathsep}{os.environ['PATH']}")
+        self.assertEqual(records[-2:], [f"stop {link}", f"end {link}/x"])
+
+    def test_a_config_home_entry_with_a_newline_in_its_name_is_walked(self):
+        home = self.home / ".config" / "dockade"
+        dotfiles = self.root / "cfgs" / "dotfiles"
+        dotfiles.mkdir(parents=True)
+        target = dotfiles / "x"
+        for name in ("a\nb", "a\n"):
+            for parent, entry in (("claude", name), ("mcp-local/widgets", name),
+                                  ("mcp-local", name), (f"mcp-local/{name}", "compose.yml")):
+                with self.subTest(parent=parent, entry=entry):
+                    folder = home / parent
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (home / parent.replace(name, "a") / entry.replace(name, "a")).mkdir(
+                        parents=True, exist_ok=True)
+                    self.assertAllowed(self.guard(dotfiles))
+                    (folder / entry).symlink_to(target)
+                    self.assertRefused(self.guard(dotfiles),
+                                       f"{target} is inside it, and leads to {self._CONFIG}")
+                    shutil.rmtree(home)
+
+    def test_a_config_home_entry_linked_through_a_newline_name_is_followed(self):
+        cfgs = self.root / "cfgs"
+        dotfiles = cfgs / "dotfiles"
+        below = cfgs / "p\nq" / "w"
+        for folder in (dotfiles, below, cfgs / "p", cfgs / "odd", cfgs / "odd\nname"):
+            folder.mkdir(parents=True)
+        (cfgs / "odd\nname" / "l").symlink_to(dotfiles / "x")
+        (cfgs / "odd\n").symlink_to(dotfiles / "x")
+        entry = self.home / ".config" / "dockade" / "claude" / "CLAUDE.md"
+        entry.parent.mkdir(parents=True)
+        for target, workspace, inside in (
+                (cfgs / "odd\nname" / "l", dotfiles, dotfiles / "x"),
+                (cfgs / "odd\n", dotfiles, dotfiles / "x"),
+                (below / "x", below, below / "x")):
+            with self.subTest(target=target):
+                entry.symlink_to(target)
+                self.assertRefused(self.guard(workspace),
+                                   f"{inside} is inside it, and leads to {self._CONFIG}")
+                entry.unlink()
+                self.assertAllowed(self.guard(workspace))
+
+    def test_a_workspace_whose_name_ends_in_a_newline_is_itself(self):
+        odd = self.root / "work" / "v\n"
+        odd.mkdir(parents=True)
+        (self.root / "work" / "v").symlink_to(self.home)
+        proc = self.guard(odd)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, f"{odd}\n")
+
+    def test_a_dotdot_after_a_link_returns_to_the_links_own_directory(self):
+        # As the operator's shell would `cd`, unlike the marketplaces path.
+        (self.root / "work" / "near").mkdir(parents=True)
+        (self.root / "work" / "link").symlink_to(self.project)
+        proc = self.guard(f"{self.root}/work/link/../near")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, f"{self.root}/work/near\n")
+
+    def test_a_home_whose_name_ends_in_a_newline_is_refused_as_the_home(self):
+        odd = self.root / "home" / "v\n"
+        odd.mkdir()
+        (self.root / "home" / "v").mkdir()
+        self.assertRefused(self.guard(odd, HOME=str(odd)), "that is your home directory")
+
+    def test_a_home_that_cannot_be_entered_still_refuses_its_parent(self):
+        parent = self.root / "cfgs"
+        parent.mkdir()
+        self.assertRefused(self.guard(parent, HOME=str(parent / "gone")),
+                           f"your home directory ({parent / 'gone'}) is inside it")
+
+    def assertRefusedForGood(self, proc, why):
+        """Refused by a rule the override does not lift, so it is not offered."""
+        self.assertRefused(proc, why)
+        self.assertIn("ALLOW_UNSAFE_WORKSPACE does not change this", proc.stderr)
+        self.assertNotIn("set ALLOW_UNSAFE_WORKSPACE=1", proc.stderr)
+
+    def test_a_config_home_whose_name_ends_in_a_newline_is_refused(self):
+        plain = self.root / "work" / "app"
+        plain.mkdir(parents=True)
+        for over in ({}, {"ALLOW_UNSAFE_WORKSPACE": "1"}):
+            for name in ("cfg\n", "cfg\n\n"):
+                with self.subTest(over=over, name=name):
+                    proc = self.guard(plain, DOCKADE_CONFIG_HOME=str(self.root / name), **over)
+                    self.assertRefusedForGood(proc, "ends in a newline")
+            self.assertAllowed(self.guard(plain, DOCKADE_CONFIG_HOME=f"{self.root}/c\nfg", **over))
+
+    def test_a_workspace_that_cannot_be_entered_is_refused(self):
+        for over in ({}, {"ALLOW_UNSAFE_WORKSPACE": "1"}):
+            with self.subTest(over=over):
+                self.assertRefusedForGood(self.guard(self.root / "gone", **over),
+                                          "it is not a directory that can be entered.")
+
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
 class WorkspaceMountTests(unittest.TestCase):
@@ -1800,6 +1938,31 @@ class MarketplaceWorkspaceOverlapTests(unittest.TestCase):
         proc = self.mount(mkt, Path("/"))
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("it is inside the workspace (/)", proc.stderr)
+
+    def test_a_link_reached_through_a_newline_name_counts(self):
+        via = self.workspace / "via"
+        via.symlink_to(self.elsewhere("mk"))
+        odd = self.elsewhere("odd\nname")
+        self.elsewhere("odd")
+        (odd / "l").symlink_to(via)
+        self.assert_refused_for_link(self.mount(odd / "l"), via)
+
+    def test_a_directory_whose_name_ends_in_a_newline_is_mounted_as_itself(self):
+        odd = self.elsewhere("v\n")
+        (odd.parent / "v").symlink_to(self.workspace)
+        proc = self.mount(odd)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, f"-v\n{odd}:/marketplaces:ro\n")
+
+    @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory anyway")
+    def test_a_directory_that_cannot_be_entered_is_refused(self):
+        locked = self.elsewhere("locked")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        proc = self.mount(locked)
+        self.assertEqual((proc.returncode, proc.stdout), (1, ""), proc.stderr)
+        self.assertIn(f"REFUSING to mount marketplaces: {locked}\n  it cannot be entered.\n",
+                      proc.stderr)
 
     def test_a_sibling_directory_and_a_name_prefix_are_mounted(self):
         # `app-marketplaces` shares a prefix with `app` and nothing else.
@@ -2296,6 +2459,27 @@ class MarketplaceFreshnessTests(unittest.TestCase):
         self.assertEqual(args, ["-v", f"{self.markets}:/marketplaces:ro"])
         self.assertEqual(status, "")
         self.assertEqual(lines, ["  moved: unreadable"])
+
+    def test_a_checkout_whose_name_ends_in_a_newline_does_not_report_its_sibling(self):
+        # git's own answer loses the newline too, so no status is the honest one.
+        self._make_remote_and_clone("acme", clone_dest=self.workspace)
+        odd = self.workspace.with_name(f"{self.workspace.name}\n")
+        shutil.copytree(self.workspace, odd)
+        (self.markets / "acme").symlink_to(odd)
+        proc, _, lines, status = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((lines, status), (["  acme: unreadable"], ""))
+
+    def test_a_checkout_that_cannot_be_entered_is_unreadable_and_the_next_is_read(self):
+        _, repo, _ = self._make_remote_and_clone("acme")
+        self._make_remote_and_clone("widgets")
+        harness = _FRESHNESS_HARNESS.replace('source "$1"; ', 'source "$1"; ' + _FAIL_REAL_DIR)
+        with mock.patch.dict(globals(), _FRESHNESS_HARNESS=harness):
+            proc, _, lines, status = self._run(extra_env={"FAIL_DIR": str(repo)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(lines[0], "  acme: unreadable")
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(status.startswith("widgets/"), status)
 
     def test_bad_child_names_are_not_printed_and_good_sibling_stays_intact(self):
         _, repo, head = self._make_remote_and_clone("good", commit_ts=self.RECENT_TS)
@@ -2913,8 +3097,61 @@ class RefsTests(unittest.TestCase):
         self.assertEqual(self.mounts(str(link)),
                          [f"{self.src}/tools/dockade:/refs/dockade:ro"])
 
+    def test_a_dotdot_after_a_link_returns_to_the_links_own_directory(self):
+        (self.src / "link").symlink_to(self.src / "a" / "docs")
+        (self.src / "a" / "tools" / "dockade").mkdir(parents=True)   # where a physical `..` leads
+        self.assertEqual(self.mounts(f"{self.src}/link/../tools/dockade"),
+                         [f"{self.src}/tools/dockade:/refs/dockade:ro"])
+
     def test_a_missing_directory_is_refused(self):
         self.assertRefused(f"{self.src}/nope", "is not a directory")
+
+    def test_a_directory_whose_name_ends_in_a_newline_is_mounted_as_itself(self):
+        # The entry cannot hold the newline, which separates entries; a link's target can.
+        odd = self.src / "v\n"
+        odd.mkdir()
+        (self.src / "v").symlink_to(self.config / "secrets")
+        (self.src / "link").symlink_to(odd)
+        proc = self.refs(f"x={self.src}/link")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, f"-v\n{odd}:/refs/x:ro\n")
+        self.assertRefused(f"{self.src}/link", "'v\n' is not a usable name under /refs")
+
+    @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory anyway")
+    def test_a_directory_that_cannot_be_entered_is_refused(self):
+        locked = self.src / "locked"
+        locked.mkdir(mode=0)
+        self.addCleanup(locked.chmod, 0o755)
+        self.assertRefused(str(locked), f"'{locked}' cannot be entered.")
+
+    def test_a_home_that_cannot_be_entered_still_refuses_its_parent(self):
+        gone = self.src / "gone"
+        proc = self.refs(str(self.src), HOME=str(gone))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(f"your home directory ({gone}) is inside it", proc.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory anyway")
+    def test_a_protected_directory_that_cannot_be_entered_refuses_every_mount(self):
+        ref = f"{self.src}/tools/dockade"
+        self.assertEqual(self.refs(ref).returncode, 0)
+        locked = self.root / "locked"
+        locked.mkdir(mode=0)
+        self.addCleanup(locked.chmod, 0o755)
+        for name, why in (("secrets", "it lies inside the MCP secrets directory ()"),
+                          ("secrets-store", "it lies inside the MCP secrets store ()"),
+                          ("git-secrets", "it lies inside the git service's token directory ()"),
+                          (None, "where host processes keep their sockets")):
+            with self.subTest(name=name):
+                config = self.root / f"config-{name}"
+                config.mkdir()
+                env = {"DOCKADE_CONFIG_HOME": str(config)}
+                if name:
+                    (config / name).symlink_to(locked)
+                else:
+                    env["XDG_RUNTIME_DIR"] = str(locked)
+                proc = self.refs(ref, **env)
+                self.assertEqual((proc.returncode, proc.stdout), (1, ""), proc.stderr)
+                self.assertIn(why, proc.stderr)
 
     def decoy(self, *names: str) -> str:
         """A CDPATH entry holding each relative name the test uses, created."""
@@ -3343,6 +3580,89 @@ class OperatorConfigTests(unittest.TestCase):
             cwd=self.root, timeout=60)
         self.assertEqual(self.outcome(proc)[2], ["-v", f"{path}:/operator/CLAUDE.md:ro"])
 
+    def test_a_file_reached_through_a_newline_name_is_mounted_from_its_real_path(self):
+        self.folder.mkdir()
+        dotfiles = self.root / "dotfiles"
+        for target in (dotfiles / "odd\nname" / "notes", dotfiles / "notes\n"):
+            with self.subTest(target=target):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("Mine\n")
+                Path(str(target).split("\n")[0]).write_text("Not mine\n")
+                (self.folder / "CLAUDE.md").symlink_to(target)
+                proc = self.operator()
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, (
+                    f"DIR={self.folder}\nDESC={target} -> /operator/CLAUDE.md:ro\n"
+                    f"ARG=-v\nARG={target}:/operator/CLAUDE.md:ro\n"))
+                (self.folder / "CLAUDE.md").unlink()
+
+    def test_credential_material_behind_a_newline_name_is_refused(self):
+        key = self.root / "odd\nname" / ".ssh" / "x"
+        key.parent.mkdir(parents=True)
+        key.write_text("key\n")
+        (self.root / "odd").write_text("Not a key\n")
+        self.folder.mkdir()
+        (self.folder / "CLAUDE.md").symlink_to(key)
+        self.assertRefused(self.operator(), f"{key} is credential material ('.ssh')")
+
+    def test_a_file_whose_walk_reports_no_end_is_refused(self):
+        # The first file's end must not stand in for the second's.
+        self.write()
+        second = self.write("settings.json", "{}\n")
+        harness = _OPERATOR_HARNESS.replace('source "$1"; ', (
+            'source "$1"; _sc_walk_path() { printf "dir /x\\0"; '
+            '[[ "$1" == */settings.json ]] || printf "end %s\\0" "$1"; }; '))
+        with mock.patch.dict(globals(), _OPERATOR_HARNESS=harness):
+            self.assertEqual(self.operator().returncode, 0)
+            proc = self.operator("CLAUDE.md", "settings.json")
+        self.assertRefused(proc, "its path could not be resolved.", second)
+
+    def test_a_folder_whose_name_ends_in_a_newline_is_itself(self):
+        odd = self.root / "v\n"
+        odd.mkdir()
+        (self.root / "v").symlink_to(self.workspace)
+        self.folder.symlink_to(odd)
+        proc = self.operator()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, f"DIR={odd}\nDESC=\n")
+
+    def test_a_dotdot_after_a_link_in_the_config_home_is_taken_physically(self):
+        # As the kernel opens the files in it: by name alone it is a/cfg, a decoy.
+        (self.root / "far" / "deep").mkdir(parents=True)
+        for cfg in ("far/cfg", "a/cfg"):
+            (self.root / cfg / "claude").mkdir(parents=True)
+        (self.root / "a" / "link").symlink_to(self.root / "far" / "deep")
+        proc = self.operator(DOCKADE_CONFIG_HOME=f"{self.root}/a/link/../cfg")
+        self.assertEqual(self.outcome(proc), (f"{self.root}/far/cfg/claude", "", []))
+
+    @unittest.skipIf(os.geteuid() == 0, "root enters a mode-000 directory anyway")
+    def test_a_folder_that_cannot_be_entered_is_refused(self):
+        self.folder.mkdir(mode=0)
+        self.addCleanup(self.folder.chmod, 0o755)
+        proc = self.operator()
+        self.assertEqual((proc.returncode, proc.stdout), (1, ""), proc.stderr)
+        self.assertIn(f"REFUSING to read operator files: {self.folder}\n  it cannot be entered.\n",
+                      proc.stderr)
+
+    def test_a_file_in_a_protected_directory_named_with_a_newline_is_refused(self):
+        odd = self.root / "vault" / "v\n"
+        odd.mkdir(parents=True)
+        (odd.parent / "v").mkdir()
+        (odd / "token").write_text("t\n")
+        self.folder.mkdir()
+        (self.folder / "CLAUDE.md").symlink_to(odd / "token")
+        self.assertEqual(self.operator().returncode, 0)
+        for name, why in (("secrets", f"it lies inside the MCP secrets directory ({odd})"),
+                          ("secrets-store", f"it lies inside the MCP secrets store ({odd})"),
+                          ("git-secrets",
+                           f"it lies inside the git service's token directory ({odd})")):
+            with self.subTest(name=name):
+                (self.config / name).symlink_to(odd)
+                self.assertRefused(self.operator(), why)
+                (self.config / name).unlink()
+        self.assertRefused(self.operator(XDG_RUNTIME_DIR=str(odd)),
+                           f"that is {odd}, where host processes keep their sockets")
+
     def test_a_dangling_link_is_refused(self):
         self.folder.mkdir()
         (self.folder / "CLAUDE.md").symlink_to(self.root / "nowhere")
@@ -3583,36 +3903,56 @@ class LauncherCdpathTests(unittest.TestCase):
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
 class LauncherMountNameTests(unittest.TestCase):
-    """Every launcher refuses a folder it cannot name before any ``docker`` call."""
+    """Every launcher refuses a folder it cannot name, or cannot enter, before any
+    ``docker`` call."""
+
+    def assertEachLauncherRefuses(self, root: Path, workspace: Path, why: str):
+        (root / "home").mkdir()
+        stubs = root / "bin"
+        stubs.mkdir()
+        (stubs / "docker").write_text(_FAILING_DOCKER_STUB)
+        (stubs / "docker").chmod(0o755)
+        log = root / "docker.log"
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ALLOW_UNSAFE_WORKSPACE", "XDG_RUNTIME_DIR", "CDPATH",
+                            "DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME", "SANDBOX_JDK",
+                            "SANDBOX_IMAGE", "SANDBOX_REFS")}
+        env.update(HOME=str(root / "home"), STUB_LOG=str(log),
+                   PATH=f"{stubs}{os.pathsep}{env['PATH']}")
+        for launcher in _LAUNCHERS:
+            with self.subTest(launcher=launcher):
+                log.write_text("")
+                proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+                    [_BASH, str(ROOT / launcher), str(workspace)],
+                    capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"REFUSING to mount workspace: {workspace}\n", proc.stderr)
+                self.assertIn(why, proc.stderr)
+                self.assertEqual(log.read_text(), "", "the launcher reached docker")
 
     def test_a_folder_named_with_a_space_is_refused_before_docker(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            (root / "home").mkdir()
             workspace = root / "acme widgets"
             workspace.mkdir()
-            stubs = root / "bin"
-            stubs.mkdir()
-            (stubs / "docker").write_text(_FAILING_DOCKER_STUB)
-            (stubs / "docker").chmod(0o755)
-            log = root / "docker.log"
-            env = {k: v for k, v in os.environ.items()
-                   if k not in ("ALLOW_UNSAFE_WORKSPACE", "XDG_RUNTIME_DIR", "CDPATH",
-                                "DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME", "SANDBOX_JDK",
-                                "SANDBOX_IMAGE", "SANDBOX_REFS")}
-            env.update(HOME=str(root / "home"), STUB_LOG=str(log),
-                       PATH=f"{stubs}{os.pathsep}{env['PATH']}")
-            for launcher in _LAUNCHERS:
-                with self.subTest(launcher=launcher):
-                    log.write_text("")
-                    proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
-                        [_BASH, str(ROOT / launcher), str(workspace)],
-                        capture_output=True, text=True, env=env, timeout=60)
-                    self.assertEqual(proc.returncode, 1, proc.stderr)
-                    self.assertIn(f"REFUSING to mount workspace: {workspace}\n", proc.stderr)
-                    self.assertIn("Its folder name 'acme widgets' cannot be its path",
-                                  proc.stderr)
-                    self.assertEqual(log.read_text(), "", "the launcher reached docker")
+            self.assertEachLauncherRefuses(
+                root, workspace, "Its folder name 'acme widgets' cannot be its path")
+
+    def test_a_folder_whose_name_ends_in_a_newline_is_refused_before_docker(self):
+        # Not launched as its sibling, whose name is usable.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "v").mkdir()
+            workspace = root / "v\n"
+            workspace.mkdir()
+            self.assertEachLauncherRefuses(
+                root, workspace, "Its folder name 'v\n' cannot be its path")
+
+    def test_a_folder_that_cannot_be_entered_is_refused_before_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.assertEachLauncherRefuses(
+                root, root / "gone", "it is not a directory that can be entered.")
 
 
 class CdpathStaticTests(unittest.TestCase):
@@ -3623,9 +3963,9 @@ class CdpathStaticTests(unittest.TestCase):
     two-line string naming somewhere else and every check against it passes without a
     word. ``cd ./x`` and absolute paths are immune, but nothing at these sites keeps
     their arguments in that shape. The behavioural tests reach most sites; this pins the
-    ones they cannot (``SANDBOX_REPO_ROOT`` is reached only by a relative ``source``,
-    the runtime directory and ``real_home`` only by a relative ``XDG_RUNTIME_DIR`` or
-    ``HOME``) and any ``cd`` added later. ``pushd`` searches CDPATH the same way, so it
+    one they cannot (``SANDBOX_REPO_ROOT``, reached only by a relative ``source``), the
+    one in ``_sc_real_dir`` that every other site in the library shares, and any ``cd``
+    added later. ``pushd`` searches CDPATH the same way, so it
     is held to the same form."""
 
     def test_every_cd_clears_cdpath(self):

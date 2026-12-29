@@ -104,7 +104,7 @@ for arg in "$@"; do
         --no-cache)    NO_CACHE=true; REBUILD=true ;;
         --boundary-check) BOUNDARY_CHECK=true ;;
         -*)            echo "Unknown flag: $arg" >&2; exit 1 ;;
-        *)             WORKSPACE="$(CDPATH='' cd "$arg" && pwd)" ;;
+        *)             WORKSPACE="$arg" ;;   # sc_guard_workspace resolves it
     esac
 done
 

@@ -1542,9 +1542,9 @@ class PatternValidationTests(unittest.TestCase):
         for both buttons."""
         well_formed = ("example.com", "api.example.com", "a.b.c.example.com",
                        "localhost", "10.0.0.7", "2001:db8::1")
-        malformed = ("a .", "a b.example.com", " .example.com", "a. .com", "a\n.b.com",
+        malformed = ("a b.example.com", "a. .com", "a\n.b.com",
                      "a..b", "foo$.com", "foo$.com.", "EX$.com", LONG_NAME, LONG_LABEL,
-                     "fe80::1%A .", "fe80::1%eth0", "2606:4700::1111%zz")
+                     "fe80::1%eth0", "2606:4700::1111%zz")
         for host in well_formed + malformed:
             for candidate in cp.policy._persist_candidates(host):
                 with self.subTest(host=host, pattern=candidate):
@@ -3102,12 +3102,23 @@ class PersistCandidateTests(unittest.TestCase):
     def test_every_candidate_actually_matches_the_host_it_came_from(self):
         # The property that makes the set safe to offer: picking any of them grants at
         # least this request. Asserted against `_match`, the matcher they are derived
-        # from, so a change to either side has to keep them consistent.
+        # from, on the form of the host `_decide` hands it, so a change to either side
+        # has to keep them consistent.
         for host in ("example.com", "a.b.example.com", "raw.githubusercontent.com",
-                     "localhost", "1.2.3.4"):
+                     "localhost", "1.2.3.4", " a.example.com", "a.example.com ",
+                     " 2001:db8::1 "):
             for pattern in cp.policy._persist_candidates(host):
-                self.assertTrue(cp.policy._match(host, pattern),
-                                f"{pattern} would not even match {host}")
+                self.assertTrue(
+                    cp.policy._match(cp.policy._normalize_host(host), pattern),
+                    f"{pattern!r} would not even match {host!r}")
+
+    def test_a_host_padded_on_either_side_yields_nothing(self):
+        # Not even the wildcard that would match a name padded in front: it would be
+        # the first candidate, and so the default.
+        for host in ("\r\n a.example.com", "a.example.com ", "a.example.com .",
+                     " 1.2.3.4", "2606:4700::1111%z\x1c"):
+            with self.subTest(host=host):
+                self.assertEqual(cp.policy._persist_candidates(host), [])
 
     def test_pending_approvals_carry_the_patterns_resolve_will_accept(self):
         # Sent WITH the approval so the UI cannot offer a pattern the backend rejects.
@@ -3208,6 +3219,22 @@ class PersistPatternTests(_CPTestCase):
         resp = _resolve(approval, "allow_persist")
         self.assertEqual(resp.kwargs.get("status_code"), 400)
         self.assertEqual(_rules(), set())
+
+    def test_a_padded_host_persists_nothing_and_stays_pending(self):
+        host = "\r\n a.example.com"
+        for action in ("allow_persist", "deny_persist"):
+            with self.subTest(action=action):
+                _clear_all()
+                approval = _hold(host)
+                resp = _resolve(approval, action)
+                self.assertEqual(resp.kwargs.get("status_code"), 400)
+                self.assertEqual(
+                    resp.args[0],
+                    {"ok": False,
+                     "detail": f"no rule pattern can be derived from host {host!r}"})
+                self.assertEqual(_rules(), set())
+                self.assertEqual(
+                    [r["id"] for r in cp.holds._list_pending()], [approval])
 
     def test_a_candidate_that_cannot_be_a_rule_is_refused(self):
         # The candidates bound a pattern's breadth, not its grammar, and the held host

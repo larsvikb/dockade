@@ -319,14 +319,20 @@ def revoke_mcp_server(server: str, request: Request) -> JSONResponse:
     actor = provenance._actor(request)
     server = (server or "").strip().lower()
     with store._connect() as conn:
+        # One write transaction from the first read to the DELETE, so a rule cannot be
+        # created between the count and the delete, and a second revoke cannot remove
+        # the row between the read and the delete.
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT server, enabled FROM mcp_servers WHERE server=?",
                            (server,)).fetchone()
         if row is None:
+            conn.rollback()
             return JSONResponse({"ok": False, "detail": "unknown server"},
                                 status_code=404)
         rules = conn.execute("SELECT COUNT(*) FROM tool_rules WHERE server=?",
                              (server,)).fetchone()[0]
         if rules:
+            conn.rollback()
             return JSONResponse(
                 {"ok": False,
                  "detail": f"server {server!r} still has {rules} tool rule(s); "
@@ -406,11 +412,16 @@ def create_mcp_rule(req: ToolRuleCreateRequest, request: Request) -> JSONRespons
     run_first = bool(run_first)
 
     with store._connect() as conn:
+        # One write transaction from the existence check to the INSERT, so a revoke
+        # cannot remove the server in between, and two creates for the same tool
+        # cannot both pass the existing-rule check.
+        conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM mcp_servers WHERE server=?",
                         (server,)).fetchone() is None:
             # Checked for EXISTENCE, as ``api_egress.create_rule`` refuses an unknown
             # class: a rule for a server nobody registered decides nothing while
             # reading as policy in force.
+            conn.rollback()
             return JSONResponse(
                 {"ok": False,
                  "detail": f"no MCP server named {server!r} is registered; register "
@@ -421,6 +432,7 @@ def create_mcp_rule(req: ToolRuleCreateRequest, request: Request) -> JSONRespons
             (server, tool)).fetchone()
         if existing is not None and (existing["action"] != action
                                      or (existing["run_first"] == 1) != run_first):
+            conn.rollback()
             return JSONResponse(
                 {"ok": False,
                  "detail": f"a rule for {tool!r} on {server!r} already exists and "
@@ -432,6 +444,7 @@ def create_mcp_rule(req: ToolRuleCreateRequest, request: Request) -> JSONRespons
                               "run_first": existing["run_first"] == 1}},
                 status_code=409)
         if existing is not None:
+            conn.rollback()
             return JSONResponse({"ok": True, "created": False, "already_present": True,
                                  "id": existing["id"], "server": server, "tool": tool,
                                  "action": action, "run_first": run_first})

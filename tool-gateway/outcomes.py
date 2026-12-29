@@ -28,9 +28,10 @@ should be a live feed of outcomes rather than of this service's internals. The f
 the ingestible copy; the stdout line is the one a human watches.
 
 WHAT CAME BACK, as well as how it ended, and split by destination. The outcome line
-carries three facts about the result ``_run`` returned: its size and SHA-256 over the
-exact bytes the agent was sent (encoded once by ``protocol.encode`` and spliced
-verbatim into the reply), and how long the dial took. The body itself goes to a second
+carries three facts about the result ``_run`` returned: its size and SHA-256 over its
+exact bytes as the agent was sent them (encoded once by ``protocol.encode`` and spliced
+verbatim into the reply; the `resultType` that revision 2026-07-28 puts ahead of them is
+outside both), and how long the dial took. The body itself goes to a second
 file, the CONTENT stream, on a volume only this container mounts: what entered the
 agent's context stays answerable for as long as the file holds it, while the control
 plane gets the facts and never the attacker-authored text (DESIGN.md, "Only the
@@ -353,7 +354,8 @@ def record(status: str, server: str, tool: str, reason: str | None = None,
     same discipline `_egress_row` already applies to the proxy's file.
 
     ``wire`` is the already-encoded bytes of the ``CallToolResult`` the agent is
-    handed (encoded once by ``execute._run`` and spliced verbatim into the reply),
+    handed, without the `resultType` 2026-07-28 adds (encoded once by ``execute._run``
+    and spliced verbatim into the reply),
     and ``duration`` the seconds the dial took, None where nothing was dialled. The
     line carries the bytes' length and ``sha256`` and the content file their body;
     all three keys are null without ``wire``, so a line always has them.

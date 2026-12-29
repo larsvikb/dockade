@@ -1835,6 +1835,18 @@ class OutcomeRecordTests(ExecutionTestCase):
                                                         "text": "räk \U0001f600"}]})
         self.assertIs(self.rows[0]["wire"], returned.wire)
 
+    def test_a_servers_own_result_type_is_neither_recorded_nor_returned(self):
+        # `agent_modern.py` writes the gateway's, so a kept one would be a second.
+        for path, run in (("allow", self.allow), ("resume", self.granted)):
+            for kind in ("complete", "input_required", 5):
+                with self.subTest(path=path, kind=kind):
+                    self._fresh()
+                    self.reply = sse({"resultType": kind, "content": []})
+                    returned = run()
+                    self.assertEqual(returned.result, {"content": []})
+                    self.assertEqual(self.rows[0]["wire"], b'{"content":[]}')
+                    self.assertIs(self.rows[0]["wire"], returned.wire)
+
     def test_allow_and_resume_encode_once_and_reuse_the_bytes(self):
         real_encode = self.execute.protocol.encode
         for label, run in (("allow", self.allow), ("resume", self.granted)):

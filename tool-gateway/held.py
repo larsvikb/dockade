@@ -51,11 +51,13 @@ MAX_BYTES = gateway_settings.count("GATEWAY_HELD_MAX_BYTES", 32 << 20, _MAX_WHY,
 
 class Held(NamedTuple):
     """One held result: its wire bytes as the agent would receive them
-    (``protocol.encode``), their SHA-256, the call's outcome status, its release
-    line's reason (cut to ``outcomes.FIELD_MAX`` when held, None on ``ok``), what it
-    was a call to and from whom, and when it is dropped uncollected (wall clock, as the
-    control plane's deadlines are). No parsed dict is kept: the card's view is built
-    before holding, and release returns the wire bytes verbatim."""
+    (``protocol.encode``; revision 2026-07-28 adds a `resultType` ahead of them, so one
+    held under either revision can be released under the other), their SHA-256, the
+    call's outcome status, its release line's reason (cut to ``outcomes.FIELD_MAX`` when
+    held, None on ``ok``), what it was a call to and from whom, and when it is dropped
+    uncollected (wall clock, as the control plane's deadlines are). No parsed dict is
+    kept: the card's view is built before holding, and release returns the wire bytes
+    verbatim."""
     wire: bytes
     sha256: str
     status: str

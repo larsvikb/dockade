@@ -20,6 +20,7 @@ import gc
 import hashlib
 import io
 import ipaddress
+import itertools
 import json
 import re
 import sys
@@ -28,6 +29,7 @@ import time
 import tracemalloc
 import types
 import unittest
+from typing import ClassVar
 from unittest import mock
 
 from _loader import load_discovery, load_surface, load_tool_gateway
@@ -41,6 +43,27 @@ GOOD = {"GATEWAY_AGENT_BIND": "172.30.0.11"}
 #: what is under test is whether the loop notices they are not the same.
 ROSTER_A = [{"server": "a"}]
 ROSTER_B = [{"server": "b"}]
+
+
+#: What a request adds to speak MCP revision 2026-07-28. Written out rather than read
+#: from ``modern``, whose names these tests hold to the published ones.
+MODERN_META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+               "io.modelcontextprotocol/clientCapabilities": {}}
+
+
+def rpc(method: str, params: dict | None = None, modern: bool = False,
+        message_id: object = 7) -> tuple[bytes, dict]:
+    """The body and headers of one request, in the handshake's shape or 2026-07-28's.
+    Header names in lower case, as Starlette stores them."""
+    params = dict(params or {})
+    headers = {}
+    if modern:
+        params["_meta"] = MODERN_META
+        headers = {"mcp-protocol-version": "2026-07-28", "mcp-method": method}
+        if method == "tools/call":
+            headers["mcp-name"] = params["name"]
+    return json.dumps({"jsonrpc": "2.0", "id": message_id, "method": method,
+                       "params": params}).encode(), headers
 
 
 class BindGuardTests(unittest.TestCase):
@@ -657,9 +680,9 @@ class ResponseBodyTests(unittest.TestCase):
     class _Request:
         client = type("Peer", (), {"host": "172.30.0.5"})()
 
-        def __init__(self, body: bytes):
+        def __init__(self, body: bytes, headers: dict | None = None):
             self._body = body
-            self.headers: dict = {}
+            self.headers = dict(headers or {})
 
         async def stream(self):
             yield self._body
@@ -734,9 +757,6 @@ class ResponseBodyTests(unittest.TestCase):
         # `app.mcp`. Before this change, whole-body peaked at ~3.25x, SSE with a
         # trailing blank at ~4.01x, and SSE without one at ~5.01x.
         size = 4 << 20
-        req_body = json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": "mcp-acme__big", "arguments": {}}}).encode()
 
         class FreshWhole:
             def read(self, _size=-1) -> bytes:
@@ -770,8 +790,11 @@ class ResponseBodyTests(unittest.TestCase):
             ("sse trailing blank", "text/event-stream", lambda: FreshSSE(True)),
             ("sse no trailing blank", "text/event-stream", lambda: FreshSSE(False)),
         )
-        for label, content_type, stream_factory in cases:
-            with self.subTest(path=label):
+        for (label, content_type, stream_factory), modern in itertools.product(
+                cases, (False, True)):
+            with self.subTest(path=label, modern=modern):
+                request = self._Request(*rpc(
+                    "tools/call", {"name": "mcp-acme__big", "arguments": {}}, modern))
                 gateway = load_tool_gateway({**GOOD, "GATEWAY_AUDIT_LOG": "",
                                              "GATEWAY_CONTENT_LOG": ""})
                 gateway.execute.surface.publish(
@@ -796,7 +819,7 @@ class ResponseBodyTests(unittest.TestCase):
                             lambda _p, _payload: {"decision": "allow", "reason": "ok"}), \
                             mock.patch.object(gateway.execute.discovery, "post", post), \
                             contextlib.redirect_stdout(io.StringIO()):
-                        response = asyncio.run(gateway.mcp(self._Request(req_body)))
+                        response = asyncio.run(gateway.mcp(request))
                     _cur, peak = tracemalloc.get_traced_memory()
                 finally:
                     tracemalloc.stop()
@@ -891,6 +914,273 @@ class ResponseBodyTests(unittest.TestCase):
         # Its reason, and not only its status: `_run`'s catch-all is a transport-error
         # too.
         self.assertIn(gateway.execute.MISSHAPEN, lines[0])
+
+
+class RevisionTests(unittest.TestCase):
+    """Both of the agent's MCP revisions through ``/mcp``, with ``execute`` and
+    ``outcomes`` real and only the control plane's answers and the dial stubbed: one
+    path to a call, two envelopes."""
+
+    TOKEN = "a" * 32
+    SANDBOX = "0123456789abcdef" * 2
+    RESULT: ClassVar = {"content": [{"type": "text", "text": "räk"}], "isError": False}
+    MARK = b'"resultType":"complete"'
+
+    class _Request(ResponseBodyTests._Request):
+        async def is_disconnected(self):
+            return False
+
+    def setUp(self):
+        self.gateway = load_tool_gateway({**GOOD, "GATEWAY_AUDIT_LOG": "",
+                                          "GATEWAY_CONTENT_LOG": ""})
+        tools = [{"name": "get_pr", "description": "Get.", "inputSchema": {
+            "type": "object", "properties": {
+                "owner": {"type": "string", "x-mcp-header": "owner"}}}}]
+        self.gateway.execute.surface.publish(
+            [{"server": "mcp-github", "auth": {"type": "none"},
+              "endpoint": {"port": 8082, "path": "/mcp"},
+              "tools": [{"tool": "get_pr", "action": "allow"}]}],
+            [{"server": "mcp-github", "status": "ok", "tools": tools}])
+        self.addCleanup(self.gateway.execute.surface.publish, [], [])
+        self.addCleanup(self.gateway.execute.held.clear)
+        self.answers: dict = {"authorize": {"decision": "allow", "reason": "ok"}}
+        self.asked: list = []
+        self.dialled: list = []
+        self.result: dict = self.RESULT
+        self.out = ""
+
+        def ask_control(path, payload):
+            self.asked.append((path, payload))
+            return self.answers[path.rsplit("/", 1)[-1]]
+
+        def post(_entry, message, deadline=None):
+            self.dialled.append(message["params"])
+            return {"jsonrpc": "2.0", "id": 1, "result": dict(self.result)}
+
+        for target, name, stand_in in (
+                (self.gateway.execute, "_ask_control", ask_control),
+                (self.gateway.execute.discovery, "post", post)):
+            patcher = mock.patch.object(target, name, stand_in)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def post(self, body: bytes, headers: dict | None = None):
+        # On a real worker thread, as deployed: a resume asks the loop whether its client
+        # is still there, which the stub that runs in place would deadlock on.
+        async def threadpool(fn, *args, **kwargs):
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                mock.patch.object(self.gateway, "run_in_threadpool", threadpool):
+            response = asyncio.run(self.gateway.mcp(self._Request(body, headers)))
+        self.out = out.getvalue()
+        return response
+
+    def call(self, modern: bool, name: str = "mcp-github__get_pr", **arguments):
+        return self.post(*rpc("tools/call", {"name": name, "arguments": arguments},
+                              modern))
+
+    def recorded_sha(self) -> str:
+        return re.search(r"sha256=([0-9a-f]{64})", self.out).group(1)
+
+    def bare(self, body: bytes, modern: bool) -> bytes:
+        """The result's bytes inside a reply, without the marker, which is asserted to be
+        there exactly once in the new revision and not at all in the others."""
+        self.assertEqual(body.count(b'"resultType"'), int(modern), body)
+        envelope = b'{"jsonrpc":"2.0","id":7,"result":'
+        self.assertTrue(body.startswith(envelope + b"{" + (self.MARK if modern else b"")),
+                        body)
+        result = body[len(envelope):-1]
+        if modern:
+            result = b"{" + result[1 + len(self.MARK):].removeprefix(b",")
+        return result
+
+    def test_the_same_call_reaches_the_executor_in_either(self):
+        seen = []
+
+        def call(*args):
+            seen.append(args[:4])
+            self.assertFalse(args[4]())
+            return {"content": [], "isError": False}
+
+        for modern in (False, True):
+            body, headers = rpc("tools/call", {"name": "mcp-github__get_pr",
+                                               "arguments": {"owner": "acme"}}, modern)
+            with mock.patch.object(self.gateway.execute, "call", call):
+                self.post(body, {**headers, "x-dockade-sandbox": self.SANDBOX})
+        self.assertEqual(seen, [("mcp-github__get_pr", {"owner": "acme"},
+                                 "172.30.0.5", self.SANDBOX)] * 2)
+
+    def test_a_decision_is_asked_the_same_way_in_either(self):
+        for modern in (False, True):
+            self.call(modern, owner="acme")
+        self.assertEqual(self.asked[0], self.asked[1])
+        # The digest a pin is bound to is of the schema with its annotation.
+        self.assertEqual(self.asked[1][1]["schema_digest"],
+                         self.gateway.execute._served_digest("mcp-github", "get_pr"))
+        self.assertEqual(self.dialled, [{"name": "get_pr",
+                                         "arguments": {"owner": "acme"}}] * 2)
+
+    def test_allow_deny_ask_and_resume_answer_in_both(self):
+        claim = {"ok": True, "server": "mcp-github", "tool": "get_pr",
+                 "args_json": "{}"}
+        cases = (
+            ("allow", {"authorize": {"decision": "allow", "reason": "ok"}},
+             "mcp-github__get_pr", {}, "räk", 1),
+            ("deny", {"authorize": {"decision": "deny", "reason": "no rule"}},
+             "mcp-github__get_pr", {}, "Denied: no rule.", 0),
+            ("ask", {"authorize": {"decision": "ask", "resume_token": self.TOKEN}},
+             "mcp-github__get_pr", {}, f"resume_token: {self.TOKEN}", 0),
+            ("resume", {"claim": claim}, "resume_tool_call",
+             {"resume_token": self.TOKEN}, "räk", 1))
+        for label, answers, name, arguments, said, dials in cases:
+            replies = []
+            for modern in (False, True):
+                with self.subTest(case=label, modern=modern):
+                    self.answers, self.dialled[:] = answers, []
+                    response = self.call(modern, name, **arguments)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(len(self.dialled), dials)
+                    replies.append(self.bare(response.body, modern))
+                    self.assertIn(said, replies[-1].decode())
+            self.assertEqual(replies[0], replies[1], label)
+
+    def test_the_recorded_hash_is_of_the_bytes_after_the_marker(self):
+        for result in (self.RESULT, {}, {**self.RESULT, "resultType": "complete"}):
+            for modern in (False, True):
+                with self.subTest(result=result, modern=modern):
+                    self.result = result
+                    sent = self.bare(self.call(modern).body, modern)
+                    self.assertEqual(hashlib.sha256(sent).hexdigest(),
+                                     self.recorded_sha())
+
+    def test_a_result_held_under_one_revision_is_released_under_the_other(self):
+        for held_modern in (False, True):
+            for result in (self.RESULT, {}):
+                with self.subTest(held_modern=held_modern, result=result):
+                    self.result, self.asked[:], self.dialled[:] = result, [], []
+                    self.answers = {
+                        "authorize": {"decision": "run_first", "run_first": True,
+                                      "resume_token": self.TOKEN,
+                                      "deadline": time.time() + 60, "grant_window": 60},
+                        "result": {"ok": True}}
+                    pending = self.call(held_modern)
+                    self.assertIn(b"resume_token: " + self.TOKEN.encode(),
+                                  self.bare(pending.body, held_modern))
+                    sha = self.asked[-1][1]["sha256"]
+                    self.answers = {"claim": {
+                        "ok": True, "run_first": True, "server": "mcp-github",
+                        "tool": "get_pr", "result_sha256": sha}}
+                    released = self.call(not held_modern, "resume_tool_call",
+                                         resume_token=self.TOKEN)
+                    sent = self.bare(released.body, not held_modern)
+                    self.assertEqual(json.loads(sent), result)
+                    self.assertEqual(hashlib.sha256(sent).hexdigest(), sha)
+                    self.assertEqual(self.recorded_sha(), sha)
+                    self.assertEqual(len(self.dialled), 1)
+
+    def test_the_handshakes_replies_are_unchanged(self):
+        # Whole bytes, headers a handshake client sends included.
+        tool = (b'{"name":"mcp-github__get_pr","description":"Get.","inputSchema":'
+                b'{"type":"object","properties":{"owner":{"type":"string",'
+                b'"x-mcp-header":"owner"}}}}')
+        natives = self.gateway.protocol.encode(self.gateway.surface.NATIVE_TOOLS)
+        head = b'{"jsonrpc":"2.0","id":7,'
+        cases = (
+            ("initialize", {"protocolVersion": "2025-03-26"},
+             head + b'"result":{"protocolVersion":"2025-03-26","capabilities":'
+             b'{"tools":{}},"serverInfo":{"name":"gateway","version":"0.1.0"}}}'),
+            ("ping", {}, head + b'"result":{}}'),
+            ("tools/list", {},
+             head + b'"result":{"tools":' + natives[:-1] + b"," + tool + b"]}}"),
+            ("tools/call", {"name": "mcp-github__get_pr"},
+             head + '"result":{"content":[{"type":"text","text":"räk"}],'
+             '"isError":false}}'.encode()),
+            ("server/discover", {},
+             head + b'"error":{"code":-32601,"message":'
+             b'"\'server/discover\' is not served here"}}'),
+            ("tools/call", {"name": "mcp-github__get_pr", "arguments": []},
+             head + b'"error":{"code":-32602,"message":'
+             b'"tools/call needs its arguments as an object"}}'))
+        for method, params, reply in cases:
+            for version in (None, "2025-06-18", "2025-11-25", "2099-01-01", "junk"):
+                with self.subTest(method=method, version=version):
+                    body, headers = rpc(method, params)
+                    if version is not None:
+                        headers["mcp-protocol-version"] = version
+                    response = self.post(body, headers)
+                    self.assertEqual((response.status_code, response.body), (200, reply))
+
+    def test_initialize_with_the_new_meta_is_still_the_handshake(self):
+        response = self.post(*rpc("initialize", {"protocolVersion": "2025-06-18"}, True))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body)["result"]["protocolVersion"],
+                         "2025-06-18")
+
+    def test_a_request_that_speaks_half_the_revision_runs_nothing(self):
+        params = {"name": "mcp-github__get_pr"}
+        _, headers = rpc("tools/call", params, True)
+        unversioned = {k: v for k, v in headers.items() if k != "mcp-protocol-version"}
+        cases = [("both keys, no version header", MODERN_META, unversioned, -32020),
+                 ("the header alone", None, headers, -32602)]
+        cases += [(f"{key} alone, no version header", {key: value}, unversioned, -32602)
+                  for key, value in MODERN_META.items()]
+        for label, meta, sent, code in cases:
+            with self.subTest(label):
+                body, _ = rpc("tools/call",
+                              params if meta is None else {**params, "_meta": meta})
+                response = self.post(body, sent)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(json.loads(response.body)["error"]["code"], code)
+        self.assertEqual((self.asked, self.dialled), ([], []))
+
+    def test_an_unserved_method_is_a_404_in_the_new_revision(self):
+        response = self.post(*rpc("ping", modern=True))
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(json.loads(response.body)["error"]["code"], -32601)
+
+    def test_discover_and_the_list_are_served_in_the_new_revision(self):
+        discovered = json.loads(self.post(*rpc("server/discover", modern=True)).body)
+        self.assertEqual(discovered["result"]["supportedVersions"][0], "2026-07-28")
+        listed = json.loads(self.post(*rpc("tools/list", modern=True)).body)["result"]
+        self.assertEqual([tool["name"] for tool in listed["tools"]],
+                         ["resume_tool_call", "withdraw_tool_call", "mcp-github__get_pr"])
+        self.assertEqual(listed["tools"][-1]["inputSchema"]["properties"],
+                         {"owner": {"type": "string"}})
+
+    def test_a_malformed_message_is_answered_the_same_in_either(self):
+        # Inside a 200 in both, which is the gateway's choice: the revision's transport
+        # page names no status for them.
+        body, headers = rpc("tools/call", {"name": "mcp-github__get_pr"}, True)
+        good = json.loads(body)
+        for label, message, code in (
+                ("batch", [good], -32600),
+                ("not an object", "x", -32600),
+                ("an id the reply cannot carry", {**good, "id": "\ud800"}, -32600),
+                ("no jsonrpc", {**good, "jsonrpc": "1.0"}, -32600),
+                ("no method", {**good, "method": None}, -32600),
+                ("arguments not an object", {**good, "params": {
+                    **good["params"], "arguments": [1]}}, -32602)):
+            sent = json.dumps(message).encode()
+            with self.subTest(label):
+                modern, handshake = self.post(sent, headers), None
+                if label != "arguments not an object":
+                    handshake = self.gateway.protocol.encode(
+                        self.gateway.protocol.handle(json.loads(sent), []))
+                    self.assertEqual(modern.body, handshake)
+                self.assertEqual(modern.status_code, 200)
+                self.assertEqual(json.loads(modern.body)["error"]["code"], code)
+        self.assertEqual((self.asked, self.dialled), ([], []))
+
+    def test_a_notification_is_a_202_with_no_body_in_either(self):
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                body, headers = rpc("notifications/cancelled", modern=modern)
+                message = json.loads(body)
+                del message["id"]
+                response = self.post(json.dumps(message).encode(), headers)
+                self.assertEqual((response.status_code, response.body), (202, None))
 
 
 class SandboxHeaderTests(unittest.TestCase):
@@ -1301,7 +1591,7 @@ class ResumeDisconnectTests(unittest.TestCase):
 
     TOKEN = "b" * 32
 
-    def _run_resume(self, disconnect_during_pause: bool):
+    def _run_resume(self, disconnect_during_pause: bool, modern: bool = False):
         gateway = load_tool_gateway(GOOD)
         gateway.execute.surface.publish(
             [{"server": "mcp-github", "auth": {"type": "none"},
@@ -1313,11 +1603,9 @@ class ResumeDisconnectTests(unittest.TestCase):
               "ruled_but_absent": [], "exposed_but_unruled": []}])
         gateway.execute.MAX_RESUME_WAIT = 10.0
         gateway.execute.RESUME_POLL_INTERVAL = 5.0
-        body = json.dumps(
-            {"jsonrpc": "2.0", "id": 11, "method": "tools/call",
-             "params": {"name": "resume_tool_call",
-                        "arguments": {"resume_token": self.TOKEN,
-                                      "wait_seconds": 10}}}).encode()
+        body, headers = rpc("tools/call", {
+            "name": "resume_tool_call",
+            "arguments": {"resume_token": self.TOKEN, "wait_seconds": 10}}, modern)
         seen, called, recorded = [], [], []
         loop_threads, worker_threads = [], []
         state = {"gone": False}
@@ -1326,7 +1614,7 @@ class ResumeDisconnectTests(unittest.TestCase):
             client = type("Peer", (), {"host": "172.30.0.5"})()
 
             def __init__(self):
-                self.headers: dict = {}
+                self.headers = headers
 
             async def stream(self):
                 yield body
@@ -1378,18 +1666,20 @@ class ResumeDisconnectTests(unittest.TestCase):
         return response, seen, called, recorded
 
     def test_disconnect_after_first_claim_stops_before_approval(self):
-        response, seen, called, recorded = self._run_resume(
-            disconnect_during_pause=True)
-        self.assertEqual(response.status_code, 200)
-        result = json.loads(response.body)["result"]
-        self.assertFalse(result["isError"])
-        self.assertEqual(
-            result["content"][0]["text"],
-            f"The client disconnected, so this resume claimed nothing and "
-            f"nothing about {self.TOKEN} changed.")
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(called, [])
-        self.assertEqual(recorded, [])
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                response, seen, called, recorded = self._run_resume(
+                    disconnect_during_pause=True, modern=modern)
+                self.assertEqual(response.status_code, 200)
+                result = json.loads(response.body)["result"]
+                self.assertFalse(result["isError"])
+                self.assertEqual(
+                    result["content"][0]["text"],
+                    f"The client disconnected, so this resume claimed nothing and "
+                    f"nothing about {self.TOKEN} changed.")
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(called, [])
+                self.assertEqual(recorded, [])
 
     def test_connected_request_runs_approved_call_and_returns_result(self):
         response, seen, called, recorded = self._run_resume(

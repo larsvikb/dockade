@@ -475,6 +475,15 @@ def load_protocol() -> types.ModuleType:
     return _load("dockade_protocol", "tool-gateway/protocol.py")
 
 
+def load_agent_modern() -> types.ModuleType:
+    """The 2026-07-28 half of the agent's wire. Stateless like ``load_protocol``'s; its
+    ``protocol`` and ``modern`` are the plain-name imports it holds."""
+    pkg_dir = str(ROOT / "tool-gateway")
+    if pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
+    return _load("dockade_agent_modern", "tool-gateway/agent_modern.py")
+
+
 def load_tool_gateway(env: dict[str, str] | None = None) -> types.ModuleType:
     """The MCP gateway, with its bind-guard environment applied at import.
 

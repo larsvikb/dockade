@@ -8,14 +8,20 @@ returns the message to send back. It opens no socket, reads no policy and dials
 nothing, which is what lets the whole surface be tested without a server, a control
 plane or a network.
 
+WHAT IS SERVED TO WHOM. This module answers the handshake revisions
+(``PROTOCOL_VERSIONS``): a client that opens with `initialize`, and every request that
+does not ask for revision 2026-07-28. One that does is `agent_modern.py`'s, which checks
+what that revision requires and hands `tools/list` and `tools/call` back to ``handle``.
+
 STATELESS, and that is a choice with consequences worth stating. No `Mcp-Session-Id`
 is issued, so there is no session table to grow, nothing to expire and nothing an
 agent can hold across a restart — the transport permits this, and every question this
 gateway answers is already answered from the control plane or from the last reconcile
 rather than from what a particular client said earlier. The one thing it costs is the
 server→client stream: `notifications/tools/list_changed` needs a channel this shape
-does not have, so the `listChanged` capability is NOT advertised. Advertising a
-capability that is never delivered is worse than a client polling.
+does not have. In 2026-07-28 it would travel on the reply to a `subscriptions/listen`
+request, which is not served. So the `listChanged` capability is advertised in NEITHER.
+Advertising a capability that is never delivered is worse than a client polling.
 
 What is deliberately absent from the served surface, because each is a way in rather
 than a missing feature: no `resources/*` and no `prompts/*` (the gateway brokers tool
@@ -28,9 +34,9 @@ from __future__ import annotations
 
 import json
 
-#: Protocol revisions this gateway will speak, newest first. Negotiation is: echo what
-#: the client asked for if it is one of these, otherwise answer with the newest and let
-#: the client decide whether it can live with that — which is what the spec asks a
+#: The handshake revisions this gateway will speak, newest first. Negotiation is: echo
+#: what the client asked for if it is one of these, otherwise answer with the newest and
+#: let the client decide whether it can live with that — which is what the spec asks a
 #: server to do, and it fails in the safe direction, since a client that cannot is
 #: expected to disconnect rather than proceed on an assumption.
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -63,20 +69,32 @@ class EncodedResult:
     ``result`` None, since nothing on that path reads the dict). ``protocol.handle``
     passes it through untouched, and ``protocol.encode`` splices ``wire`` verbatim into
     the JSON-RPC response envelope instead of re-encoding the dict, so the hash
-    ``outcomes.record`` writes over ``wire`` is of the bytes the agent receives by
-    construction. A plain class rather than a ``NamedTuple`` so it cannot be silently
-    serialized as a JSON array if it ever reaches ``json.dumps``."""
+    ``outcomes.record`` writes over ``wire`` is of bytes the agent receives by
+    construction. ``lead`` holds members written ahead of ``wire``'s own, outside that
+    hash: 2026-07-28's `resultType` (`agent_modern.py`). A plain class rather than a
+    ``NamedTuple`` so it cannot be silently serialized as a JSON array if it ever reaches
+    ``json.dumps``."""
 
-    __slots__ = ("result", "wire")
+    __slots__ = ("lead", "result", "wire")
 
-    def __init__(self, result: dict | None, wire: bytes):
+    def __init__(self, result: dict | None, wire: bytes, lead: dict | None = None):
         self.result = result
         self.wire = wire
+        self.lead = lead
+
+    def parts(self) -> list[bytes | memoryview]:
+        """The result as it goes out, in pieces that do not copy ``wire``."""
+        if not self.lead:
+            return [self.wire]
+        lead = encode(self.lead)[:-1]
+        if self.wire == b"{}":
+            return [lead, b"}"]
+        return [lead, b",", memoryview(self.wire)[1:]]
 
 
-def _splice_result(message: dict, wire: bytes) -> bytes:
+def _splice_result(message: dict, carried: EncodedResult) -> bytes:
     """Serialize response dict ``message`` with its ``"result"`` value replaced by
-    ``wire`` verbatim, preserving ``message``'s key order and compact separators."""
+    ``carried``'s bytes, preserving ``message``'s key order and compact separators."""
     parts = [b"{"]
     first = True
     for key, value in message.items():
@@ -85,7 +103,7 @@ def _splice_result(message: dict, wire: bytes) -> bytes:
         first = False
         parts.append(encode(key))
         parts.append(b":")
-        parts.append(wire if key == "result" else encode(value))
+        parts.extend(carried.parts() if key == "result" else [encode(value)])
     parts.append(b"}")
     return b"".join(parts)
 
@@ -97,23 +115,31 @@ def encode(message: object) -> bytes:
     (returning an ``EncodedResult`` whose bytes also feed ``outcomes.record`` and
     ``held.Held``), and ``app.py`` sends every response through it; when ``message``
     is a response dict whose ``result`` is an ``EncodedResult``, those bytes are
-    spliced verbatim into the envelope so the recorded hash is of bytes the agent
-    received by construction. Raises ``ValueError`` on NaN or infinity, which JSON
-    cannot carry, and ``UnicodeEncodeError`` on a lone surrogate, which UTF-8 cannot."""
+    spliced verbatim into the envelope, after any ``lead``, so the recorded hash is of
+    bytes the agent received by construction. Raises ``ValueError`` on NaN or infinity,
+    which JSON cannot carry, and ``UnicodeEncodeError`` on a lone surrogate, which UTF-8
+    cannot."""
     if isinstance(message, dict):
         result = message.get("result")
         if isinstance(result, EncodedResult):
-            return _splice_result(message, result.wire)
+            return _splice_result(message, result)
     return json.dumps(message, ensure_ascii=False, allow_nan=False,
                       separators=(",", ":")).encode("utf-8")
 
 
-def _result(message_id, result: dict | EncodedResult) -> dict:
-    return {"jsonrpc": "2.0", "id": message_id, "result": result}
+def result(message_id, value: dict | EncodedResult) -> dict:
+    return {"jsonrpc": "2.0", "id": message_id, "result": value}
 
 
-def _error(message_id, code: int, text: str) -> dict:
-    return {"jsonrpc": "2.0", "id": message_id, "error": {"code": code, "message": text}}
+def error(message_id, code: int, text: str, data: dict | None = None) -> dict:
+    detail = {"code": code, "message": text}
+    if data is not None:
+        detail["data"] = data
+    return {"jsonrpc": "2.0", "id": message_id, "error": detail}
+
+
+def not_served(message_id, method: str) -> dict:
+    return error(message_id, METHOD_NOT_FOUND, f"{method!r} is not served here")
 
 
 def parse_error() -> dict:
@@ -122,12 +148,42 @@ def parse_error() -> dict:
     Separate from ``handle`` because there is nothing to hand it: the id lives inside
     the message that could not be parsed, so the reply carries a null one. This is the
     one response whose id is null by necessity rather than by choice."""
-    return _error(None, PARSE_ERROR, "request body is not valid JSON")
+    return error(None, PARSE_ERROR, "request body is not valid JSON")
 
 
 def negotiate(requested: object) -> str:
     """The protocol revision to answer `initialize` with."""
     return requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+
+
+def malformed(message: object) -> dict | None:
+    """The refusal of a message that is not JSON-RPC, or None if it is. Asked first in
+    either revision, and answered inside a 200 in both: the gateway's choice."""
+    if isinstance(message, list):
+        # Batching was removed in the 2025-06-18 revision, and supporting it would mean
+        # deciding what a partial failure inside a batch means for a surface where one
+        # member can be a governed side effect. Refused rather than unpacked.
+        return error(None, INVALID_REQUEST, "JSON-RPC batches are not accepted")
+    if not isinstance(message, dict):
+        return error(None, INVALID_REQUEST, "a JSON-RPC message is an object")
+
+    if "id" in message:
+        # Checked before every branch that echoes it, the `jsonrpc` check below among
+        # them. An id `encode` refuses (NaN, an infinity, a lone surrogate, anywhere in
+        # it) would let a tool run and be recorded `ok`, then fail the reply with a 500.
+        # Any exception, so no id can 500. Only the id is checked because it is the one
+        # value echoed raw from here; a method or tool name goes back through repr.
+        try:
+            encode(message["id"])
+        except Exception:  # noqa: BLE001 — every refusal answers
+            return error(None, INVALID_REQUEST,
+                         "a JSON-RPC id must encode as strict JSON in UTF-8")
+
+    method = message.get("method")
+    if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+        return error(message.get("id"), INVALID_REQUEST,
+                     "a JSON-RPC message needs jsonrpc=\"2.0\" and a method")
+    return None
 
 
 def handle(message: object, listing: list[dict], execute=None) -> dict | None:
@@ -149,42 +205,22 @@ def handle(message: object, listing: list[dict], execute=None) -> dict | None:
     is something to ignore, and an error carrying the id it does not have would be
     malformed twice over.
 
-    Every other refusal is a JSON-RPC error inside a 200, not an HTTP status. A client
-    should never have to read a transport code to learn what the protocol said — the
-    same rule the control plane's ``/authorize`` follows for the same reason."""
-    if isinstance(message, list):
-        # Batching was removed in the 2025-06-18 revision, and supporting it would mean
-        # deciding what a partial failure inside a batch means for a surface where one
-        # member can be a governed side effect. Refused rather than unpacked.
-        return _error(None, INVALID_REQUEST, "JSON-RPC batches are not accepted")
-    if not isinstance(message, dict):
-        return _error(None, INVALID_REQUEST, "a JSON-RPC message is an object")
-
-    if "id" in message:
-        # Checked before every branch that echoes it, the `jsonrpc` check below among
-        # them. An id `encode` refuses (NaN, an infinity, a lone surrogate, anywhere in it) would let a
-        # tool run and be recorded `ok`, then fail the reply with a 500. Any exception,
-        # so no id can 500. Only the id is checked because it is the one value echoed
-        # raw; a method or tool name goes back through repr.
-        try:
-            encode(message["id"])
-        except Exception:  # noqa: BLE001 — every refusal answers
-            return _error(None, INVALID_REQUEST,
-                          "a JSON-RPC id must encode as strict JSON in UTF-8")
-
-    method = message.get("method")
-    if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
-        return _error(message.get("id"), INVALID_REQUEST,
-                      "a JSON-RPC message needs jsonrpc=\"2.0\" and a method")
+    Every other refusal from here is a JSON-RPC error inside a 200, not an HTTP status.
+    A client should never have to read a transport code to learn what the protocol said —
+    the same rule the control plane's ``/authorize`` follows for the same reason.
+    (2026-07-28 gives some refusals a status; `agent_modern.py` makes those.)"""
+    refused = malformed(message)
+    if refused is not None:
+        return refused
     if "id" not in message:
         return None
 
-    message_id = message["id"]
+    message_id, method = message["id"], message["method"]
     params = message.get("params")
     params = params if isinstance(params, dict) else {}
 
     if method == "initialize":
-        return _result(message_id, {
+        return result(message_id, {
             "protocolVersion": negotiate(params.get("protocolVersion")),
             # `tools` and nothing else. The empty object is the honest shape: tools are
             # served, and none of the optional sub-capabilities is — see the module
@@ -193,25 +229,25 @@ def handle(message: object, listing: list[dict], execute=None) -> dict | None:
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}})
 
     if method == "ping":
-        return _result(message_id, {})
+        return result(message_id, {})
 
     if method == "tools/list":
         # No `nextCursor`, which is how this transport says "that was all of them". The
         # list is one server's worth of curated entries held in memory; paginating it
         # would add a cursor whose only job is to be discarded.
-        return _result(message_id, {"tools": listing})
+        return result(message_id, {"tools": listing})
 
     if method == "tools/call":
         if execute is None:
             # Answered as an error rather than as a result with `isError`, because the
             # two mean different things to an agent: a result says the call ran and
             # failed, and with no executor nothing ran and nothing could.
-            return _error(message_id, INTERNAL_ERROR,
-                          "this gateway presents tools but does not execute them yet")
+            return error(message_id, INTERNAL_ERROR,
+                         "this gateway presents tools but does not execute them yet")
         name = params.get("name")
         if not isinstance(name, str) or not name:
-            return _error(message_id, INVALID_PARAMS,
-                          "tools/call needs a tool name")
+            return error(message_id, INVALID_PARAMS,
+                         "tools/call needs a tool name")
         arguments = params.get("arguments")
         # Settled HERE, before anything decides the call: the value the executor gets is
         # the one the approval card shows and the one the server is sent, so no later
@@ -221,12 +257,12 @@ def handle(message: object, listing: list[dict], execute=None) -> dict | None:
         if arguments is None:
             arguments = {}
         elif not isinstance(arguments, dict):
-            return _error(message_id, INVALID_PARAMS,
-                          "tools/call needs its arguments as an object")
+            return error(message_id, INVALID_PARAMS,
+                         "tools/call needs its arguments as an object")
         # A JSON-RPC error is reserved for a malformed REQUEST. Everything the executor
         # decides — a deny, an unknown tool, an unreachable server — comes back as a
         # result, because each carries a reason the agent can act on and an error
         # carries none it can use.
-        return _result(message_id, execute(name, arguments))
+        return result(message_id, execute(name, arguments))
 
-    return _error(message_id, METHOD_NOT_FOUND, f"{method!r} is not served here")
+    return not_served(message_id, method)

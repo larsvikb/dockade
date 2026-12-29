@@ -828,6 +828,8 @@ dockade/
     app.py                  #   the bind guard, liveness, and the agent's MCP endpoint
     gateway_settings.py     #   the numeric settings, each checked against its range at start
     protocol.py             #   the MCP wire: JSON-RPC in, JSON-RPC out, no I/O
+    agent_modern.py         #   the same wire for a client on MCP revision 2026-07-28
+    modern.py               #   that revision's names and header value encoding
     surface.py              #   which tools the agent is shown, and under what name
     execute.py              #   authorize, then run tool calls
     held.py                 #   results of calls run before their card, held until a human answers

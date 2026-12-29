@@ -60,7 +60,8 @@ while execution is the boundary — so the half that cannot grant shipped first 
 probed by hand (`make gateway-tools`, which dials the listener from a throwaway
 container on `sandbox-net`, the agent's own position). `tool-gateway/surface.py` decides
 what is shown, `tool-gateway/execute.py` decides what runs, and
-`tool-gateway/protocol.py` holds the wire with no I/O at all. The sandbox was pointed at
+`tool-gateway/protocol.py` holds the wire with no I/O at all, as does
+`tool-gateway/agent_modern.py` for the newer revision. The sandbox was pointed at
 it last, deliberately: a tool surface offered before it works misleads the agent about
 its own capability, which is the same objection that rules out a runtime probe in the
 launcher.
@@ -127,15 +128,52 @@ call has four timers, and the one that bites defaults to ~28 hours") is caught o
 once it closes the socket.
 
 **Every decision reaches the agent as a RESULT, not a protocol error**, generalising what
-`DESIGN.md` already required of the pending answer. Only a malformed request — no tool
-name, or arguments that are not an object — gets a JSON-RPC error, since nothing decided
-it. An agent can act on a result — read the reason, do something else, come back —
-where an error is something it records as a failed call, carrying nothing it can use.
+`DESIGN.md` already required of the pending answer. Only a request refused before
+anything decided it gets a JSON-RPC error: a malformed one (no tool name, or arguments
+that are not an object), or one that revision 2026-07-28 turns away (below). An agent
+can act on a result — read the reason, do something else, come back — where an error is
+something it records as a failed call, carrying nothing it can use.
 The corollary is that the text has to carry
 the distinction the agent needs: a `deny` says whether retrying can help, a pending ask
 says come back with the same token, and a `denied`/`expired`/`spent` approval says the
 matter is final. An agent that cannot tell a refusal from a delay retries one forever,
 and that is a property of the wording rather than of the protocol.
+
+## Two revisions, one path to a call
+
+**The gateway serves the handshake revisions and 2026-07-28 on one endpoint, and the
+request says which.** `agent_modern.selected` reads it from the request alone, so nothing
+is remembered between requests in either. `agent_modern.py` checks what the newer
+revision requires, then hands the list and the call to `protocol.handle` with the same
+executor: a second path to `execute.call` would be a second place for policy, asks and
+audit to differ. Its refusals carry the HTTP statuses the revision gives them; a
+handshake client still gets every JSON-RPC refusal inside a 200. So does either client
+whose message is not JSON-RPC at all (a batch, a bad id): the revision's transport page
+names no status for that, and one answer for both is the gateway's choice.
+
+**`resultType` is the gateway's own word, outside the recorded bytes.** Every result in
+the newer revision says `complete`, a deny and a pending ask included, since a held call
+is finished here and resumed by a call of its own. `execute._run` drops the one a server
+sent before it records the result, and the reply writes the gateway's ahead of the
+recorded bytes. So a reply never holds two, and the hash of a result does not depend on
+the revision: one held under one can be released under the other. This is the one way a
+handshake client's replies changed: it no longer sees a server's `resultType`, whose
+absence means `complete`. It also means that a server's `input_required`, a request for
+more before the call can finish, reaches the agent as `complete` and is recorded `ok`.
+Judging that word belongs to the gateway's upstream half, which does not do so yet
+(registry task 395).
+
+**The newer revision's list leaves out `x-mcp-header`.** A server marks an argument with
+it so that the client repeats the value in an `Mcp-Param-*` header, for a router between
+the two to read. Nothing routes between the agent and the gateway, so the mark would only
+put arguments in headers, and oblige the gateway to hold each to the body. Only the list
+served there drops it: a handshake client ignores it, and `surface.served_schema`, which
+a pin's digest is taken from, keeps what the server published.
+
+**The list is served as never fresh and private** (`ttlMs` 0, `cacheScope` `private`).
+It follows policy, which an operator can change at any moment, so no lifetime can be
+promised for it. That a client lists again on 0 is not a given (`NOTES.md` → "Which MCP
+revision each agent CLI speaks, and what it does with 2026-07-28").
 
 ## What the tool list carries
 

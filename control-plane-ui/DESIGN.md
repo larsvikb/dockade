@@ -257,6 +257,13 @@ keeps distinct — a stale **policy** table is worse than a stale decisions one,
 misstates what is currently allowed before an operator decides a hold. Details in
 `audit.js` and `egress-rules.js`, the two polls.
 
+Two reads of one table can be out at once, a poll and the re-read after a revoke say, and
+the older can answer last. Every table but the decisions drops such an answer, success or
+failure, or a rule just revoked would come back on screen (`answerOrder`, in
+`ui-common/list-status.js`). It drops by order of answers, only once a later-asked read
+has been answered: keeping only the latest asked would freeze a table, with no stale
+line, whenever answers took longer than the poll interval.
+
 **The frontend's own tests.** `tests/test_control_plane_ui_js.py` runs the pure helpers
 under `node` (skipped when node is absent, the way `make lint` skips a missing linter)
 and asserts in Python, so failures read like the rest of `tests/`. What each helper
@@ -336,7 +343,9 @@ the title and tab badges, the saturation banner: its levels, its decay by the
 clock, and what Dismiss sends and shows when the acknowledgement is recorded, recorded
 short or refused; and each list's stale vs failed views, for the decisions, policy,
 repo rules, live leases, live repo leases, tool rules and pins: a failed first read, a failed refresh that keeps its
-rows, and the good read that clears the warning; and the decisions' outage line and
+rows, and the good read that clears the warning; an answer a later read overtook,
+dropped, for those lists but the decisions and for the servers and the inventory;
+and the decisions' outage line and
 rows: the fail-closed denial's row marked in the folded view and in the record, and the
 line counting its requests, gone on a record page that has none. For tool rules the
 good read is tested only after a failed refresh, as with nothing loaded there is no

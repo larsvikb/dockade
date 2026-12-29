@@ -821,7 +821,8 @@ dockade/
                             #   and peer checks a UI starts with
     escape.js               #   non-ASCII spelled `\uXXXX`, as JSON writes it, and the
                             #   hidden-character set both pages spell
-    list-status.js          #   empty, stale or not yet loaded: one decision, one renderer
+    list-status.js          #   empty, stale or not yet loaded: one decision, one renderer;
+                            #   and which of a list's overlapping reads is used
     time.js                 #   timestamps as the page shows them
   tool-gateway/             # MCP GATEWAY — governed tool capability; Claude's `--mcp-config` points at it
     Dockerfile              #   FastAPI + uvicorn; triple-homed, no egress leg

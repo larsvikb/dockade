@@ -10,7 +10,7 @@
  */
 import { escapeNonAscii } from "./escape.js";
 import { leaseCountdown, leaseRemaining } from "./leases.js";
-import { renderListStatus } from "./list-status.js";
+import { answerOrder, renderListStatus } from "./list-status.js";
 import { toolPinsStatus, toolRulesStatus } from "./status.js";
 import { fmtStamp, tsSeconds } from "./time.js";
 
@@ -641,6 +641,7 @@ export function mountMcp() {
 let serversBody, serversEmpty, serverForm, serverName, serverAuth, serverHeader,
     serverTemplate, serverPort, serverPath, serverPreviewEl, serverAdd, serverCancel;
 let serversFailed = false;
+const askServers = answerOrder();
 const serversByName = new Map();
 // The server being edited, or null for the register form. The same form for both,
 // for the reason the egress rule form is shared: same fields, same checks.
@@ -758,15 +759,19 @@ function renderServers(rows) {
 }
 
 export async function refreshServers() {
+  const overtaken = askServers();
   try {
     const res = await fetch("/api/mcp/servers");
     // `res.ok` first, for the reason refreshRules checks it: a 4xx body that parses
     // would render as an empty but SUCCESSFUL list — "no servers registered" is a
     // sentence this page must not say when it simply failed to ask.
     if (!res.ok) throw new Error(String(res.status));
+    const rows = await res.json();
+    if (overtaken()) return;
     serversFailed = false;
-    renderServers(await res.json());
+    renderServers(rows);
   } catch (e) {
+    if (overtaken()) return;
     serversFailed = true;
     renderServers([...serversByName.values()]);
   }
@@ -774,7 +779,8 @@ export async function refreshServers() {
 
 // The current state of one server, fetched rather than remembered: the list is not
 // polled, so what this page holds may predate a change made in another tab, and an
-// edit made against the old copy is refused.
+// edit made against the old copy is refused. When a later read overtook this one,
+// what stands is that read's answer or failure, the newer of the two.
 // Null, after an alert, when the list could not be fetched or the server is gone.
 async function freshServer(server) {
   await refreshServers();
@@ -952,9 +958,11 @@ let toolRulesBody, toolRulesEmpty, toolRuleForm, toolRuleServer, toolRuleTool,
 let toolRules = [];
 let toolRulesById = new Map();
 let toolRulesFailed = false;
+const askToolRules = answerOrder();
 let toolRulesLoaded = false;
 let inventory = {};
 let inventoryFailed = false;
+const askInventory = answerOrder();
 const inventoryListeners = new Set();
 
 export function serverCredentialState(server, nowMs) {
@@ -1161,16 +1169,20 @@ function renderToolRules() {
 }
 
 export async function refreshToolRules() {
+  const overtaken = askToolRules();
   try {
     const res = await fetch("/api/mcp/rules");
     // `res.ok` first, for the reason refreshRules checks it: a 4xx body that parsed
     // would render as an empty but SUCCESSFUL policy — and an empty tool policy is a
     // sentence meaning "everything is denied", which must not be said on a failure.
     if (!res.ok) throw new Error(String(res.status));
-    toolRules = await res.json();
+    const rows = await res.json();
+    if (overtaken()) return;
+    toolRules = rows;
     toolRulesFailed = false;
     toolRulesLoaded = true;
   } catch (e) {
+    if (overtaken()) return;
     // Keeps the rows and SAYS SO. A tool-policy table that quietly stops refreshing
     // misstates what the gateway is letting through, which is the one question this
     // view exists to answer.
@@ -1183,12 +1195,16 @@ export async function refreshToolRules() {
 }
 
 export async function refreshInventory() {
+  const overtaken = askInventory();
   try {
     const res = await fetch("/api/mcp/inventory");
     if (!res.ok) throw new Error(String(res.status));
-    inventory = await res.json();
+    const answer = await res.json();
+    if (overtaken()) return;
+    inventory = answer;
     inventoryFailed = false;
   } catch (e) {
+    if (overtaken()) return;
     // The last picture stands. Unlike the rules above, nothing here decides
     // anything — the inventory only adds context — so a failed poll costs accuracy
     // in the picker and in the "exposed" column. The NOTE is where that is said;
@@ -1361,6 +1377,7 @@ let toolPinsBody, toolPinsEmpty, toolPinCountEl;
 let toolPins = [];
 let toolPinsById = new Map();
 let toolPinsFailed = false;
+const askToolPins = answerOrder();
 let toolPinsLoaded = false;
 function renderToolPins(rows) {
   toolPinsById = new Map(rows.map(r => [String(r.id), r]));
@@ -1450,16 +1467,20 @@ export function updatePinCountdowns() {
 }
 
 export async function refreshToolPins() {
+  const overtaken = askToolPins();
   try {
     const res = await fetch("/api/mcp/pins");
     // `res.ok` first, as for the rules: a refused poll rendered as an empty list
     // would say no call is answered without a card, which is the one thing a
     // failure must not say.
     if (!res.ok) throw new Error(String(res.status));
-    toolPins = await res.json();
+    const rows = await res.json();
+    if (overtaken()) return;
+    toolPins = rows;
     toolPinsFailed = false;
     toolPinsLoaded = true;
   } catch (e) {
+    if (overtaken()) return;
     toolPinsFailed = true;
   }
   renderToolPins(toolPins);

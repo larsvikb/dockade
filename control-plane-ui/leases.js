@@ -12,7 +12,7 @@
 import { refreshAudit } from "./audit.js";
 import { html, setHtml } from "./dom.js";
 import { COUNTDOWN_URGENT_S } from "./holds.js";
-import { renderListStatus } from "./list-status.js";
+import { answerOrder, renderListStatus } from "./list-status.js";
 import { shortActor } from "./provenance.js";
 import { leasesStatus } from "./status.js";
 import { durationWords } from "./time.js";
@@ -160,6 +160,7 @@ let leasesEl, leasesTableEl, leasesEmptyEl, leasesCountEl;
 // while the other succeeds is a state the page has to be able to describe.
 let leasesLoaded = false;
 let leasesFailed = false;
+const askLeases = answerOrder();
 let leasesById = new Map();
 // Which lease groups the operator has opened, by (class, domain) key. Outside the
 // render deliberately — see the toggle handler — and pruned to the live groups on
@@ -172,6 +173,7 @@ function renderLeasesStatus(rowCount) {
 
 export async function refreshLeases() {
   let rows, groups;
+  const overtaken = askLeases();
   try {
     const res = await fetch("/api/egress/leases");
     // Checked like the rules poll: a 4xx body reaching .json() either throws
@@ -179,6 +181,7 @@ export async function refreshLeases() {
     // leased", which is the reassuring reading and the wrong one.
     if (!res.ok) throw new Error(String(res.status));
     rows = await res.json();
+    if (overtaken()) return;
     groups = groupLeases(rows);
     // Inside the try, and before anything below the catch: a render that throws
     // (`html` refusing a value) is a failed refresh like any other, and leaves the
@@ -209,6 +212,7 @@ export async function refreshLeases() {
       return html`${summary}${g.leases.map(r => leaseRow(r, true, g.key, open))}`;
     })}`);
   } catch (e) {
+    if (overtaken()) return;
     // Keeps the rows and says so, rather than blanking a table whose whole subject
     // is what is in force at this moment — an empty one would read as "nothing is
     // granted" when what happened is that we stopped being able to tell.

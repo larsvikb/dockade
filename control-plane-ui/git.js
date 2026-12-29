@@ -14,7 +14,7 @@ import { refreshAudit } from "./audit.js";
 import { html, setHtml } from "./dom.js";
 import { allowDecidesNothing, markPolicyUnseen } from "./egress-rules.js";
 import { leaseCountdown, leaseRemaining } from "./leases.js";
-import { renderListStatus } from "./list-status.js";
+import { answerOrder, renderListStatus } from "./list-status.js";
 import { shortActor } from "./provenance.js";
 import { repoLeasesStatus, repoRulesStatus } from "./status.js";
 import { fmtStamp } from "./time.js";
@@ -94,6 +94,7 @@ let repoRulesEl, repoRulesEmptyEl, repoRulesCountEl,
 let repoPolicySig = null;
 let repoRulesLoaded = false;
 let repoRulesFailed = false;
+const askRepoRules = answerOrder();
 let repoRulesById = new Map();
 let repoRuleNotice = null;
 let clientClasses = [];
@@ -101,6 +102,7 @@ let configState = "pending";
 
 let repoLeasesLoaded = false;
 let repoLeasesFailed = false;
+const askRepoLeases = answerOrder();
 let repoLeasesById = new Map();
 
 function renderRepoRulesStatus(rowCount) {
@@ -165,10 +167,12 @@ export function receiveRepoClientClasses(answered, classes) {
 
 export async function refreshRepoRules() {
   let rows;
+  const overtaken = askRepoRules();
   try {
     const res = await fetch("/api/git/rules");
     if (!res.ok) throw new Error(String(res.status));
     rows = await res.json();
+    if (overtaken()) return;
     setHtml(repoRulesEl, html`${rows.map(r => {
       const wild = (r.pattern || "").endsWith("/*");
       return html`<tr>
@@ -182,6 +186,7 @@ export async function refreshRepoRules() {
                 data-repo-rule="${String(r.id)}">revoke</button></td></tr>`;
     })}`);
   } catch (e) {
+    if (overtaken()) return;
     repoRulesFailed = true;
     renderRepoRulesStatus(repoRulesEl.rows.length);
     return;
@@ -202,10 +207,12 @@ export async function refreshRepoRules() {
 
 export async function refreshRepoLeases() {
   let rows;
+  const overtaken = askRepoLeases();
   try {
     const res = await fetch("/api/git/leases");
     if (!res.ok) throw new Error(String(res.status));
     rows = await res.json();
+    if (overtaken()) return;
     const now = Date.now();
     setHtml(repoLeasesEl, html`${rows.map(r => {
       const cd = leaseCountdown(leaseRemaining(r.expires_at, now));
@@ -220,6 +227,7 @@ export async function refreshRepoLeases() {
                 data-repo-lease="${String(r.id)}">revoke</button></td></tr>`;
     })}`);
   } catch (e) {
+    if (overtaken()) return;
     repoLeasesFailed = true;
     renderRepoLeasesStatus(repoLeasesEl.rows.length);
     return;

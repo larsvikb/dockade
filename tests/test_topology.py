@@ -6314,6 +6314,85 @@ esac
             run.stderr)
 
 
+class ProbeRunningCheckTests(_MakeRun):
+    """``mcp-tools`` and ``gateway-tools`` each ask ``docker ps`` whether the container
+    they probe is running. The stub ``docker`` lists the names a test gives, then about
+    1 MiB of others when asked to, built there because Linux caps an environment
+    variable at 128 KiB; a write cut off by a reader that left ends it by SIGPIPE, as it
+    ends docker. ``run`` leaves a marker, so a test sees whether the probe started."""
+
+    #: Each target's arguments, its container, and what it says when that is absent.
+    TARGETS = (
+        (("mcp-tools", "SERVER=acme"), "mcp-acme",
+         "mcp-tools: mcp-acme is not running — make mcp-up SERVER=acme\n"),
+        (("gateway-tools",), "tool-gateway",
+         "gateway-tools: tool-gateway is not running — make up\n"),
+    )
+
+    def setUp(self):
+        super().setUp()
+        self.marker = self.tmp / "probe-ran"
+        stub = self.tmp / "bin"
+        stub.mkdir()
+        (stub / "docker").write_text(r"""#!/bin/bash
+case "$1" in
+  ps)
+    [ "$*" = "ps --format {{.Names}}" ] || { echo "unexpected docker call: $*" >&2; exit 99; }
+    if [ -n "$STUB_PS_FAIL" ]; then echo "stub: no daemon" >&2; exit 1; fi
+    printf '%s\n' "$STUB_PS_NAME" || exit 1
+    if [ -n "$STUB_PS_PAD" ]; then
+      pad=$'widgets-padding-padding-padding-padding-padding-padding-padding\n'
+      for _ in {1..14}; do pad+=$pad; done
+      printf '%s' "$pad" || exit 1
+    fi
+    ;;
+  inspect) echo 172.28.0.42;;
+  run)
+    : > "$STUB_MARKER"
+    echo 'data: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+    ;;
+  *) echo "unexpected docker call: $*" >&2; exit 99;;
+esac
+""")
+        (stub / "docker").chmod(0o755)
+        self.path = f"{stub}{os.pathsep}{os.environ['PATH']}"
+
+    def probe(self, args: tuple[str, ...], name: str, *, pad: bool = False,
+              fail: bool = False) -> subprocess.CompletedProcess[str]:
+        self.marker.unlink(missing_ok=True)
+        run = self.make(*args, path=self.path,
+                        env={"STUB_PS_NAME": name, "STUB_PS_PAD": "1" if pad else "",
+                             "STUB_PS_FAIL": "1" if fail else "",
+                             "STUB_MARKER": str(self.marker)},
+                        unset=("RAW", "MCP_RAW", "MCP_PORT", "MCP_PATH"))
+        self.assertNotIn("command not found", run.stderr)
+        return run
+
+    def test_a_container_listed_before_a_long_rest_is_running(self):
+        for args, container, _ in self.TARGETS:
+            with self.subTest(target=args[0]):
+                run = self.probe(args, container, pad=True)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertTrue(self.marker.exists(), "the probe did not run")
+
+    def test_a_listing_that_fails_stops_with_dockers_own_error(self):
+        for args, container, _ in self.TARGETS:
+            with self.subTest(target=args[0]):
+                run = self.probe(args, container, fail=True)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("stub: no daemon", run.stderr)
+                self.assertNotIn("is not running", run.stdout + run.stderr)
+                self.assertFalse(self.marker.exists(), "docker run was called")
+
+    def test_an_absent_container_is_not_running(self):
+        for args, container, message in self.TARGETS:
+            for name in (f"{container}-old", f"old-{container}"):
+                with self.subTest(target=args[0], name=name):
+                    run = self.probe(args, name)
+                    self.assertEqual((run.returncode, run.stdout), (2, message), run.stderr)
+                    self.assertFalse(self.marker.exists(), "docker run was called")
+
+
 class UiDiffRecipeTests(_NeedsGit, _MakeRun):
     """``ui-diff`` runs against a stub ``node`` that answers both version reads with
     one string, so nothing is installed, and as the harness writes the transcript a

@@ -605,7 +605,7 @@ consistency: ## Repo consistency guards (syntax, allowlist drift, file refs)
 	  fi
 	  missing=0
 	  for f in $$spdx_files; do
-	    if ! head -3 "$$f" | grep -q 'SPDX-License-Identifier'; then
+	    if ! grep -q 'SPDX-License-Identifier' <<< "$$(head -3 "$$f")"; then
 	      echo "  FAIL: $$f has no SPDX-License-Identifier in its first 3 lines"
 	      missing=1
 	    fi
@@ -1248,7 +1248,8 @@ export MCP_TOOLS_PY
 
 mcp-tools: ## List one server's tools and read-only hints: make mcp-tools SERVER=github [RAW=1]
 	@if [ -z "$(SERVER)" ]; then echo "usage: make mcp-tools SERVER=github   [RAW=1 for the raw JSON]"; exit 2; fi
-	@if ! docker ps --format '{{.Names}}' | grep -qx 'mcp-$(SERVER)'; then
+	names=$$(docker ps --format '{{.Names}}')
+	if ! grep -qx 'mcp-$(SERVER)' <<< "$$names"; then
 	  echo "mcp-tools: mcp-$(SERVER) is not running — make mcp-up SERVER=$(SERVER)"
 	  exit 2
 	fi
@@ -1355,7 +1356,8 @@ endef
 export GATEWAY_TOOLS_PY
 
 gateway-tools: ## List what the gateway serves the AGENT: make gateway-tools [RAW=1]
-	@if ! docker ps --format '{{.Names}}' | grep -qx 'tool-gateway'; then
+	@names=$$(docker ps --format '{{.Names}}')
+	if ! grep -qx 'tool-gateway' <<< "$$names"; then
 	  echo "gateway-tools: tool-gateway is not running — make up"
 	  exit 2
 	fi

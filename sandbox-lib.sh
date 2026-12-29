@@ -2946,9 +2946,15 @@ sc_governed_egress() {
 # default; if taken, pick the next free suffix. (No `docker rm -f` of siblings —
 # other sandboxes may be running.)
 sc_alloc_container_name() {
-    local base="$1" n=2
-    if docker ps -a --format '{{.Names}}' | grep -qx "$base"; then
-        while docker ps -a --format '{{.Names}}' | grep -qx "${base}-${n}"; do
+    local base="$1" n=2 names
+    if ! names="$(docker ps -a --format '{{.Names}}')"; then
+        echo "ERROR: could not list the containers, so no free name can be picked — not launching." >&2
+        exit 1
+    fi
+    # Captured, not piped: grep -q exits at its match, and a `docker ps` still writing
+    # then dies of SIGPIPE, which the launchers' pipefail reads as a free name.
+    if grep -qx "$base" <<< "$names"; then
+        while grep -qx "${base}-${n}" <<< "$names"; do
             n=$((n+1))
         done
         base="${base}-${n}"

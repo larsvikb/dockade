@@ -244,7 +244,8 @@ def _normalize_pattern(pattern: str) -> str:
 
 def _rule_error(pattern: str, action: str) -> str | None:
     """Why ``pattern`` cannot be stored as an ``action`` rule, or None if it can.
-    Expects an already-``_normalize_pattern``'d pattern.
+    Expects an already-``_normalize_pattern``'d pattern, and accepts no other: what
+    passes is what ``_normalize_pattern`` would store.
 
     Every writer of a rule runs this: an operator's create or edit, each line of the
     seed file, and a ``*_persist``, whose held host is the agent's string and whose
@@ -276,8 +277,23 @@ def _rule_error(pattern: str, action: str) -> str | None:
         # what it means everywhere else. Refused rather than silently accepted as an
         # exact match: `._match` would compare it as a suffix and it would match
         # nothing, which is the inert-rule failure this function exists to prevent.
-        return ("an IP address has no subdomains, so a leading dot cannot be a "
-                "wildcard over one") if wildcard else None
+        if wildcard:
+            return ("an IP address has no subdomains, so a leading dot cannot be a "
+                    "wildcard over one")
+        # `ipaddress` takes any text after the `%`. Refused whole, not held to a
+        # grammar: a scope id picks an interface for a link-local address, which the
+        # proxy refuses before it asks policy, and on a global one it only respells
+        # the same destination (a respelling the bare address's rule does not match).
+        if "%" in pattern:
+            return (f"{pattern!r} has an IPv6 scope id (the part from '%'); write the "
+                    f"address without it")
+        # Balanced ones too: for a well-formed request the proxy asks about
+        # `2001:db8::1`, not `[2001:db8::1]`, so a bracketed rule would not match it.
+        if "[" in pattern or "]" in pattern:
+            return f"{pattern!r} has square brackets; write the address without them"
+        if pattern != _normalize_pattern(pattern):
+            return f"{pattern!r} is not in the form rules are stored in (lower case)"
+        return None
     labels = body.split(".")
     if not all(_LABEL_RE.fullmatch(label) for label in labels):
         return (f"{pattern!r} is not a hostname pattern — expected labels of letters, "

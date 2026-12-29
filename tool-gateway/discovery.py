@@ -1027,13 +1027,13 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
 
     The id is stamped here, on a copy of ``message``, and is new for every request
     (``_IDS``), so no caller can send a constant or a reused one; the response is the
-    one that carries it (``read_reply``). An error quoting the reply shows the hash of
-    the session id sent, or of the one the reply issues if none was. A ``notification``
-    is sent without it and has no response: any 2xx accepts it, its body unread. A
-    request the server sends on the call's stream is answered as it arrives
-    (``_answer``), at the address and with the headers the call went with, ``extra``
-    included, and at most ``_REFUSALS_LOGGED`` lines are logged of them
-    (``_capped_log``).
+    one that carries it (``read_reply``). An error quoting the reply, and a line logged
+    of a request the server sends on it, show the hash of the session id sent, or of the
+    one the reply issues if none was. A ``notification`` is sent without it and has no
+    response: any 2xx accepts it, its body unread. A request the server sends on the
+    call's stream is answered as it arrives (``_answer``), at the address and with the
+    headers the call went with, ``extra`` included, and at most ``_REFUSALS_LOGGED``
+    lines are logged of them (``_capped_log``).
 
     The URL is built from what is checked here and from nothing else (``_dial``).
     ``check_name`` and ``check_endpoint`` run on every call, so neither the name nor
@@ -1054,13 +1054,15 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
     headers.update(extra or {})
     log = _capped_log(server)
     with _dial(server, target, data, headers, deadline) as response:
-        session = response.headers.get("Mcp-Session-Id")
+        issued = response.headers.get("Mcp-Session-Id")
         if notification:
-            return None, session, tag
+            return None, issued, tag
+        session_id = headers.get("Mcp-Session-Id") or issued
         return read_reply(
             response, response.headers.get("Content-Type"), request_id,
-            lambda request: _answer(server, target, headers, request, deadline, log),
-            session_id=headers.get("Mcp-Session-Id") or session), session, tag
+            lambda request: _answer(server, target, headers, request, deadline, log,
+                                    session_id),
+            session_id=session_id), issued, tag
 
 
 def _capped_log(server: str):
@@ -1094,7 +1096,7 @@ def _answer_to(request: dict) -> dict:
 
 
 def _answer(server: str, target: tuple, headers: dict, request: dict,
-            deadline: Deadline, log) -> None:
+            deadline: Deadline, log, session_id: str | None) -> None:
     """Answer a server's request while its call waits on the answer: a server holds a
     call open until a request it sent on the call's stream is answered (NOTES.md, "A
     stateful MCP server talks back on a call's stream").
@@ -1102,16 +1104,22 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
     To ``target`` and with ``headers``, the call's own, so it goes to the address
     ``_placed`` chose for the call through the same checked dial, carrying what the
     call carried. Its status is checked and its body left unread. A refusal is a line
-    in ``log``, the method escaped and capped, since it is the server's text. A failed
-    answer is a line as well and does not end the call: the call was sent, so its
-    reply is still what the record needs, and a server left waiting ends as a timeout,
-    the honest status for a call that may have run.
+    in ``log``, the method escaped and capped, since it is the server's text. That text,
+    and a failure's that quotes the server, shows ``session_id``, the session the call
+    was sent under or its reply issues, as its hash wherever a string holds it (not a
+    method that is a bare number); an answer to a reply that issues one is still sent
+    without it, as the call was. A failed answer is a line as well and does not end the
+    call: the call was sent, so its reply is still what the record needs, and a server
+    left waiting ends as a timeout, the honest status for a call that may have run.
 
     Inside the call's ``deadline``: the answer gets the lesser of ``TIMEOUT`` and what
     the call has left, so no answer extends the call. Once the call's time is up the
     answer is not sent, which is a line as well, and the call ends as its overrun."""
     reply = _answer_to(request)
-    method = outcomes.printable(request["method"])[:_METHOD_SHOWN]
+    # `_redacted`, since a method need not be a string, and before `printable`, whose
+    # `str` of an object escapes an id inside it.
+    method = outcomes.printable(
+        sessions._redacted(request["method"], session_id, _METHOD_SHOWN))[:_METHOD_SHOWN]
     if "error" in reply:
         log(f"refused its {method} request on a call's stream; nothing a server asks "
             f"reaches the agent")
@@ -1121,7 +1129,8 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
         raise _Overrun()
     try:
         with _dial(server, target, _body(reply), headers,
-                   Deadline(min(TIMEOUT, deadline.remaining()))):
+                   Deadline(min(TIMEOUT, deadline.remaining())),
+                   session_id=session_id):
             pass
     except DiscoveryError as exc:
         log(f"the answer to its {method} request was not delivered — "
@@ -1137,7 +1146,7 @@ def _redact_session(text: str, session_id: str | None, shown: int) -> str:
 
 @contextlib.contextmanager
 def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers: dict,
-          deadline: Deadline, method: str = "POST"):
+          deadline: Deadline, method: str = "POST", *, session_id: str | None = None):
     """``method`` (default POST) of ``data`` (or no body when None) to ``target``, an
     address, port and path ``_prepare`` checked, through ``_OPENER``, the response
     yielded open as a ``_Reply``, and every failure of the dial, its reading through
@@ -1147,6 +1156,10 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
     A failure the caller's own ``with``-body raises (other than a deadline overrun or
     ``_Reply``'s reads) passes through as it is rather than becoming a dial failure.
 
+    ``session_id`` is a session the caller knows of, which ``headers`` may not carry: an
+    error quoting the server shows its hash. Used only when ``headers`` carry none, and
+    never added to them.
+
     Bound by ``deadline`` from the connect until this function exits, below
     http.client: the connect waits only what remains, and the watchdog shuts the
     socket down when the deadline passes, whatever read is under way. A deadline
@@ -1154,6 +1167,7 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
     if deadline.passed():
         raise deadline.never_sent(server)
     address, port, path = target
+    known = headers.get("Mcp-Session-Id") or session_id
     # The URL is assembled here and nowhere else, and the scheme is a literal, so there
     # is no S310 to suppress: the address is one `_placed` has put on mcp-net, and the
     # path one `check_endpoint` let through.
@@ -1205,19 +1219,18 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
                     code, reason = exc.code, exc.reason
                     location = (exc.headers.get("Location")
                                 if 300 <= code < 400 else None)
-                    # The session sent, or the one a refused `initialize` issues.
-                    session_id = (headers.get("Mcp-Session-Id")
-                                  or exc.headers.get("Mcp-Session-Id"))
+                    # With no session known, the one a refused `initialize` issues.
+                    quoted = known or exc.headers.get("Mcp-Session-Id")
                 finally:
                     exc.close()
                 if 300 <= code < 400:
-                    where = (f"to {_redact_session(location, session_id, 120)!r}"
+                    where = (f"to {_redact_session(location, quoted, 120)!r}"
                              if location is not None else "with no Location")
                     raise DiscoveryError(
                         f"HTTP {code} from {server}, a redirect, not followed: its "
                         f"credential goes only to the address it was dialled on; it "
                         f"pointed {where}", status=code) from exc
-                reason = _redact_session(reason, session_id, 60)
+                reason = _redact_session(reason, quoted, 60)
                 raise DiscoveryError(f"HTTP {code} from {server} — {reason!r:.60}",
                                      status=code) from exc
             if isinstance(exc, (urllib.error.URLError, OSError)):
@@ -1240,7 +1253,7 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
             # above. The server's text is last and capped. It is redacted in `args`, not
             # in a repr rebuilt from them: `IncompleteRead`'s own repr leaves out the
             # partial body its `args` hold.
-            exc.args = tuple(_redact_session(arg, headers.get("Mcp-Session-Id"), 120)
+            exc.args = tuple(_redact_session(arg, known, 120)
                              if isinstance(arg, str) else arg for arg in exc.args)
             raise DiscoveryError(
                 f"not an HTTP reply from {server}; the request was sent and may have "

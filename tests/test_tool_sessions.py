@@ -35,7 +35,7 @@ DEFAULTS = {"offer": None, "issue": "sid-0123456789abcdef", "init_error": False,
             "init_error_id": False, "init_status": None, "initialized_status": 202,
             "init_result": _BUILT, "init_reason": None, "init_body": None,
             "session_list_error": None, "session_list_body": None,
-            "session_list_raw": None, "list_error": None}
+            "session_list_raw": None, "list_error": None, "answer_raw": None}
 
 #: An id ``repr`` and JSON both escape, long enough for a cut to fall inside it.
 AWKWARD = "sid-a\\b'c\"d-" + "z" * 60
@@ -63,12 +63,13 @@ class _Server:
     under a known session), ``session_list_error`` (a JSON-RPC error answering it, every
     time), ``session_list_body`` (what answers it in place of a message: a Content-Type,
     the bytes and any headers), ``session_list_raw`` (bytes that answer it in place of
-    an HTTP reply), ``list_error`` (a JSON-RPC error answering a ``tools/list`` while
-    ``stateless``), ``expire_after_init`` (every session forgotten once ``initialized``
-    lands), ``ping`` (a ping sent on the stream of a ``tools/list`` under a session,
-    held until answered), ``stall`` (seconds to wait before answering, keyed by step:
-    ``list``, ``session-list``, ``initialize``, ``initialized``, ``answer``) and
-    ``delay`` (the same for every step)."""
+    an HTTP reply), ``answer_raw`` (bytes that reply to an answer to a request the
+    server sent, in place of a 202), ``list_error`` (a JSON-RPC error answering a
+    ``tools/list`` while ``stateless``), ``expire_after_init`` (every session forgotten
+    once ``initialized`` lands), ``ping`` (a ping sent on the stream of a ``tools/list``
+    under a session, held until answered), ``stall`` (seconds to wait before answering,
+    keyed by step: ``list``, ``session-list``, ``initialize``, ``initialized``,
+    ``answer``) and ``delay`` (the same for every step)."""
 
     WAIT = 5
 
@@ -89,6 +90,7 @@ class _Server:
         self.session_list_body = None
         self.session_list_raw = None
         self.list_error = None
+        self.answer_raw = None
         self.initialized_status = 202
         self.session_list_status = None
         self.delete_status = 200
@@ -192,6 +194,9 @@ class _Server:
     def handle(self, handler, method, sid, message):
         if method is None:
             self.wait("answer")
+            if self.answer_raw is not None:
+                handler.wfile.write(self.answer_raw)
+                return
             handler.reply(202)
             return
         if method == "initialize":
@@ -481,9 +486,14 @@ class SessionTests(unittest.TestCase):
                          f"{REFUSED}; then server returned an error: {{}}")
 
     def _quoted(self, premarked: bool = False, **knobs) -> dict:
-        """The result of a round against a server issuing ``AWKWARD``, ``knobs`` turned
-        for that round only; ``premarked``, under a session kept from an earlier one.
-        No line of it, printed in the round or by the ender, holds any of the id."""
+        """The result of a round, as ``_quoted_round`` runs it."""
+        return self._quoted_round(premarked, **knobs)[0]
+
+    def _quoted_round(self, premarked: bool = False, **knobs) -> tuple[dict, list[str]]:
+        """The result and the lines of a round against a server issuing ``AWKWARD``,
+        ``knobs`` turned for that round only; ``premarked``, under a session kept from
+        an earlier one. No line, printed in the round or by the ender, holds any of the
+        id."""
         self.load(timeout="3")
         self.upstream.sessions.clear()
         self.upstream.issue = AWKWARD
@@ -502,7 +512,7 @@ class SessionTests(unittest.TestCase):
                 setattr(self.upstream, knob, DEFAULTS[knob])
         self.assertEqual("initialize" in self.upstream.methods(since), not premarked)
         self._assert_no_part_of_the_id(out.getvalue())
-        return result
+        return result, out.getvalue().splitlines()
 
     def _assert_no_part_of_the_id(self, text: str) -> None:
         self.assertNotIn("sid-a", text)
@@ -620,6 +630,77 @@ class SessionTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self._quoted(**knobs)["status"],
                                  f"{REFUSED}; then {reason}")
+
+    #: The two streams a server can put a request on that names the id: that of a
+    #: request sent under the session, and that of the reply that issues it.
+    STREAMS = ("session_list_body", "init_body")
+
+    def _asked(self, stream: str, method, **knobs) -> list[str]:
+        """The lines logged of a server's request for ``method`` on ``stream``, with
+        the request answered once and under the session only where the call was."""
+        ask = {"jsonrpc": "2.0", "id": "ask-1", "method": method}
+        since = len(self.upstream.requests)
+        _result, lines = self._quoted_round(**knobs, **{stream: (
+            "text/event-stream", f"data: {json.dumps(ask)}\n\n".encode())})
+        [answer] = [request for request in self.upstream.requests[since:]
+                    if request["method"] is None]
+        self.assertEqual(answer["session"],
+                         AWKWARD if stream == "session_list_body" else None)
+        return [line for line in lines if " request " in line]
+
+    def test_a_servers_request_naming_the_id_is_logged_with_its_hash(self):
+        cases = {
+            "a string": (f"acme/{AWKWARD}/list", f"acme/{AWKWARD_HASH}/list"),
+            "a string of JSON": (json.dumps({"sid": AWKWARD}),
+                                 f'{{"sid": "{AWKWARD_HASH}"}}'),
+            # The 120-character cut falls inside the id, and inside its hash.
+            "across the cut": ("p" * 114 + AWKWARD, "p" * 114 + AWKWARD_HASH[:6]),
+            "an object": ({"sid": [AWKWARD]}, f"{{'sid': ['{AWKWARD_HASH}']}}"),
+            "longer once escaped": (AWKWARD + "\n" * 100,
+                                    AWKWARD_HASH + "\\n" * 54),
+        }
+        for stream in self.STREAMS:
+            for name, (method, shown) in cases.items():
+                with self.subTest(name, stream=stream):
+                    self.assertEqual(self._asked(stream, method), [
+                        f"tool-gateway: mcp-acme: refused its {shown} request on a "
+                        f"call's stream; nothing a server asks reaches the agent"])
+
+    def test_an_undelivered_answers_reason_naming_the_id_is_logged_with_its_hash(self):
+        cases = {
+            # Its own header names another session: the known one is what is hidden.
+            "HTTP error": (
+                f"HTTP/1.1 500 no {AWKWARD}\r\nMcp-Session-Id: sid-other\r\n"
+                f"Content-Length: 0\r\n\r\n",
+                f"HTTP 500 from mcp-acme — 'no {AWKWARD_HASH}'"),
+            "not HTTP": (
+                f"no {AWKWARD}\r\n\r\n",
+                f"not an HTTP reply from mcp-acme; the request was sent and may have "
+                f"run: BadStatusLine('no {AWKWARD_HASH}\\r\\n')"),
+            "redirect": (
+                f"HTTP/1.1 302 Found\r\nLocation: http://acme/{AWKWARD}\r\n"
+                f"Content-Length: 0\r\n\r\n",
+                f"HTTP 302 from mcp-acme, a redirect, not followed: its credential goes "
+                f"only to the address it was dialled on; it pointed to "
+                f"'http://acme/{AWKWARD_HASH}'"),
+        }
+        for stream in self.STREAMS:
+            for name, (raw, reason) in cases.items():
+                with self.subTest(name, stream=stream):
+                    self.assertEqual(
+                        self._asked(stream, "ping", answer_raw=raw.encode()),
+                        [f"tool-gateway: mcp-acme: the answer to its ping request was "
+                         f"not delivered — {reason}"])
+
+    def test_a_ping_is_answered_as_one_when_the_id_is_part_of_its_name(self):
+        self.upstream.issue = "p"
+        self.upstream.ping = True
+        result, lines = self.round()
+        self.assertEqual(result["status"], "ok")
+        [answer] = self.upstream.answers()
+        self.assertEqual(answer["message"],
+                         {"jsonrpc": "2.0", "id": "ping-1", "result": {}})
+        self.assertEqual(lines, [self.opened(sid="p")])
 
     def test_an_error_nested_past_the_recursion_limit_is_quoted_to_a_fixed_depth(self):
         deep = sys.getrecursionlimit() + 100

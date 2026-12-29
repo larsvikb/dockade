@@ -60,7 +60,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 import gateway_settings
 import outcomes
@@ -1015,11 +1015,17 @@ def end_session(entry: dict, headers: dict[str, str],
 def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
               extra: dict[str, str] | None = None,
               notification: bool = False,
-              expected_tag: str | None = None
+              expected_tag: str | None = None,
+              issued: Callable[[str], None] | None = None
               ) -> tuple[dict | None, str | None, str]:
     """One MCP message to the server a roster entry names: the JSON-RPC response to it,
     the reply's ``Mcp-Session-Id`` (or None for either), and the per-process HMAC tag
     of the auth header built for it.
+
+    If ``issued`` is given and the reply carries an ``Mcp-Session-Id``,
+    ``issued(id)`` is called once the headers are in and before any of the body is
+    read, so the caller can still end that session if reading the body raises; the id
+    is handed there rather than placed on an error.
 
     One of the two callers of ``_dial``, beside ``end_session``; ``_prepare`` is the
     one place placement is checked and the credential is read before either dials, so
@@ -1061,15 +1067,17 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
     headers.update(extra or {})
     log = _capped_log(server)
     with _dial(server, target, data, headers, deadline) as response:
-        issued = response.headers.get("Mcp-Session-Id")
+        reply_session_id = response.headers.get("Mcp-Session-Id")
+        if issued is not None and reply_session_id is not None:
+            issued(reply_session_id)
         if notification:
-            return None, issued, tag
-        session_id = headers.get("Mcp-Session-Id") or issued
+            return None, reply_session_id, tag
+        session_id = headers.get("Mcp-Session-Id") or reply_session_id
         return read_reply(
             response, response.headers.get("Content-Type"), request_id,
             lambda request: _answer(server, target, headers, request, deadline, log,
                                     session_id),
-            session_id=session_id), issued, tag
+            session_id=session_id), reply_session_id, tag
 
 
 def _capped_log(server: str):
@@ -1335,8 +1343,8 @@ def list_tools(entry: dict) -> tuple[list[dict], dict[str, int]]:
     deadline = Deadline(TIMEOUT)
     response = sessions.request(
         entry.get("server"), entry, message, lambda: post(entry, message, deadline),
-        lambda sent, headers, notification, expected_tag=None: _exchange(
-            entry, sent, deadline, headers, notification, expected_tag),
+        lambda sent, headers, notification, expected_tag=None, issued=None: _exchange(
+            entry, sent, deadline, headers, notification, expected_tag, issued),
         lambda remembered, headers, budget=None: end_session(
             remembered, headers, Deadline(TIMEOUT if budget is None else budget)),
         DiscoveryError)

@@ -423,8 +423,10 @@ class AntigravityMergeTests(_Merge):
                                               "deny": ["run_command(rm)"]},
                               "trustedWorkspaces": ["/workspace/b", "/workspace/a"],
                               "agentMode": "auto"})
-        self.assertEqual(doc["permissions"], {"allow": ["read_file(/refs)", "read_file(/data)"],
-                                              "deny": ["run_command(rm)"]})
+        self.assertEqual(
+            doc["permissions"],
+            {"allow": ["read_file(/refs)", "mcp(gateway/*)", "read_file(/data)"],
+             "deny": ["run_command(rm)"]})
         self.assertEqual(doc["trustedWorkspaces"], ["/workspace/a", "/workspace/b"])
         self.assertEqual(doc["agentMode"], "auto")
         self.assertIs(doc["enableTerminalSandbox"], False)

@@ -121,8 +121,9 @@ agy-yolo              # agy --dangerously-skip-permissions — a conscious opt-i
   personal account's terms may let Google use and review it. dockade checks nothing
   about the account: choose it to suit the work.
 - **Modes.** The image sets the mode agy's docs call default. In it, plain `agy` asks
-  before every command and every gateway tool call, and the gateway may then hold
-  the call too. It turns agy's own terminal sandbox off, since that cannot start in
+  before every command, while the image's settings allow `mcp(gateway/*)` so gateway
+  tool calls go straight to the gateway's own policy (one approval per held call, not
+  two). It turns agy's own terminal sandbox off, since that cannot start in
   this container; the container is the boundary. agy asks once to trust each
   workspace, and the trust is kept across restarts in the config volume, which every
   agy sandbox shares. It is kept by the container path, `/workspace/<folder-name>`, so

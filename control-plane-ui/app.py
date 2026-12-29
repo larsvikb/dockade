@@ -81,7 +81,7 @@ BACKEND = os.environ.get(
 #: address and nothing else; this UI asks the registry nothing.
 TASKS_LINK = os.environ.get("CONTROL_UI_TASKS_LINK", "http://127.0.0.1:28091/")
 BIND = os.environ.get("CONTROL_UI_BIND", "")
-PORT = int(os.environ.get("CONTROL_UI_PORT", "8090"))
+PORT = guards.port("CONTROL_UI_PORT", os.environ.get("CONTROL_UI_PORT", "8090"), name=NAME)
 #: The network BIND must sit inside: an allowlist, so a wildcard, a name and an
 #: address on any other leg are all refused. The default mirrors docker-compose.yml,
 #: and tests/test_topology.py holds it equal to control-ui-net's subnet.

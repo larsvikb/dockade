@@ -44,7 +44,7 @@ NAME = "tasks-ui"
 #: of the host's DNS, and `tasks` is one whenever the registry is stopped.
 REGISTRY_URL = os.environ.get("TASKS_UI_REGISTRY_URL", "http://172.26.0.2:8111").rstrip("/")
 BIND = os.environ.get("TASKS_UI_BIND", "")
-PORT = int(os.environ.get("TASKS_UI_PORT", "8091"))
+PORT = guards.port("TASKS_UI_PORT", os.environ.get("TASKS_UI_PORT", "8091"), name=NAME)
 #: The network BIND must sit inside. The default mirrors docker-compose.yml, and
 #: tests/test_topology.py holds it equal to tasks-ui-net's subnet.
 UI_NET = os.environ.get("TASKS_UI_NET", "172.24.0.0/24")

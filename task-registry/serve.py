@@ -12,7 +12,8 @@ So where each binds, and whom each answers, is the boundary between the two writ
 own network: the operator listener served on ``mcp-net`` would hand every MCP server,
 and the gateway, the operator's writes, and a wildcard would do the same. Checked here,
 before any socket opens, rather than trusting the compose file
-(``task-registry/DESIGN.md``, "The operator API"). Each app is then wrapped in
+(``task-registry/DESIGN.md``, "The operator API"), and each listener's port is checked
+at import by ``_port``. Each app is then wrapped in
 ``OnlyFrom``, since the bind alone does not decide which leg a packet arrives on.
 
 One process because both listeners serve one SQLite store; two uvicorn servers on one
@@ -28,10 +29,22 @@ import agent_api
 import operator_api
 import taskdb
 
+
+def _port(var: str, value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if not 1 <= number <= 65535:
+        raise SystemExit(f"task-registry: {var}={value!r} is not a port from 1 to "
+                         f"65535. Refusing to start (fail closed).")
+    return number
+
+
 AGENT_BIND = os.environ.get("TASKS_AGENT_BIND", "")
-AGENT_PORT = int(os.environ.get("TASKS_AGENT_PORT", "8110"))
+AGENT_PORT = _port("TASKS_AGENT_PORT", os.environ.get("TASKS_AGENT_PORT", "8110"))
 OPERATOR_BIND = os.environ.get("TASKS_OPERATOR_BIND", "")
-OPERATOR_PORT = int(os.environ.get("TASKS_OPERATOR_PORT", "8111"))
+OPERATOR_PORT = _port("TASKS_OPERATOR_PORT", os.environ.get("TASKS_OPERATOR_PORT", "8111"))
 
 #: The network each listener must bind inside: an allowlist, so a wildcard, a name
 #: and an address on any other network are all refused. Defaults mirror

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """
-The browser guards every dockade UI serves behind, and the bind and peer checks it is
-started with. One implementation, so a UI that renders agent text cannot be the one
-that drifted: an app installs them (`install`), and its `main` runs `check_bind`
-first and serves the app inside `OnlyFrom`.
+The browser guards every dockade UI serves behind, and the port, bind and peer checks
+it is started with. One implementation, so a UI that renders agent text cannot be the
+one that drifted: an app installs them (`install`), reads its port through `port`, and
+its `main` runs `check_bind` first and serves the app inside `OnlyFrom`.
 
 A UI on host loopback is not indifferent to WHO is calling: the control-plane UI's
 `POST /approvals/{id}/resolve` is self-approval if reached. Three cheap, structural
@@ -254,6 +254,19 @@ def install(app, name: str, allowed: frozenset[str]) -> None:
     # therefore also hardens its 403 refusals — including the refused framing attempt,
     # whose response a browser would otherwise render with no policy at all.
     app.middleware("http")(security_headers)
+
+
+def port(variable: str, value: str, *, name: str) -> int:
+    """``value`` from ``variable`` as a TCP port (1 to 65535), or refuse to start."""
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if not 1 <= number <= 65535:
+        raise SystemExit(
+            f"{name}: {variable}={value!r} is not a port from 1 to 65535. "
+            f"Refusing to start (fail closed).")
+    return number
 
 
 def check_bind(bind: str, net: str, *, name: str, bind_variable: str, net_variable: str,

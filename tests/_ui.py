@@ -58,6 +58,7 @@ def install_stubs() -> None:
         class AsyncClient:
             def __init__(self, *args, base_url="", **kwargs):
                 self._base = str(base_url)
+                self.kwargs = kwargs
 
             def build_request(self, method, url, **kwargs):
                 sent["url"] = urljoin(self._base, url)

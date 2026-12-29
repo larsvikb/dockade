@@ -512,6 +512,10 @@ class RelayHostPinningTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 403)
         self.assertEqual(_sent, {})
 
+    def test_the_backend_is_dialled_whatever_proxy_the_container_inherits(self):
+        # httpx reads the proxy variables unless told not to.
+        self.assertIs(ui._client.kwargs.get("trust_env"), False)
+
 
 class TasksLinkTests(unittest.TestCase):
     """``GET /tasks-link``: where the tasks UI is, for the header's link. This UI has

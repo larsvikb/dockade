@@ -15454,9 +15454,10 @@ class RepoHoldTests(_RepoHoldCase):
                 self.assertIn("is refused", answer.reason)
                 self.assertIn("serves git-upload-pack, a fetch, only", answer.reason)
                 self.assertNotIn("MCP gateway", answer.reason)
-                # Only a push is told push is not served yet: git-lfs and the git
+                # Only a push is told the git service refused it: git-lfs and the git
                 # service's `none` are not pushes.
-                self.assertEqual("a push is not served yet" in answer.reason,
+                self.assertEqual("; the git service refused this push before its own "
+                                 "question" in answer.reason,
                                  service == "git-receive-pack")
         self.assertEqual({r["stage"] for r in self._audit()}, {"git-advertise"})
 

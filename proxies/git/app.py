@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The git service — a fetch-only smart-HTTP pass-through on sandbox-net.
+"""The git service — git over smart HTTP on sandbox-net, for repos on github.com.
 
-Serves ``git-upload-pack`` and nothing else, for repos on github.com:
+Four routes, and nothing else:
 
-  GET  /github.com/<owner>/<repo>/info/refs?service=git-upload-pack   stage advertise
-  POST /github.com/<owner>/<repo>/git-upload-pack                     stage upload
+  GET  /github.com/<owner>/<repo>/info/refs?service=git-upload-pack    a fetch
+  POST /github.com/<owner>/<repo>/git-upload-pack
+  GET  /github.com/<owner>/<repo>/info/refs?service=git-receive-pack   a push
+  POST /github.com/<owner>/<repo>/git-receive-pack
 
 Each request is one question to the control plane's ``POST /git/authorize`` over
 git-authorize-net, naming the peer address, the repo as the path named it, the git
-service and the stage; only an allow goes upstream, through the egress proxy over
-git-egress-net, where its ingress network makes it client class ``git``. The request
-is passed through as bytes: nothing here parses git's wire protocol.
+service and the stage. A push's two requests are asked as a fetch's, since they show
+and use the repo's refs; the push itself is a second question, on ``POST /git/push``.
+
+An allowed fetch is passed through as bytes, through the egress proxy over
+git-egress-net, where its ingress network makes it client class ``git``. A push is
+received here first, by stock git, and sent on only once allowed (``push.py``).
 
 Every other request is refused here whatever the control plane says, and is still
 asked, with a service word that is never ``git-upload-pack`` (``git-receive-pack``,
@@ -18,24 +23,28 @@ asked, with a service word that is never ``git-upload-pack`` (``git-receive-pack
 raises a card. Which refusals are not asked, and why, and the shape each refusal
 takes so that git prints it: proxies/git/DESIGN.md.
 
-Stdlib only, as the egress proxy's addon is: the service holds read tokens and has
-an upstream, so the fewer moving parts the better.
+No package beyond the standard library and git itself: the service holds tokens and
+has an upstream, so the fewer moving parts the better.
 """
 from __future__ import annotations
 
 import base64
 import http.client
 import http.server
+import io
 import ipaddress
-import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 from typing import NamedTuple
+
+import push
+import shared
 
 
 def _number(name: str, default: str, kind=float):
@@ -76,16 +85,37 @@ BODY_MAX = _number("GIT_BODY_MAX", str(16 * 1024 * 1024), int)
 #: How many requests are served at once; a held advertisement holds one.
 CONCURRENCY_MAX = _number("GIT_CONCURRENCY_MAX", "8", int)
 
-#: Where a read token for an owner is: ``<owner>.read``, one line. Mounted read-only
-#: into this service alone (docker-compose.yml, GIT_SECRETS).
+#: The most a push's request body, its pack, may be. Held on disk, not in memory.
+PUSH_BODY_MAX = _number("GIT_PUSH_BODY_MAX", str(100 * 1024 * 1024), int)
+#: How many push requests are served at once, apart from the fetches': a held push
+#: holds one for as long as its card waits.
+PUSH_CONCURRENCY_MAX = _number("GIT_PUSH_CONCURRENCY_MAX", "4", int)
+#: How long bringing a repo's mirror up to date may take: the first time, all of it.
+REFRESH_TIMEOUT = _number("GIT_REFRESH_TIMEOUT", "600")
+#: How long a whole allowed push upstream may take. A constant: the control plane calls
+#: a result later than this stalled (control-plane/ingest.py, GIT_PUSH_STALL_GRACE; the
+#: two are held in order by tests/test_topology.py).
+PUSH_TIMEOUT = 600.0
+#: How long a refused push may go on sending before its connection is cut.
+LINGER = 30.0
+
+#: Where an owner's tokens are: ``<owner>.read`` and ``<owner>.write``, one line each.
+#: Mounted read-only into this service alone (docker-compose.yml, GIT_SECRETS).
 SECRETS_DIR = "/run/dockade/git-secrets"
+#: The mirrors and the pushes being received, on a volume of this service's alone.
+MIRROR_DIR = os.environ.get("GIT_MIRROR_DIR", "/var/lib/git-service")
+#: How each allowed push ended, on the volume the control plane drains. Its path is
+#: ingest.GIT_PUSH_AUDIT_LOG, held equal by tests/test_topology.py.
+PUSH_STREAM = os.environ.get("GIT_PUSH_AUDIT_LOG", "/var/log/git-service/audit.jsonl")
 #: GitHub's origin. Constants rather than settings, so the one upstream is not
 #: configurable; the tests rebind them to a loopback stub.
 UPSTREAM_HOST = "github.com"
 UPSTREAM_PORT = 443
 UPSTREAM_TLS = True
+UPSTREAM_ORIGIN = f"https://{UPSTREAM_HOST}"
 
 SERVICE = "git-upload-pack"
+PUSH_SERVICE = "git-receive-pack"
 _WILDCARDS = ("", "0.0.0.0", "::", "*")  # noqa: S104
 #: The request headers passed upstream: git's own. Never the client's
 #: Authorization or Cookie; the token, where there is one, is this service's.
@@ -95,8 +125,8 @@ PASS_RESPONSE = ("Content-Type", "Content-Encoding", "Content-Length", "Cache-Co
                  "Expires", "Pragma")
 #: How much of a path an ask carries as its repo; the control plane quotes less.
 _ASK_REPO_MAX = 1024
-_MESSAGE_MAX = 1000
 _CHUNK = 64 * 1024
+_PUSH_RESULT = f"application/x-{PUSH_SERVICE}-result"
 
 
 # ── the repo, normalised as the control plane does ─────────────────────────
@@ -166,10 +196,11 @@ def _normalize_repo(raw: object) -> tuple[str | None, str | None]:
 # ── routes ─────────────────────────────────────────────────────────────────
 
 class Route(NamedTuple):
-    """What one request is. ``word`` is the service it is asked as; only
-    ``SERVICE`` with ``why`` None is served. ``shape`` is how a refusal is written:
-    ``advertise`` an ERR pkt-line in ``svc``'s advertisement, ``result`` an ERR
-    pkt-line in an upload-pack result, ``plain`` a 403 text/plain."""
+    """What one request is. ``word`` is the service it is asked as; only one with
+    ``why`` None is served, and ``push`` says which half serves it. ``shape`` is how a
+    refusal is written: ``advertise`` an ERR pkt-line in ``svc``'s advertisement,
+    ``result`` an ERR pkt-line in an upload-pack result, ``band`` a side-band message in
+    a receive-pack result, ``plain`` a 403 text/plain."""
     stage: str
     word: str
     ask_repo: str
@@ -177,10 +208,11 @@ class Route(NamedTuple):
     shape: str
     svc: str
     why: str | None
+    push: bool = False
 
 
-_ONLY = ("only smart-HTTP fetch is served: GET <repo>/info/refs?service=git-upload-pack "
-         "and POST <repo>/git-upload-pack")
+_ONLY = ("only git over smart HTTP is served: GET <repo>/info/refs?service=<service> and "
+         "POST <repo>/<service>, for git-upload-pack and git-receive-pack")
 
 
 def classify(method: str, target: str) -> Route:
@@ -196,10 +228,12 @@ def classify(method: str, target: str) -> Route:
         repo_text, tail = path[1:], ""
     ask_repo = repo_text[:_ASK_REPO_MAX]
 
-    if method == "GET" and tail == "info/refs" and svc in (SERVICE, "git-receive-pack"):
+    if method == "GET" and tail == "info/refs" and svc in (SERVICE, PUSH_SERVICE):
         shape = "advertise"
     elif tail == SERVICE and method == "POST":
         shape, svc = "result", SERVICE
+    elif tail == PUSH_SERVICE and method == "POST":
+        shape, svc = "band", PUSH_SERVICE
     else:
         shape = "plain"
 
@@ -209,18 +243,17 @@ def classify(method: str, target: str) -> Route:
     if "/info/lfs/" in f"{path}/":
         lfs_repo = path[1:].split("/info/lfs", 1)[0][:_ASK_REPO_MAX]
         return Route(stage, "git-lfs", lfs_repo, None, "plain", "",
-                     "Git LFS is refused: this service serves git fetch only")
-    if tail == "git-receive-pack" or svc == "git-receive-pack":
-        return refused("git-receive-pack", "push is refused: this service serves fetch "
-                                           "(git-upload-pack) only")
-    served = ((method, tail, query) == ("GET", "info/refs", f"service={SERVICE}")
-              or (method, tail, query) == ("POST", SERVICE, ""))
-    if not served:
-        return refused("none", f"{method} {path[:200]!r} is refused; {_ONLY}")
+                     "Git LFS is refused: this service serves git fetch and push only")
+    is_push = PUSH_SERVICE in (tail, svc)
+    service, word = (PUSH_SERVICE, PUSH_SERVICE) if is_push else (SERVICE, "none")
+    if (method, tail, query) not in (("GET", "info/refs", f"service={service}"),
+                                     ("POST", service, "")):
+        return refused(word, f"{method} {path[:200]!r} is refused; {_ONLY}")
     repo, why = _normalize_repo(repo_text)
     if repo is None:
-        return refused("none", why)
-    return Route(stage, SERVICE, ask_repo, repo, shape, svc, None)
+        return refused(word, why)
+    # Asked as a fetch either way (the module docstring).
+    return Route(stage, SERVICE, ask_repo, repo, shape, svc, None, is_push)
 
 
 # ── asking the control plane ───────────────────────────────────────────────
@@ -232,52 +265,23 @@ class Answer(NamedTuple):
 
 def ask(client: str, repo: str, service: str, stage: str) -> Answer:
     """One ``POST /git/authorize``. Anything but a well-formed allow is a deny, with
-    the reason why. The body is bytes, so it goes with a Content-Length: the listener
-    refuses a POST without one (411)."""
-    payload = json.dumps({"client": client, "repo": repo, "service": service,
-                          "stage": stage}).encode()
-    url = urllib.parse.urlsplit(CONTROL_URL)
-    conn = http.client.HTTPConnection(url.hostname, url.port or 80,
-                                      timeout=CONTROL_TIMEOUT)
-    try:
-        conn.request("POST", "/git/authorize", body=payload,
-                     headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        status, data = resp.status, resp.read(64 * 1024)
-    except TimeoutError:
-        return Answer("deny", f"the control plane did not answer within "
-                              f"{CONTROL_TIMEOUT:g} s (GIT_CONTROL_TIMEOUT)")
-    except OSError as exc:
-        return Answer("deny", f"the control plane is unreachable ({exc})")
-    finally:
-        conn.close()
-    if status != 200:
-        return Answer("deny", f"the control plane refused the question (HTTP {status})")
-    try:
-        body = json.loads(data)
-        decision, reason = body["decision"], body["reason"]
-    except (ValueError, TypeError, KeyError):
-        decision = reason = None
-    if decision not in ("allow", "deny") or not isinstance(reason, str):
-        return Answer("deny", "the control plane's answer was malformed")
-    return Answer(decision, reason)
+    the reason why."""
+    body = shared.question(CONTROL_URL, CONTROL_TIMEOUT, "/git/authorize", {
+        "client": client, "repo": repo, "service": service, "stage": stage})
+    if isinstance(body, str):
+        return Answer("deny", body)
+    return Answer(body["decision"], body["reason"])
 
 
 # ── upstream ───────────────────────────────────────────────────────────────
 
-def _token(owner: str) -> str | None:
-    """The read token configured for ``owner``, read per request so a rotation needs
-    no restart; None when there is none or it is not one header-safe line."""
-    try:
-        with open(os.path.join(SECRETS_DIR, f"{owner}.read"), encoding="utf-8") as fh:
-            token = fh.read().strip()
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as exc:
-        _log(event="token-unreadable", owner=owner, error=str(exc))
-        return None
-    if not re.fullmatch(r"[\x21-\x7e]{1,1024}", token):
-        _log(event="token-malformed", owner=owner)
+def _token(owner: str, kind: str) -> str | None:
+    """The owner's ``kind`` token if it is one header-safe line. The push half reads its
+    own (``shared.token``) and base64 makes any text safe there, so a malformed one is
+    GitHub's to refuse."""
+    token = shared.token(SECRETS_DIR, owner, kind)
+    if token is not None and not re.fullmatch(r"[\x21-\x7e]{1,1024}", token):
+        _log(event="token-malformed", owner=owner, kind=kind)
         return None
     return token
 
@@ -298,21 +302,23 @@ def _upstream_connection() -> http.client.HTTPConnection:
 # ── the handler ────────────────────────────────────────────────────────────
 
 _SLOTS = threading.BoundedSemaphore(CONCURRENCY_MAX)
+_PUSH_SLOTS = threading.BoundedSemaphore(PUSH_CONCURRENCY_MAX)
 
 
-def _log(**fields) -> None:
-    """One JSON line to stdout: the service's log, beside the control plane's audit of
-    every decision it was asked for."""
-    print(json.dumps({"ts": round(time.time(), 3), **fields}), flush=True)
+_log = shared.log
 
 
-def _pkt(text: str) -> bytes:
-    data = text.encode()
+def _push_config() -> push.Config:
+    return push.Config(
+        control_url=CONTROL_URL, control_timeout=CONTROL_TIMEOUT,
+        proxy_url=EGRESS_PROXY_URL, origin=UPSTREAM_ORIGIN,
+        upstream_timeout=UPSTREAM_TIMEOUT, refresh_timeout=REFRESH_TIMEOUT,
+        push_timeout=PUSH_TIMEOUT, secrets_dir=SECRETS_DIR, mirror_dir=MIRROR_DIR,
+        stream_path=PUSH_STREAM)
+
+
+def _pkt(data: bytes) -> bytes:
     return b"%04x" % (len(data) + 4) + data
-
-
-def _one_line(text: str) -> str:
-    return re.sub(r"[\x00-\x1f\x7f]+", " ", text)[:_MESSAGE_MAX]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -341,24 +347,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         route = classify(self.command, self.path)
         client = self.client_address[0]
-        if not _SLOTS.acquire(blocking=False):
+        slots, cap = ((_PUSH_SLOTS, f"pushes in flight (GIT_PUSH_CONCURRENCY_MAX="
+                                    f"{PUSH_CONCURRENCY_MAX})") if route.push else
+                      (_SLOTS, f"git requests in flight (GIT_CONCURRENCY_MAX="
+                               f"{CONCURRENCY_MAX})"))
+        if not slots.acquire(blocking=False):
             # Not asked: asking would spend what the cap protects (DESIGN.md).
-            self._refuse(route, f"too many git requests in flight (GIT_CONCURRENCY_MAX="
-                                f"{CONCURRENCY_MAX}); try again", client)
+            self._refuse(route, f"too many {cap}; try again", client)
             return
         try:
-            self._serve(route, client)
+            (self._serve_push if route.push else self._serve)(route, client)
         finally:
-            _SLOTS.release()
+            slots.release()
 
     def _serve(self, route: Route, client: str) -> None:
         if route.why is not None:
             answer = ask(client, route.ask_repo, route.word, route.stage)
             self._refuse(route, route.why, client, answer=answer)
             return
-        body = b""
+        body = io.BytesIO()
         if route.stage == "upload":
-            body, why = self._read_body()
+            why = self._read_body(body, BODY_MAX, "GIT_BODY_MAX")
             if why is not None:
                 answer = ask(client, route.ask_repo, "none", route.stage)
                 self._refuse(route, why, client, answer=answer)
@@ -368,53 +377,159 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._refuse(route, f"fetch of {route.repo} refused: {answer.reason}", client,
                          answer=answer)
             return
-        self._forward(route, body, client)
+        self._forward(route, body.getvalue(), client)
 
-    def _read_body(self) -> tuple[bytes, str | None]:
-        """The request body, decoded from chunking, or why it cannot be read. Git
-        chunks a body past its http.postBuffer, after a 4-byte probe POST."""
+    def _serve_push(self, route: Route, client: str) -> None:
+        _, owner, _ = route.repo.split("/")
+        if _token(owner, "write") is None:
+            self._refuse_push(route, f"push to {route.repo} refused: no write token is "
+                                     f"configured for its owner (the file looked for is "
+                                     f"{owner}.write in the git secrets directory, named in "
+                                     f"lowercase)", client)
+            return
+        # The answer shows the repo's refs, and the pack may be a delta against them,
+        # so this needs what a fetch needs. It is no grant to push.
+        answer = ask(client, route.ask_repo, SERVICE, route.stage)
+        if answer.decision != "allow":
+            self._refuse(route, f"push to {route.repo} refused, as its fetch is: "
+                                f"{answer.reason}", client, answer=answer)
+        elif route.stage == "advertise":
+            self._advertise_push(route, client)
+        else:
+            self._receive(route, client)
+
+    def _refuse_push(self, route: Route, why: str, client: str) -> None:
+        """Refuse a push that ``POST /git/push`` will not hear of, asked as a push on
+        the other route so that the control plane audits the refusal."""
+        answer = ask(client, route.ask_repo, PUSH_SERVICE, route.stage)
+        self._refuse(route, why, client, answer=answer)
+
+    def _advertise_push(self, route: Route, client: str) -> None:
+        cfg = _push_config()
+        why = push.refresh(cfg, route.repo)
+        refs = push.advertise(cfg, route.repo) if why is None else None
+        if refs is None:
+            self._refuse(route, why or "the repo's mirror could not be read", client,
+                         upstream="refresh")
+            return
+        self._answer(f"application/x-{PUSH_SERVICE}-advertisement",
+                     _pkt(f"# service={PUSH_SERVICE}\n".encode()) + b"0000" + refs)
+        _log(event="served", client=client, repo=route.repo, stage=route.stage, push=True)
+
+    def _receive(self, route: Route, client: str) -> None:
+        cfg = _push_config()
+        with push.workspace(cfg) as work:
+            with open(os.path.join(work, "body"), "w+b") as body, \
+                    open(os.path.join(work, "stderr"), "w+b") as stderr:
+                why = self._read_body(body, PUSH_BODY_MAX, "GIT_PUSH_BODY_MAX")
+                if why is None and self.headers.get("Content-Encoding") is not None:
+                    why = "a push with a Content-Encoding is not served"
+                if why is not None:
+                    self._refuse_push(route, why, client)
+                    return
+                body.seek(0)
+                if body.read(5) == b"0000":
+                    # What git sends ahead of a chunked push, to learn whether it may.
+                    self._answer(_PUSH_RESULT, b"")
+                    return
+                # The descriptor's own position, which git reads from: seek() may move
+                # only the buffer's.
+                os.lseek(body.fileno(), 0, os.SEEK_SET)
+                why = push.clone(cfg, route.repo, work)
+                if why is not None:
+                    self._refuse_push(route, why, client)
+                    return
+                proc = push.receive(cfg, route.ask_repo, route.repo, client, work, body, stderr)
+                answered = self._relay(proc)
+                if not answered:
+                    self._refuse_push(route, "the push could not be read", client)
+                    return
+                stderr.seek(0)
+                said = shared.one_line(stderr.read(4096).decode("utf-8", "replace"))
+            settled = push.verdict(work)
+            if settled is None:
+                # Refused by git or the hook before the question: a bad object, a pack
+                # cut short, a branch that has moved. Asked here, for the audit.
+                ask(client, route.ask_repo, PUSH_SERVICE, route.stage)
+                settled = {"event": "push-refused", "why": "before the push question",
+                           "git": said}
+            _log(client=client, repo=route.repo, **settled)
+
+    def _relay(self, proc: subprocess.Popen) -> bool:
+        """Pass git's answer on as it comes, or answer False if there was none. Read to
+        its end whether or not the client is still there: an allow given after the
+        agent's git has gone still pushes (proxies/git/DESIGN.md, "The push half")."""
+        there = started = False
+        while chunk := proc.stdout.read1(_CHUNK):
+            try:
+                if not started:
+                    there = started = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", _PUSH_RESULT)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                if there:
+                    self.wfile.write(chunk)
+            except OSError:
+                there = False
+        proc.wait()
+        proc.stdout.close()
+        return started
+
+    def _read_body(self, sink, cap: int, setting: str) -> str | None:
+        """Write the request body into ``sink``, decoded from chunking, or say why it
+        cannot be read. Git chunks a body past its http.postBuffer, after a 4-byte probe
+        POST."""
         coding = self.headers.get("Transfer-Encoding")
         if coding is not None:
             if coding.strip().lower() != "chunked":
-                return b"", f"Transfer-Encoding {coding[:40]!r} is not served"
-            return self._read_chunked()
+                return f"Transfer-Encoding {coding[:40]!r} is not served"
+            return self._read_chunked(sink, cap, setting)
         declared = self.headers.get("Content-Length", "0").strip()
-        if not declared.isdigit():
-            return b"", "the Content-Length is not a number"
-        if int(declared) > BODY_MAX:
-            return b"", (f"the request body of {declared} bytes is over the "
-                         f"{BODY_MAX}-byte cap (GIT_BODY_MAX)")
-        body = self.rfile.read(int(declared))
-        if len(body) != int(declared):
-            return b"", "the request body ended early"
-        return body, None
+        if not re.fullmatch(r"[0-9]{1,18}", declared):
+            return "the Content-Length is not a number"
+        if int(declared) > cap:
+            return (f"the request body of {declared} bytes is over the {cap}-byte cap "
+                    f"({setting})")
+        return self._copy(sink, int(declared), "the request body ended early")
 
-    def _read_chunked(self) -> tuple[bytes, str | None]:
-        body = bytearray()
+    def _copy(self, sink, size: int, short: str) -> str | None:
+        while size:
+            part = self.rfile.read(min(size, _CHUNK))
+            if not part:
+                return short
+            sink.write(part)
+            size -= len(part)
+        return None
+
+    def _read_chunked(self, sink, cap: int, setting: str) -> str | None:
+        malformed = "the chunked request body is malformed"
+        total = 0
         while True:
-            line = self.rfile.readline(1024)
-            try:
-                size = int(line.split(b";", 1)[0].strip(), 16)
-            except ValueError:
-                return b"", "the chunked request body is malformed"
+            digits = self.rfile.readline(1024).split(b";", 1)[0].strip()
+            # int() alone also takes a sign, and a negative size would pass the cap and
+            # read to the end of the stream.
+            if not re.fullmatch(rb"[0-9A-Fa-f]+", digits):
+                return malformed
+            size = int(digits, 16)
             if size == 0:
                 while self.rfile.readline(1024).strip():
                     pass
-                return bytes(body), None
-            if len(body) + size > BODY_MAX:
-                return b"", (f"the chunked request body is over the {BODY_MAX}-byte cap "
-                             f"(GIT_BODY_MAX)")
-            chunk = self.rfile.read(size)
-            if len(chunk) != size or self.rfile.readline(1024).strip():
-                return b"", "the chunked request body is malformed"
-            body += chunk
+                return None
+            total += size
+            if total > cap:
+                return (f"the chunked request body is over the {cap}-byte cap "
+                        f"({setting})")
+            if self._copy(sink, size, malformed) or self.rfile.readline(1024).strip():
+                return malformed
 
     def _forward(self, route: Route, body: bytes, client: str) -> None:
         _, owner, name = route.repo.split("/")
         path = f"/{owner}/{name}.git/"
         path += f"info/refs?service={SERVICE}" if route.stage == "advertise" else SERVICE
         headers = {h: self.headers[h] for h in PASS_REQUEST if self.headers[h] is not None}
-        token = _token(owner)
+        token = _token(owner, "read")
         if token is not None:
             headers["Authorization"] = "Basic " + base64.b64encode(
                 f"x-access-token:{token}".encode()).decode()
@@ -475,15 +590,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 answer: Answer | None = None, upstream: object = None) -> None:
         """Refuse in the shape git prints (proxies/git/DESIGN.md, "Refusal shapes").
         Never 401: git would ask for credentials."""
-        message = _one_line(f"dockade git service: {why}")
+        message = shared.one_line(f"dockade git service: {why}") + "\n"
         if route.shape == "plain":
-            status, ctype = 403, "text/plain; charset=utf-8"
-            data = (message + "\n").encode()
+            self._answer("text/plain; charset=utf-8", message.encode(), 403)
+        elif route.shape == "band":
+            # Band 3, a fatal message: an ERR is not printed here.
+            self._answer(_PUSH_RESULT, _pkt(b"\x03" + message.encode()))
         else:
-            status = 200
-            ctype = (f"application/x-{route.svc}-advertisement"
-                     if route.shape == "advertise" else f"application/x-{SERVICE}-result")
-            data = _pkt(f"ERR {message}\n")
+            kind = "advertisement" if route.shape == "advertise" else "result"
+            self._answer(f"application/x-{route.svc}-{kind}", _pkt(f"ERR {message}".encode()))
+        _log(event="refused", client=client, method=self.command, path=self.path[:300],
+             word=route.word, stage=route.stage, asked=answer is not None,
+             decision=answer.decision if answer else None,
+             control=answer.reason if answer else None, upstream=upstream, why=why)
+        if route.shape == "band":
+            self._linger()
+
+    def _linger(self) -> None:
+        """Take in what a refused push is still sending. Closed at once, the connection
+        would be reset, and git would print that instead of the reason."""
+        try:
+            self.connection.settimeout(LINGER)
+            until = time.monotonic() + LINGER
+            while self.rfile.read1(_CHUNK) and time.monotonic() < until:
+                pass
+        except OSError:
+            pass
+
+    def _answer(self, ctype: str, data: bytes, status: int = 200) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -491,10 +625,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
-        _log(event="refused", client=client, method=self.command, path=self.path[:300],
-             word=route.word, stage=route.stage, asked=answer is not None,
-             decision=answer.decision if answer else None,
-             control=answer.reason if answer else None, upstream=upstream, why=why)
 
 
 # ── start ──────────────────────────────────────────────────────────────────
@@ -518,6 +648,7 @@ def check_bind() -> None:
 
 def main() -> None:
     check_bind()
+    push.prepare(_push_config())
     server = http.server.ThreadingHTTPServer((BIND, PORT), Handler)
     server.daemon_threads = True
     _log(event="start", bind=BIND, port=PORT, control=CONTROL_URL,

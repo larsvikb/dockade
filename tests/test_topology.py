@@ -2134,6 +2134,73 @@ class OutcomeStreamWiringTests(unittest.TestCase):
         self.assertRegex(dockerfile, rf"chmod 1777 {self.MOUNT}")
 
 
+class GitPushStreamWiringTests(unittest.TestCase):
+    """The git service's two volumes: ``git-audit``, which it writes and the control
+    plane drains, for ``OutcomeStreamWiringTests``'s reasons, and ``git-mirror``, which
+    holds private repos' contents and is its alone."""
+
+    MOUNT = "/var/log/git-service"
+    MIRROR = "/var/lib/git-service"
+
+    @staticmethod
+    def _holders(volume: str) -> dict[str, list[str]]:
+        found = {service: [m for m in _mount_spellings(service)
+                           if m.startswith(f"{volume}:")] for service in _service_names()}
+        return {service: mounts for service, mounts in found.items() if mounts}
+
+    def test_one_service_writes_the_stream_and_one_reads_it(self):
+        self.assertEqual(self._holders("git-audit"), {
+            "git-service": [f"git-audit:{self.MOUNT}"],
+            "control-plane": [f"git-audit:{self.MOUNT}:ro"]})
+
+    def test_the_mirror_is_the_git_services_alone_where_it_looks_for_it(self):
+        self.assertEqual(self._holders("git-mirror"),
+                         {"git-service": [f"git-mirror:{self.MIRROR}"]})
+        self.assertEqual(_git_default("GIT_MIRROR_DIR"), self.MIRROR)
+        self.assertNotIn("GIT_MIRROR_DIR", _environment_of("git-service"))
+
+    def test_both_ends_name_the_same_file_inside_the_mount(self):
+        reader = re.search(r'"GIT_PUSH_AUDIT_LOG",\s*"([^"]+)"',
+                           (ROOT / "control-plane" / "ingest.py").read_text())
+        self.assertIsNotNone(reader, "ingest.py no longer names GIT_PUSH_AUDIT_LOG")
+        self.assertEqual(_git_default("GIT_PUSH_AUDIT_LOG"), reader.group(1))
+        self.assertTrue(reader.group(1).startswith(self.MOUNT + "/"), reader.group(1))
+        for service in ("git-service", "control-plane"):
+            self.assertNotIn("GIT_PUSH_AUDIT_LOG", _environment_of(service))
+
+    def test_no_two_volumes_share_a_name(self):
+        # Two keys with one name are one volume, whatever the mounts above say.
+        names = [_volume_name(volume) for volume in _top("volumes")]
+        self.assertNotIn(None, names)
+        self.assertEqual(sorted(names), sorted(set(names)))
+
+    def test_the_stall_grace_outlasts_the_longest_push(self):
+        # The line is written when the push upstream ends: a grace under its bound would
+        # report a slow push as a stalled file.
+        bound = re.search(r"^PUSH_TIMEOUT = ([0-9.]+)$", GIT_APP, re.M)
+        source = (ROOT / "control-plane" / "ingest.py").read_text()
+        slack = re.search(r"^STALL_GRACE = ([0-9.]+)$", source, re.M)
+        grace = re.search(r"^GIT_PUSH_STALL_GRACE = ([0-9.]+) \+ STALL_GRACE$", source, re.M)
+        self.assertTrue(bound and slack and grace, "a bound moved or changed form")
+        self.assertGreaterEqual(float(grace.group(1)), float(bound.group(1)))
+        self.assertGreater(float(slack.group(1)), 0)
+
+    def test_the_image_makes_both_directories_for_any_uid(self):
+        # A fresh named volume takes its mode from the image path it covers, and compose
+        # runs this service as the invoking user.
+        dockerfile = (ROOT / "proxies/git/Dockerfile").read_text()
+        for verb in ("mkdir -p", "chmod 1777"):
+            self.assertIn(f"{verb} {self.MOUNT} {self.MIRROR}", dockerfile)
+
+    def test_the_image_installs_git(self):
+        self.assertEqual(_apt_installed_packages((ROOT / "proxies/git/Dockerfile").read_text()),
+                         {"git", "ca-certificates"})
+
+    def test_the_mode_check_covers_the_write_tokens(self):
+        recipe = (ROOT / "Makefile").read_text().split("\nsecrets-perm-check:", 1)[1]
+        self.assertIn('"$(GIT_SECRETS)"/*.write', recipe.split("\n\n", 1)[0])
+
+
 class ContentVolumeWiringTests(unittest.TestCase):
     """The volume the gateway keeps response bodies on, which nothing else mounts.
 

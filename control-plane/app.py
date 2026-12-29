@@ -34,9 +34,8 @@ reader can see which one is being asked:
   - ``holds``   — the in-process registry a blocked request waits on, its caps
     and its duplicate grouping; the repo and push holds the git service's
     bridge calls; and the tool asks, which block nothing.
-  - ``ingest``  — draining the egress proxy's and the MCP gateway's own audit files
-    into the store, and watching both for a writer that stopped. The git service's
-    push results are a third, defined and not yet drained.
+  - ``ingest``  — draining the egress proxy's, the MCP gateway's and the git service's
+    own audit files into the store, and watching each for a writer that stopped.
   - ``inventory`` — what each MCP server last said it exposes, held in memory.
 
 They import in that order and never back. The ``api_*`` modules import them and

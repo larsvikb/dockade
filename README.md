@@ -244,9 +244,11 @@ be refused but is not running is reported as not asserted, never as a pass. It e
 non-zero on any violation, so it doubles as a regression baseline
 to run before and after changes — `make boundary` runs it in a live sandbox, and
 `make boundary GIT_REPO=<owner/repo>` also fetches that repo through the git service,
-which needs a repo rule allowing it. When the service accepts a connection, it also
-tries a github.com push, which the service must refuse, and checks the service is
-silent off `sandbox-net`; when it does not, those probes are skipped, or fail if the
+which needs a repo rule allowing it, and, where its owner has a write token, pushes it
+a tag, which the service must receive and refuse; the first time, that copies the
+repo's branches into the service's mirror. When the service accepts a connection, it
+also tries a push to a path that is no repo, which the service must refuse, and checks
+the service is silent off `sandbox-net`; when it does not, those probes are skipped, or fail if the
 launcher found the service. This is
 separate from the boot-time checks in `sandbox-common/entrypoint.sh` and
 `sandbox-common/init-firewall.sh`, which run as root before the privilege drop and
@@ -637,14 +639,15 @@ make git-token-set OWNER=acme KIND=read < token-file
   `<owner>.write` files into `~/.config/dockade/git-secrets/` (mode `0600`), and remove
   `~/.config/dockade/secrets-store/`.
 
-## The git service (fetch)
+## The git service
 
-`make up` also starts `git-service`, a fetch-only git server on `sandbox-net`
+`make up` also starts `git-service`, a git server for github.com repos on `sandbox-net`
 (`http://172.30.0.12:8120/github.com/<owner>/<repo>`). Each fetch asks the control
 plane about the repo, which raises a card on the approval page unless a rule or lease
 already decides it, and the service fetches from GitHub through the egress proxy as a
-client class of its own, `git`. Push and every host but github.com are refused with a
-message git prints; Git LFS is refused too, and git-lfs prints its own generic
+client class of its own, `git`. A push is held for you, each one (below). Every host
+but github.com is refused with a message git prints; Git LFS is refused too, and
+git-lfs prints its own generic
 authorization error instead of the reason. A governed sandbox launched while it runs
 is pointed at it: its boot rewrites every `https://github.com/`, `git@github.com:` and
 `ssh://git@github.com/` remote to the service in `/etc/gitconfig`, so `git fetch` on an
@@ -669,7 +672,26 @@ started after the sandbox goes unused until the sandbox is relaunched.
   the boundary. It is read on each request, so rotating it needs no restart, and it is
   mounted into the git service alone. With the encrypted store above, store it with
   `make git-token-set OWNER=<owner> KIND=read` instead. Public repos need none.
-- **After a reboot, a locked store stops every fetch,** public repos included: the
+- **To let agents push,** store a write token for the repo's owner, one line in
+  `~/.config/dockade/git-secrets/<owner>.write`, as for `.read` (`make git-token-set
+  OWNER=<owner> KIND=write` with the encrypted store). A fine-grained token with
+  Contents read and write, limited to the repos you choose, is what bounds where a push
+  can reach. It also needs the Workflows permission for a push that touches
+  `.github/workflows`, which GitHub rejects otherwise. With no such file every push is
+  refused. Fetches never use it; the two files may hold the same token.
+- **Each push waits on its own card,** showing the branch, the old and new SHA, whether
+  it is a force, the commits and the diffstat, and answered for that push alone: no rule
+  or lease allows one. `main`, the default branch, tags and deletions are refused with
+  no card. An allowed push lands even if the agent's command has ended meanwhile, and
+  how it ended is in the record under the card's id. A push needs the repo's fetch
+  allowed too, so a first one can wait on three cards, the two above and then its own:
+  write the repo rule and the `github.com` rule ahead. An allow-once for `github.com`
+  can raise another card after you allowed the push, and unanswered, the push fails.
+- **A repo's first push copies its branches** into the `dockade-git-mirror` volume,
+  which is slow for a large one. The volume is a cache: once the `git-service` container is
+  removed (Docker keeps a volume while even a stopped container uses it) it can be
+  deleted, and the next push fills it again.
+- **After a reboot, a locked store stops every fetch and push,** public repos included: the
   service's token directory is gone and it does not start until `make secrets-unlock`.
   The same holds if it is restarted while the store is locked. A logout that removes
   the directory leaves a running service up, but private fetches can fail until the
@@ -727,8 +749,8 @@ dockade/
     holds.py                #   the in-process registry a held request blocks on,
                             #   and the holds a git fetch and a git push wait in
     inventory.py            #   what each server exposes, as the gateway last reported it
-    ingest.py               #   drains the proxy's and the gateway's audit streams into
-                            #   the store — rows and cursor advance in one transaction
+    ingest.py               #   drains the proxy's, the gateway's and the git service's
+                            #   streams into the store — rows and cursor advance in one transaction
     requirements.txt        #   pinned deps (fastapi, uvicorn, starlette) and their resolved closure
     CLAUDE.md, DESIGN.md    #   how to work here; the approval flow's design
   control-plane-ui/         # UI FRONTEND — serves the UI + reverse-proxies the API
@@ -848,10 +870,12 @@ dockade/
       Dockerfile            #   mitmproxy + the policy/audit addon
       addon.py              #   per-connection /authorize + local audit stream
       DESIGN.md             #   the relay guard and the proxy's side of /authorize
-    git/                    # GIT SERVICE — fetch-only smart HTTP for github.com, asked per repo
-      Dockerfile            #   stdlib Python; triple-homed, upstream through the proxy as class `git`
-      app.py                #   routes, the question to /git/authorize, the pass-through upstream
-      DESIGN.md             #   refusal shapes, which refusals are audited, the normaliser's copy
+    git/                    # GIT SERVICE — git over smart HTTP for github.com, asked per repo and per push
+      Dockerfile            #   stdlib Python and git; triple-homed, upstream through the proxy as class `git`
+      app.py                #   routes, the question to /git/authorize, a fetch's pass-through upstream
+      push.py               #   a push: the mirror, the pre-receive hook, the push upstream, its result line
+      shared.py             #   what both do: ask the control plane, read a token
+      DESIGN.md             #   refusal shapes, which refusals are audited, the push half, the normaliser's copy
   sandbox-common/           # shared by every tier: ONE boundary implementation, dotfiles, instructions
     entrypoint.sh           # root: firewall + config, then drops to non-root
     init-firewall.sh        # default-deny egress firewall (governed/local/standalone)
@@ -902,7 +926,8 @@ dockade/
 The target architecture (see [`DESIGN.md`](DESIGN.md)) is a multi-container setup
 with the agent on an isolated network and all meaningful capability exposed through
 governed data-plane services. The governance half is built: the egress proxy, the
-control plane with its approval UI, the MCP gateway, and the git service's fetch.
+control plane with its approval UI, the MCP gateway, and the git service's fetch and
+push.
 Of the paved road's enablement half, the tier-1 images scan each commit for secrets
 (mistake-prevention, which `--no-verify` skips). Still ahead are **skills and the other
 quality-gate hooks** in the image and a **pull-through package cache**, beside the rest

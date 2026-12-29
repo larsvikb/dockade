@@ -22,6 +22,7 @@ import socket
 import socketserver
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -35,6 +36,9 @@ ROOT = Path(__file__).resolve().parents[1]
 _GIT = shutil.which("git")
 _STRICT = bool(os.environ.get("DOCKADE_REQUIRE_TOOLS"))
 
+# app.py imports its siblings by plain name, so its own directory has to be importable,
+# the position `python app.py` gives it in the container.
+sys.path.insert(0, str(ROOT / "proxies" / "git"))
 gs = load_git_service()
 cp = load_control_plane()
 
@@ -104,10 +108,16 @@ class _Bridge:
 
 
 class _Upstream:
-    """github.com: ``git http-backend`` over ``root``, unless ``script`` answers."""
+    """github.com: ``git http-backend`` over ``root``, unless ``script`` answers, which
+    it leaves to the backend by returning ``BACKEND``. It is
+    also the forward proxy for a git told to reach it through one, which asks for a
+    plain ``http://`` URL in absolute form: ``hosts`` has each host asked for."""
+
+    BACKEND = object()
 
     def __init__(self, root: Path):
         self.requests: list[tuple[str, str, dict, bytes]] = []
+        self.hosts: list[str] = []
         self.script = None
         upstream = self
 
@@ -119,9 +129,13 @@ class _Upstream:
                 self.serve(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
 
             def serve(self, body: bytes) -> None:
+                if self.path.startswith("http://"):
+                    host, _, rest = self.path[len("http://"):].partition("/")
+                    upstream.hosts.append(host)
+                    self.path = f"/{rest}"
                 upstream.requests.append((self.command, self.path, dict(self.headers), body))
-                if upstream.script is not None:
-                    upstream.script(self)
+                if (upstream.script is not None
+                        and upstream.script(self) is not upstream.BACKEND):
                     return
                 path, _, query = self.path.partition("?")
                 env = {"PATH": os.environ["PATH"], "GIT_PROJECT_ROOT": str(root),
@@ -217,6 +231,9 @@ class _Stack(unittest.TestCase):
         log = mock.patch.object(gs, "_log")
         self.log = log.start()
         self.addCleanup(log.stop)
+        shared_log = mock.patch.object(gs.shared, "log", self.log)
+        shared_log.start()
+        self.addCleanup(shared_log.stop)
         self.service = _serve(gs.Handler)
         self.addCleanup(_stop, self.service)
         self.base = f"http://127.0.0.1:{self.service.server_address[1]}"
@@ -232,14 +249,42 @@ class _Stack(unittest.TestCase):
         finally:
             conn.close()
 
+    def raw_post(self, target: str, head: bytes) -> bytes:
+        """The reply to a POST whose framing ``head`` spells, and nothing after it."""
+        with socket.create_connection(self.service.server_address[:2], 10) as client:
+            client.sendall(f"POST {target} HTTP/1.1\r\nHost: x\r\n".encode() + head)
+            client.shutdown(socket.SHUT_WR)
+            return client.makefile("rb").read()
+
+    def bad_sizes(self, target: str):
+        """Each size that int() might take and HTTP does not, in both framings: the
+        size, the reply, and the sizes the service then set out to read."""
+        read, real = [], gs.Handler._copy
+
+        def counted(handler, sink, size, short):
+            read.append(size)
+            return real(handler, sink, size, short)
+        with mock.patch.object(gs.Handler, "_copy", counted):
+            for size in (b"-1", b"-2", b"+5", b"1_0", b"0x5", b"", b"\xb2", b"9" * 5000):
+                for head in (b"Content-Length: " + size + b"\r\n\r\n01234",
+                             b"Transfer-Encoding: chunked\r\n\r\n" + size
+                             + b"\r\n01234\r\n0\r\n\r\n"):
+                    if size.isdigit() and b"chunked" in head:
+                        continue    # over the cap there, which its own test covers
+                    read.clear()
+                    self.bridge.asks.clear()
+                    yield head[:40], self.raw_post(target, head), list(read)
+
     def assertRefused(self, status: int, headers: dict, body: bytes, why: str) -> None:
-        """A refusal in one of the two shapes git prints, never a 401."""
+        """A refusal in one of the shapes git prints, never a 401."""
         if status == 403:
             self.assertTrue(headers["content-type"].startswith("text/plain"), headers)
             self.assertIn(why, body.decode())
         else:
             self.assertEqual(status, 200)
-            self.assertTrue(body[4:].startswith(b"ERR dockade git service: "), body)
+            band = headers["content-type"] == "application/x-git-receive-pack-result"
+            opening = b"\x03" if band else b"ERR "
+            self.assertTrue(body[4:].startswith(opening + b"dockade git service: "), body)
             self.assertIn(why, body.decode())
             self.assertEqual(int(body[:4], 16), len(body))
 
@@ -248,6 +293,8 @@ class _Stack(unittest.TestCase):
         self.assertEqual(self.upstream.requests, [])
 
 
+#: How a body's size that is not plain digits is refused, in either framing.
+BAD_SIZE = rb"chunked request body is malformed|Content-Length is not a number"
 ADVERTISE = "/github.com/acme/widgets/info/refs?service=git-upload-pack"
 UPLOAD = "/github.com/acme/widgets/git-upload-pack"
 
@@ -263,15 +310,32 @@ class RouteTests(unittest.TestCase):
                                               "?service=git-upload-pack", "advertise")):
             with self.subTest(target=target):
                 route = gs.classify(method, target)
-                self.assertEqual((route.stage, route.word, route.why),
-                                 (stage, "git-upload-pack", None))
+                self.assertEqual((route.stage, route.word, route.why, route.push),
+                                 (stage, "git-upload-pack", None, False))
                 self.assertEqual(route.repo, "github.com/acme/widgets")
+
+    def test_a_pushs_two_requests_are_served_by_the_push_half_and_asked_as_a_fetch(self):
+        for method, target, stage, shape in (
+                ("GET", "/github.com/AcMe/Widgets.git/info/refs?service=git-receive-pack",
+                 "advertise", "advertise"),
+                ("POST", "/github.com/acme/widgets/git-receive-pack", "upload", "band")):
+            with self.subTest(target=target):
+                route = gs.classify(method, target)
+                self.assertEqual((route.stage, route.word, route.why, route.push, route.repo,
+                                  route.shape, route.svc),
+                                 (stage, "git-upload-pack", None, True,
+                                  "github.com/acme/widgets", shape, "git-receive-pack"))
 
     #: (method, target, word, shape)
     REFUSED = (
-        ("GET", "/github.com/acme/widgets/info/refs?service=git-receive-pack",
+        ("GET", "/gitlab.com/acme/widgets/info/refs?service=git-receive-pack",
          "git-receive-pack", "advertise"),
-        ("POST", "/github.com/acme/widgets/git-receive-pack", "git-receive-pack", "plain"),
+        ("GET", "/github.com/acme/widgets/info/refs?service=git-receive-pack&x=1",
+         "git-receive-pack", "advertise"),
+        ("POST", "/github.com/acme/widgets/extra/git-receive-pack", "git-receive-pack",
+         "band"),
+        ("POST", "/github.com/acme/widgets/git-receive-pack?x=1", "git-receive-pack", "band"),
+        ("PUT", "/github.com/acme/widgets/git-receive-pack", "git-receive-pack", "plain"),
         ("POST", "/github.com/acme/widgets.git/info/lfs/objects/batch", "git-lfs", "plain"),
         ("GET", "/github.com/acme/widgets.git/info/lfs/locks", "git-lfs", "plain"),
         ("GET", "/github.com/acme/widgets.git/info/lfs", "git-lfs", "plain"),
@@ -442,6 +506,12 @@ class AskingTests(_Stack):
                     self.assertEqual(status, 200, "an advertisement and an upload POST "
                                                   "refuse with an ERR pkt-line")
                     self.assertNothingUpstream()
+
+    def test_a_reason_reaches_git_as_one_line_of_printable_text(self):
+        self.bridge.answer = lambda a: (200, {"decision": "deny", "refusal": "policy",
+                                              "reason": "one\r\ntwo\x1b[2J\x7fthree"})
+        _, _, data = self.request("GET", ADVERTISE)
+        self.assertTrue(data.endswith(b": one two [2J three\n"), data)
 
     def test_a_bridge_that_is_down_refuses(self):
         _stop(self.bridge.server)
@@ -672,6 +742,22 @@ class CapTests(_Stack):
                 conn.close()
         self.assertEqual(self.upstream.requests, [])
 
+    def test_a_size_that_is_not_plain_digits_is_refused_unread(self):
+        for size, reply, read in self.bad_sizes(UPLOAD):
+            with self.subTest(size=size):
+                self.assertIn(b"dockade git service: the ", reply)
+                self.assertRegex(reply, BAD_SIZE)
+                self.assertEqual((read, self.bridge.words()), ([], ["none"]))
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_a_chunk_size_in_either_case_and_with_an_extension_is_read(self):
+        for size in (b"a", b"A", b"00a;x=1"):
+            with self.subTest(size=size):
+                reply = self.raw_post(UPLOAD, b"Transfer-Encoding: chunked\r\n\r\n" + size
+                                      + b"\r\n0123456789\r\n0\r\n\r\n")
+                self.assertTrue(reply.endswith(b"0000"), reply)
+                self.assertEqual(self.upstream.requests[-1][3], b"0123456789")
+
     def test_past_the_concurrency_cap_it_is_refused_and_not_asked(self):
         with mock.patch.object(gs, "_SLOTS", threading.BoundedSemaphore(1)):
             gs._SLOTS.acquire()
@@ -826,9 +912,9 @@ class RealGitTests(_Stack):
         real = gs.Handler._read_chunked
         calls = []
 
-        def counted(handler):
+        def counted(handler, *args):
             calls.append(1)
-            return real(handler)
+            return real(handler, *args)
         with mock.patch.object(gs.Handler, "_read_chunked", counted):
             run = self.git("-c", "http.postBuffer=1024", "-c", "protocol.version=0",
                            "clone", "-q", "--no-single-branch", self.url,
@@ -853,9 +939,9 @@ class RealGitTests(_Stack):
                                self.url, str(self.tmp / f"refused-v{version}"))
                 self.assertGitRefused(run, "the lease ran out")
 
-    def test_a_push_prints_that_push_is_refused(self):
+    def test_a_push_with_no_write_token_prints_the_file_it_looked_for(self):
         run = self.git("-C", str(self.work), "push", self.url, "main:refs/heads/other")
-        self.assertGitRefused(run, "push is refused")
+        self.assertGitRefused(run, "the file looked for is acme.write")
         self.assertEqual(self.bridge.words(), ["git-receive-pack"])
         self.assertNothingUpstream()
 

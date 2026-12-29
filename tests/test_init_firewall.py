@@ -336,7 +336,7 @@ class GitServiceRewriteTests(unittest.TestCase):
                         self.assertEqual(self._url(tmp, system, remote, *push), want)
 
     def test_no_push_rewrite_is_written(self):
-        # A push follows insteadOf and is refused by the service, readably.
+        # A push follows insteadOf to the service, which holds it for approval.
         with tempfile.TemporaryDirectory() as tmp:
             system = Path(tmp) / "gitconfig"
             proc, _ = self._block(tmp, system)

@@ -970,7 +970,8 @@ invariants and the phases; this is what the control plane adds to them.
 lease, so a repo a class may fetch is still held when it is pushed to, and a push card
 takes `allow_once` and `deny_once` alone (`api_approvals.PUSH_ACTIONS`). With no grant to
 scope, no class is needed, so an unclassified client gets a card where its fetch would
-be refused.
+be refused. The git service refuses that client's push before asking, all the same: a
+push starts with what a fetch shows, so it needs what a fetch needs.
 
 **The refusals come before the card, and are the control plane's own.** Refused from the
 ref and the SHAs, whatever the rest of the question says: anything but one update of one
@@ -1013,8 +1014,7 @@ closed; it can only buffer"). A line names its push by a token the allow minted,
 the row takes its repo, client and update from the card, never from the line, so the
 service cannot credit a result to a push nobody allowed. The first result is recorded on
 the card, which is what lets ingest drop a line the writer wrote twice and keep one that
-disagrees (`ingest._settle_push_row`). `ingest.GIT_PUSH_STREAM` is defined and not
-drained until the service writes the file.
+disagrees (`ingest._settle_push_row`).
 
 ## The policy export
 

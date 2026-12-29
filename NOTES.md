@@ -3000,10 +3000,11 @@ Probed in-container on git 2.47.3 against throwaway local repos:
 
 ## How git reads the git service's refusals
 
-Measured in the sandbox on 2026-12-26 with git 2.47.3, against the git service
-(`proxies/git/app.py`) on loopback with a stub `/git/authorize` and `git http-backend`
-as github.com, and against a bare loopback stub where the service sends no such shape.
-`tests/test_git_service.py` holds the first two against the service.
+Measured in the sandbox on 2026-12-26, and a push on 2026-12-29, with git 2.47.3,
+against the git service (`proxies/git/app.py`) on loopback with a stub control plane
+and `git http-backend` as github.com, and against a bare loopback stub where the service sends no such shape.
+`tests/test_git_service.py` holds the first two against the service, and
+`tests/test_git_push.py` the side band.
 
 - **An `ERR` pkt-line in the ref advertisement**, a 200 in the service's advertisement
   content type: `fatal: remote error: <text>`, exit 128, in protocol v0 and v2, for
@@ -3023,9 +3024,17 @@ as github.com, and against a bare loopback stub where the service sends no such 
   that never answered, `git ls-remote` waited until the service's own
   `GIT_CONTROL_TIMEOUT` (130 s) gave up, then printed `fatal: remote error: … the
   control plane did not answer within 130 s` after 130.1 s. So what bounds a held fetch is
-  the control plane's `CONTROL_HOLD_TIMEOUT` (120 s), behind it this timeout, and the
-  agent's shell (Claude Code's Bash, 2 minutes by default, 10 at most), which is about
-  as long as one hold.
+  the control plane's `CONTROL_HOLD_TIMEOUT` (120 s), and behind it this timeout. The
+  agent's shell limit (Claude Code's Bash, 2 minutes by default, 10 at most) does not
+  end a call from the main conversation: at the limit the command moves to the
+  background and git waits on.
+- **A held push:** git waits as long. On 2026-12-29, with a stub control plane that held
+  `/git/push` for 420 s, `git push` printed the hook's waiting line, waited, and landed
+  the branch once allowed: exit 0 after 421.6 s, git's settings at their defaults.
+- **Side band 3 in a 200 `application/x-git-receive-pack-result`:** `remote: <text>`,
+  then `fatal: the remote end hung up unexpectedly`. An `ERR` pkt-line there prints no
+  text (measured while planning the push half). A push past `http.postBuffer` refused
+  while git is still sending comes back as a second request with the rest, refused too.
 
 ## The Messages API's server-side tools, asked for with a subscription login
 

@@ -38,6 +38,8 @@ COPY discovery.py ./discovery.py
 COPY execute.py ./execute.py
 COPY held.py ./held.py
 COPY protocol.py ./protocol.py
+COPY modern.py ./modern.py
+COPY agent_modern.py ./agent_modern.py
 COPY surface.py ./surface.py
 COPY sessions.py ./sessions.py
 

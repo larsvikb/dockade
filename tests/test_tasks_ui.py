@@ -298,8 +298,12 @@ class RelayTests(unittest.TestCase):
         host = urlsplit(tui.REGISTRY_URL).hostname
         self.assertEqual(str(ipaddress.ip_address(host)), host)
         src = (ROOT / "tasks-ui" / "app.py").read_text()
-        self.assertRegex(src, r"_client = httpx\.AsyncClient\(base_url=REGISTRY_URL,"
+        self.assertRegex(src, r"_client = httpx\.AsyncClient\(base_url=REGISTRY_URL, trust_env=False,"
                               r"\s+timeout=httpx\.Timeout\(10\.0, connect=2\.0\)\)")
+
+    def test_the_registry_is_dialled_whatever_proxy_the_container_inherits(self):
+        # httpx reads the proxy variables unless told not to.
+        self.assertIs(tui._client.kwargs.get("trust_env"), False)
 
 
 class RunningTests(unittest.TestCase):

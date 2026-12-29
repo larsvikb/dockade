@@ -449,7 +449,9 @@ sandbox's egress — a strictly worse failure than the one being prevented. The 
 settle it: a global cap of zero legitimately means "refuse everything" and a per-client
 zero legitimately disables that cap, so a naive ordering assertion would refuse to boot
 on two documented settings. `_warn_on_dead_caps` therefore exempts zeros and prints
-beside the caps line that `_bootstrap` already emits.
+beside the caps line that `_bootstrap` already emits. A value outside its setting's range
+(`control-plane/env_numbers.py`) refuses to boot all the same: a dead cap is two
+meaningful values in a wrong relation, and that one has no meaning to run on.
 
 ## The audit views
 
@@ -739,8 +741,9 @@ captured on entering edit mode (`editingExpected` in
 The MCP server edit writes every field of the server, so it carries every field as the
 page last read it (`serverExpected` in `control-plane-ui/mcp.js`). For the edit form
 that is the row its confirm described, fetched again just before it. Enable and disable
-ask no confirm: they send the row fetched just before the write, so only a change
-landing in that gap is refused.
+ask no confirm. Enable widens, so it sends the row on screen, and a change to any of
+those fields since is refused. Disable narrows, so it sends the row fetched just before
+the write, and only a change to them landing in that gap is refused.
 
 `audit.KINDS` gains `edit`, and the row carries **both** states. That is the whole
 difference from what it replaces: the record now says what a rule was, not only what it
@@ -969,7 +972,8 @@ invariants and the phases; this is what the control plane adds to them.
 lease, so a repo a class may fetch is still held when it is pushed to, and a push card
 takes `allow_once` and `deny_once` alone (`api_approvals.PUSH_ACTIONS`). With no grant to
 scope, no class is needed, so an unclassified client gets a card where its fetch would
-be refused.
+be refused. The git service refuses that client's push before asking, all the same: a
+push starts with what a fetch shows, so it needs what a fetch needs.
 
 **The refusals come before the card, and are the control plane's own.** Refused from the
 ref and the SHAs, whatever the rest of the question says: anything but one update of one
@@ -1012,8 +1016,7 @@ closed; it can only buffer"). A line names its push by a token the allow minted,
 the row takes its repo, client and update from the card, never from the line, so the
 service cannot credit a result to a push nobody allowed. The first result is recorded on
 the card, which is what lets ingest drop a line the writer wrote twice and keep one that
-disagrees (`ingest._settle_push_row`). `ingest.GIT_PUSH_STREAM` is defined and not
-drained until the service writes the file.
+disagrees (`ingest._settle_push_row`).
 
 ## The policy export
 

@@ -165,10 +165,18 @@ it cannot reach or read the control plane. `_deny` answers `policy` with the 403
 body it always had, and the other three with a 503, `Retry-After: 60` and a body
 naming which and ending "retry later". Every refusal the proxy makes alone (a refused
 client, the relay guard, the port gate, a resolve into a forbidden range, a crashed
-hook) is `policy`: a bug is not a wait. A deny with no `refusal`, or one the proxy does
-not know, is read as `policy`, so a control plane that names none refuses as it always
-did and nothing is told to retry on a guess; the price is that a missing kind hides a
-wait as an answer, which is why the tests in `tests/test_egress_hooks.py` pin each path.
+hook) is `policy`: a bug is not a wait. So is a 4xx from the control plane: it refused
+the question as asked, and the same question again gets the same answer. That takes in
+a deployment fault that answers 4xx, such as a wrong `EGRESS_CONTROL_PLANE_URL`'s 404
+or the 403 a proxy outside the admitted network gets: every governed request is then
+refused, its row is not marked as an outage, and the status in the row's reason is what
+tells the two apart. A long URL is not a way to a 4xx, since `_authorize` cuts the URL it
+sends and says so in it; the limit, and why it fits the control plane's body cap, is at
+`REQUEST_URL_MAX` in `proxies/egress/addon.py`. A deny with no
+`refusal`, or one the proxy does not know, is read as `policy`, so a control plane that
+names none refuses as it always did and nothing is told to retry on a guess; the price
+is that a missing kind hides a wait as an answer, which is why the tests in
+`tests/test_egress_hooks.py` pin each path.
 No body carries the control plane's reason or the rule; the audit row is the record.
 
 The 403 also carries `x-proxy-error: blocked-by-allowlist`, which Claude Code's

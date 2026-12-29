@@ -351,7 +351,7 @@ const owner = {
                "approvalNotices", "shouldNotify", "notifyButton"],
   "payload.js": ["nestingDepth", "payloadDisclosure", "payloadTokens",
                  "indentPayload", "resultLayout", "payloadHazards",
-                 "renderPayload", "resultDisclosure"],
+                 "renderPayload", "resultDisclosure", "urlDisclosure"],
   "provenance.js": ["shortActor"],
   "time.js": ["fmtTime", "fmtStamp", "fmtInstant", "durationWords"],
 };
@@ -855,6 +855,14 @@ console.log(JSON.stringify({
     short: m.payloadDisclosure('{"a":1}'),
     long: m.payloadDisclosure("x".repeat(5000)),
     missing: m.payloadDisclosure(undefined),
+    url: {
+      at_max: m.urlDisclosure("u".repeat(200)),
+      past_max: m.urlDisclosure("u".repeat(200) + "v"),
+      emoji_at_max: m.urlDisclosure("\u{1F600}".repeat(200)),
+      emoji_past_max: m.urlDisclosure("u" + "\u{1F600}".repeat(200)),
+      missing: m.urlDisclosure(undefined),
+      none: m.urlDisclosure(null),
+    },
     nesting: {
       scalar: m.nestingDepth("null"),
       number: m.nestingDepth("123"),
@@ -5736,8 +5744,10 @@ class ServerAuthOptionTests(unittest.TestCase):
 
 class ServerWriteSourceTests(unittest.TestCase):
     """Both writes on a server send its WHOLE configuration — an edit is the target
-    state — and the servers list is not polled. So each must fetch the server again
-    before sending, or it is made against a stale copy and refused."""
+    state — and the servers list is not polled. So a save and a disable must fetch the
+    server again before sending, or they are made against a stale copy and refused. An
+    enable must not: it widens with no confirm, so a server reconfigured since the row
+    was drawn is to be refused."""
 
     def setUp(self):
         self.src = MCP_JS.read_text()
@@ -5761,14 +5771,21 @@ class ServerWriteSourceTests(unittest.TestCase):
         self.assertLess(body.find("await freshServer("), guard)
         self.assertLess(guard, body.find("/edit`"))
 
-    def test_enable_and_disable_fetch_the_server_first(self):
+    def test_only_disable_fetches_the_server_first(self):
         handler = re.search(r'serversBody\.addEventListener\("click".*?\n  \}\);',
                             self.src, re.S)
         self.assertIsNotNone(handler, "the servers table click handler moved")
-        self._fetches_fresh_before_writing(handler.group(0))
-        # And what is sent is that fresh row, not the one the click was made on.
-        self.assertIn("serverEditBody(row, enable)", handler.group(0))
-        self.assertIn("row = await freshServer(", handler.group(0))
+        body = handler.group(0)
+        self._fetches_fresh_before_writing(body)
+        self.assertIn("const enable = !row.enabled;", body)
+        self.assertIn("const disabling = !revoking && !enable;", body)
+        # The one fetch is a disable's, and replaces the clicked row; an enable sends
+        # the clicked row itself.
+        self.assertEqual(body.count("freshServer("), 1)
+        self.assertRegex(body, r"if \(disabling\) \{\s*"
+                               r"row = await freshServer\(row\.server\);\s*"
+                               r"if \(!row\) return;\s*\}")
+        self.assertIn("JSON.stringify(serverEditBody(row, enable))", body)
 
     def test_the_save_is_built_from_the_row_the_confirm_showed(self):
         body = _fn_body(self.src, "submitServerEdit()", "")
@@ -8283,6 +8300,19 @@ class PayloadIndentTests(unittest.TestCase):
             r"const raw = payloadTokens\(a\.args_json, \{ breaks: true \}\);\s*"
             r"const escaped = payloadTokens\(hazards\.escaped\);",
         )
+
+    def test_a_long_url_is_cut_by_code_point_with_its_length_in_the_summary(self):
+        # Cut by UTF-16 unit, the odd one before the emoji would leave half a pair.
+        self.assertEqual(self.probe["tool"]["url"], {
+            "at_max": {"shown": "u" * 200, "summary": None},
+            "past_max": {"shown": "u" * 200 + "…",
+                         "summary": "URL as the proxy sent it · 201 characters"},
+            "emoji_at_max": {"shown": "\U0001f600" * 200, "summary": None},
+            "emoji_past_max": {"shown": "u" + "\U0001f600" * 199 + "…",
+                               "summary": "URL as the proxy sent it · 201 characters"},
+            "missing": {"shown": "", "summary": None},
+            "none": {"shown": "", "summary": None},
+        })
 
     def test_nesting_depth_counts_open_brackets_outside_strings(self):
         n = self.probe["tool"]["nesting"]

@@ -9,16 +9,17 @@ image ships it only to be run.
 
 Only the audit table and ``tool_call_tokens`` are touched: rules, approvals and the
 ingest cursor stay as they are. The window's default lives in the Makefile, which
-always passes it; the one here only covers a run by hand.
+always passes it; the one here only covers a run by hand. It is read through
+``env_numbers``, before the store is opened, so a value it cannot use deletes nothing.
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 import time
 
-# The app's own module, imported rather than restated: DB_PATH is defined once and an
-# operator's CONTROL_DB override is honoured for free. WORKDIR is its directory.
+# The app's own modules, imported rather than restated: DB_PATH is defined once and an
+# operator's CONTROL_DB override is honoured for free. WORKDIR is their directory.
+import env_numbers
 import store
 
 
@@ -51,7 +52,9 @@ def prune(days: int) -> tuple[int, int]:
 
 
 def main() -> None:
-    days = int(os.environ.get("AUDIT_RETENTION_DAYS", "30"))
+    days = env_numbers.count(
+        "AUDIT_RETENTION_DAYS", "30",
+        "How many days of audit rows to keep; 0 deletes every one up to now.", low=0)
     deleted, tokens = prune(days)
     print(f"audit-prune: deleted {deleted} audit row(s) and {tokens} unspent call "
           f"token(s) older than {days}d, then VACUUM")

@@ -1975,7 +1975,7 @@ class GitServicePlacementTests(unittest.TestCase):
         probe = _probe("git-service")
         self.assertIn("create_connection", probe)
         self.assertIn("GIT_BIND", probe)
-        self.assertNotIn("urlopen", probe)
+        self.assertNotIn("urllib", probe)
 
     def test_its_waits_outlast_the_holds_behind_them(self):
         # An advertisement may be held up to CONTROL_HOLD_TIMEOUT; the proxy may hold
@@ -2097,11 +2097,11 @@ class OutcomeStreamWiringTests(unittest.TestCase):
 
     def _seconds(self, module: str, name: str, variable: str, service: str) -> float:
         """``name``'s default in ``module``, or compose's value for ``service``. The
-        gateway reads through ``gateway_settings.seconds``, the control plane through a
-        bare ``float``."""
+        gateway reads through ``gateway_settings.seconds``, the control plane through
+        ``env_numbers.seconds``, whose default is a string."""
         source = (ROOT / module).read_text()
         found = re.search(
-            rf'^{name} = (?:float\(os\.environ\.get\("{variable}", "([0-9.]+)"\)\)'
+            rf'^{name} = (?:env_numbers\.seconds\(\s*"{variable}", "([0-9.]+)",'
             rf'|gateway_settings\.seconds\(\s*"{variable}", ([0-9.]+),)', source, re.M)
         self.assertIsNotNone(found, f"{module}'s {name} moved or changed form")
         value = float(found.group(1) or found.group(2))
@@ -2132,6 +2132,73 @@ class OutcomeStreamWiringTests(unittest.TestCase):
         dockerfile = (ROOT / "tool-gateway" / "Dockerfile").read_text()
         self.assertRegex(dockerfile, rf"mkdir -p {self.MOUNT}")
         self.assertRegex(dockerfile, rf"chmod 1777 {self.MOUNT}")
+
+
+class GitPushStreamWiringTests(unittest.TestCase):
+    """The git service's two volumes: ``git-audit``, which it writes and the control
+    plane drains, for ``OutcomeStreamWiringTests``'s reasons, and ``git-mirror``, which
+    holds private repos' contents and is its alone."""
+
+    MOUNT = "/var/log/git-service"
+    MIRROR = "/var/lib/git-service"
+
+    @staticmethod
+    def _holders(volume: str) -> dict[str, list[str]]:
+        found = {service: [m for m in _mount_spellings(service)
+                           if m.startswith(f"{volume}:")] for service in _service_names()}
+        return {service: mounts for service, mounts in found.items() if mounts}
+
+    def test_one_service_writes_the_stream_and_one_reads_it(self):
+        self.assertEqual(self._holders("git-audit"), {
+            "git-service": [f"git-audit:{self.MOUNT}"],
+            "control-plane": [f"git-audit:{self.MOUNT}:ro"]})
+
+    def test_the_mirror_is_the_git_services_alone_where_it_looks_for_it(self):
+        self.assertEqual(self._holders("git-mirror"),
+                         {"git-service": [f"git-mirror:{self.MIRROR}"]})
+        self.assertEqual(_git_default("GIT_MIRROR_DIR"), self.MIRROR)
+        self.assertNotIn("GIT_MIRROR_DIR", _environment_of("git-service"))
+
+    def test_both_ends_name_the_same_file_inside_the_mount(self):
+        reader = re.search(r'"GIT_PUSH_AUDIT_LOG",\s*"([^"]+)"',
+                           (ROOT / "control-plane" / "ingest.py").read_text())
+        self.assertIsNotNone(reader, "ingest.py no longer names GIT_PUSH_AUDIT_LOG")
+        self.assertEqual(_git_default("GIT_PUSH_AUDIT_LOG"), reader.group(1))
+        self.assertTrue(reader.group(1).startswith(self.MOUNT + "/"), reader.group(1))
+        for service in ("git-service", "control-plane"):
+            self.assertNotIn("GIT_PUSH_AUDIT_LOG", _environment_of(service))
+
+    def test_no_two_volumes_share_a_name(self):
+        # Two keys with one name are one volume, whatever the mounts above say.
+        names = [_volume_name(volume) for volume in _top("volumes")]
+        self.assertNotIn(None, names)
+        self.assertEqual(sorted(names), sorted(set(names)))
+
+    def test_the_stall_grace_outlasts_the_longest_push(self):
+        # The line is written when the push upstream ends: a grace under its bound would
+        # report a slow push as a stalled file.
+        bound = re.search(r"^PUSH_TIMEOUT = ([0-9.]+)$", GIT_APP, re.M)
+        source = (ROOT / "control-plane" / "ingest.py").read_text()
+        slack = re.search(r"^STALL_GRACE = ([0-9.]+)$", source, re.M)
+        grace = re.search(r"^GIT_PUSH_STALL_GRACE = ([0-9.]+) \+ STALL_GRACE$", source, re.M)
+        self.assertTrue(bound and slack and grace, "a bound moved or changed form")
+        self.assertGreaterEqual(float(grace.group(1)), float(bound.group(1)))
+        self.assertGreater(float(slack.group(1)), 0)
+
+    def test_the_image_makes_both_directories_for_any_uid(self):
+        # A fresh named volume takes its mode from the image path it covers, and compose
+        # runs this service as the invoking user.
+        dockerfile = (ROOT / "proxies/git/Dockerfile").read_text()
+        for verb in ("mkdir -p", "chmod 1777"):
+            self.assertIn(f"{verb} {self.MOUNT} {self.MIRROR}", dockerfile)
+
+    def test_the_image_installs_git(self):
+        self.assertEqual(_apt_installed_packages((ROOT / "proxies/git/Dockerfile").read_text()),
+                         {"git", "ca-certificates"})
+
+    def test_the_mode_check_covers_the_write_tokens(self):
+        recipe = (ROOT / "Makefile").read_text().split("\nsecrets-perm-check:", 1)[1]
+        self.assertIn('"$(GIT_SECRETS)"/*.write', recipe.split("\n\n", 1)[0])
 
 
 class ContentVolumeWiringTests(unittest.TestCase):
@@ -3126,6 +3193,36 @@ class ProxyOutlastsTheHoldWindowTests(unittest.TestCase):
             f"{hold}s, so a held request dies on the proxy side while its card is "
             f"still pending — raise EGRESS_CONTROL_TIMEOUT or lower "
             f"CONTROL_HOLD_TIMEOUT")
+
+
+class LongUrlFitsTheAuthorizeBodyCapTests(unittest.TestCase):
+    """The longest URL the egress proxy sends must fit the control plane's body cap.
+
+    ``REQUEST_URL_MAX`` is in the proxy's image and the cap in the control plane's, so
+    neither can check the other. Past the cap the answer is a 413, and a request policy
+    would have decided is refused for the length of its URL."""
+
+    #: The most bytes one character takes in the JSON body: an escaped surrogate pair.
+    BYTES_PER_CHARACTER = 12
+    #: Room for every other field, the cut's marker and the JSON around them.
+    OTHER_FIELDS = 8 * 1024
+
+    def _cap(self) -> int:
+        override = _environment_of("control-plane").get("CONTROL_AUTHORIZE_BODY_MAX")
+        if override is not None:
+            self.assertRegex(override, r"^[0-9]+$", "compose sets the cap in a form this "
+                             "cannot compare: inline the value or teach this the form")
+            return int(override)
+        source = (ROOT / "control-plane" / "app.py").read_text()
+        m = re.search(r'"CONTROL_AUTHORIZE_BODY_MAX",\s*"(\d+)"', source)
+        self.assertIsNotNone(m, "no default for the cap in control-plane/app.py")
+        return int(m[1])
+
+    def test_the_longest_url_sent_fits_the_cap(self):
+        m = re.search(r"^REQUEST_URL_MAX = (\d+)$", ADDON, re.MULTILINE)
+        self.assertIsNotNone(m, "no REQUEST_URL_MAX in proxies/egress/addon.py")
+        self.assertLessEqual(int(m[1]) * self.BYTES_PER_CHARACTER + self.OTHER_FIELDS,
+                             self._cap())
 
 
 REGISTRY = ROOT / "task-registry"
@@ -4998,14 +5095,15 @@ def _rule(cls: type[unittest.TestCase], method: str) -> Callable[[], bool]:
 
 _TASKS_PROBE = ("        - python3\n        - -c\n        - >-\n"
                 "          import os, urllib.request as u;\n"
-                "          u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n"
-                "          os.environ['TASKS_AGENT_PORT']), timeout=3)\n")
+                "          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n"
+                "          (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']),"
+                " timeout=3)\n")
 
 
 def _probe_in_a_comment_after(item: str) -> Callable[[str], str]:
     """The tasks probe dialling nothing, the real one kept in a comment after an item."""
-    was = (" # u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'], "
-           "os.environ['TASKS_AGENT_PORT']))")
+    was = (" # u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' % "
+           "(os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']))")
     broken = ("        - python3\n        - -c\n        - >-\n"
               "          import socket; socket.create_connection(('127.0.0.1', 1), 3)\n")
     return _swap(_TASKS_PROBE, broken.replace(f"{item}\n", f"{item}{was}\n", 1))
@@ -5013,7 +5111,7 @@ def _probe_in_a_comment_after(item: str) -> Callable[[str], str]:
 
 #: The tasks probe's folded block, its header and first two lines.
 _TASKS_PROBE_HEAD = ("        - >-\n          import os, urllib.request as u;\n"
-                     "          u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n")
+                     "          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n")
 
 
 def _in_tasks_probe(new_head: str) -> Callable[[str], str]:
@@ -5041,8 +5139,9 @@ def _environment_as_list(text: str) -> str:
 _tasks_probe_as_a_string = _swap(
     "      test:\n        - CMD\n" + _TASKS_PROBE,
     "      test: >-\n        python3 -c \"import os, urllib.request as u;\n"
-    "        u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n"
-    "        os.environ['TASKS_AGENT_PORT']), timeout=3)\"\n")
+    "        u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n"
+    "        (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']),"
+    " timeout=3)\"\n")
 
 
 _LABEL_BLOCK_SCALAR = _swap("    name: sandbox-net\n    driver: bridge\n    internal: true\n",
@@ -5235,8 +5334,7 @@ class ComposeFormTests(unittest.TestCase):
     #: of the subset, so the parity tests read them too.
     ACCEPTED: ClassVar[list[tuple[str, str, Callable[[str], str]]]] = [
         ("blank line after a block's last", "docker-compose.yml",
-         _swap("          os.environ['TASKS_AGENT_PORT']), timeout=3)\n",
-               "          os.environ['TASKS_AGENT_PORT']), timeout=3)\n\n")),
+         _swap(_TASKS_PROBE, f"{_TASKS_PROBE}\n")),
         ("blank line after a literal block's last, at the end", "mcp-servers.yml",
          _swap('    command: ["http", "--listen-host", "0.0.0.0", "--port", "8082"]\n',
                "    command: |\n      http\n        --port 8082\n\n")),
@@ -5348,11 +5446,12 @@ class ComposeFormTests(unittest.TestCase):
          _rule(McpServerPlacementTests, "test_every_mcp_server_pins_its_address")),
         ("old probe in a comment", "docker-compose.yml",
          _swap("          import os, urllib.request as u;\n"
-               "          u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],\n"
-               "          os.environ['TASKS_AGENT_PORT']), timeout=3)\n",
+               "          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %\n"
+               "          (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']),"
+               " timeout=3)\n",
                "          import socket; socket.create_connection(('127.0.0.1', 1), 3)\n"
-               "        # was: u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],"
-               " os.environ['TASKS_AGENT_PORT']))\n"),
+               "        # was: u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %"
+               " (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']))\n"),
          _rule(TaskRegistryPlacementTests,
                "test_the_healthcheck_dials_the_agent_listener_where_it_binds")),
         ("quoted tool-audit on a server", "mcp-servers.yml",

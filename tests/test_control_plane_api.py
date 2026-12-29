@@ -10290,10 +10290,35 @@ class RefusedClaimAuditTests(_ToolBridgeTestCase):
     def test_polling_a_pending_ask_writes_nothing(self):
         # What keeps the new rows from becoming a flood: an agent waiting on a human
         # re-claims its own pending id, and that answer is a delay, not a refusal.
-        ask = self._ask()
-        for _ in range(3):
-            _claim(ask)
-        self.assertEqual(self._resume_rows(ask), [])
+        # It takes no write lock either: a second connection holds BEGIN IMMEDIATE
+        # across the claims, so any write (even a zero-row UPDATE) fails locked.
+        pending = self._ask()
+        _read_only("get_message")
+        _run_first_rule()
+        preparing = _ask_id(_tool_call(tool="get_message", args={"id": "1a"}))
+        self.assertEqual(_ask_row(preparing)["status"], "preparing")
+        rule_id = _tool_rule("edit_issue", "ask").body["id"]
+        allowed = _ask_id(_tool_call(tool="edit_issue", args={"title": "y"}))
+        self.assertEqual(_edit_tool_rule(rule_id, "allow").status_code, 200)
+        self.assertEqual(
+            cp.policy._decide_tool("mcp-github", "edit_issue")[0], "allow")
+
+        for name, ask in (("pending", pending),
+                          ("preparing", preparing),
+                          ("pending under allow", allowed)):
+            with self.subTest(case=name):
+                writer = cp.store._connect()
+                try:
+                    writer.execute("BEGIN IMMEDIATE")
+                    for _ in range(3):
+                        resp = _claim(ask)
+                        self.assertEqual(resp.status_code, 409)
+                        self.assertEqual(resp.body["status"], "pending")
+                        self.assertFalse(resp.body["terminal"])
+                finally:
+                    writer.rollback()
+                    writer.close()
+                self.assertEqual(self._resume_rows(ask), [])
 
 
 class ResumeTokenSeparationTests(_ToolBridgeTestCase):
@@ -13665,21 +13690,31 @@ class ListenerSeparationTests(unittest.TestCase):
     def test_a_pinned_management_address_is_accepted(self):
         self._check(manage_bind="172.31.0.2")
 
+    def test_a_concrete_ipv6_address_is_accepted_for_each_one_address_bind(self):
+        # The wildcard check refuses the unspecified address, not IPv6.
+        self._check(manage_bind="fd00::2")
+        self._check(manage_bind="172.31.0.2", tool_bind="fd00::2")
+        self._check(manage_bind="172.31.0.2", git_bind="fd00::2")
+
     def test_a_wildcard_tool_bind_is_refused(self):
         # The gateway's bridge carries the claim endpoint, which releases an approved
         # call. On the wildcard it would answer on authorize-net too, where the
         # egress proxy could spend an approval the agent is coming back for — the
         # lateral edge between two enforcers that the second bridge exists to prevent.
-        for spelling in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+        for spelling in ("0.0.0.0", "::", "*", "", "::0", "0:0:0:0:0:0:0:0"):  # noqa: S104
             with self.assertRaises(SystemExit, msg=spelling) as caught:
                 self._check(manage_bind="172.31.0.2", tool_bind=spelling)
-            self.assertIn("CONTROL_TOOL_BIND", str(caught.exception), spelling)
+            msg = str(caught.exception)
+            self.assertIn("CONTROL_TOOL_BIND", msg, spelling)
+            self.assertIn("is a wildcard", msg, spelling)
 
     def test_a_wildcard_git_bind_is_refused(self):
-        for spelling in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+        for spelling in ("0.0.0.0", "::", "*", "", "::0", "0:0:0:0:0:0:0:0"):  # noqa: S104
             with self.assertRaises(SystemExit, msg=spelling) as caught:
                 self._check(manage_bind="172.31.0.2", git_bind=spelling)
-            self.assertIn("CONTROL_GIT_BIND", str(caught.exception), spelling)
+            msg = str(caught.exception)
+            self.assertIn("CONTROL_GIT_BIND", msg, spelling)
+            self.assertIn("is a wildcard", msg, spelling)
 
     def test_a_tool_bind_on_another_enforcers_network_is_refused(self):
         # The spelling a wildcard check misses, and the whole reason the assertion
@@ -13771,7 +13806,7 @@ class ListenerSeparationTests(unittest.TestCase):
                                   f"IP address", str(caught.exception))
 
     def test_the_authorize_bind_may_be_any_wildcard_or_an_address(self):
-        for bind in ("0.0.0.0", "::", "*", "", "172.29.0.2", "fd00::2"):  # noqa: S104
+        for bind in ("0.0.0.0", "::", "*", "", "::0", "172.29.0.2", "fd00::2"):  # noqa: S104
             with self.subTest(bind=bind):
                 self._check(manage_bind="172.31.0.2", authorize_bind=bind)
 
@@ -13790,13 +13825,16 @@ class ListenerSeparationTests(unittest.TestCase):
                 self._check(manage_bind="172.31.0.2", git_port=port)
 
     def test_every_wildcard_spelling_is_refused(self):
-        # All four reach every interface, authorize-net included. Listing them
-        # explicitly beats a substring test, which would also reject a legitimate
-        # address that merely contains one of these.
-        for spelling in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+        # Each reaches every interface, authorize-net included. Listing the
+        # non-address spellings explicitly beats a substring test, which would also
+        # reject a legitimate address that merely contains one of them; _is_wildcard
+        # catches the unspecified address however it is spelled.
+        for spelling in ("0.0.0.0", "::", "*", "", "::0", "0:0:0:0:0:0:0:0"):  # noqa: S104
             with self.assertRaises(SystemExit, msg=spelling) as caught:
                 self._check(manage_bind=spelling)
-            self.assertIn("CONTROL_MANAGE_BIND", str(caught.exception), spelling)
+            msg = str(caught.exception)
+            self.assertIn("CONTROL_MANAGE_BIND", msg, spelling)
+            self.assertIn("is a wildcard", msg, spelling)
 
     def test_the_two_listeners_may_not_be_the_same_socket(self):
         # Same address AND same port means one listener serving both apps' worth
@@ -15483,9 +15521,10 @@ class RepoHoldTests(_RepoHoldCase):
                 self.assertIn("is refused", answer.reason)
                 self.assertIn("serves git-upload-pack, a fetch, only", answer.reason)
                 self.assertNotIn("MCP gateway", answer.reason)
-                # Only a push is told push is not served yet: git-lfs and the git
+                # Only a push is told the git service refused it: git-lfs and the git
                 # service's `none` are not pushes.
-                self.assertEqual("a push is not served yet" in answer.reason,
+                self.assertEqual("; the git service refused this push before its own "
+                                 "question" in answer.reason,
                                  service == "git-receive-pack")
         self.assertEqual({r["stage"] for r in self._audit()}, {"git-advertise"})
 

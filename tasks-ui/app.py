@@ -140,8 +140,9 @@ app = FastAPI(title="dockade tasks UI", openapi_url=None, docs_url=None, redoc_u
 guards.install(app, NAME, ALLOWED_HOSTNAMES)
 
 # Bounded: nothing here streams, and a stopped registry's address answers nothing at
-# all, which the page must learn in seconds rather than never.
-_client = httpx.AsyncClient(base_url=REGISTRY_URL,
+# all, which the page must learn in seconds rather than never. trust_env=False for the
+# reason `_client` in control-plane-ui/app.py gives: an injected proxy variable.
+_client = httpx.AsyncClient(base_url=REGISTRY_URL, trust_env=False,
                             timeout=httpx.Timeout(10.0, connect=2.0))
 
 

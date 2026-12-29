@@ -127,7 +127,8 @@ _sc_runtime_dir_reason() {
     local real="$1" runtime
     for runtime in /tmp /run /var/run ${XDG_RUNTIME_DIR:+"$XDG_RUNTIME_DIR"}; do
         [[ -d "$runtime" ]] || continue
-        runtime="$(CDPATH='' cd "$runtime" && pwd -P)"
+        _sc_real_dir -L "$runtime"   # left empty when it fails, which refuses every path below
+        runtime="$_SC_REAL_DIR"
         if [[ "$real" == "$runtime" || ( "$runtime" != /tmp && "$real" == "$runtime"/* ) ]]; then
             echo "that is $runtime, where host processes keep their sockets."
             return 0
@@ -138,53 +139,71 @@ _sc_runtime_dir_reason() {
     done
 }
 
+# _sc_real_dir <-L|-P> <dir>  ->  sets _SC_REAL_DIR
+# Resolves <dir> physically, entered with that `cd` mode: under -P a `..` after a link
+# leaves the link's target, under -L the link's own directory. Returns non-zero with
+# _SC_REAL_DIR empty when it cannot be entered. A global, not output to capture:
+# $(...) drops a trailing newline from a name, which leaves a sibling's, so the marker
+# goes after it, and only on success.
+_sc_real_dir() {
+    _SC_REAL_DIR=""
+    local real
+    real="$(CDPATH='' cd "$1" "$2" && pwd -P && printf x)" || return 1
+    _SC_REAL_DIR="${real%$'\nx'}"
+}
+
 # _sc_walk_path <absolute_path>
 # Resolves <path> physically, component by component, without needing it to exist.
-# Prints a line for every location it reaches by name, each its canonical parent
-# plus its own name: "dir <location>" for a directory it enters, "link <location>"
-# for a symlink it follows, and "stop <location>" for the component it stops at,
-# which is missing, is not a directory, cannot be entered, or is the link past the
-# 40th (a loop); none of these is an error. Then "end <path>": the canonical prefix
-# the walk reached, plus whatever was left when it stopped, normalised by name
-# alone. A `..` after the stop does not resume it, so a link past one is not seen
-# until the missing component exists. A `..` only returns to a location already
-# printed, so the lines name every place on the route, up to the stop, that a
-# later swap could redirect.
+# Prints a NUL-terminated record, since a name can hold a newline, for every location
+# it reaches by name, each its canonical parent plus its own name: "dir <location>"
+# for a directory it enters, "link <location>" for a symlink it follows, and "stop
+# <location>" for the component it stops at, which is missing, is not a directory,
+# cannot be entered, or is the link past the 40th (a loop); none of these is an error.
+# Then "end <path>": the canonical prefix the walk reached, plus whatever was left
+# when it stopped, normalised by name alone. A `..` after the stop does not resume it,
+# so a link past one is not seen until the missing component exists. A `..` only
+# returns to a location already printed, so the records name every place on the route,
+# up to the stop, that a later swap could redirect.
 _sc_walk_path() {
-    local cur="" next comp target hops=0
-    local -a todo more
-    IFS=/ read -ra todo <<< "$1"
-    while ((${#todo[@]})); do
-        comp="${todo[0]}"
-        todo=(${todo[@]+"${todo[@]:1}"})
+    local cur="" next comp target rest="$1" hops=0 stopped=false
+    while [[ -n "$rest" ]]; do
+        comp="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
         case "$comp" in
             ""|.) continue ;;
-            ..) cur="${cur%/*}"; continue ;;   # cur is canonical, so this is physical
+            ..) cur="${cur%/*}"; continue ;;   # physical: cur is canonical until the stop
         esac
         next="$cur/$comp"
-        if [[ -L "$next" ]] && ((hops < 40)) && target="$(readlink "$next")"; then
+        if [[ "$stopped" == true ]]; then
+            cur="$next"
+        elif [[ -L "$next" ]] && ((hops < 40)) && target="$(readlink "$next" && printf x)"; then
             hops=$((hops + 1))
-            printf 'link %s\n' "$next"
+            printf 'link %s\0' "$next"
+            target="${target%$'\nx'}"
             [[ "$target" != /* ]] || cur=""
-            IFS=/ read -ra more <<< "$target"
-            todo=(${more[@]+"${more[@]}"} ${todo[@]+"${todo[@]}"})
+            rest="$target/$rest"
         elif [[ -d "$next" && -x "$next" && ! -L "$next" ]]; then
-            printf 'dir %s\n' "$next"
+            printf 'dir %s\0' "$next"
             cur="$next"
         else
-            printf 'stop %s\n' "$next"
+            printf 'stop %s\0' "$next"
             cur="$next"
-            for comp in ${todo[@]+"${todo[@]}"}; do
-                case "$comp" in
-                    ""|.) ;;
-                    ..) cur="${cur%/*}" ;;
-                    *) cur="$cur/$comp" ;;
-                esac
-            done
-            break
+            stopped=true
         fi
     done
-    printf 'end %s\n' "${cur:-/}"
+    printf 'end %s\0' "${cur:-/}"
+}
+
+# _sc_walk_end <absolute_path>  ->  sets _SC_WALK_END
+# The path _sc_walk_path ends at. Returns non-zero with _SC_WALK_END empty when the
+# walk reported none.
+_sc_walk_end() {
+    local line
+    _SC_WALK_END=""
+    while IFS= read -r -d '' line; do
+        [[ "$line" != "end "* ]] || _SC_WALK_END="${line#end }"
+    done < <(_sc_walk_path "$1")
+    [[ -n "$_SC_WALK_END" ]]
 }
 
 # _sc_dir_entries <dir>
@@ -203,7 +222,7 @@ _sc_dir_entries() {
 # dockade's config home holds what every later launch reads from the host: each
 # tier's operator files (sc_operator_config, sc_operator_image_prepare), which become
 # its instructions, settings and overlay image, Claude's plugins allowlist and
-# marketplace checkouts inside claude/, the MCP secrets, the git service's read
+# marketplace checkouts inside claude/, the MCP secrets, the git service's
 # tokens (git-secrets/) and backups —
 # plus mcp-local/, whose compose files no launch reads, because the operator runs
 # them with `docker compose up` on the host (mcp-local.example.yml step 1 tells
@@ -244,7 +263,7 @@ _sc_config_home_reason() {
         done < <(_sc_dir_entries "$home/mcp-local/$server")
     done < <(_sc_dir_entries "$home/mcp-local")
     for entry in "${entries[@]}"; do
-        while IFS= read -r line; do
+        while IFS= read -r -d '' line; do
             kind="${line%% *}"
             path="${line#* }"
             if [[ "$path" == "$real"/* ]]; then
@@ -276,9 +295,25 @@ _sc_warn_credentials() {
 }
 
 sc_guard_workspace() {
-    local real_workspace real_home reason
-    real_workspace="$(CDPATH='' cd "$1" && pwd -P)"   # canonical, symlinks resolved
-    real_home="$(CDPATH='' cd "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
+    local real_workspace real_home config_home reason
+
+    # Neither of these yields to the override: there is no path to check or mount.
+    _sc_deny_unusable() {
+        echo "REFUSING to mount workspace: $1" >&2
+        echo "  $2" >&2
+        echo "  ALLOW_UNSAFE_WORKSPACE does not change this." >&2
+        exit 1
+    }
+
+    # Every $(sc_config_home) drops a trailing newline, so each later check and mount
+    # would read a sibling of the directory the operator named.
+    config_home="$(sc_config_home; printf x)"
+    [[ "$config_home" != *$'\n\nx' ]] || _sc_deny_unusable "$1" \
+        "the name of dockade's config home (${config_home%$'\n\nx'}) ends in a newline; rename it, or set DOCKADE_CONFIG_HOME to another."
+    _sc_real_dir -L "$1" || _sc_deny_unusable "$1" "it is not a directory that can be entered."
+    real_workspace="$_SC_REAL_DIR"   # canonical, symlinks resolved
+    _sc_real_dir -L "$HOME" 2>/dev/null || _SC_REAL_DIR="$HOME"
+    real_home="$_SC_REAL_DIR"
 
     _sc_deny_workspace() {
         echo "REFUSING to mount workspace: $real_workspace" >&2
@@ -313,12 +348,12 @@ sc_guard_workspace() {
     # workspace of ~/.config, which holds it a level down, passes this guard silently:
     # the override is the operator saying they know what the directory holds.
     # (sc_workspace_mount then refuses that one by its folder name, `.config`.) The
-    # exceptions are the read-only mounts and overlay contexts from it, which do not
-    # yield to it: when the marketplaces directory or a tier's operator file or
-    # overlay Dockerfile exists, sc_marketplaces, sc_operator_config and
-    # sc_operator_image_prepare still refuse a workspace that holds it or a link or
-    # directory on the way to it (a dotfiles-managed ~/.config/dockade), through
-    # _sc_ro_workspace_reason.
+    # exceptions are a config home whose name ends in a newline, refused above, and
+    # the read-only mounts and overlay contexts from it, which do not yield to it:
+    # when the marketplaces directory or a tier's operator file or overlay Dockerfile
+    # exists, sc_marketplaces, sc_operator_config and sc_operator_image_prepare still
+    # refuse a workspace that holds it or a link or directory on the way to it (a
+    # dotfiles-managed ~/.config/dockade), through _sc_ro_workspace_reason.
     _sc_warn_credentials "$real_workspace" "workspace" "RW"
     # dockade's own state, when dockade is the workspace. A control-plane backup is
     # the whole policy store in a file `make restore` will install after checking its
@@ -439,15 +474,17 @@ sc_tier_config_dir() {
 # runtime directories, where those live, and a shallow scan for any elsewhere.
 _sc_ro_mount_reason() {
     local real="$1" real_home home secrets secrets_store git_secrets reason hit status=0
-    real_home="$(CDPATH='' cd "$HOME" 2>/dev/null && pwd -P || echo "$HOME")"
+    _sc_real_dir -L "$HOME" 2>/dev/null || _SC_REAL_DIR="$HOME"
+    real_home="$_SC_REAL_DIR"
     home="$(sc_config_home)"
     [[ "$home" == /* ]] || home="$PWD/$home"
+    # One that cannot be entered compares as empty, which refuses every mount.
     secrets="$home/secrets"
-    [[ -d "$secrets" ]] && secrets="$(CDPATH='' cd "$secrets" && pwd -P)"
+    [[ -d "$secrets" ]] && { _sc_real_dir -L "$secrets"; secrets="$_SC_REAL_DIR"; }
     secrets_store="$home/secrets-store"
-    [[ -d "$secrets_store" ]] && secrets_store="$(CDPATH='' cd "$secrets_store" && pwd -P)"
+    [[ -d "$secrets_store" ]] && { _sc_real_dir -L "$secrets_store"; secrets_store="$_SC_REAL_DIR"; }
     git_secrets="$home/git-secrets"
-    [[ -d "$git_secrets" ]] && git_secrets="$(CDPATH='' cd "$git_secrets" && pwd -P)"
+    [[ -d "$git_secrets" ]] && { _sc_real_dir -L "$git_secrets"; git_secrets="$_SC_REAL_DIR"; }
 
     if [[ "$real" == "/" ]]; then
         echo "that is the filesystem root."
@@ -551,7 +588,7 @@ _sc_ro_workspace_reason() {
         return 0
     fi
     [[ "$path" == /* ]] || path="$PWD/$path"
-    while IFS= read -r line; do
+    while IFS= read -r -d '' line; do
         case "$line" in
             "link $workspace"/*) printf "%s" "the link ${line#link }" ;;
             "dir $workspace"/*) printf "%s" "the directory ${line#dir }" ;;
@@ -668,10 +705,11 @@ _sc_marketplace_freshness() {
             continue
         fi
 
-        real_checkout="$(CDPATH='' cd -P "$checkout" 2>/dev/null && pwd -P)" || {
+        _sc_real_dir -P "$checkout" 2>/dev/null || {
             SC_MARKETPLACE_LINES+=("  $label: unreadable")
             continue
         }
+        real_checkout="$_SC_REAL_DIR"
         parent="${real_checkout%/*}"
         [[ -n "$parent" ]] || parent="/"
 
@@ -841,9 +879,14 @@ sc_marketplaces() {
     # Physical, like [[ -d ]] and the walk, so a `..` after a link means the same
     # directory to all three; CDPATH would send a relative name elsewhere.
     local real reason
-    real="$(CDPATH='' cd -P "$dir" && pwd -P)"
-    reason="$(_sc_ro_mount_reason "$real")"
-    [[ -n "$reason" ]] || reason="$(_sc_ro_workspace_reason "$real" "$dir" "$workspace")"
+    if _sc_real_dir -P "$dir"; then
+        real="$_SC_REAL_DIR"
+        reason="$(_sc_ro_mount_reason "$real")"
+        [[ -n "$reason" ]] || reason="$(_sc_ro_workspace_reason "$real" "$dir" "$workspace")"
+    else
+        real="$dir"
+        reason="it cannot be entered."
+    fi
     if [[ -n "$reason" ]]; then
         echo "REFUSING to mount marketplaces: $real" >&2
         echo "  $reason" >&2
@@ -928,7 +971,8 @@ sc_refs() {
         [[ "$path" == "~" || "$path" == "~/"* ]] && path="$HOME${path:1}"
 
         [[ -d "$path" ]] || _sc_deny_ref "'$path' is not a directory."
-        real="$(CDPATH='' cd "$path" && pwd -P)"
+        _sc_real_dir -L "$path" || _sc_deny_ref "'$path' cannot be entered."
+        real="$_SC_REAL_DIR"
         reason="$(_sc_ro_mount_reason "$real")"
         [[ -z "$reason" ]] || _sc_deny_ref "$real: $reason"
         # docker -v splits on ':', so a path holding one would mount something else.
@@ -1030,7 +1074,12 @@ sc_operator_config() {
     dir="$(sc_tier_config_dir "$tier")" || exit 1
     [[ "$dir" == /* ]] || dir="$PWD/$dir"
     if [[ -d "$dir" ]]; then
-        SC_OPERATOR_DIR="$(CDPATH='' cd -P "$dir" && pwd -P)"
+        if ! _sc_real_dir -P "$dir"; then
+            echo "REFUSING to read operator files: $dir" >&2
+            echo "  it cannot be entered." >&2
+            exit 1
+        fi
+        SC_OPERATOR_DIR="$_SC_REAL_DIR"
     fi
 
     _sc_deny_operator() {
@@ -1046,7 +1095,8 @@ sc_operator_config() {
         [[ -e "$path" || -L "$path" ]] || continue
         [[ -e "$path" ]] || _sc_deny_operator "it is a link to nothing."
         [[ -f "$path" ]] || _sc_deny_operator "it is not a regular file."
-        real="$(_sc_walk_path "$path" | sed -n 's/^end //p')"
+        _sc_walk_end "$path" || _sc_deny_operator "its path could not be resolved."
+        real="$_SC_WALK_END"
         reason="$(_sc_operator_path_reason "$real" "$path" "$workspace")"
         [[ -z "$reason" ]] || _sc_deny_operator "$reason"
         [[ "$real" != *:* ]] || _sc_deny_operator "$real contains ':', which docker -v cannot mount."
@@ -2259,11 +2309,13 @@ sc_operator_image_prepare() {
     [[ -r "$dockerfile" ]] || _sc_deny_overlay_prep "$dockerfile" "it is not readable."
 
     local dir_real df_real reason
-    dir_real="$(CDPATH='' cd -P "$dir" && pwd -P)"
+    _sc_real_dir -P "$dir" || _sc_deny_overlay_prep "$dir" "it cannot be entered."
+    dir_real="$_SC_REAL_DIR"
     reason="$(_sc_operator_path_reason "$dir_real" "$dir" "$workspace")"
     [[ -z "$reason" ]] || _sc_deny_overlay_prep "$dir" "$reason"
 
-    df_real="$(_sc_walk_path "$dockerfile" | sed -n 's/^end //p')"
+    _sc_walk_end "$dockerfile" || _sc_deny_overlay_prep "$dockerfile" "its path could not be resolved."
+    df_real="$_SC_WALK_END"
     reason="$(_sc_operator_path_reason "$df_real" "$dockerfile" "$workspace")"
     [[ -z "$reason" ]] || _sc_deny_overlay_prep "$dockerfile" "$reason"
 

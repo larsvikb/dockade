@@ -34,6 +34,7 @@ _BUILT = object()
 DEFAULTS = {"offer": None, "issue": "sid-0123456789abcdef", "init_error": False,
             "init_error_id": False, "init_status": None, "initialized_status": 202,
             "init_result": _BUILT, "init_reason": None, "init_body": None,
+            "init_raw": None,
             "session_list_error": None, "session_list_body": None,
             "session_list_raw": None, "list_error": None, "answer_raw": None}
 
@@ -59,6 +60,7 @@ class _Server:
     status ``initialize`` is refused with), ``init_reason`` (that refusal's reason
     phrase, the refusal issuing ``issue`` too), ``init_body`` (what ``initialize``
     answers in place of a message, issuing ``issue``: a Content-Type and the bytes),
+    ``init_raw`` (bytes that answer ``initialize`` in place of an HTTP reply),
     ``initialized_status``, ``session_list_status`` (answered once to a ``tools/list``
     under a known session), ``session_list_error`` (a JSON-RPC error answering it, every
     time), ``session_list_body`` (what answers it in place of a message: a Content-Type,
@@ -68,8 +70,8 @@ class _Server:
     ``tools/list`` while ``stateless``), ``expire_after_init`` (every session forgotten
     once ``initialized`` lands), ``ping`` (a ping sent on the stream of a ``tools/list``
     under a session, held until answered), ``stall`` (seconds to wait before answering,
-    keyed by step: ``list``, ``session-list``, ``initialize``, ``initialized``,
-    ``answer``) and ``delay`` (the same for every step)."""
+    keyed by step: ``list``, ``session-list``, ``initialize``, ``body``,
+    ``initialized``, ``answer``) and ``delay`` (the same for every step)."""
 
     WAIT = 5
 
@@ -86,6 +88,7 @@ class _Server:
         self.init_status = None
         self.init_reason = None
         self.init_body = None
+        self.init_raw = None
         self.session_list_error = None
         self.session_list_body = None
         self.session_list_raw = None
@@ -175,6 +178,9 @@ class _Server:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                if "body" in upstream.stall:
+                    self.wfile.flush()
+                    time.sleep(upstream.stall["body"])
                 self.wfile.write(body)
 
             def log_message(self, *_args):
@@ -209,6 +215,9 @@ class _Server:
                 return
             if self.init_body is not None:
                 handler.answer(*self.init_body, [("Mcp-Session-Id", self.issue)])
+                return
+            if self.init_raw is not None:
+                handler.wfile.write(self.init_raw)
                 return
             if self.init_status is not None:
                 handler.reply(self.init_status)
@@ -904,6 +913,23 @@ class SessionTests(unittest.TestCase):
         on_version = "an unsupported protocol version"
         on_ascii = "an id not visible ASCII"
         on_initialized = "notifications/initialized failed"
+        on_body = "initialize's reply could not be read"
+        chunk1 = b": " + b"p" * 28 + b"\n\n"
+        chunk2 = b"data: " + b"q" * 40 + b"\n\n"
+        streamed = (
+            f"HTTP/1.1 200 OK\r\nMcp-Session-Id: {sid}\r\n"
+            f"Content-Type: text/event-stream\r\n"
+            f"Transfer-Encoding: chunked\r\n\r\n".encode()
+            + b"%x\r\n%s\r\n" % (len(chunk1), chunk1)
+            + b"%x\r\n%s\r\n" % (len(chunk2), chunk2)
+            + b"0\r\n\r\n")
+        cut_short = (
+            f"HTTP/1.1 200 OK\r\nMcp-Session-Id: {sid}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: 10\r\n\r\n{{ab".encode())
+        too_large = ("initialize failed: the reply from mcp-acme passed 64 bytes "
+                     "and was not read further; the request was sent and may have run")
+        caps = {"declared cap": 64, "streamed cap": 64}
         cases = {
             "counter-offer": ({"offer": "2099-01-01"}, spoken.format("'2099-01-01'"),
                               (sid, offered, on_version)),
@@ -930,6 +956,39 @@ class SessionTests(unittest.TestCase):
             "initialize-status": (
                 {"init_status": 500},
                 "initialize failed: HTTP 500 from mcp-acme — 'Internal Server Error'",
+                None),
+            "initialize-status with an id": (
+                {"init_status": 500, "init_reason": "boom"},
+                "initialize failed: HTTP 500 from mcp-acme — 'boom'",
+                None),
+            "broken JSON": (
+                {"init_body": ("application/json", b"{oops")},
+                "initialize failed: not an MCP reply — the server said: '{oops'",
+                (sid, offered, on_body)),
+            "broken SSE": (
+                {"init_body": ("text/event-stream", b"data: {oops\n\n")},
+                "initialize failed: not an MCP reply — the server said: '{oops'",
+                (sid, offered, on_body)),
+            "empty body": (
+                {"init_body": ("application/json", b"")},
+                "initialize failed: empty reply — not an MCP response",
+                (sid, offered, on_body)),
+            "declared cap": (
+                {"init_body": ("application/json", b"x" * 65)},
+                too_large,
+                (sid, offered, on_body)),
+            "streamed cap": (
+                {"init_raw": streamed},
+                too_large,
+                (sid, offered, on_body)),
+            "cut short": (
+                {"init_raw": cut_short},
+                "initialize failed: not an HTTP reply from mcp-acme; the request was "
+                "sent and may have run: IncompleteRead(3 bytes read, 7 more expected)",
+                (sid, offered, on_body)),
+            "broken JSON, empty id": (
+                {"init_body": ("application/json", b"{oops"), "issue": ""},
+                "initialize failed: not an MCP reply — the server said: '{oops'",
                 None),
             "initialized": ({"initialized_status": 500},
                             refused.format(500, "Internal Server Error"),
@@ -961,7 +1020,11 @@ class SessionTests(unittest.TestCase):
                     # between them.
                     out = io.StringIO()
                     try:
-                        with contextlib.redirect_stdout(out):
+                        with contextlib.ExitStack() as stack:
+                            if name in caps:
+                                stack.enter_context(mock.patch.object(
+                                    self.discovery, "REPLY_MAX", caps[name]))
+                            stack.enter_context(contextlib.redirect_stdout(out))
                             result = self.discovery.reconcile(self.entry)
                             self.assertTrue(self.discovery.sessions._drain(5.0))
                     finally:
@@ -986,6 +1049,71 @@ class SessionTests(unittest.TestCase):
                     self.round()
                     self.assertEqual(self.upstream.methods(since)[:2],
                                      ["tools/list", "initialize"])
+
+    def test_exchange_skips_issued_callback_without_a_session_header(self):
+        self.upstream.stateless = True
+        seen = []
+        self.discovery._exchange(
+            self.entry, {"jsonrpc": "2.0", "method": "tools/list", "params": {}},
+            issued=seen.append)
+        self.assertEqual(seen, [])
+
+    def test_an_initialize_reply_stalled_mid_body_ends_the_session(self):
+        self.load(timeout="1")
+        sid = DEFAULTS["issue"]
+        self.upstream.init_body = ("application/json", b'{"jsonrpc": "2.0"}')
+        self.upstream.stall = {"body": 2}
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                started = time.monotonic()
+                result = self.discovery.reconcile(self.entry)
+                elapsed = time.monotonic() - started
+                self.assertTrue(self.discovery.sessions._drain(5.0))
+        finally:
+            self.upstream.init_body = None
+            self.upstream.stall = {}
+        self.assertLess(elapsed, 1 + 0.5)
+        self.assertEqual(
+            result["status"],
+            f"{REFUSED}; then initialize failed: no complete reply from mcp-acme "
+            f"within 1.0s")
+        self.assertFalse(self.marked())
+        self.assertEqual([(d["session"], d["version"]) for d in self.upstream.deletes],
+                         [(sid, "2025-06-18")])
+        digest = hashlib.sha256(sid.encode()).hexdigest()[:12]
+        self.assertEqual(out.getvalue().splitlines(), [
+            f"tool-gateway: mcp-acme: ended discovery session {digest} (a hash of "
+            f"its id) (a failed handshake: initialize's reply could not be read)"])
+
+    def test_an_initialize_reply_too_deep_to_parse_ends_the_session(self):
+        sid = DEFAULTS["issue"]
+        marker = '{"jsonrpc": "2.0", "marker": "too-deep"}'
+        real_loads = json.loads
+
+        def loads(value, *args, **kwargs):
+            if value == marker:
+                raise RecursionError("too deep")
+            return real_loads(value, *args, **kwargs)
+
+        self.upstream.init_body = ("application/json", marker.encode())
+        out = io.StringIO()
+        try:
+            with mock.patch.object(self.discovery.json, "loads", loads), \
+                    contextlib.redirect_stdout(out):
+                [result] = self.discovery.reconcile_all([self.entry])
+                self.assertTrue(self.discovery.sessions._drain(5.0))
+        finally:
+            self.upstream.init_body = None
+        self.assertEqual(result["status"],
+                         "gateway failed reconciling it (RecursionError: too deep)")
+        self.assertFalse(self.marked())
+        self.assertEqual([(d["session"], d["version"]) for d in self.upstream.deletes],
+                         [(sid, "2025-06-18")])
+        digest = hashlib.sha256(sid.encode()).hexdigest()[:12]
+        self.assertEqual(out.getvalue().splitlines(), [
+            f"tool-gateway: mcp-acme: ended discovery session {digest} (a hash of "
+            f"its id) (a failed handshake: initialize's reply could not be read)"])
 
     def test_session_headers_ride_every_request_under_a_session_and_no_other(self):
         self.upstream.offer = "2025-03-26"

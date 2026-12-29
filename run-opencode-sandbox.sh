@@ -64,7 +64,7 @@ for arg in "$@"; do
         --build-only)  BUILD_ONLY=true; REBUILD=true ;;
         --no-cache)    NO_CACHE=true; REBUILD=true ;;
         -*)            echo "Unknown flag: $arg" >&2; exit 1 ;;
-        *)             WORKSPACE="$(CDPATH='' cd "$arg" && pwd)" ;;
+        *)             WORKSPACE="$arg" ;;   # sc_guard_workspace resolves it
     esac
 done
 

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // The approval page's cards, against values written down in advance: what a push card
-// shows and sends, what a confirm panel says it will write and what the click then
-// sends, the countdowns, and what a card says once its resolve is answered; and the
-// Tools view's tool rules table, which
-// shows the rules of the server picked in its form, and how the Tools tab's three tables
-// fit a 390 px window; and the notice a saved egress rule edit leaves. ui-diff's oracle
-// is the previous version of the page; this one's is the fixture in backend.js and the
-// spec in the page's comments, so every expected value below is worked out from those by
-// hand and none is copied from a run.
+// shows and sends, how an egress card shows its URL, what a confirm panel says it will
+// write and what the click then sends, the countdowns, and what a card says once its
+// resolve is answered; and the Tools view's tool rules table, which shows the rules of
+// the server picked in its form, and how the Tools tab's three tables fit a 390 px
+// window; and the notice a saved egress rule edit leaves. ui-diff's oracle is the
+// previous version of the page; this one's is the fixture in backend.js and the spec in
+// the page's comments, so every expected value below is worked out from those by hand
+// and none is copied from a run.
 //
 //   node approval.test.js <served dir>
 //
@@ -133,6 +133,84 @@ test("the persist panel opens on the narrowest pattern", TIMEOUT, async t => {
   assert.equal(await panel.locator("select").inputValue(), "registry.example.org");
   assert.equal(await text(panel.locator(".cwhat")),
                "Writes a standing rule to allow registry.example.org — exact host.");
+});
+
+// ── an egress card's URL ────────────────────────────────────────────────────
+
+test("a long URL is cut on the card, with the whole of it one click away", TIMEOUT,
+     async t => {
+  const { page, helpers, click } = await approvals(t);
+  const { url } = backend.LONG_URL_HOLD;
+  assert.equal(url.length, 4000);
+  await helpers.push([backend.LONG_URL_HOLD, backend.SHORT_URL_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-long"]');
+  const meta = await text(card.locator(".meta"));
+  assert.ok(meta.endsWith(` · from 172.28.0.5 (agent) · ${url.slice(0, 200)}…`), meta);
+  const whole = card.locator("details.payload");
+  const pre = whole.locator("pre");
+  assert.equal(await text(whole.locator("summary")), "URL as the proxy sent it · 4000 characters");
+  assert.equal(await pre.isVisible(), false);
+  // Between what was asked and the countdown to deciding it.
+  assert.deepEqual(await card.evaluate(el => [...el.children].slice(1, 4)
+    .map(c => c.className)), ["meta", "payload", "countdown"]);
+  await click(whole.locator("summary"));
+  assert.equal(await pre.isVisible(), true);
+  assert.equal(await pre.textContent(), url);
+});
+
+test("a short URL stays whole on the card's meta line, with nothing to open", TIMEOUT,
+     async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([backend.LONG_URL_HOLD, backend.SHORT_URL_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-short"]');
+  const meta = await text(card.locator(".meta"));
+  assert.ok(meta.endsWith(
+    " · from 172.28.0.5 (agent) · http://files.example.org/index.html"), meta);
+  assert.equal(await card.locator("details").count(), 0);
+});
+
+test("a URL is drawn as text, markup in it included", TIMEOUT, async t => {
+  const { page, helpers, click } = await approvals(t);
+  const url = "http://files.example.org/?q=<b>x</b>&pad=".padEnd(300, "y");
+  await helpers.push([{ ...backend.LONG_URL_HOLD, url }]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-long"]');
+  await click(card.locator("details.payload summary"));
+  assert.equal(await card.locator("details.payload pre").textContent(), url);
+  assert.equal(await card.locator("b").count(), 0);
+});
+
+test("at 390 px a long URL fits the window, closed and opened, and scrolls in its box",
+     TIMEOUT, async t => {
+  backend.reset();
+  const run = await openPage(browser, uiDir, backend, { viewport: PHONE });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  await helpers.push([backend.LONG_URL_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-long"]');
+  const tooWide = () => card.evaluate(el => {
+    const width = document.documentElement.clientWidth;
+    return [el, ...el.querySelectorAll("*")]
+      .filter(e => e.getClientRects().length)
+      .filter(e => e.getBoundingClientRect().right > width + 0.5
+                   || e.scrollWidth > e.clientWidth + 1)
+      .filter(e => getComputedStyle(e).display !== "inline")
+      .map(e => `${e.tagName}.${e.className}`);
+  });
+  assert.deepEqual(await tooWide(), []);
+  await card.locator("details.payload summary").click();
+  await helpers.settle();
+  assert.deepEqual(await tooWide(), []);
+  const box = await card.locator("details.payload pre").evaluate(el => ({
+    height: el.getBoundingClientRect().height, limit: 0.4 * window.innerHeight,
+    scrolls: el.scrollHeight > el.clientHeight + 1 }));
+  assert.ok(box.height <= box.limit + 0.5, JSON.stringify(box));
+  assert.equal(box.scrolls, true);
 });
 
 // ── the confirm panel: cancel, confirm, the pins sent ───────────────────────
@@ -1241,7 +1319,7 @@ test("rules that arrive before the servers show once the servers do", TIMEOUT,
   assert.equal(await text(page.locator("#toolrulecount")), "· 2 rules of 4");
 });
 
-// ── a server edit refused because the server changed under its confirm ───────
+// ── a server edit made while another tab changes the server ─────────────────
 
 // The fixture's servers with `change` made to the one named, as another tab makes it.
 const serversWith = (name, change) => fixture("/api/mcp/servers").map(s =>
@@ -1309,6 +1387,62 @@ test("a toggle refused with a 409 shows the server as it is now", TIMEOUT, async
   const cells = await serverRow(page, "mcp-notes").locator("td").allTextContents();
   assert.ok(cells.includes("enabled") && cells.includes(":3000/mcp"), cells.join(" | "));
   assert.equal(await text(toggle), "disable");
+});
+
+// Another tab's change, landed after the table was drawn: a new endpoint and descriptor.
+const MOVED = { endpoint: { port: 3000, path: "/moved" },
+                auth: { type: "header", header: "X-Api-Key", template: "{secret}" } };
+const MOVED_TARGET = { auth_type: "header", auth_header: "X-Api-Key",
+                       auth_template: "{secret}", port: 3000, path: "/moved" };
+const MOVED_EXPECTED = { expected_auth_type: "header", expected_auth_header: "X-Api-Key",
+                         expected_auth_template: "{secret}", expected_port: 3000,
+                         expected_path: "/moved" };
+
+test("enabling from an out-of-date row sends the row as shown, and the moved server only "
+     + "once it is on screen", TIMEOUT, async t => {
+  const { page, helpers, sent } = await mcpView(t);
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  const moved = serversWith("mcp-notes", MOVED);
+  backend.setServers(moved);
+  backend.refuseServerEdit(moved);
+  const row = serverRow(page, "mcp-notes");
+  const toggle = row.locator("button.toggle");
+  assert.ok((await row.locator("td").allTextContents()).includes(":8082/mcp"));
+  await toggle.click();
+  await helpers.settle();
+  assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-notes/edit", body: {
+    enabled: true, auth_type: "none", auth_header: null, auth_template: null,
+    port: 8082, path: "/mcp",
+    expected_enabled: false, expected_auth_type: "none", expected_auth_header: null,
+    expected_auth_template: null, expected_port: 8082, expected_path: "/mcp" } }]);
+  assert.deepEqual(asked, [`Could not update: ${backend.serverChanged("mcp-notes")}`]);
+  const cells = await row.locator("td").allTextContents();
+  assert.ok(cells.includes("disabled") && cells.includes(":3000/moved")
+            && cells.some(c => c.includes("X-Api-Key")), cells.join(" | "));
+  assert.equal(await text(toggle), "enable");
+
+  backend.refuseServerEdit(null);
+  await toggle.click();
+  await helpers.settle();
+  assert.deepEqual(sent.slice(1), [{ path: "/api/mcp/servers/mcp-notes/edit", body: {
+    enabled: true, ...MOVED_TARGET, expected_enabled: false, ...MOVED_EXPECTED } }]);
+  assert.equal(asked.length, 1);
+});
+
+test("disabling from an out-of-date row goes through as the server is now", TIMEOUT,
+     async t => {
+  const { page, helpers, sent } = await mcpView(t);
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  backend.setServers(serversWith("mcp-github", MOVED));
+  const row = serverRow(page, "mcp-github");
+  assert.ok((await row.locator("td").allTextContents()).includes(":8082/mcp"));
+  await row.locator("button.toggle").click();
+  await helpers.settle();
+  assert.deepEqual(asked, []);
+  assert.deepEqual(sent, [{ path: "/api/mcp/servers/mcp-github/edit", body: {
+    enabled: false, ...MOVED_TARGET, expected_enabled: true, ...MOVED_EXPECTED } }]);
 });
 
 // ── run then ask in the Tools tab ───────────────────────────────────────────

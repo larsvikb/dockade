@@ -166,6 +166,19 @@ export const HOLDS = [
     } },
 ];
 
+// Two plain-HTTP egress holds, one with a URL of 4,000 characters, a run of counting
+// digits no line can break by itself, and one with a short URL.
+export const LONG_URL_HOLD = {
+  id: "egress-long", kind: "egress", host: "files.example.org", port: 80, proto: "http",
+  ts: NOW - 9, client: "172.28.0.5", client_class: "agent", requests: 1,
+  url: ("http://files.example.org/get?ids="
+        + Array.from({ length: 1000 }, (_, i) => 1000 + i).join("")).slice(0, 4000),
+  persist_options: [{ pattern: "files.example.org", scope: "exact host" }],
+};
+export const SHORT_URL_HOLD = {
+  ...LONG_URL_HOLD, id: "egress-short", url: "http://files.example.org/index.html",
+};
+
 // The saturation banner's two readings, for failing-state.test.js and scenario.js to
 // push on the stream, shaped as holds._saturation sends them. A record
 // of three rejections none acknowledged, the last stamped 55 s before NOW at the per-
@@ -479,9 +492,9 @@ let exportAnswer = "ok";
 export function answerExport(how) { exportAnswer = how; }
 
 // The servers read answering a new list, and a server edit refused because the server
-// changed while its confirm was open: the edit answers 409 and the servers read `rows`
-// from then on, never before, so a page showing them has read the list again since the
-// refusal. The tests' only.
+// changed after the row it was made from was read: the edit answers 409 and the servers
+// read `rows` from then on, never before, so a page showing them has read the list again
+// since the refusal. The tests' only.
 let serversAfterEdit = null;
 export function setServers(rows) { GETS["/api/mcp/servers"] = rows; }
 export function refuseServerEdit(rows) { serversAfterEdit = rows; }

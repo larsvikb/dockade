@@ -24,7 +24,7 @@ audited.**
   MCP gateway and the git service — and none relays: the proxy hard-refuses a control
   subnet as a destination, the gateway serves the agent on one address and dials the
   control plane only to ask about a tool call, and the git service dials the control
-  plane only to ask about a repo and fetches from one fixed origin through the proxy,
+  plane only to ask about a repo or a push and reaches one fixed origin through the proxy,
   so neither of those two has a relay in it to turn.
 
 Two agent **tiers**: **tier 1** is a cloud agent with governed egress through the proxy,
@@ -1142,8 +1142,8 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   stays enabled, no backend is required. Would be a third-party search API via the
   egress proxy with a read-only key.
 - **Git path** — owned by the governed git service: clone/fetch *(built; a governed
-  sandbox's github.com remotes are rewritten to it at boot)* and push *(not built
-  yet; refused there)*, so commits land with their own SHAs, messages and history
+  sandbox's github.com remotes are rewritten to it at boot)* and push *(built; each
+  held for one answer)*, so commits land with their own SHAs, messages and history
   (see "Git service — the governed git path"). The MCP gateway owns PR objects
   (create and update), and the GitHub API file-writing tools stay the operator's
   per-tool policy, default-deny. The rewrite is mistake-prevention, not a boundary:
@@ -1154,8 +1154,8 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   serve any repo's contents without naming the repo to a rule, so allowing one would be
   a way past the per-repo card. A standalone sandbox reaches no GitHub at all: it has no
   service, no hold and no audit, so its human fetches on the host. A push token is a
-  write-capable credential and never enters the sandbox; a read token for a private repo
-  lives in the git service alone.
+  write-capable credential and never enters the sandbox; it and a read token for a
+  private repo live in the git service alone.
 - **MCP gateway** *(see "MCP gateway")* — the sole MCP surface dockade offers
   the sandbox, exposing a curated tool set from configured MCP servers under
   per-tool allow/deny/ask policy. It holds those servers' credentials so the
@@ -1198,8 +1198,8 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   URL-and-code flow, whose token is a file in `antigravity-sandbox-config`, never
   `GEMINI_API_KEY` or application-default credentials. Low-risk read-only tokens
   (e.g. a search API key) are also acceptable here.
-- Governed / not in sandbox: git read tokens (held by the git service, under
-  `GIT_SECRETS`), the git push token (held by the git service, when push is built), MCP
+- Governed / not in sandbox: git read and write tokens (held by the git service, under
+  `GIT_SECRETS`), MCP
   server credentials (held by the gateway), any write-capable / high-impact key.
 
 **No secret belongs in the repo's `.env`.** It is the natural place to reach for —
@@ -1331,7 +1331,8 @@ inheriting it, in every tier that sits on such a network. Also dropped: Docker's
 host **gateway `/32`** (host-local surface). Without a proxy the firewall keeps the fuller **standalone** allowlist
 (ipset + upstreams + host gateway). Net effect: with the proxy up, the sandbox's only
 paths off-box are the proxy (HTTP/S, domain-governed + audited), the git service
-(github.com fetches, repo-governed, whose own upstream is the proxy) and — narrowly —
+(github.com fetches and pushes, governed per repo and per push, whose own upstream is
+the proxy) and — narrowly —
 the embedded resolver for sibling names. This is effectively step 1's egress
 posture, reached early. Consequence to remember: a tool that does its own
 external DNS or connects direct *without* honoring `HTTPS_PROXY` now fails closed
@@ -2221,17 +2222,17 @@ edit applies to the very next call. But two questions travel this path, and only
 is per-call. **Execution policy must never be cached** — a `deny` set in the UI that
 waits for a TTL is not a deny. The **roster and tool list** are needed at session
 start and on change, so they may be polled — and polled is all they are: the gateway
-re-reconciles on an interval and a client re-lists, because the stateless transport
-has no server-to-client stream and `notifications/tools/list_changed` is deliberately
-not advertised (`tool-gateway/protocol.py`). The gateway's bridge therefore answers
-six endpoints where the proxy's answers one — decide, roster, inventory, claim,
-withdraw, and the report of a held result — and the criterion that keeps that width
-honest is that none of them *grants*: the inventory push records a claim `_decide_tool`
-never reads (its `readOnlyHint` is read at a call only to take run first away), no
-rule is written there and no approval is decided there, which is why `resolve` stays
-off it, why the claim can only release what a human already approved, why a
-withdrawal can only retire an ask, and why the report only puts a card in front of a
-human. Nor does any of them carry the policy export, whole or cut, toward the agent:
+re-reconciles on an interval and a client re-lists, because the gateway serves no
+server-to-client stream in any revision and `notifications/tools/list_changed` is
+deliberately not advertised (`tool-gateway/protocol.py`). The gateway's bridge
+therefore answers six endpoints where the proxy's answers one — decide, roster,
+inventory, claim, withdraw, and the report of a held result — and the criterion that
+keeps that width honest is that none of them *grants*: the inventory push records a
+claim `_decide_tool` never reads (its `readOnlyHint` is read at a call only to take run
+first away), no rule is written there and no approval is decided there, which is why
+`resolve` stays off it, why the claim can only release what a human already approved,
+why a withdrawal can only retire an ask, and why the report only puts a card in front of
+a human. Nor does any of them carry the policy export, whole or cut, toward the agent:
 the roster is the gateway's own configuration and never reaches it, and the agent gets
 no read on the export, for the reason given after "One id at a time" below. A claim
 refused by policy may retire a pending ask too, because its agent is told the ask is
@@ -2667,8 +2668,7 @@ identifier is left unresolved — is the page's own code, and is designed in
   the egress proxy already has, and gets exactly-once for free: the cursor lives in
   the same SQLite as the rows, so draining and advancing are one transaction. A git
   push's upstream result is the second case, and takes the same shape: a line in a file
-  of the git service's own (`ingest.GIT_PUSH_STREAM`), defined on the control plane's
-  side and written once the service's push half exists.
+  of the git service's own (`ingest.GIT_PUSH_STREAM`, the `git-audit` volume).
 - **Only the gateway can say how a call ended, and the reason is structural.** The
   control plane's claim row is written *before* the call runs, so the authority has
   answered and gone by the time the call succeeds or fails; an approved write that
@@ -2682,9 +2682,11 @@ identifier is left unresolved — is the page's own code, and is designed in
   response bodies out of the control plane's container, out of the store, and out of
   anything that renders it, bar one bounded exception the operator opts into: a call
   run first puts a cut view of its result on its card until the ask closes (see "Run
-  then ask"). The hash is over the bytes the agent was sent
+  then ask"). The hash is over the result's bytes as the agent was sent them
   (`protocol.encode` encodes the result once and splices those same bytes into the
-  reply), so it finds the body, and proves it when the record kept the body whole.
+  reply), so it finds the body, and proves it when the record kept the body whole. The
+  `resultType` that MCP revision 2026-07-28 adds is outside it
+  (`tool-gateway/DESIGN.md` → "Two revisions, one path to a call").
 
 **Which servers may be admitted: narrow, named tools.** The three states only have
 purchase when a tool is narrow and named. A tool whose payload is a **program** —
@@ -2701,8 +2703,8 @@ did not design.
 **First server: GitHub — shipped as `mcp-github` in `mcp-servers.yml`, ahead of the
 gateway that now fronts it.** It is the capability actually missing rather than a
 demonstration — `gh` is deliberately absent, no write-capable credential lives in
-the sandbox, and pushing is the human's step until the push path is built, so a fine-grained PAT held beside the
-server is what lets the agent finish a unit of work. It is also kind to the parts that are
+the sandbox, and the git service pushes a branch but opens no PR, so a fine-grained PAT
+held beside the server is what lets the agent finish a unit of work. It is also kind to the parts that are
 hard, in ways the alternatives are not: payloads are human-legible (a PR body, a
 branch name) rather than opaque IDs, authentication is a static token rather than an
 OAuth flow the gateway would have to own, and reads/comments/merges land cleanly on
@@ -2736,8 +2738,8 @@ the gateway's deny state, and verify `tools/list` rather than the flag.
 governed git service is in "Git service — the governed git path": the service owns
 branch refs and commits (fetch and push); the gateway owns PR objects (create and
 update). `merge_pull_request` stays denied outright — merging moves the ref
-server-side where nothing watching the wire sees it, and remains the operator's step,
-as pushing is until the push path is built. The file-writing tools (`push_files`,
+server-side where nothing watching the wire sees it, and remains the operator's step.
+The file-writing tools (`push_files`,
 `create_or_update_file`, `delete_file`, `create_branch`) and
 `update_pull_request_branch` (which moves a branch ref through the API) are the
 operator's per-tool policy, default-deny as every tool.
@@ -2834,18 +2836,18 @@ the repo only as far as the image's file goes.
 
 ### Git service — the governed git path
 
-Decided on 2026-12-20; fetch is built, and of push the control plane's side and the
-approval page's card are, while the service's push half is not (see "Status"). The
-service owns branch refs and commits — fetch and push — while the MCP gateway owns PR
+Decided on 2026-12-20; fetch and push's phase 1 are built, phase 2 is not (see
+"Status"). The service owns branch refs and commits — fetch and push — while the MCP
+gateway owns PR
 objects (create and update). `merge_pull_request` stays denied, and merging stays the
 operator's step.
 
 **Why a new enforcer, and not the egress proxy.** The proxy tunnels TLS and sees a
 host, so the most it can decide is "github.com", which is all of GitHub. A repo is in
 the URL path, inside the tunnel. So the git service terminates git's smart HTTP
-itself, on `sandbox-net`, and asks per repo; nothing in it parses git's wire protocol,
-which is why fetch can be a pass-through (`proxies/git/DESIGN.md` has its routes,
-refusal shapes and caps).
+itself, on `sandbox-net`, and asks per repo. None of its own code parses git's wire
+protocol: a fetch passes through as bytes, and stock git receives a push
+(`proxies/git/DESIGN.md` has its routes, refusal shapes, caps and push half).
 
 **Two bridges and a class.** It asks the control plane on `git-authorize-net`, a
 bridge of its own, for the reason every enforcer has one: no two enforcers share a
@@ -2866,7 +2868,8 @@ the control plane's `CONTROL_HOLD_TIMEOUT`, which the service's `GIT_CONTROL_TIM
 outlasts, as its upstream timeout outlasts the proxy's `EGRESS_CONTROL_TIMEOUT`
 (`tests/test_topology.py` holds both orders). On a fresh store the first fetch can
 wait on two holds in turn, the repo card and then the class `git` egress card, which is
-past the agent's default shell timeout; and an egress card answered allow-once releases
+past the agent's default shell timeout, where Claude Code's main conversation moves the
+command to the background and git waits on; and an egress card answered allow-once releases
 one connection, so each later request of the fetch raises another. Hence the README's
 advice to write the class `git` rule for github.com ahead.
 
@@ -2878,7 +2881,7 @@ launcher discovered (decided at approval: baked into the image it would break
 standalone and service-less fetches and ignore the launcher's overrides). The
 service's name and address join `NO_PROXY`, or git's libcurl would ask the proxy,
 which refuses a private address. A push follows the same rewrite, with no
-`pushInsteadOf`, and is refused there with a message git prints. Tier 2 gets none:
+`pushInsteadOf`. Tier 2 gets none:
 it has no route to the service. The rewrite is mistake-prevention, not a boundary:
 `GitHub.com`, `git -c`, `GIT_CONFIG_NOSYSTEM` or a repo's own config steps around it
 and leaves the fetch to the egress proxy's rules for the agent's class, where no
@@ -2921,8 +2924,11 @@ force in phase 1, and not shown in phase 2.
 
 **Phase 1.** Every push holds on a blocking card showing the branch, old → new SHA,
 force or fast-forward, commit count, subjects and diffstat. The wait is bounded by the
-hold timeout and the agent's shell timeout, not git's client timeout (measured for
-fetch in `NOTES.md`; to be confirmed for push). The hook's answer reaches git as
+hold timeout, not by git, which sets none (`NOTES.md`, "How git reads the git service's
+refusals"). An allow given after the agent's git has gone still pushes, the operator's
+choice: the answer is not spent for nothing, and the lease still refuses a branch that
+moved. Its cost is that a commit amended meanwhile can land with nobody waiting for it.
+The hook's answer reaches git as
 `remote:` lines, and every decision and upstream result is audited. The card, its
 refusals and the result's record are the control plane's (`control-plane/DESIGN.md`,
 "The push surface").
@@ -3366,8 +3372,8 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | 3 | skills + the other quality-gate hooks (format/test on write) in the image | planned |
 | 4 | pull-through package cache | planned |
 | — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot), and no GitHub host is allowed for the agent's class |
-| — | governed git path — push, phase 1: the control plane's side — `POST /git/push`, `push_approvals`, push cards, the result stream's ingest, and the push card on the approval page | **done** — nothing sends a push yet, and the stream is not drained |
-| — | governed git path — push, phase 1: the git service's receive-then-push | planned |
+| — | governed git path — push, phase 1: the control plane's side — `POST /git/push`, `push_approvals`, push cards, the result stream's ingest, and the push card on the approval page | **done** |
+| — | governed git path — push, phase 1: the git service's receive-then-push — `proxies/git/push.py`, write tokens in `GIT_SECRETS`, the `git-audit` and `git-mirror` volumes | **done** |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net` |
 | — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` and `POST /git/push` | **done** |
@@ -3434,8 +3440,6 @@ shares with tier 1". What is open here:
   skill (Brave / SerpAPI / Google CSE).
 
 ## Future improvements
-- Push through the git service, beside its fetch (see "Git service — the governed git
-  path").
 - Separate test/build runner containers for isolation + parallelism.
 - Selective MITM on credentialed hosts → true brokering so even self-use keys leave the
   sandbox.
@@ -3470,7 +3474,7 @@ which file takes what). A component whose reasoning is its own keeps it beside i
 tier 2 in `opencode-sandbox/DESIGN.md` and `opencode-sandbox/NOTES.md`, the control
 plane in `control-plane/DESIGN.md`, its frontend in `control-plane-ui/DESIGN.md`, the
 egress proxy's own refusals and its side of `/authorize` in `proxies/egress/DESIGN.md`,
-the git service's routes and refusal shapes in `proxies/git/DESIGN.md`, what the MCP gateway shows and runs in `tool-gateway/DESIGN.md`, and who writes what in
+the git service's routes, refusal shapes and push half in `proxies/git/DESIGN.md`, what the MCP gateway shows and runs in `tool-gateway/DESIGN.md`, and who writes what in
 the task registry in `task-registry/DESIGN.md`. Still-planned
 additions to the tree:
 

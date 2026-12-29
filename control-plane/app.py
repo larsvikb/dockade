@@ -25,6 +25,7 @@ The machinery those routes drive lives beside them, one module per concern, and
 every call is written qualified (``policy._decide``, ``holds._reserve_hold``) so a
 reader can see which one is being asked:
 
+  - ``env_numbers`` — the checked readers every numeric setting goes through.
   - ``store``   — SQLite: the schema, the audit write, the seed. The crown jewel.
   - ``audit``   — the READ side of that store: the two decision views, their shared
     filters and the record view's paging.
@@ -33,9 +34,8 @@ reader can see which one is being asked:
   - ``holds``   — the in-process registry a blocked request waits on, its caps
     and its duplicate grouping; the repo and push holds the git service's
     bridge calls; and the tool asks, which block nothing.
-  - ``ingest``  — draining the egress proxy's and the MCP gateway's own audit files
-    into the store, and watching both for a writer that stopped. The git service's
-    push results are a third, defined and not yet drained.
+  - ``ingest``  — draining the egress proxy's, the MCP gateway's and the git service's
+    own audit files into the store, and watching each for a writer that stopped.
   - ``inventory`` — what each MCP server last said it exposes, held in memory.
 
 They import in that order and never back. The ``api_*`` modules import them and
@@ -104,6 +104,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import math
 import os
 
 import api_approvals
@@ -115,6 +116,7 @@ import api_mcp
 import api_repos
 import api_tool
 import api_views
+import env_numbers
 import holds
 import ingest
 import policy
@@ -133,9 +135,13 @@ from fastapi.responses import JSONResponse
 # proxy's network. ``OnlyFrom`` wraps it too (``CONTROL_MANAGE_FROM``), since the bind
 # says which address it answers on, not who on control-net may call it.
 AUTHORIZE_BIND = os.environ.get("CONTROL_AUTHORIZE_BIND", "0.0.0.0")  # noqa: S104
-AUTHORIZE_PORT = int(os.environ.get("CONTROL_AUTHORIZE_PORT", "8091"))
+AUTHORIZE_PORT = env_numbers.count(
+    "CONTROL_AUTHORIZE_PORT", "8091",
+    "The egress proxy dials this port.", low=1, high=65535)
 MANAGE_BIND = os.environ.get("CONTROL_MANAGE_BIND", "127.0.0.1")
-MANAGE_PORT = int(os.environ.get("CONTROL_MANAGE_PORT", "8090"))
+MANAGE_PORT = env_numbers.count(
+    "CONTROL_MANAGE_PORT", "8090",
+    "The approval UI dials this port.", low=1, high=65535)
 # The MCP gateway's bridge binds ONE address too, defaulting to loopback for the
 # same reason: forgetting to set it fails VISIBLY (the gateway cannot reach it)
 # instead of serving the claim endpoint on authorize-net, where the egress proxy
@@ -146,15 +152,21 @@ MANAGE_PORT = int(os.environ.get("CONTROL_MANAGE_PORT", "8090"))
 # control bridge) gets a static 403 before any handler runs, and cannot raise egress
 # cards naming another client.
 TOOL_BIND = os.environ.get("CONTROL_TOOL_BIND", "127.0.0.1")
-TOOL_PORT = int(os.environ.get("CONTROL_TOOL_PORT", "8092"))
+TOOL_PORT = env_numbers.count(
+    "CONTROL_TOOL_PORT", "8092",
+    "The MCP gateway dials this port.", low=1, high=65535)
 # The git service's bridge binds ONE address too, defaulting to loopback so
 # forgetting to set it fails visibly rather than exposing repo and push holds on another
 # bridge.
 GIT_BIND = os.environ.get("CONTROL_GIT_BIND", "127.0.0.1")
-GIT_PORT = int(os.environ.get("CONTROL_GIT_PORT", "8093"))
-#: Every spelling of "listen on every interface", including the empty string, which
-#: uvicorn treats as one. Listed rather than substring-matched: a substring test
-#: would also reject a legitimate address that happens to contain one of these.
+GIT_PORT = env_numbers.count(
+    "CONTROL_GIT_PORT", "8093",
+    "The git service dials this port.", low=1, high=65535)
+#: Spellings of "listen on every interface" refused as written, including the empty
+#: string, which uvicorn treats as one. Listed rather than substring-matched: a
+#: substring test would also reject a legitimate address that happens to contain one
+#: of these. ``_is_wildcard`` also catches any other spelling of the unspecified
+#: address (such as ``::0`` or ``0:0:0:0:0:0:0:0``).
 _WILDCARDS = ("", "0.0.0.0", "::", "*")  # noqa: S104
 #: Where the tool bridge must NOT be served, as CIDRs. A wildcard is one way to put
 #: the claim endpoint on authorize-net; binding that network's address outright is
@@ -212,9 +224,15 @@ _LOOPBACK_NETS = (
 #: arguments, already capped at the gateway's intake (``GATEWAY_BODY_MAX``), so this is
 #: the backstop behind that cap. Env vars, since they fail closed
 #: (control-plane/DESIGN.md, "Hold bounds are fail-closed, so their values stay env vars").
-AUTHORIZE_BODY_MAX = int(os.environ.get("CONTROL_AUTHORIZE_BODY_MAX", str(64 * 1024)))
-TOOL_BODY_MAX = int(os.environ.get("CONTROL_TOOL_BODY_MAX", str(2 * 1024 * 1024)))
-GIT_BODY_MAX = int(os.environ.get("CONTROL_GIT_BODY_MAX", str(64 * 1024)))
+AUTHORIZE_BODY_MAX = env_numbers.count(
+    "CONTROL_AUTHORIZE_BODY_MAX", "65536",
+    "The most bytes read of an egress question; 0 would refuse every one.", low=1)
+TOOL_BODY_MAX = env_numbers.count(
+    "CONTROL_TOOL_BODY_MAX", "2097152",
+    "The most bytes read of a tool question; 0 would refuse every one.", low=1)
+GIT_BODY_MAX = env_numbers.count(
+    "CONTROL_GIT_BODY_MAX", "65536",
+    "The most bytes read of a git question; 0 would refuse every one.", low=1)
 #: How many of a request's faults a 422 names; the rest are counted. A plain constant:
 #: it bounds a message and grants nothing, so the env-var rule for bounds does not
 #: reach it.
@@ -422,15 +440,18 @@ def _bootstrap() -> None:
           f"(0 = refuse all on a global cap, disabled on a per-client one)", flush=True)
     # The tool surface's bounds on their own line: cards only, since nothing blocks on
     # an ask.
+    cooldown = ("for good" if math.isinf(holds.TOOL_WITHDRAW_COOLDOWN)
+                else f"for {holds.TOOL_WITHDRAW_COOLDOWN:g}s more")
     print(f"control-plane: tool asks — cards {holds.MAX_TOOL_PENDING} global / "
           f"{holds.MAX_TOOL_PENDING_PER_CLIENT} per client (an ask withdrawn while "
-          f"pending counts for {holds.TOOL_WITHDRAW_COOLDOWN:g}s more), ask window "
+          f"pending counts {cooldown}), ask window "
           f"{holds.TOOL_HOLD_TIMEOUT:g}s, grant window "
           f"{holds.TOOL_GRANT_TIMEOUT:g}s, payload ceiling {holds.TOOL_ARGS_MAX}B, "
           f"an approved card waits {holds.TOOL_OUTCOME_WAIT:g}s for its outcome, "
           f"a call run first has {holds.TOOL_PREPARE_TIMEOUT:g}s to report its result",
           flush=True)
     _warn_on_dead_caps()
+    _warn_on_ingest_settings()
 
 
 def _warn_on_dead_caps() -> None:
@@ -456,6 +477,23 @@ def _warn_on_dead_caps() -> None:
                   f"refuse: every card holds at least one blocked request, so the "
                   f"request cap always fires first. Lower the card cap to make it bind.",
                   flush=True)
+
+
+def _warn_on_ingest_settings() -> None:
+    """Name a drain setting that is in its range and still costs something the operator
+    may not expect. Neither applies while ingest is off, which ``main`` says itself."""
+    if ingest.DRAIN_INTERVAL <= 0:
+        return
+    if ingest.DRAIN_INTERVAL > ingest.STALL_GRACE:
+        print(f"control-plane: WARNING — CONTROL_AUDIT_DRAIN_INTERVAL "
+              f"({ingest.DRAIN_INTERVAL:g}s) is above the {ingest.STALL_GRACE:g}s after "
+              f"which a silent audit file is reported, so that report comes late, and an "
+              f"approved tool card can stop waiting before its outcome is ingested.",
+              flush=True)
+    if ingest.DRAIN_BLOCK < 64 * 1024:
+        print(f"control-plane: WARNING — CONTROL_AUDIT_DRAIN_BLOCK "
+              f"({ingest.DRAIN_BLOCK} bytes) is below 65536: an audit line longer than "
+              f"the block is skipped, and its record lost.", flush=True)
 
 
 def _forbidden_nets(var: str, value: str,
@@ -537,6 +575,17 @@ def _manage_admitted() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, .
     return (*_manage_from_nets(), ipaddress.ip_network(_manage_address()))
 
 
+def _is_wildcard(bind: str) -> bool:
+    """Whether ``bind`` asks to listen on every interface: a listed spelling in
+    ``_WILDCARDS``, or an IP address whose ``is_unspecified`` is true."""
+    if bind in _WILDCARDS:
+        return True
+    try:
+        return ipaddress.ip_address(bind).is_unspecified
+    except ValueError:
+        return False
+
+
 def _bind_address(var: str, bind: str, instead: str,
                   ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     """``bind`` as the address the guards test (``var`` names it for the error, and
@@ -570,21 +619,21 @@ def _assert_listeners_separated() -> None:
     address on an enforcer's network, and a shared port. Every one-address bind gets
     all three checks. A bind that is a name, which the address check cannot read, is
     refused on every listener, the authorize one included."""
-    if MANAGE_BIND in _WILDCARDS:
+    if _is_wildcard(MANAGE_BIND):
         raise SystemExit(
             f"control-plane: CONTROL_MANAGE_BIND={MANAGE_BIND!r} is a wildcard, "
             f"which would serve the management API (including "
             f"/approvals/{{id}}/resolve) on authorize-net, where the egress proxy "
             f"can reach it. Bind the control-net address instead. Refusing to "
             f"start (fail closed).")
-    if TOOL_BIND in _WILDCARDS:
+    if _is_wildcard(TOOL_BIND):
         raise SystemExit(
             f"control-plane: CONTROL_TOOL_BIND={TOOL_BIND!r} is a wildcard, which "
             f"would serve the gateway's bridge (including the claim endpoint that "
             f"releases an approved call) on authorize-net, where the egress proxy "
             f"can reach it — a lateral edge between enforcers. Bind the "
             f"tool-authorize-net address instead. Refusing to start (fail closed).")
-    if GIT_BIND in _WILDCARDS:
+    if _is_wildcard(GIT_BIND):
         raise SystemExit(
             f"control-plane: CONTROL_GIT_BIND={GIT_BIND!r} is a wildcard, which "
             f"would serve the git service's bridge on another network — a lateral "
@@ -596,7 +645,7 @@ def _assert_listeners_separated() -> None:
                                  "the tool-authorize-net address")
     git_address = _bind_address("CONTROL_GIT_BIND", GIT_BIND,
                                 "the git-authorize-net address")
-    if AUTHORIZE_BIND not in _WILDCARDS:
+    if not _is_wildcard(AUTHORIZE_BIND):
         # Not the authorize-net address: compose's healthcheck probes loopback.
         _bind_address("CONTROL_AUTHORIZE_BIND", AUTHORIZE_BIND, "the wildcard 0.0.0.0")
     # The same mistake spelled as an address on an enforcer's network, which a

@@ -16,7 +16,7 @@ diff: `## What` the change is and why, and `## Checked`, what was tested and wha
 showed, and what was not run. Never what the maintainer should run. It names its
 task in words, as `Registry task N.`: a squash merge drops the branch, a subject's
 `(#N)` reads as a PR number, which shares the task ids' range, and the review's record
-sits on that task (step 6).
+sits on that task (step 7).
 
 Every agent-authored commit ends with a `Co-authored-by:` trailer for the CLI that
 helped write it (for example `Co-authored-by: Antigravity <noreply@google.com>` for
@@ -114,7 +114,15 @@ them to the maintainer after triage, since a fix can change what the host must c
   what it showed; pushed, update the PR description instead, which becomes the squash
   message, rather than making the maintainer force-push a text change.
 
-## 6. Record it
+## 6. The push
+
+Pushing is the maintainer's step, or theirs to ask of you: from a sandbox whose git
+service holds a write token for the repo's owner, `git push` of the branch waits on an
+approval card, and what the card shows is what lands. Push only when asked, after the
+triage and any host checks, and only the commit that was reviewed. An amend after that
+is pushed as a force, on a card of its own.
+
+## 7. Record it
 
 - Tell the maintainer the verdict and the findings in plain words, before the push,
   and the report's Ignored web text if it has any: each item as the reviewer gave it,

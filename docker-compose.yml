@@ -246,6 +246,15 @@ volumes:
   # rotate on independent schedules.
   tool-audit:
     name: dockade-tool-audit
+  # How each allowed git push ended upstream, which only the git service sees. Its own
+  # volume, for `tool-audit`'s reason.
+  git-audit:
+    name: dockade-git-audit
+  # The git service's mirrors of the repos pushed to, and the pushes being received,
+  # mounted by nothing else. A cache: removed, the next push fetches its repo again. It
+  # holds private repos' contents, and is outside `make backup`.
+  git-mirror:
+    name: dockade-git-mirror
   # What each tool call RETURNED, the bodies, written by the gateway and mounted by
   # nothing else (tool-gateway/outcomes.py). Not `tool-audit`, which the control plane
   # mounts: response bodies must not reach the crown jewel's container. The exception
@@ -515,6 +524,8 @@ services:
       # knowable only to the gateway — the claim row is written before the call runs,
       # so the authority cannot witness the result of what it authorised.
       - tool-audit:/var/log/tool-gateway:ro
+      # The git service's push results, READ-ONLY, for the same reason.
+      - git-audit:/var/log/git-service:ro
     # /healthz on the AUTHORIZE listener (8091), which is the one the proxy's
     # service_healthy gate is actually about. Probed over loopback, which reaches it
     # because that listener binds the wildcard and OnlyFrom admits loopback. It is
@@ -539,14 +550,20 @@ services:
     # proxy's service_healthy gate depend on disk state, so it is left as an
     # explicit choice rather than a default.
     #
-    # urlopen raises on any non-2xx, so a bad status is a non-zero exit. python3
-    # is the runtime itself — no curl/wget assumption about the slim base.
+    # The opener is urlopen's with proxies off, and raises on any non-2xx as urlopen
+    # does, so a bad status is a non-zero exit. Compose sets no proxy variable here, but
+    # a Docker client's `proxies` config injects them into every container, and a
+    # proxy's answer is not the service's. python3 is the runtime itself — no curl/wget
+    # assumption about the slim base.
     healthcheck:
       test:
         - CMD
         - python3
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8091/healthz', timeout=3)"
+        - >-
+          import urllib.request as u;
+          u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:8091/healthz',
+          timeout=3)
       interval: 30s
       timeout: 5s
       retries: 3
@@ -638,7 +655,7 @@ services:
     # "something behind the UI is down". This is the host-published surface `make up`
     # starts, so it is also the health a human actually reads off `docker compose ps`.
     # At the bound address, since nothing listens on loopback, naming a Host the
-    # app's allowlist takes.
+    # app's allowlist takes. Proxies off, as the control plane's probe.
     healthcheck:
       test:
         - CMD
@@ -646,8 +663,9 @@ services:
         - -c
         - >-
           import os, urllib.request as u;
-          u.urlopen(u.Request('http://%s:%s/healthz' % (os.environ['CONTROL_UI_BIND'],
-          os.environ['CONTROL_UI_PORT']), headers={'Host': '127.0.0.1'}), timeout=3)
+          u.build_opener(u.ProxyHandler({})).open(u.Request('http://%s:%s/healthz' %
+          (os.environ['CONTROL_UI_BIND'], os.environ['CONTROL_UI_PORT']),
+          headers={'Host': '127.0.0.1'}), timeout=3)
       interval: 30s
       timeout: 5s
       retries: 3
@@ -786,6 +804,7 @@ services:
       # Dials the PINNED ADDRESS, not loopback, because the listener binds one
       # address and loopback is not it. Read out of the environment rather than
       # written twice, so the healthcheck cannot drift from the bind it probes.
+      # Proxies off, as the control plane's probe.
       test:
         - CMD
         - python3
@@ -794,8 +813,8 @@ services:
         # with single spaces, which Python reads as one statement.
         - >-
           import os, urllib.request as u;
-          u.urlopen('http://%s:%s/healthz' % (os.environ['GATEWAY_AGENT_BIND'],
-          os.environ['GATEWAY_AGENT_PORT']), timeout=3)
+          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %
+          (os.environ['GATEWAY_AGENT_BIND'], os.environ['GATEWAY_AGENT_PORT']), timeout=3)
       interval: 30s
       timeout: 5s
       retries: 3
@@ -822,9 +841,9 @@ services:
       net.ipv4.ip_forward: "0"
 
   # ── Git service (GOVERNED data-plane tool) ──────────────────────────────────
-  # A fetch-only smart-HTTP pass-through: serves git-upload-pack for github.com repos
-  # to the sandbox, asks the control plane per repo, and fetches through the egress
-  # proxy as client class `git`. See proxies/git/DESIGN.md, and DESIGN.md, "Git service
+  # Git over smart HTTP for github.com repos, served to the sandbox: it asks the control
+  # plane per repo for a fetch and per push for a push, and reaches GitHub through the
+  # egress proxy as client class `git`. See proxies/git/DESIGN.md, and DESIGN.md, "Git service
   # — the governed git path".
   #
   # TRIPLE-HOMED, as the gateway is, and with the same asymmetry: served on one leg,
@@ -844,7 +863,7 @@ services:
       # it; below the pool, so its traffic is never the agent's class.
       sandbox-net:
         ipv4_address: 172.30.0.12
-      # Dialled OUT to the control plane's /git/authorize; .2 is the control plane.
+      # Dialled OUT to the control plane's /git/authorize and /git/push; .2 is the control plane.
       git-authorize-net:
         ipv4_address: 172.23.0.3
       # Dialled OUT to the egress proxy, which decides this leg as class `git`.
@@ -863,7 +882,8 @@ services:
     # user's, mode 0600. `:-`, never `:?`; the Makefile exports the real ids.
     user: "${DOCKADE_UID:-1000}:${DOCKADE_GID:-1000}"
     volumes:
-      # Read tokens, one `<owner>.read` per owner, READ-ONLY and this service's alone.
+      # An owner's tokens, `<owner>.read` and, to push, `<owner>.write`, READ-ONLY and
+      # this service's alone.
       # The long form, so a missing directory fails the start rather than being made
       # by dockerd as root; `make` makes it, or under an age store refuses until its
       # tmpfs is unlocked (git-secrets-dir). The fallback is an absent ABSOLUTE path,
@@ -874,10 +894,14 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # The push result stream: this service writes it, the control plane drains it.
+      - git-audit:/var/log/git-service
+      # The mirrors and the pushes being received (see `git-mirror` above).
+      - git-mirror:/var/lib/git-service
     # Which unlocked tmpfs generation this container holds (see tool-gateway above).
     labels:
       dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"
-    # Writes nothing: its record is stdout and the control plane's audit.
+    # Writes to its two volumes alone.
     read_only: true
     tmpfs:
       - /tmp
@@ -895,8 +919,10 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    # See egress-proxy for the rationale. Request bodies are held whole, up to
-    # GIT_BODY_MAX each and GIT_CONCURRENCY_MAX at once; answers stream.
+    # See egress-proxy for the rationale. A fetch's request bodies are held whole, up to
+    # GIT_BODY_MAX each and GIT_CONCURRENCY_MAX at once; answers stream. A push's body
+    # goes to disk, and what its git processes may hold is bounded in push.py (`_env`)
+    # and by GIT_PUSH_CONCURRENCY_MAX.
     mem_limit: 512m
     memswap_limit: 512m
     pids_limit: 128
@@ -975,15 +1001,16 @@ services:
       net.ipv4.ip_forward: "0"
     healthcheck:
       # The agent listener's /healthz, which needs no secret, at its pinned address:
-      # it binds no loopback. Read from the environment, as the gateway's probe is.
+      # it binds no loopback. Read from the environment, as the gateway's probe is, and
+      # proxies off, as the control plane's.
       test:
         - CMD
         - python3
         - -c
         - >-
           import os, urllib.request as u;
-          u.urlopen('http://%s:%s/healthz' % (os.environ['TASKS_AGENT_BIND'],
-          os.environ['TASKS_AGENT_PORT']), timeout=3)
+          u.build_opener(u.ProxyHandler({})).open('http://%s:%s/healthz' %
+          (os.environ['TASKS_AGENT_BIND'], os.environ['TASKS_AGENT_PORT']), timeout=3)
       interval: 30s
       timeout: 5s
       retries: 3
@@ -1048,7 +1075,8 @@ services:
       tasks:
         condition: service_healthy
     # Shallow, as the approval UI's: it says the page is served, not that the registry
-    # answers. At the bound address, naming a Host the allowlist takes.
+    # answers. At the bound address, naming a Host the allowlist takes, and proxies
+    # off, as the control plane's probe.
     healthcheck:
       test:
         - CMD
@@ -1056,8 +1084,9 @@ services:
         - -c
         - >-
           import os, urllib.request as u;
-          u.urlopen(u.Request('http://%s:%s/healthz' % (os.environ['TASKS_UI_BIND'],
-          os.environ['TASKS_UI_PORT']), headers={'Host': '127.0.0.1'}), timeout=3)
+          u.build_opener(u.ProxyHandler({})).open(u.Request('http://%s:%s/healthz' %
+          (os.environ['TASKS_UI_BIND'], os.environ['TASKS_UI_PORT']),
+          headers={'Host': '127.0.0.1'}), timeout=3)
       interval: 30s
       timeout: 5s
       retries: 3

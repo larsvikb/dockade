@@ -230,6 +230,12 @@ _HARNESS = r"""
 set -euo pipefail
 source "$1"
 
+if [[ -n "${TEST_FAIL_REAL_DIR:-}" ]]; then
+    _sc_real_dir() { _SC_REAL_DIR=""; return 1; }
+fi
+if [[ -n "${TEST_NO_WALK_END:-}" ]]; then
+    _sc_walk_path() { printf 'dir /x\0'; }
+fi
 if [[ -n "${TEST_PRIOR_TRAP:-}" ]]; then
     trap "$TEST_PRIOR_TRAP" EXIT
 fi
@@ -609,6 +615,73 @@ class OperatorImageTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("is inside the workspace", proc.stderr)
         self.assertEqual(self.docker_calls(), [])
+
+    def assert_prep_refused(self, proc, what: Path, why: str):
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn(f"REFUSING operator image overlay: {what}\n", proc.stderr)
+        self.assertIn(why, proc.stderr)
+        self.assertEqual(self.docker_calls(), [])
+        self.assertEqual(self.helper_calls(), [])
+
+    def test_a_dockerfile_linked_through_a_newline_name_is_checked_where_it_lands(self):
+        key = self.root / "odd\nname" / ".ssh" / "x"
+        self.folder.mkdir()
+        key.parent.mkdir(parents=True)
+        key.write_text("FROM alpine\n", encoding="utf-8")
+        (self.root / "odd").write_text("FROM alpine\n", encoding="utf-8")
+        (self.folder / "Dockerfile").symlink_to(key)
+        self.assert_prep_refused(self.run_overlay(), self.folder / "Dockerfile",
+                                 f"{key} is credential material ('.ssh')")
+
+    def test_a_tier_folder_whose_name_ends_in_a_newline_is_checked_as_itself(self):
+        # Its sibling `v` is clean, and the Dockerfile links to a safe file, so only
+        # the folder's own check can refuse.
+        odd = self.root / "vault" / "v\n"
+        odd.mkdir(parents=True)
+        (odd.parent / "v").mkdir()
+        safe_df = self.root / "safe_df"
+        safe_df.write_text("FROM alpine\n", encoding="utf-8")
+        (odd / "Dockerfile").symlink_to(safe_df)
+        self.folder.symlink_to(odd)
+        proc = self.run_overlay()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for name, why in (("secrets", "the MCP secrets directory"),
+                          ("secrets-store", "the MCP secrets store"),
+                          ("git-secrets", "the git service's token directory")):
+            with self.subTest(name=name):
+                (self.config / name).symlink_to(odd)
+                self.assert_prep_refused(self.run_overlay(), self.folder,
+                                         f"{odd}: {why} ({odd}) is inside it.")
+                (self.config / name).unlink()
+        self.assert_prep_refused(self.run_overlay(XDG_RUNTIME_DIR=str(odd)), self.folder,
+                                 f"that is {odd}, where host processes keep their sockets")
+        self.assert_prep_refused(self.run_overlay(HOME=str(odd)), self.folder,
+                                 f"{odd}: that is your home directory.")
+        (odd / ".ssh").mkdir()
+        self.assert_prep_refused(self.run_overlay(), odd / ".ssh",
+                                 f"{odd}/.ssh is credential material ('.ssh')")
+
+    def test_a_dotdot_after_a_link_in_the_config_home_is_scanned_physically(self):
+        # The build reads far/cfg; by name alone the scan would read the clean a/cfg.
+        (self.root / "far" / "deep").mkdir(parents=True)
+        folder = self.root / "far" / "cfg" / "claude"
+        self.write_df(folder=folder)
+        self.write_df(folder=self.root / "a" / "cfg" / "claude")
+        (self.root / "a" / "link").symlink_to(self.root / "far" / "deep")
+        env = {"DOCKADE_CONFIG_HOME": f"{self.root}/a/link/../cfg"}
+        proc = self.run_overlay(**env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (folder / ".ssh").mkdir()
+        self.assert_prep_refused(self.run_overlay(**env), folder / ".ssh",
+                                 f"{folder}/.ssh is credential material ('.ssh')")
+
+    def test_a_path_that_cannot_be_resolved_is_refused(self):
+        # Nothing on disk brings either about: the Dockerfile checks need the same access.
+        self.write_df()
+        self.assert_prep_refused(self.run_overlay(TEST_FAIL_REAL_DIR="1"), self.folder,
+                                 "it cannot be entered.")
+        self.assert_prep_refused(self.run_overlay(TEST_NO_WALK_END="1"),
+                                 self.folder / "Dockerfile", "its path could not be resolved.")
 
     def test_credential_paths_anywhere_in_tier_folder_are_refused_before_docker_or_gate(self):
         # Top-level .ssh in tier folder.

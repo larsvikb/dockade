@@ -292,7 +292,9 @@ guards.install(app, NAME, ALLOWED_HOSTNAMES)
 
 # timeout=None: the SSE stream (/approvals/stream) is long-lived; other calls are
 # fast. Reused across requests for connection pooling to the backend.
-_client = httpx.AsyncClient(base_url=BACKEND, timeout=None)  # noqa: S113 (deliberate — see above)
+# trust_env=False: a Docker client's `proxies` config injects proxy variables into every
+# container, and the backend is on an internal network such a proxy is normally not on.
+_client = httpx.AsyncClient(base_url=BACKEND, trust_env=False, timeout=None)  # noqa: S113 (deliberate — see above)
 
 
 def _check_tasks_link(url: str) -> str:

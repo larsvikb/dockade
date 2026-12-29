@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Audit ingest — draining the data plane's own records into the store.
 
-TWO STREAMS, one mechanism. Both are JSONL files this process mounts READ-ONLY from a
-shared named volume, and both exist because their writer knows something this process
+THREE STREAMS, one mechanism. Each is a JSONL file this process mounts READ-ONLY from a
+shared named volume, and each exists because its writer knows something this process
 structurally cannot:
 
   egress    Not every egress decision is made by /authorize — the refused clients, the
@@ -18,22 +18,21 @@ structurally cannot:
             answered and gone: an approved write that GitHub then refuses looks, in
             the trail, exactly like one that landed. Only the gateway sees the reply.
 
-We PULL rather than have either writer push, and that choice buys the property that
+  git push  How each allowed git push ended upstream, which only the git service sees.
+            Its settle pass drops repeats, which is not the dedup pass ruled out below:
+            the pull still reads each line once, and what it drops is a line the WRITER
+            wrote twice.
+
+We PULL rather than have any writer push, and that choice buys the property that
 matters: the cursor lives in this same SQLite, so ingesting rows and advancing the
 cursor are ONE transaction. A crash mid-drain rolls back both, which makes the
 ingest exactly-once with no idempotency key, no UNIQUE index and no dedup pass —
 the tax any at-least-once push (broker or POST) would have imposed. It also
 self-heals across an outage of THIS service, since the file is durable and the
 cursor simply resumes, and it leaves the security-critical writers untouched:
-no new dependency, no fire-and-forget task in a hot path. For the tool stream a push
-is ruled out outright: see "A record written after an irreversible act cannot fail
+no new dependency, no fire-and-forget task in a hot path. For the tool and git push
+streams a POST is ruled out outright: see "A record written after an irreversible act cannot fail
 closed" in DESIGN.md.
-
-A THIRD stream is defined here and not yet drained: ``GIT_PUSH_STREAM``, how each
-allowed git push ended upstream, which only the git service sees. Its writer comes with
-the service's push half, and until then the file would be reported missing at every boot.
-Its settle pass does drop repeats, which is not the dedup pass above: the pull still
-reads each line once, and what it drops is a line the WRITER wrote twice.
 
 What a stream must supply is in ``_Stream``: where its file is, which audit columns it
 fills, how to turn one line into a row, if the row needs the store to finish, a pass
@@ -54,6 +53,7 @@ import re
 import threading
 import time
 
+import env_numbers
 import policy
 import store
 
@@ -64,8 +64,8 @@ EGRESS_AUDIT_LOG = os.environ.get("EGRESS_AUDIT_LOG", "/var/log/egress/audit.jso
 # gateway records happily, this finds no file, and the column is simply always empty.
 TOOL_AUDIT_LOG = os.environ.get("TOOL_AUDIT_LOG",
                                 "/var/log/tool-gateway/audit.jsonl")
-# The git service's push results. The same path belongs in that service and in both
-# compose mounts once it writes the file; nothing does yet.
+# The git service's push results, held equal to that service's own default
+# (`proxies/git/app.py`) and to both compose mounts, for the same reason.
 GIT_PUSH_AUDIT_LOG = os.environ.get("GIT_PUSH_AUDIT_LOG",
                                     "/var/log/git-service/audit.jsonl")
 # Seconds between drains; 0 disables ingest entirely. An idle pass is a short scan of
@@ -74,11 +74,24 @@ GIT_PUSH_AUDIT_LOG = os.environ.get("GIT_PUSH_AUDIT_LOG",
 # under that keeps the drain out of the critical path and total event-to-screen lag
 # stays dominated by a poll the operator already lives with. Above it, this interval
 # becomes the lag.
-DRAIN_INTERVAL = float(os.environ.get("CONTROL_AUDIT_DRAIN_INTERVAL", "2"))
+#
+# At most a day: the stall watch runs between drains, so an interval that never ends
+# would stop the ingest and the report of it together.
+DRAIN_INTERVAL = env_numbers.seconds(
+    "CONTROL_AUDIT_DRAIN_INTERVAL", "2",
+    "How long the audit ingest and its stall watch wait between passes; 0 disables both.",
+    zero_ok=True, high=86400.0)
 # Bytes per drain pass. Bounds both memory and how long one transaction holds the
 # write lock, so a large backlog (first run against an existing volume) drains over
 # several passes instead of stalling startup in a single giant commit.
-DRAIN_BLOCK = int(os.environ.get("CONTROL_AUDIT_DRAIN_BLOCK", str(1 << 20)))
+#
+# The floor, because a block of 0 ingests nothing, a negative one reads the whole file
+# and drops a half-written last line, and a tiny one skips most lines as oversized. The
+# ceiling, because a read far past it raises, on every pass.
+DRAIN_BLOCK = env_numbers.count(
+    "CONTROL_AUDIT_DRAIN_BLOCK", "1048576",
+    "How many bytes of an audit file one pass reads; a longer line is skipped.",
+    low=4 * 1024, high=1024 ** 3)
 # How long a line this process knows is owed may take to reach its file before the file
 # is reported STALLED (``_check_growth``), per stream. Constants, not env vars: each
 # bounds a REPORT, never a hold, so a wrong value is a late or a false line, not a
@@ -95,8 +108,8 @@ DRAIN_BLOCK = int(os.environ.get("CONTROL_AUDIT_DRAIN_BLOCK", str(1 << 20)))
 STALL_GRACE = 30.0
 TOOL_STALL_GRACE = 60.0 + STALL_GRACE
 # A push result is written when the push upstream ENDS, so its grace is the longest one
-# may run, 600 s, plus the same slack. The git service is what must hold a whole push to
-# that bound (a socket timeout would not); it has no push half yet, so nothing does.
+# may run, 600 s, plus the same slack. The git service holds a whole push to that bound
+# (`proxies/git/app.py`, PUSH_TIMEOUT); tests/test_topology.py holds this above it.
 GIT_PUSH_STALL_GRACE = 600.0 + STALL_GRACE
 
 
@@ -493,9 +506,8 @@ GIT_PUSH_STREAM = _Stream("git push results", GIT_PUSH_AUDIT_LOG, _GIT_PUSH_COLU
                           "allowed git push(es)", _settle_push_row)
 
 #: Every stream this process drains. Adding one is this tuple plus a mapper; nothing
-#: below knows how many there are. ``GIT_PUSH_STREAM`` joins with its writer (the module
-#: docstring says why not before).
-STREAMS = (EGRESS_STREAM, TOOL_STREAM)
+#: below knows how many there are.
+STREAMS = (EGRESS_STREAM, TOOL_STREAM, GIT_PUSH_STREAM)
 
 
 def _audit_log_files(base: str) -> list[tuple[str, os.stat_result]]:
@@ -523,8 +535,8 @@ def _audit_log_files(base: str) -> list[tuple[str, os.stat_result]]:
 def _drain(stream: _Stream) -> int:
     """Ingest one bounded block of one stream. Returns bytes consumed.
 
-    Both writers ROTATE by size (a RotatingFileHandler in proxies/egress/addon.py and
-    in tool-gateway/outcomes.py): at a cap the active file is renamed aside, a fresh
+    Every writer ROTATES by size (a RotatingFileHandler in proxies/egress/addon.py and
+    in tool-gateway/outcomes.py, ``append`` in proxies/git/push.py): at a cap the active file is renamed aside, a fresh
     one takes its place, and the oldest backup is dropped. So "the log" is the active
     file plus a few rotated siblings, and ingest must drain them OLDEST-FIRST —
     otherwise the rename would strand the un-ingested tail of a file in a sibling this
@@ -792,7 +804,7 @@ def _watch_growth(stream: _Stream, now: float) -> None:
 
 async def _audit_drain_loop(supervisor: _DrainSupervisor | None = None) -> None:
     """Drain and watch every stream, every DRAIN_INTERVAL. Each step is guarded on its
-    own, so one stream failing, or its watch, stops neither the other stream nor the
+    own, so one stream failing, or its watch, stops neither the other streams nor the
     other step. ``supervisor``, when there is one, is told of each completed pass."""
     while True:
         for stream in STREAMS:

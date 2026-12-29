@@ -464,6 +464,61 @@ per revision:
 - On protocol revision `2025-06-18`, it posts `notifications/cancelled` and keeps the
   connection open until the process exits (13 s later in that run).
 
+## Which MCP revision each agent CLI speaks, and what it does with 2026-07-28
+
+Measured in a tier-1 container, one run per case unless said otherwise.
+
+**Against a hand-written stand-in on loopback (2026-12-28).** It logged each request and
+checked no header; it was not the gateway.
+
+Claude Code 2.1.358 (`claude mcp list`, and `claude -p` with haiku):
+
+- It opens with `server/discover` on `2026-07-28`, then sends `tools/list`. No
+  `initialize`, no GET.
+- Answered `-32022` with only handshake revisions listed, it goes on to `initialize`.
+- `tools/call` carries `Mcp-Name` and, for an argument `owner` annotated with
+  `x-mcp-header`, `Mcp-Param-owner`. "Grüße" went as the Base64 sentinel.
+- A tool annotated under `items` was left out of its list, with a line on stderr.
+- On a call, `-32020` made it list again and resend once; `-32602` in a 400 was shown to
+  the model and not resent.
+- With `ttlMs` 0 it sent one `tools/list` over three turns 20 s apart: 0 does not make it
+  list again.
+- It accepted a call result without `resultType`. A `tools/list` answer without one was
+  not tried.
+
+agy 1.6.4, not signed in, scratch HOME: `server/discover`, two OAuth discovery GETs
+(answered 404) and `tools/list`. Both POSTs were on `2026-07-28` with
+`X-Dockade-Sandbox`. Its tool calls, signed in, are below.
+
+opencode 1.19.6 (`opencode mcp list`): `initialize` first, and never the new revision.
+
+**Against the gateway itself (2026-12-29).** `tool-gateway/app.py` under the pinned
+uvicorn and starlette on loopback (Python 3.13, where the image has 3.14), a stand-in
+control plane and MCP server behind it, and a relay in front logging the `Mcp-*` headers
+and the bodies. Claude Code 2.1.358, `claude -p` with haiku:
+
+- `server/discover`, `tools/list` and every call went out on `2026-07-28` and were
+  answered 200, with no `initialize`, GET or notification.
+- It called an allowed tool with `owner` "Grüße". The server's schema annotates `owner`;
+  the gateway's list does not, and no `Mcp-Param-*` header came.
+- It called a tool held for approval, passed the token to `resume_tool_call` with
+  `wait_seconds` 5, and got the result once the stand-in approved on the second claim.
+- With `MCP_TOOL_TIMEOUT=3000` and a `wait_seconds` of 40 it closed the connection after
+  3 s. The gateway had claimed four times by then and did not claim again in the seconds
+  it was watched afterwards.
+
+The review of this change ran the Python SDK's client, 2.4.1, against the same app on
+loopback, in its `auto`, `2026-07-28` and `legacy` modes. All three worked, `legacy`
+staying on `2025-06-18`. The client accepted the discover answer, the list, a server's
+result carrying `_meta`, and an error result of the gateway's own.
+
+**agy signed in, against the gateway (1.6.4, 2026-12-29).** On the reference machine, with
+the image's gateway logging each request's method and headers: `server/discover`,
+`tools/list` and four `tools/call`, all on `2026-07-28`, each call with its `Mcp-Name`, and
+no `initialize` or GET on `/mcp`. An allowed call and one held, approved and resumed both
+came back to the agent. It also sends `notifications/roots/list_changed`, several times a
+session, which gets a 202: a 202 is no sign of the handshake.
+
 ## An `http` MCP server's `headers` reach the server on every request
 
 Measured in a tier-1 container on 2026-11-20, Claude Code 2.1.329. A Python listener on
@@ -2519,11 +2574,11 @@ write outside the scratch dir, which was then removed.
   `/.well-known/oauth-protected-resource` and the same with `/mcp` appended, lacked
   it; the real gateway answers both 404. `agy mcp add --header "K: V"` also exists.
 - *Its first request.* 1.5.16 opens with `server/discover` (`Mcp-Protocol-Version:
-  2026-07-28`), then `initialize` (2025-11-25). The real gateway answers
-  `server/discover` with JSON-RPC `-32601`, "not served here". Given that same answer
-  by the fake, agy fell back to `initialize`, `notifications/initialized` and
-  `tools/list`, the header on each. `agy mcp list` reads the config only and makes no
-  connection.
+  2026-07-28`), then `initialize` (2025-11-25). The real gateway, which did not serve
+  that revision then, answered `server/discover` with JSON-RPC `-32601`, "not served
+  here". Given that same answer by the fake, agy fell back to `initialize`,
+  `notifications/initialized` and `tools/list`, the header on each. `agy mcp list` reads
+  the config only and makes no connection.
 - *User-level rules,* from the binary's embedded docs and changelog, not from
   behaviour, which needs a login: `~/.gemini/GEMINI.md` or `~/.gemini/AGENTS.md`, or
   the same names under `~/.gemini/config/`. A rule file is capped at 24,000 bytes,
@@ -3000,10 +3055,11 @@ Probed in-container on git 2.47.3 against throwaway local repos:
 
 ## How git reads the git service's refusals
 
-Measured in the sandbox on 2026-12-26 with git 2.47.3, against the git service
-(`proxies/git/app.py`) on loopback with a stub `/git/authorize` and `git http-backend`
-as github.com, and against a bare loopback stub where the service sends no such shape.
-`tests/test_git_service.py` holds the first two against the service.
+Measured in the sandbox on 2026-12-26, and a push on 2026-12-29, with git 2.47.3,
+against the git service (`proxies/git/app.py`) on loopback with a stub control plane
+and `git http-backend` as github.com, and against a bare loopback stub where the service sends no such shape.
+`tests/test_git_service.py` holds the first two against the service, and
+`tests/test_git_push.py` the side band.
 
 - **An `ERR` pkt-line in the ref advertisement**, a 200 in the service's advertisement
   content type: `fatal: remote error: <text>`, exit 128, in protocol v0 and v2, for
@@ -3023,9 +3079,17 @@ as github.com, and against a bare loopback stub where the service sends no such 
   that never answered, `git ls-remote` waited until the service's own
   `GIT_CONTROL_TIMEOUT` (130 s) gave up, then printed `fatal: remote error: … the
   control plane did not answer within 130 s` after 130.1 s. So what bounds a held fetch is
-  the control plane's `CONTROL_HOLD_TIMEOUT` (120 s), behind it this timeout, and the
-  agent's shell (Claude Code's Bash, 2 minutes by default, 10 at most), which is about
-  as long as one hold.
+  the control plane's `CONTROL_HOLD_TIMEOUT` (120 s), and behind it this timeout. The
+  agent's shell limit (Claude Code's Bash, 2 minutes by default, 10 at most) does not
+  end a call from the main conversation: at the limit the command moves to the
+  background and git waits on.
+- **A held push:** git waits as long. On 2026-12-29, with a stub control plane that held
+  `/git/push` for 420 s, `git push` printed the hook's waiting line, waited, and landed
+  the branch once allowed: exit 0 after 421.6 s, git's settings at their defaults.
+- **Side band 3 in a 200 `application/x-git-receive-pack-result`:** `remote: <text>`,
+  then `fatal: the remote end hung up unexpectedly`. An `ERR` pkt-line there prints no
+  text (measured while planning the push half). A push past `http.postBuffer` refused
+  while git is still sending comes back as a second request with the rest, refused too.
 
 ## The Messages API's server-side tools, asked for with a subscription login
 

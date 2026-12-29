@@ -213,6 +213,7 @@ REFFILES := $(SCRIPTS) \
             proxies/egress/addon.py \
             proxies/git/app.py \
             control-plane/app.py \
+            control-plane/env_numbers.py \
             control-plane/store.py \
             control-plane/store_backup.py \
             control-plane/audit_prune.py \
@@ -1398,7 +1399,8 @@ audit-prune: ## Trim audit rows and unspent call tokens older than AUDIT_RETENTI
 	@# Runs against the LIVE control plane over docker exec, using the image's own
 	@# python3 and stdlib sqlite3, plus one file it ships only to be run
 	@# (control-plane/audit_prune.py, which says why it VACUUMs). exec starts in the
-	@# image's WORKDIR, where the file and the store module it imports are.
+	@# image's WORKDIR, where the file and the two modules it imports, store and
+	@# env_numbers, are.
 	@#
 	@# exec runs the CONTAINER's filesystem, not the image's, so the check is of the
 	@# running container: a rebuilt image under an old container would pass an image

@@ -27,7 +27,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import threading
 import time
@@ -35,12 +34,15 @@ import uuid
 from collections.abc import Callable
 from typing import Literal, NamedTuple
 
+import env_numbers
 import ingest
 import policy
 import store
 
 # How long a held request waits for a human before defaulting to deny.
-HOLD_TIMEOUT = float(os.environ.get("CONTROL_HOLD_TIMEOUT", "120"))
+HOLD_TIMEOUT = env_numbers.seconds(
+    "CONTROL_HOLD_TIMEOUT", "120",
+    "How long a held request waits for a human before it is denied.")
 # Bound concurrent holds. FOUR caps, two nouns times two scopes:
 #
 #             |  global            |  per client
@@ -76,14 +78,22 @@ HOLD_TIMEOUT = float(os.environ.get("CONTROL_HOLD_TIMEOUT", "120"))
 # holding anything at all"; that refusal never clears, so it is answered `policy` and
 # not `busy`. On a PER-CLIENT cap it DISABLES the cap, because the fail-closed reading
 # would make every client's first hold impossible, which cannot be what anyone meant by
-# setting it.
+# setting it. A negative is refused at startup rather than read as either.
 #
 # Over any of the four, /authorize fails CLOSED immediately (deny) instead of
 # registering another blocking hold.
-MAX_PENDING = int(os.environ.get("CONTROL_MAX_PENDING", "12"))
-MAX_PENDING_PER_CLIENT = int(os.environ.get("CONTROL_MAX_PENDING_PER_CLIENT", "4"))
-MAX_WAITERS = int(os.environ.get("CONTROL_MAX_WAITERS", "16"))
-MAX_WAITERS_PER_CLIENT = int(os.environ.get("CONTROL_MAX_WAITERS_PER_CLIENT", "8"))
+MAX_PENDING = env_numbers.count(
+    "CONTROL_MAX_PENDING", "12",
+    "How many cards all clients may have waiting; 0 refuses every hold.", low=0)
+MAX_PENDING_PER_CLIENT = env_numbers.count(
+    "CONTROL_MAX_PENDING_PER_CLIENT", "4",
+    "How many cards one client may have waiting; 0 turns this cap off.", low=0)
+MAX_WAITERS = env_numbers.count(
+    "CONTROL_MAX_WAITERS", "16",
+    "How many requests of all clients may block at once; 0 refuses every hold.", low=0)
+MAX_WAITERS_PER_CLIENT = env_numbers.count(
+    "CONTROL_MAX_WAITERS_PER_CLIENT", "8",
+    "How many requests of one client may block at once; 0 turns this cap off.", low=0)
 
 # In-memory registry of held requests, keyed by approval id. No outcome is kept here
 # (see the module docstring).
@@ -998,7 +1008,9 @@ def _list_push_holds() -> list[dict]:
 # what a blocked agent and a proxy will sit through: nothing waits on an ask, so this
 # can be a human interval — an hour, not two minutes. An env var like the other
 # bounds (control-plane/DESIGN.md, "Hold bounds are fail-closed").
-TOOL_HOLD_TIMEOUT = float(os.environ.get("CONTROL_TOOL_HOLD_TIMEOUT", "3600"))
+TOOL_HOLD_TIMEOUT = env_numbers.seconds(
+    "CONTROL_TOOL_HOLD_TIMEOUT", "3600",
+    "How long a tool ask waits for a human before it expires.")
 # The window an APPROVED ask waits for the gateway to claim it, counted from
 # ``resolved_at``. Its own number: reusing the one above would give an ask answered a
 # second before its deadline a one-second claim window.
@@ -1006,27 +1018,34 @@ TOOL_HOLD_TIMEOUT = float(os.environ.get("CONTROL_TOOL_HOLD_TIMEOUT", "3600"))
 # Without it an unbounded grant is a standing authorization, redeemable a week later
 # by a session the operator has forgotten. Shorter than the ask window: a human
 # deciding is slow, and a gateway that already has its answer is not. Read by the
-# grant parser, not as a bare float like the bounds beside it: a large value widens.
+# grant parser, not as the bounds beside it are: a large value widens, so its ceiling
+# is a grant's.
 TOOL_GRANT_TIMEOUT = policy._grant_seconds("CONTROL_TOOL_GRANT_TIMEOUT", "900")
 # The card caps, tool-side. Their own numbers, since tool asks share no pool with the
 # blocking holds (egress, repo and push), and a queue of asks costs no workers.
-MAX_TOOL_PENDING = int(os.environ.get("CONTROL_MAX_TOOL_PENDING", "12"))
-MAX_TOOL_PENDING_PER_CLIENT = int(
-    os.environ.get("CONTROL_MAX_TOOL_PENDING_PER_CLIENT", "4"))
+#
+# The global one is also a query's LIMIT (``_list_withdrawn``), hence its ceiling.
+MAX_TOOL_PENDING = env_numbers.count(
+    "CONTROL_MAX_TOOL_PENDING", "12",
+    "How many tool asks of all clients may wait at once; 0 refuses every ask.",
+    low=0, high=env_numbers.SQLITE_INT_MAX)
+MAX_TOOL_PENDING_PER_CLIENT = env_numbers.count(
+    "CONTROL_MAX_TOOL_PENDING_PER_CLIENT", "4",
+    "How many tool asks one client may have waiting; 0 turns this cap off.", low=0)
 # How long an ask the agent withdrew while pending still counts against its client's
-# cap (DESIGN.md, "Retry pressure is contained by the caps"). 0 turns it off, and it
-# does nothing while the per-client cap is off.
-TOOL_WITHDRAW_COOLDOWN = float(os.environ.get("CONTROL_TOOL_WITHDRAW_COOLDOWN", "60"))
+# cap (DESIGN.md, "Retry pressure is contained by the caps"). 0 turns it off, inf
+# makes it count for good, and it does nothing while the per-client cap is off.
+TOOL_WITHDRAW_COOLDOWN = env_numbers.seconds(
+    "CONTROL_TOOL_WITHDRAW_COOLDOWN", "60",
+    "How long a withdrawn tool ask still counts against its client's cap; 0 turns "
+    "this off.", zero_ok=True, inf_ok=True)
 # How long an approved tool card waits on the operator's page for its call's outcome
 # before it says the result will be in the record and goes (``_list_granted``). An env
-# var like the bounds above, and checked by its own test rather than
-# ``policy._grant_seconds``: it grants nothing, so a large value only keeps a card up
-# longer, and there is no ceiling to apply. Zero, a negative, NaN or infinity is refused
-# at import all the same, since a card with no usable wait has no deadline.
-TOOL_OUTCOME_WAIT = float(os.environ.get("CONTROL_TOOL_OUTCOME_WAIT", "120"))
-if not math.isfinite(TOOL_OUTCOME_WAIT) or TOOL_OUTCOME_WAIT <= 0:
-    raise ValueError(f"CONTROL_TOOL_OUTCOME_WAIT must be a finite number of seconds "
-                     f"above zero, not {TOOL_OUTCOME_WAIT!r}")
+# var like the bounds above, and not read by ``policy._grant_seconds``: it grants
+# nothing, so a large value only keeps a card up longer.
+TOOL_OUTCOME_WAIT = env_numbers.seconds(
+    "CONTROL_TOOL_OUTCOME_WAIT", "120",
+    "How long an approved card waits for its call's outcome before it goes.")
 # Ceiling on a payload this will store. REFUSED over it, not truncated as
 # ``store.DRAIN_MAX_FIELD`` truncates a URL: a truncated payload is shown to a human
 # as the thing they are approving, and the hidden tail is where anything worth hiding
@@ -1038,12 +1057,9 @@ TOOL_ARGS_MAX = 8192
 # answers (the decision, then the report), or a slow call that did run has its report
 # refused; tests/test_topology.py holds it above compose's values. An env var like the
 # bounds above: too short fails closed, a result discarded and nothing released.
-TOOL_PREPARE_TIMEOUT = float(os.environ.get("CONTROL_TOOL_PREPARE_TIMEOUT", "120"))
-# NaN would never fall due and infinity never expire a report that is not coming, so
-# either is refused at import, as a bound of zero or less is.
-if not math.isfinite(TOOL_PREPARE_TIMEOUT) or TOOL_PREPARE_TIMEOUT <= 0:
-    raise ValueError(f"CONTROL_TOOL_PREPARE_TIMEOUT must be a finite number of seconds "
-                     f"above zero, not {TOOL_PREPARE_TIMEOUT!r}")
+TOOL_PREPARE_TIMEOUT = env_numbers.seconds(
+    "CONTROL_TOOL_PREPARE_TIMEOUT", "120",
+    "How long a call run before its card may take to report its result.")
 # The most of a held result's text a card shows, in characters. The gateway cuts first,
 # at its own limit; this one is the store's, since the view is a third party's text
 # held in the crown-jewel store until the ask closes. A display bound, not a hold
@@ -1285,10 +1301,11 @@ def _register_tool_ask(server: str, tool: str, args: object,
                     frees = cooling[0] + TOOL_WITHDRAW_COOLDOWN - now
                     clearable = (math.isfinite(frees)
                                  or len(cooling) < MAX_TOOL_PENDING_PER_CLIENT)
-                    detail = (f"; {len(cooling)} of them withdrawn in the last "
-                              f"{TOOL_WITHDRAW_COOLDOWN:g}s, and the oldest stops "
-                              + (f"counting in {math.ceil(frees)}s"
-                                 if math.isfinite(frees) else "counting never"))
+                    detail = (f"; {len(cooling)} of them withdrawn "
+                              + (f"in the last {TOOL_WITHDRAW_COOLDOWN:g}s, and the "
+                                 f"oldest stops counting in {math.ceil(frees)}s"
+                                 if math.isfinite(frees) else
+                                 "while pending, and the oldest stops counting never"))
                 return _refuse_tool(f"client {client} tool asks",
                                     MAX_TOOL_PENDING_PER_CLIENT, detail,
                                     clearable=clearable)

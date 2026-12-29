@@ -54,6 +54,7 @@ import re
 import threading
 import time
 
+import env_numbers
 import policy
 import store
 
@@ -74,11 +75,24 @@ GIT_PUSH_AUDIT_LOG = os.environ.get("GIT_PUSH_AUDIT_LOG",
 # under that keeps the drain out of the critical path and total event-to-screen lag
 # stays dominated by a poll the operator already lives with. Above it, this interval
 # becomes the lag.
-DRAIN_INTERVAL = float(os.environ.get("CONTROL_AUDIT_DRAIN_INTERVAL", "2"))
+#
+# At most a day: the stall watch runs between drains, so an interval that never ends
+# would stop the ingest and the report of it together.
+DRAIN_INTERVAL = env_numbers.seconds(
+    "CONTROL_AUDIT_DRAIN_INTERVAL", "2",
+    "How long the audit ingest and its stall watch wait between passes; 0 disables both.",
+    zero_ok=True, high=86400.0)
 # Bytes per drain pass. Bounds both memory and how long one transaction holds the
 # write lock, so a large backlog (first run against an existing volume) drains over
 # several passes instead of stalling startup in a single giant commit.
-DRAIN_BLOCK = int(os.environ.get("CONTROL_AUDIT_DRAIN_BLOCK", str(1 << 20)))
+#
+# The floor, because a block of 0 ingests nothing, a negative one reads the whole file
+# and drops a half-written last line, and a tiny one skips most lines as oversized. The
+# ceiling, because a read far past it raises, on every pass.
+DRAIN_BLOCK = env_numbers.count(
+    "CONTROL_AUDIT_DRAIN_BLOCK", "1048576",
+    "How many bytes of an audit file one pass reads; a longer line is skipped.",
+    low=4 * 1024, high=1024 ** 3)
 # How long a line this process knows is owed may take to reach its file before the file
 # is reported STALLED (``_check_growth``), per stream. Constants, not env vars: each
 # bounds a REPORT, never a hold, so a wrong value is a late or a false line, not a

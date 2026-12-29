@@ -28,6 +28,7 @@ RUN pip install --no-cache-dir --no-deps -r requirements.txt && pip check
 # one rather than as a directory so an added module is a deliberate line here
 # (and so the build context can never smuggle in a stray file next to them).
 COPY control-plane/app.py ./app.py
+COPY control-plane/env_numbers.py ./env_numbers.py
 COPY control-plane/store.py ./store.py
 COPY control-plane/audit.py ./audit.py
 COPY control-plane/policy.py ./policy.py

@@ -26,12 +26,12 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import math
 import os
 import re
 import string
 import time
 
+import env_numbers
 import store
 
 # What a client is, for policy purposes: the ingress network it reached the proxy on,
@@ -363,16 +363,14 @@ GRANT_CEILING_SECONDS = 86400.0
 
 
 def _grant_seconds(var: str, default: str) -> float:
-    """How long a timed grant lasts, from ``var``. Refused at startup unless finite,
+    """How long a timed grant lasts, from ``var``. Refused at startup unless
     above zero and at most ``GRANT_CEILING_SECONDS``, because these numbers GRANT,
     where a hold bound can only deny: SQLite stores a NaN deadline as NULL, which a pin
     reads as permanent, an infinite one never ends, and a huge finite one (``1e300``)
     is a standing grant as surely."""
-    seconds = float(os.environ.get(var, default))
-    if not math.isfinite(seconds) or not 0 < seconds <= GRANT_CEILING_SECONDS:
-        raise ValueError(f"{var} must be a finite number of seconds above zero and at "
-                         f"most {GRANT_CEILING_SECONDS:g}, not {seconds!r}")
-    return seconds
+    return env_numbers.seconds(
+        var, default, "How long an allow lasts, so a longer one is a standing grant.",
+        high=GRANT_CEILING_SECONDS)
 
 
 # How long an `allow_lease` grant decides for. Not to be confused with

@@ -8,7 +8,6 @@ and default, and that no setting is read around them.
 """
 from __future__ import annotations
 
-import ast
 import os
 import threading
 import unittest
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 from unittest import mock
 
+from _env_reads import bare_reads, checked_reads
 from _loader import (
     load_discovery,
     load_execute,
@@ -27,6 +27,7 @@ from _loader import (
 
 GATEWAY = Path(__file__).resolve().parents[1] / "tool-gateway"
 READERS = "gateway_settings.py"
+CHECKED = ("gateway_settings.seconds", "gateway_settings.count")
 
 #: The largest value a socket timeout or an Event.wait takes, and a value past it.
 CEILING = threading.TIMEOUT_MAX
@@ -213,25 +214,6 @@ class EachSettingTests(unittest.TestCase):
                     self.assertIn(setting.why, str(caught.exception))
 
 
-def _bare_reads(source: str) -> list[int]:
-    """The lines of ``source`` where ``float`` or ``int`` is called on an expression that
-    reads the environment, through ``os.environ``, ``os.getenv`` or either name imported
-    bare, over however many lines. A read kept in a variable and converted later is not
-    seen."""
-    return [call.lineno for call in ast.walk(ast.parse(source))
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-            and call.func.id in ("float", "int")
-            and any((getattr(node, "attr", None) or getattr(node, "id", None))
-                    in ("environ", "getenv") for node in ast.walk(call))]
-
-
-def _checked_reads(source: str) -> set[str]:
-    """The settings ``source`` reads through ``gateway_settings``."""
-    return {call.args[0].value for call in ast.walk(ast.parse(source))
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-            and getattr(call.func.value, "id", None) == "gateway_settings"}
-
-
 class EverySettingIsCheckedTests(unittest.TestCase):
     def sources(self) -> dict[str, str]:
         found = {path.name: path.read_text() for path in sorted(GATEWAY.glob("*.py"))
@@ -242,7 +224,7 @@ class EverySettingIsCheckedTests(unittest.TestCase):
     def test_no_module_converts_an_environment_read_itself(self):
         for name, source in self.sources().items():
             with self.subTest(module=name):
-                self.assertEqual(_bare_reads(source), [],
+                self.assertEqual(bare_reads(source), [],
                                  f"{name} reads a numeric setting without a range; use "
                                  f"gateway_settings.seconds or .count")
 
@@ -251,13 +233,16 @@ class EverySettingIsCheckedTests(unittest.TestCase):
                        'X = int(os.getenv("A", "1"))', 'X = float(getenv("A"))',
                        'X = int(environ["A"])', 'X = int(\n    os.environ.get(\n"A"))'):
             with self.subTest(source=source):
-                self.assertEqual(_bare_reads(source), [1])
+                self.assertEqual(bare_reads(source), [1])
         for source in ('X = os.environ.get("A", "")', "X = int(value)"):
             with self.subTest(source=source):
-                self.assertEqual(_bare_reads(source), [])
+                self.assertEqual(bare_reads(source), [])
 
     def test_every_checked_setting_has_its_range_tested_here(self):
-        read = set().union(*map(_checked_reads, self.sources().values()))
+        read = set()
+        for name, source in self.sources().items():
+            with self.subTest(module=name):
+                read |= checked_reads(source, CHECKED)
         self.assertEqual(read, set(SETTINGS))
 
 

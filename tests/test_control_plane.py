@@ -875,8 +875,8 @@ class GrantSecondsTests(unittest.TestCase):
                     self._import_fresh(module, {var: value})
 
     def test_the_outcome_wait_refuses_a_value_with_no_deadline_at_import(self):
-        # Not a grant, so not the grant parser: no ceiling, since a long wait only keeps
-        # a card up. But a card needs a deadline, and none of these gives one.
+        # Not a grant, so not the grant parser and its ceiling: a long wait only keeps a
+        # card up. But a card needs a deadline, and none of these gives one.
         for value in ("0", "-1", "nan", "inf"):
             with self.subTest(value=value), \
                     self.assertRaisesRegex(ValueError, "CONTROL_TOOL_OUTCOME_WAIT"):
@@ -1566,7 +1566,9 @@ class ToolAskCapTests(_ToolAskTestCase):
         refused = self._ask(2)
         self.assertIsNone(refused.approval_id)
         self.assertIsNone(refused.cap)
-        self.assertIn("stops counting never", refused.refused)
+        self.assertIn("1 of them withdrawn while pending, and the oldest stops "
+                      "counting never", refused.refused)
+        self.assertNotIn("infs", refused.refused)
         self.assertEqual(cp.holds._saturation()["rejections"], 1)
 
     def test_an_infinite_cooldown_with_a_pending_ask_is_still_busy(self):
@@ -1578,7 +1580,9 @@ class ToolAskCapTests(_ToolAskTestCase):
         refused = self._ask(3)
         self.assertIsNone(refused.approval_id)
         self.assertEqual(refused.cap, "client")
-        self.assertIn("stops counting never", refused.refused)
+        self.assertIn("1 of them withdrawn while pending, and the oldest stops "
+                      "counting never", refused.refused)
+        self.assertNotIn("infs", refused.refused)
 
     def test_the_slot_comes_back_once_the_cooldown_has_passed(self):
         cp.holds.MAX_TOOL_PENDING = 100

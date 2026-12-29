@@ -5584,9 +5584,16 @@ class McpServerStaleEditTests(_CPTestCase):
 
 
 class McpServerRevokeTests(_CPTestCase):
+    audits = True
+
     def setUp(self):
         super().setUp()
         _register()
+
+    def _revokes(self):
+        with cp.store._connect() as conn:
+            return [r["reason"] for r in conn.execute(
+                "SELECT reason FROM audit WHERE kind='revoke' ORDER BY id")]
 
     def test_a_registration_with_no_rules_is_removed(self):
         self.assertEqual(cp.api_mcp.revoke_mcp_server("mcp-github",
@@ -5611,6 +5618,40 @@ class McpServerRevokeTests(_CPTestCase):
     def test_an_unknown_server_is_a_404(self):
         self.assertEqual(cp.api_mcp.revoke_mcp_server("mcp-nope",
                                                       _FakeRequest()).status_code, 404)
+
+    def test_a_rule_cannot_land_between_the_count_and_the_delete(self):
+        with _write_after_the_read(
+                "SELECT COUNT(*) FROM tool_rules WHERE server=?",
+                "INSERT INTO tool_rules(server, tool, action, source, created_at) "
+                "VALUES (?, 'get_me', 'allow', 'operator', 0)",
+                ("mcp-github",)) as landed:
+            resp = cp.api_mcp.revoke_mcp_server("mcp-github", _FakeRequest())
+        self.assertEqual(resp.status_code, 200)
+        with cp.store._connect() as conn:
+            stray = conn.execute(
+                "SELECT COUNT(*) FROM tool_rules WHERE server NOT IN "
+                "(SELECT server FROM mcp_servers)").fetchone()[0]
+        self.assertEqual(stray, 0)
+        self.assertEqual(landed, [False])
+
+    def test_a_second_revoke_cannot_land_between_the_read_and_the_delete(self):
+        with _write_after_the_read(
+                "SELECT server, enabled FROM mcp_servers WHERE server=?",
+                "DELETE FROM mcp_servers WHERE server=?",
+                ("mcp-github",)) as landed:
+            resp = cp.api_mcp.revoke_mcp_server("mcp-github", _FakeRequest())
+        # The injected delete writes no audit row, so `landed` is what proves the lock
+        # was held before the first read rather than taken after it.
+        self.assertEqual(landed, [False])
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(self._revokes()), 1)
+
+    def test_a_second_revoke_after_the_first_is_a_404_with_no_second_audit(self):
+        self.assertEqual(cp.api_mcp.revoke_mcp_server("mcp-github",
+                                                      _FakeRequest()).status_code, 200)
+        self.assertEqual(cp.api_mcp.revoke_mcp_server("mcp-github",
+                                                      _FakeRequest()).status_code, 404)
+        self.assertEqual(len(self._revokes()), 1)
 
 
 class McpToolRuleTests(_CPTestCase):
@@ -5866,6 +5907,35 @@ class McpToolRuleTests(_CPTestCase):
         _tool_rule("get_teams", "ask")
         served = {s["server"]: s["tool_rules"] for s in cp.api_mcp.api_mcp_servers()}
         self.assertEqual(served, {"mcp-github": 2})
+
+    def test_a_revoke_cannot_land_between_the_existence_check_and_the_insert(self):
+        with _write_after_the_read(
+                "SELECT 1 FROM mcp_servers WHERE server=?",
+                "DELETE FROM mcp_servers WHERE server=?",
+                ("mcp-github",)) as landed:
+            resp = _tool_rule("get_me", "allow")
+        self.assertEqual(resp.status_code, 201)
+        with cp.store._connect() as conn:
+            registered = conn.execute(
+                "SELECT COUNT(*) FROM mcp_servers WHERE server=?",
+                ("mcp-github",)).fetchone()[0]
+        self.assertEqual(registered, 1)
+        self.assertEqual(landed, [False])
+
+    def test_a_concurrent_create_cannot_land_between_the_check_and_the_insert(self):
+        with _write_after_the_read(
+                "SELECT id, action, run_first FROM tool_rules WHERE server=? AND tool=?",
+                "INSERT INTO tool_rules(server, tool, action, source, created_at) "
+                "VALUES (?, ?, 'allow', 'operator', 0)",
+                ("mcp-github", "get_me")) as landed:
+            resp = _tool_rule("get_me", "allow")
+        self.assertEqual(resp.status_code, 201)
+        with cp.store._connect() as conn:
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM tool_rules WHERE server=? AND tool=?",
+                ("mcp-github", "get_me")).fetchone()[0]
+        self.assertEqual(rows, 1)
+        self.assertEqual(landed, [False])
 
 
 class McpToolRuleRevokeTests(_CPTestCase):

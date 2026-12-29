@@ -1771,7 +1771,7 @@ _sc_overlay_manifest() {
     if [[ -n "$route_override" ]]; then
         df_route="$route_override"
     elif [[ -L "$dockerfile" ]]; then
-        if ! df_route="$(readlink -f -- "$dockerfile"; printf x)"; then
+        if ! df_route="$(readlink -f -- "$dockerfile" && printf x)"; then
             _sc_overlay_die "failed to resolve link target of Dockerfile '$dockerfile'."
         fi
         df_route="${df_route%$'\nx'}"
@@ -1800,7 +1800,7 @@ _sc_overlay_manifest() {
                 lines+=("dir"$'\t'"$mode"$'\t'"-"$'\t'"$relpath")
                 ;;
             l)
-                if ! target="$(readlink -- "$dir_clean/$relpath"; printf x)"; then
+                if ! target="$(readlink -- "$dir_clean/$relpath" && printf x)"; then
                     _sc_overlay_die "failed to read symlink '$relpath' in '$dir'."
                 fi
                 target="${target%$'\nx'}"
@@ -1864,7 +1864,7 @@ _sc_overlay_create_snapshot() {
     [[ -e "$dockerfile" && -f "$dockerfile" && -r "$dockerfile" ]] || _sc_overlay_die "Dockerfile '$dockerfile' is unreadable or not a regular file."
     local df_route
     if [[ -L "$dockerfile" ]]; then
-        if ! df_route="$(readlink -f -- "$dockerfile"; printf x)"; then
+        if ! df_route="$(readlink -f -- "$dockerfile" && printf x)"; then
             _sc_overlay_die "failed to resolve link target of Dockerfile '$dockerfile'."
         fi
         df_route="${df_route%$'\nx'}"

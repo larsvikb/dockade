@@ -1048,6 +1048,91 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
         self.assertFalse(cp_log.exists())
         self.assertEqual(self.fix.leftover_snapshots(), [])
 
+    def test_a_failing_readlink_is_refused_at_each_place_a_link_is_read(self):
+        real_cp = shutil.which("cp")
+        real_readlink = shutil.which("readlink")
+        self.assertTrue(all([real_cp, real_readlink]))
+        shim_dir = self.fix.root / "readlink-shim"
+        shim_dir.mkdir()
+        cp_log = self.fix.root / "cp-readlink.log"
+        calls = self.fix.root / "readlink-calls.log"
+        _make_exec(
+            shim_dir / "cp",
+            f"#!/bin/bash\nprintf 'cp\\n' >> {cp_log!s}\nexec {real_cp} \"$@\"\n",
+        )
+        # A plain file, so that cp runs as soon as a snapshot is taken.
+        (self.fix.ctx / "plain").write_text("x", encoding="utf-8")
+        ctx_link = self.fix.ctx / "app.lnk"
+        real_df = self.fix.root / "Dockerfile.real"
+        dockerfile_msg = f"failed to resolve link target of Dockerfile '{self.fix.df}'."
+
+        def link_context() -> None:
+            ctx_link.symlink_to("plain")
+
+        def link_dockerfile() -> None:
+            ctx_link.unlink(missing_ok=True)
+            if not self.fix.df.is_symlink():
+                self.fix.df.rename(real_df)
+                self.fix.df.symlink_to(real_df)
+
+        # The manifest and the snapshot refuse a Dockerfile link in the same words, so
+        # whether cp ran is what tells which of the two refused.
+        for site, setup, working_calls, message, copied in (
+            ("manifest, context link", link_context, 0,
+             f"failed to read symlink 'app.lnk' in '{self.fix.ctx}'.", False),
+            ("manifest, Dockerfile", link_dockerfile, 0, dockerfile_msg, False),
+            ("snapshot, Dockerfile", link_dockerfile, 1, dockerfile_msg, True),
+        ):
+            with self.subTest(site=site):
+                self.fix.clear_tmpdir()
+                cp_log.unlink(missing_ok=True)
+                calls.unlink(missing_ok=True)
+                setup()
+                _make_exec(
+                    shim_dir / "readlink",
+                    f"#!/bin/bash\nprintf 'call\\n' >> {calls!s}\n"
+                    f"mapfile -t seen < {calls!s}\n"
+                    f"((${{#seen[@]}} <= {working_calls})) || exit 1\n"
+                    f"exec {real_readlink} \"$@\"\n",
+                )
+                proc = self.fix.run_gate_non_tty(
+                    self.bash, path_override=f"{shim_dir}:{os.environ.get('PATH', '')}",
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(proc.stderr, f"REFUSING overlay build: {message}\n")
+                self.assertEqual(cp_log.exists(), copied)
+                self.assertEqual(self.fix.leftover_snapshots(), [])
+
+    def test_a_link_retargeted_to_the_same_name_with_a_trailing_newline_asks_again(self):
+        # Refused only if both the source's manifest and the snapshot's see the change:
+        # either one matching the record is allowed without a question.
+        ctx_link = self.fix.ctx / "app.lnk"
+        ctx_link.symlink_to("end")
+        plain_df = self.fix.root / "Dockerfile.real"
+        newline_df = self.fix.root / "Dockerfile.real\n"
+        self.fix.df.rename(plain_df)
+        shutil.copy2(plain_df, newline_df)
+        self.fix.df.symlink_to(plain_df)
+        rec_hash, rec_manifest = self._allow_once()
+
+        for link, before, after, changed in (
+            (ctx_link, "end", "end\n", "app.lnk"),
+            (self.fix.df, plain_df, newline_df, "Dockerfile (link)"),
+        ):
+            with self.subTest(changed=changed):
+                link.unlink()
+                link.symlink_to(after)
+                try:
+                    proc = self.fix.run_gate_non_tty(
+                        self.bash, rec_hash=rec_hash, rec_manifest=rec_manifest,
+                    )
+                finally:
+                    link.unlink()
+                    link.symlink_to(before)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"Changed paths:\n  changed: {changed}\n---", proc.stderr)
+                self.assertIn("must both be terminals", proc.stderr)
+
     def test_sc_overlay_snapshot_allows_matching_hash_and_removes_on_refusal(self):
         (self.fix.ctx / "data.txt").write_text("v1", encoding="utf-8")
         sub = self.fix.ctx / "sub"

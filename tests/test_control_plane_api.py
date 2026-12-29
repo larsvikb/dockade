@@ -13462,8 +13462,8 @@ class ApiSurfaceSplitTests(unittest.TestCase):
     is a security property rather than a layout choice.
 
     Each enforcer has a network route to its own bridge and none to the management
-    listener or to any other enforcer's, and the authorize listener refuses peers
-    outside authorize-net and loopback even if a route existed. That topology is in
+    listener or to any other enforcer's, and every listener refuses the peers it is
+    not for even if a route existed. That topology is in
     docker-compose.yml, but
     it is only worth anything if the listeners an enforcer CAN reach stay harmless —
     so each roster below is asserted exactly, and adding to one has to be a deliberate
@@ -13929,6 +13929,59 @@ class ListenerSeparationTests(unittest.TestCase):
                 self.assertIn("CONTROL_MANAGE_FROM", str(caught.exception))
                 self.assertIn("overlaps", str(caught.exception))
 
+    #: The enforcer listeners' lists, each with its default and the guard it names.
+    ENFORCER_FROM: ClassVar = (
+        ("_TOOL_FROM", "172.27.0.3/32", "tool peer guard"),
+        ("_GIT_FROM", "172.23.0.3/32", "git peer guard"),
+    )
+
+    def test_the_shipped_enforcer_lists_are_accepted(self):
+        for name, default, _guard in self.ENFORCER_FROM:
+            self.assertEqual(getattr(cp, name), default)
+        self._check(manage_bind="172.31.0.2")
+
+    def test_an_enforcer_list_with_a_typo_is_refused(self):
+        # Host bits set (172.27.0.3/24) is a typo too, not silently widened.
+        for name, default, guard in self.ENFORCER_FROM:
+            for bad in ("not-a-cidr", f"{default},not-a-cidr",
+                        default.replace("/32", "/24")):
+                with self.subTest(variable=name, value=bad), \
+                        mock.patch.object(cp, name, bad):
+                    with self.assertRaises(SystemExit) as caught:
+                        self._check(manage_bind="172.31.0.2")
+                    self.assertIn(f"CONTROL{name} entry", str(caught.exception))
+                    self.assertIn("is not a CIDR", str(caught.exception))
+                    self.assertIn(guard, str(caught.exception))
+
+    def test_an_empty_enforcer_list_is_refused(self):
+        for name, _default, guard in self.ENFORCER_FROM:
+            for empty in ("", "   ", ", ,"):
+                with self.subTest(variable=name, value=empty), \
+                        mock.patch.object(cp, name, empty):
+                    with self.assertRaises(SystemExit) as caught:
+                        self._check(manage_bind="172.31.0.2")
+                    self.assertIn(f"CONTROL{name} is empty", str(caught.exception))
+                    self.assertIn(guard, str(caught.exception))
+
+    def test_an_enforcer_list_overlapping_another_listeners_network_is_refused(self):
+        # Wider than another control network, equal to one, or one address inside one.
+        others = {
+            "_TOOL_FROM": ("172.31.0.0/24", "172.31.0.10/32", "172.29.0.0/24",
+                           "172.29.0.5/32", "172.23.0.0/24",
+                           "172.27.0.3/32,172.23.0.3/32"),
+            "_GIT_FROM": ("172.31.0.0/24", "172.31.0.10/32", "172.29.0.0/24",
+                          "172.29.0.5/32", "172.27.0.0/24",
+                          "172.23.0.3/32,172.27.0.3/32"),
+        }
+        for name, values in others.items():
+            for value in ("0.0.0.0/0", "172.16.0.0/12", *values):
+                with self.subTest(variable=name, value=value), \
+                        mock.patch.object(cp, name, value):
+                    with self.assertRaises(SystemExit) as caught:
+                        self._check(manage_bind="172.31.0.2")
+                    self.assertIn(f"CONTROL{name} entry", str(caught.exception))
+                    self.assertIn("overlaps", str(caught.exception))
+
 
 class ActorHeaderAgreementTests(unittest.TestCase):
     def test_actor_header_agrees_with_the_relay(self):
@@ -14234,6 +14287,80 @@ class ManagementOnlyFromTests(unittest.TestCase):
                       str(caught.exception))
 
 
+class EnforcerOnlyFromTests(unittest.TestCase):
+    """``OnlyFrom`` as ``main`` serves the tool and git listeners: each enforcer's own
+    address reaches its app, and no other peer does."""
+
+    LISTENERS: ClassVar = (
+        ("tool", "TOOL_PORT", "172.27.0.3", {
+            "ok": False, "detail": "the tool listener answers the MCP gateway only"}),
+        ("git", "GIT_PORT", "172.23.0.3", {
+            "ok": False, "detail": "the git listener answers the git service only"}),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        # The wrappers main builds, not copies made here.
+        configs, _, _ = AuthorizeMainWiringTests()._run()
+        cls.served = {c.port: c.app for c in configs}
+
+    def _call(self, port: str, scope: dict) -> tuple[list[dict], list[dict]]:
+        seen, sent = [], []
+
+        async def inner(s, receive, send):
+            seen.append(s)
+
+        async def send(message):
+            sent.append(message)
+
+        with mock.patch.object(self.served[getattr(cp, port)], "app", inner):
+            asyncio.run(self.served[getattr(cp, port)](scope, None, send))
+        return seen, sent
+
+    def test_the_enforcer_reaches_its_app(self):
+        for name, port, enforcer, _body in self.LISTENERS:
+            for host in (enforcer, f"::ffff:{enforcer}"):
+                for kind in ("http", "websocket"):
+                    scope = {"type": kind, "path": "/healthz", "client": (host, 40000)}
+                    with self.subTest(listener=name, host=host, type=kind):
+                        self.assertEqual(self._call(port, scope), ([scope], []))
+
+    def test_every_other_peer_gets_the_static_403_and_the_app_never_runs(self):
+        for name, port, enforcer, body in self.LISTENERS:
+            net = enforcer.rsplit(".", 1)[0]
+            clients = (
+                (f"{net}.1", 40000),   # the host's address on the bridge, if it has one
+                (f"{net}.2", 40000),   # the listener's own
+                (f"{net}.4", 40000),   # a later tenant
+                (f"::ffff:{net}.1", 40000),
+                *((host, 40000) for host in ("172.31.0.10", "172.29.0.3", "172.27.0.3",
+                                             "172.23.0.3") if host != enforcer),
+                ("127.0.0.1", 40000),
+                ("::1", 40000),
+                None,
+            )
+            for client in clients:
+                with self.subTest(listener=name, client=client):
+                    seen, sent = self._call(port, {
+                        "type": "http", "path": "/healthz",
+                        "query_string": b"q=probe-sentinel", "client": client})
+                    self.assertEqual(seen, [])
+                    self.assertEqual(sent[0], {
+                        "type": "http.response.start", "status": 403,
+                        "headers": [(b"content-type", b"application/json")]})
+                    self.assertEqual(len(sent), 2)
+                    self.assertEqual(sent[1]["type"], "http.response.body")
+                    self.assertEqual(json.loads(sent[1]["body"]), body)
+
+    def test_an_outside_websocket_is_closed_before_handshake(self):
+        for name, port, enforcer, _body in self.LISTENERS:
+            host = enforcer.rsplit(".", 1)[0] + ".1"
+            with self.subTest(listener=name):
+                self.assertEqual(
+                    self._call(port, {"type": "websocket", "client": (host, 1)}),
+                    ([], [{"type": "websocket.close"}]))
+
+
 class MainSupervisesIngestTests(unittest.TestCase):
     """``app.main`` starts the drain supervisor before serving and stops it however
     serving ends, and starts none when ingest is disabled. uvicorn is a stub: only the
@@ -14295,10 +14422,10 @@ class MainSupervisesIngestTests(unittest.TestCase):
 
 
 class AuthorizeMainWiringTests(unittest.TestCase):
-    """``app.main`` wraps ``authorize_app`` and the management ``app`` in ``OnlyFrom``
-    with ``proxy_headers=False`` and names the admitted networks in its boot line, and
-    refuses a bad ``CONTROL_AUTHORIZE_FROM`` or ``CONTROL_MANAGE_FROM`` before
-    bootstrapping or binding any listener."""
+    """``app.main`` wraps every listener's app in ``OnlyFrom`` with
+    ``proxy_headers=False`` and names the admitted networks in its boot line, and
+    refuses a bad ``CONTROL_*_FROM`` list before bootstrapping or binding any
+    listener."""
 
     def _run(self, **patches):
         configs = []
@@ -14350,15 +14477,28 @@ class AuthorizeMainWiringTests(unittest.TestCase):
         expected = (*cp._authorize_from_nets(), *cp._LOOPBACK_NETS)
         self.assertEqual(auth.app.networks, expected)
         self.assertEqual(auth.app.refusal, cp._OFF_NETWORK)
-        # The gateway's and the git service's serve their apps directly.
-        self.assertIs(by_port[cp.TOOL_PORT].app, cp.tool_app)
-        self.assertEqual(by_port[cp.TOOL_PORT].host, "172.27.0.2")
-        self.assertIs(by_port[cp.GIT_PORT].app, cp.git_app)
-        self.assertEqual(by_port[cp.GIT_PORT].host, "172.23.0.2")
-        # Boot line names the admitted networks and the git listener.
-        for net in ("172.29.0.0/24", "127.0.0.0/8", "::1/128",
-                    "git on 172.23.0.2:8093"):
+        # Boot line names the admitted networks.
+        for net in ("172.29.0.0/24", "127.0.0.0/8", "::1/128"):
             self.assertIn(net, output)
+
+    def test_enforcer_listeners_are_wrapped_in_only_from_without_proxy_headers(self):
+        configs, _, output = self._run()
+        by_port = {c.port: c for c in configs}
+        cases = (
+            (cp.TOOL_PORT, "172.27.0.2", cp.tool_app, "172.27.0.3/32", cp._OFF_TOOL),
+            (cp.GIT_PORT, "172.23.0.2", cp.git_app, "172.23.0.3/32", cp._OFF_GIT),
+        )
+        for port, host, inner, admitted, refusal in cases:
+            with self.subTest(host=host):
+                served = by_port[port]
+                self.assertEqual(served.host, host)
+                self.assertIs(served.kwargs.get("proxy_headers"), False)
+                self.assertIsInstance(served.app, cp.OnlyFrom)
+                self.assertIs(served.app.app, inner)
+                self.assertEqual(served.app.networks, (ipaddress.ip_network(admitted),))
+                self.assertEqual(served.app.refusal, refusal)
+        self.assertIn("tool on 172.27.0.2:8092 (from 172.27.0.3/32), "
+                      "git on 172.23.0.2:8093 (from 172.23.0.3/32), ", output)
 
     def test_management_listener_is_wrapped_in_only_from_without_proxy_headers(self):
         configs, _, output = self._run()
@@ -14374,7 +14514,7 @@ class AuthorizeMainWiringTests(unittest.TestCase):
                       "(from 172.31.0.10/32, 172.31.0.2/32)", output)
 
     def test_a_bad_peer_list_fails_before_bootstrap_or_serving(self):
-        for name in ("_AUTHORIZE_FROM", "_MANAGE_FROM"):
+        for name in ("_AUTHORIZE_FROM", "_MANAGE_FROM", "_TOOL_FROM", "_GIT_FROM"):
             with self.subTest(variable=name):
                 self._refuses(name)
 

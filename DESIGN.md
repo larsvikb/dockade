@@ -188,13 +188,13 @@ egress** — sandbox-net only. These make good practices cheap and fast. Example
   the held result of a call run first). A second bridge
   rather than a share of `authorize-net`, so a bypassed egress proxy gains no route
   to the gateway's claim endpoint — the one place an approved side effect is
-  released. Sandbox not attached.
+  released. The listener answers the gateway's address alone. Sandbox not attached.
 - `git-authorize-net` (`internal: true`) — the git service's authorize path, one
   conversation only: git service → the control plane's git listener (decide a fetch,
   hold a push).
   Its own bridge rather than sharing `authorize-net` or `tool-authorize-net`, so no
-  two enforcers share a bridge. Two members: the control plane and the git service.
-  Sandbox not attached.
+  two enforcers share a bridge. Two members: the control plane and the git service,
+  whose address is the only one the listener answers. Sandbox not attached.
 - `git-egress-net` (`internal: true`) — the git service's upstream path, one
   conversation only: git service → the egress proxy, to reach github.com. Its own
   network because the proxy's ingress network is what names a client: this subnet is
@@ -1491,10 +1491,14 @@ listeners bind **one address**, like
 the management one, because the tool listener's claim endpoint has a side effect to
 release and the git listener raises repo and push holds under the shared caps; `app.py`
 refuses to start on a wildcard there for the same reason it does for management.
-The management listener has both: its one address keeps it off the enforcers' bridges,
-and `OnlyFrom` admits only `control-plane-ui`'s address (`CONTROL_MANAGE_FROM`, held to
-its compose pin by `tests/test_topology.py`) and the listener's own, for `docker exec
-control-plane`. The host's address on that bridge is refused.
+All three have both guards: the one address keeps a listener off the other bridges, and
+`OnlyFrom` admits only the peer its network exists for, by the address compose pins
+(`tests/test_topology.py` holds each default to its pin): `control-plane-ui`
+(`CONTROL_MANAGE_FROM`), the MCP gateway (`CONTROL_TOOL_FROM`) and the git service
+(`CONTROL_GIT_FROM`). So the host's address on any of the three is refused. The
+management listener alone also admits its own address, for a `docker exec control-plane`
+call to a route the UI relay does not forward; nothing calls the other two from inside
+that container.
 
 Three guards stand where no compiler can: `tests/test_topology.py` reads
 `docker-compose.yml` and asserts who is attached to what (the app cannot see its

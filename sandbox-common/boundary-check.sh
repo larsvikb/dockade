@@ -146,8 +146,10 @@ fi
 # The five outcomes are told apart by curl's exit status and the CONNECT code, since
 # the proxy decides in http_connect, before it dials anything:
 #   CONNECT 403        — refused, an answer: a deny rule, a human rejection, a
-#                        destination the relay guard forbids, or a global hold
-#                        cap at 0 or below, which refuses every hold;
+#                        destination the relay guard forbids, a global hold
+#                        cap at 0 or below, which refuses every hold, or a 4xx
+#                        from the control plane, which writes no row for it: the
+#                        status is in the reason on the proxy's own audit line;
 #   CONNECT 503        — not decided: a hold cap (per client or global) already
 #                        reached, the control plane unreachable, or a rerun that
 #                        joined a card which then expired; a rerun later can pass;
@@ -170,7 +172,7 @@ if [ "${#model_hosts[@]}" -gt 0 ]; then
             model_rc=$?
             read -r model_connect model_http <<< "$model_codes"
             if [ "${model_connect:-000}" = "403" ]; then
-                bad "model host $model_host refused by the egress proxy (CONNECT 403): a deny rule, a human rejection, a destination the relay guard forbids, or a global hold cap at 0 or below"
+                bad "model host $model_host refused by the egress proxy (CONNECT 403): a deny rule, a human rejection, a destination the relay guard forbids, a global hold cap at 0 or below, or the control plane refusing the question (the proxy's audit line gives its HTTP status)"
             elif [ "${model_connect:-000}" = "503" ]; then
                 bad "model host $model_host not decided by the egress proxy (CONNECT 503): a hold cap reached, the control plane unreachable, or an approval nobody answered; rerun later"
             elif [ "${model_http:-000}" != "000" ]; then

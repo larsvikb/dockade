@@ -35,7 +35,7 @@ import {
 } from "./holds.js";
 import { escapeNonAscii } from "./escape.js";
 import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload,
-         resultDisclosure, resultLayout }
+         resultDisclosure, resultLayout, urlDisclosure }
   from "./payload.js";
 import { mountPolicyExport } from "./policy-export.js";
 import { mountSaturation, receiveSaturation, renderSaturation } from "./saturation.js";
@@ -577,10 +577,11 @@ function start() {
     const who = a.client
       ? `from ${a.client}` + (a.client_class ? ` (${a.client_class})` : "")
       : (kind === "repo" && a.client_class ? `class ${a.client_class}` : null);
+    const url = urlDisclosure(a.url);
     meta.textContent = (kind === "repo"
       ? [`requested ${fmtTime(a.ts)}`, who,
          "no rule or live lease decides this repo for this class"]
-      : [a.proto || null, `requested ${fmtTime(a.ts)}`, who, a.url || null])
+      : [a.proto || null, `requested ${fmtTime(a.ts)}`, who, url.shown])
       .filter(Boolean).join(" · ");
 
     // Immediately above the buttons, not up with the host line: it qualifies what the
@@ -667,7 +668,21 @@ function start() {
     buildConfirm(entry, a);
     setRequests(entry, a.requests);
     el.append(title, meta, cd, dup, actions, entry.confirm, msg);
+    if (url.summary) meta.after(buildWholeUrl(a.url, url.summary));
     return entry;
+  }
+
+  // The whole of a URL the meta line cuts. Closed, unlike a tool card's payload:
+  // control-plane-ui/DESIGN.md, "Presenting a payload for approval".
+  function buildWholeUrl(url, words) {
+    const details = document.createElement("details");
+    details.className = "payload";
+    const summary = document.createElement("summary");
+    summary.textContent = words;
+    const pre = document.createElement("pre");
+    pre.textContent = url;
+    details.append(summary, pre);
+    return details;
   }
 
   // The lease button's wording depends on a number that arrives after the first cards

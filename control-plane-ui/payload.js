@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-/* The agent-authored payload on a tool card, from the JSON text the gateway sent to
- * what the operator reads: the summary line, the nesting check shared with held
- * results (`nestingDepth`, `RESULT_DEPTH_MAX`), the indented and coloured pieces, the
- * layout check for held JSON results (`resultLayout`), and the
- * invisible-character check that decides whether the escaped form is shown first. The
- * same check words the result a call run before its card returned (`resultDisclosure`).
+/* What an agent wrote, as an approval card shows it. On an egress card that is the
+ * requested URL, cut when long (`urlDisclosure`). The rest is a tool card's payload,
+ * from the JSON text the gateway sent to what the operator reads: the summary line, the
+ * nesting check shared with held results (`nestingDepth`, `RESULT_DEPTH_MAX`), the
+ * indented and coloured pieces, the layout check for held JSON results
+ * (`resultLayout`), and the invisible-character check that decides whether the escaped
+ * form is shown first. The same check words the result a call run before its card
+ * returned (`resultDisclosure`).
  *
  * Nothing here touches the DOM at import — `renderPayload` fills the element it is
  * handed — so the unit tests can import this file under node
@@ -50,6 +52,21 @@ export function payloadDisclosure(argsJson) {
   const summary = `arguments · ${bytes} bytes`
     + (indented ? "" : ` · nested past ${RESULT_DEPTH_MAX} levels, shown as sent`);
   return { bytes, indented, summary };
+}
+
+// How much of a requested URL an egress card's meta line shows, in code points.
+export const URL_SHOWN_MAX = 200;
+
+// A requested URL as an egress card shows it: the text for the meta line and, when that
+// is a cut, the summary of the fold holding the whole. The count is of the URL as the
+// proxy sent it: the proxy cuts a very long one first, and its note saying so is not
+// looked for, since a requested URL could carry the same words. Cut by code point, so an
+// emoji is never halved.
+export function urlDisclosure(url) {
+  const points = Array.from(typeof url === "string" ? url : "");
+  if (points.length <= URL_SHOWN_MAX) return { shown: points.join(""), summary: null };
+  return { shown: points.slice(0, URL_SHOWN_MAX).join("") + "…",
+           summary: `URL as the proxy sent it · ${points.length} characters` };
 }
 
 // The payload one line per field, indented by depth. WHITESPACE ONLY, added outside

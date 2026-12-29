@@ -204,6 +204,10 @@ and a cut one up to where it stops, with a `raw` toggle beside `escaped` and haz
 still measured on the view as sent: as on a danger arguments card, the unescaped text
 is one untick away, and only the unindented form costs a second click.
 It adds information, not trust: a subject line is written by whoever sent the mail.
+An egress card's URL is the one payload that starts folded when it is long: the host is
+what an egress decision grants, and it is the card's title. The meta line shows the
+URL's start, and the whole value as the proxy sent it is one click away
+(`urlDisclosure` in `control-plane-ui/payload.js`).
 
 **A pin is shown stricter than a payload.** The same rule applies — the stored form,
 never a parsed copy — and one level further: every non-ASCII character in a pin is

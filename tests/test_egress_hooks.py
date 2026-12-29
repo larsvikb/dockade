@@ -8,9 +8,9 @@ and the mitmproxy hooks that carry the real anti-domain-fronting logic
 Kept dependency-free: mitmproxy is stubbed (``tests/_loader.py``), the flow /
 context objects the hooks read are small ``SimpleNamespace`` fakes, ``getaddrinfo``
 is mocked so the guard runs offline, and ``_post_authorize`` is monkeypatched so
-no network round-trip happens, except in ``PostAuthorizeTests``, which makes one over
-loopback. The hooks' ``http.Response.make`` deny sentinel is
-the stub's object, so "response set" == "denied"."""
+no network round-trip happens, except in ``PostAuthorizeTests`` and
+``ControlPlaneStatusTests``, which make one over loopback. The hooks'
+``http.Response.make`` deny sentinel is the stub's object, so "response set" == "denied"."""
 from __future__ import annotations
 
 import asyncio
@@ -23,6 +23,7 @@ import re
 import sys
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -265,6 +266,8 @@ _SHAPES = {
         "the policy service could not be reached")),
     "malformed": ([_RULE_REASON], None, _not_decided(
         "the policy service could not be reached")),
+    "refused question": (None, urllib.error.HTTPError(
+        "http://control-plane:8091/authorize", 413, _RULE_REASON, None, None), _POLICY_403),
 }
 
 
@@ -866,6 +869,36 @@ class RequestTests(unittest.TestCase):
         posted.assert_not_called()
 
 
+class LongUrlTests(unittest.TestCase):
+    """The ``url`` ``request`` asks about is cut to ``REQUEST_URL_MAX`` and marked; the
+    local audit line keeps the whole."""
+
+    def _asked_and_audited(self, url):
+        flow = _http_flow("allowed.com", "allowed.com", scheme="http", port=80)
+        flow.request.pretty_url = url
+        with mock.patch.object(addon.socket, "getaddrinfo",
+                               return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]), \
+             mock.patch.object(addon, "_post_authorize",
+                               return_value={"decision": "allow", "reason": "ok"}) as posted, \
+             mock.patch.object(addon, "_audit") as audited:
+            run(addon.request(flow))
+        posted.assert_called_once()
+        return posted.call_args.args[0]["url"], audited.call_args.kwargs["url"]
+
+    def test_a_long_url_is_cut_and_marked_with_its_length(self):
+        url = "http://allowed.com/".ljust(100_000, "x")
+        asked, audited = self._asked_and_audited(url)
+        self.assertEqual(
+            asked, url[:4096] + "… [cut by the egress proxy, 100000 characters in all]")
+        self.assertEqual(audited, url)
+
+    def test_a_url_at_the_limit_is_sent_as_it_is_and_one_past_it_is_cut(self):
+        url = "http://allowed.com/".ljust(4096, "x")
+        self.assertEqual(self._asked_and_audited(url)[0], url)
+        self.assertEqual(self._asked_and_audited(url + "y")[0],
+                         url + "… [cut by the egress proxy, 4097 characters in all]")
+
+
 class RefusedClientHookTests(unittest.TestCase):
     """A client that never has egress is refused by both hooks before any other
     check, so nothing it asks for reaches policy: /authorize is patched to allow, and
@@ -1327,16 +1360,17 @@ def inherited_proxy(port: int):
         yield
 
 
-def answering_on_loopback(test: unittest.TestCase, reply: bytes) -> tuple[int, list]:
-    """An HTTP server on loopback answering every request 200 with ``reply``, and the
-    list it records each request line in."""
+def answering_on_loopback(test: unittest.TestCase, reply: bytes,
+                          status: int = 200) -> tuple[int, list]:
+    """An HTTP server on loopback answering every request ``status`` with ``reply``, and
+    the list it records each request line in."""
     seen: list[str] = []
 
     class Answer(http.server.BaseHTTPRequestHandler):
         def _answer(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             seen.append(self.requestline)
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Length", str(len(reply)))
             self.end_headers()
             self.wfile.write(reply)
@@ -1366,6 +1400,38 @@ class PostAuthorizeTests(unittest.TestCase):
         self.assertEqual(proxy_seen, [])
         self.assertEqual(control_seen, ["POST /authorize HTTP/1.1"])
         self.assertEqual(answer, reply)
+
+
+class ControlPlaneStatusTests(unittest.TestCase):
+    """What ``_authorize`` makes of an HTTP error status, through the real
+    ``_post_authorize``: a 4xx is the control plane refusing the question, any other is
+    an outage."""
+
+    def _verdict(self, status):
+        port, seen = answering_on_loopback(
+            self, b'{"detail": "a detail nobody quotes"}', status)
+        with mock.patch.object(addon, "AUTHORIZE_URL",
+                               f"http://127.0.0.1:{port}/authorize"):
+            verdict = run(addon._authorize("example.com", stage="http"))
+        self.assertEqual(seen, ["POST /authorize HTTP/1.1"])
+        return verdict
+
+    def test_a_4xx_is_a_policy_refusal_naming_its_status(self):
+        for status in (400, 404, 413, 422, 499):
+            with self.subTest(status=status):
+                self.assertEqual(self._verdict(status), addon.Verdict(
+                    False, f"control plane refused the question (HTTP {status}), "
+                           f"fail-closed", False, "policy"))
+
+    def test_any_other_error_status_is_an_outage(self):
+        # 399 and 500 are the neighbours of the range; urllib raises on both.
+        for status in (399, 500):
+            with self.subTest(status=status):
+                verdict = self._verdict(status)
+                self.assertEqual((verdict.allowed, verdict.central, verdict.refusal),
+                                 (False, False, "unavailable"))
+                self.assertRegex(verdict.reason,
+                                 rf"^control-plane unreachable, fail-closed .*{status}")
 
 
 class ClientDisconnectedTests(unittest.TestCase):

@@ -79,11 +79,11 @@ resolve runs only for a name policy has allowed (`_forbidden_resolved`), and a h
 refused or control-plane-down name never reaches DNS from the proxy: the hook refuses
 it before mitmproxy dials anything. The one failure Python raises before handing a
 name to the resolver, a name the `idna` codec cannot encode, is checked with the
-static half, so such a name never reaches policy. The cost: a name the proxy can
-resolve into a forbidden range, most often a sibling service such as `tool-gateway`
-sent on `:443`, is put to policy first and can raise a card that an allow will not
-make dialable; it used to be an instant 403. That instant 403 also told the agent
-which names resolve to internal addresses, and that signal is gone.
+static half, and so is a name over 253 characters, so neither reaches policy.
+The cost: a name the proxy can resolve into a forbidden range, most often a sibling
+service such as `tool-gateway` sent on `:443`, is put to policy first and can raise a
+card that an allow will not make dialable; it used to be an instant 403. That instant
+403 also told the agent which names resolve to internal addresses, and that signal is gone.
 
 *A destination, not a string — spelling normalization (fixed bug, keep the
 regression tests).* Both hard-blocked sets are lists of **IP ranges**, but what
@@ -93,8 +93,10 @@ the brackets an IPv6 literal wears in an authority (`[::1]`), and — the part t
 was missing — folds the IPv6 forms that carry an **embedded IPv4 address** down to
 the v4 address they actually dial: v4-mapped (`::ffff:a.b.c.d`), the deprecated
 v4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`); see
-`_embedded_ipv4` / `_blocked_cidr`. Without that fold, `::ffff:169.254.169.254` was
-**the metadata service under a spelling neither deterministic branch recognized**
+`_embedded_ipv4` / `_blocked_cidr`. Only a name's length is measured before that
+normalization, on the name as policy and the card would get it. Without the IPv4
+fold, `::ffff:169.254.169.254` was **the metadata service under a spelling neither
+deterministic branch recognized**
 — `ipaddress` containment never crosses address families, so it matched none of
 the v4 ranges, and the resolve branch was no help because `getaddrinfo` returns the
 same mapped form straight back, while `connect()` on a v4-mapped address delivers

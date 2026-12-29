@@ -26,6 +26,7 @@ import {
 } from "./mcp.js";
 import {
   LADDER_KINDS, renderableHolds, diffPending, shouldSweep, DWELL_MS,
+  PUSH_ACTIONS, pushOutcomeMessage, pushWords,
   toolRemaining, toolOutcomeMessage, grantedStep, holdRemaining, countdownState,
   departure, conflictDeparture,
   COUNTDOWN_URGENT_S, persistPreview, pinPreview, requestsLabel,
@@ -153,6 +154,31 @@ function start() {
                              ["allow_pinned", "Allow + pin…", "allow"],
                              ["deny", "Deny", "deny"]];
 
+  // The parts every card has: the countdown, the button row and the message that reports
+  // what became of the card. The countdown stays hidden until there is a deadline to
+  // show, which an egress, repo or push card has only once /api/config has told us the
+  // window: the page does not invent one it cannot know.
+  function buildControls() {
+    const cd = document.createElement("div");
+    cd.className = "countdown";
+    cd.hidden = true;
+    const cdText = document.createElement("span");
+    cdText.className = "cdtext";
+    const bar = document.createElement("span");
+    bar.className = "bar";
+    const fill = document.createElement("i");
+    bar.append(fill);
+    cd.append(cdText, bar);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const msg = document.createElement("div");
+    msg.className = "cardmsg";
+    msg.hidden = true;
+    return { cd, cdText, fill, actions, msg };
+  }
+
   // A tool ask, which shares the card's shell and almost none of its body. A pin
   // panel where an egress card has its persist panel, no duplicate badge (nothing
   // joins a card by waiting on it), and a payload where an egress card has a URL.
@@ -217,30 +243,14 @@ function start() {
     // The result, when the call ran before the card: what Allow releases.
     const held = buildHeldResult(a.result);
 
-    const cd = document.createElement("div");
-    cd.className = "countdown";
-    cd.hidden = true;
-    const cdText = document.createElement("span");
-    cdText.className = "cdtext";
-    const bar = document.createElement("span");
-    bar.className = "bar";
-    const fill = document.createElement("i");
-    bar.append(fill);
-    cd.append(cdText, bar);
-
     const cred = document.createElement("div");
     cred.className = "dup";
     cred.hidden = true;
 
-    const actions = document.createElement("div");
-    actions.className = "actions";
-
-    const msg = document.createElement("div");
-    msg.className = "cardmsg";
-    msg.hidden = true;
-
+    const controls = buildControls();
+    const { cd, actions, msg } = controls;
     const entry = {
-      el, actions, msg, cd, cdText, fill, cred,
+      el, ...controls, cred,
       kind: "tool",
       server: a.server || "",
       // Whether the call ran before this card, so the words after a click say what
@@ -463,12 +473,79 @@ function start() {
     entry.pinBoxes[0].focus();
   }
 
-  // One builder per card kind; a push card adds one entry here without touching the
-  // egress or repo paths.
+  // A held git push: what `pushWords` says of it, and two buttons that answer this push
+  // alone. No confirm panel, since one click leaves no question open, so the caution on
+  // a forced push sits right above the buttons.
+  function buildPushCard(a) {
+    const words = pushWords(a);
+    const el = document.createElement("div");
+    el.className = "card push";
+    el.dataset.id = a.id;
+    const line = (className, text) => {
+      const div = document.createElement("div");
+      div.className = className;
+      div.textContent = text;
+      return div;
+    };
+
+    const caution = line("dup", words.caution);
+    caution.hidden = !words.caution;
+
+    const controls = buildControls();
+    const { cd, actions, msg } = controls;
+    for (const [action, label, tone] of PUSH_ACTIONS) {
+      const b = document.createElement("button");
+      b.className = tone;
+      b.dataset.action = action;
+      b.textContent = label;
+      b.addEventListener("click", () => resolve(a, action));
+      actions.append(b);
+    }
+
+    el.append(
+      line("host", words.title),
+      line("meta", `requested ${fmtTime(a.ts)} · from ${a.client || "an unknown client"}`
+                   + (a.client_class ? ` (${a.client_class})` : "")),
+      line("pushhow", words.how),
+      line("pushshas", words.shas),
+      buildPushList(words.commits, words.subjects),
+      buildPushList(words.diffstat, words.paths),
+      line("pushnote", words.report),
+      line("pushnote", words.grants),
+      cd, caution, actions, msg);
+    return { el, ...controls, kind: "push", state: "pending", staleAt: null, dwell: 0,
+             ts: a.ts };
+  }
+
+  // One of a push card's lists under its count, numbered, so a long entry that wraps
+  // does not read as two.
+  function buildPushList(heading, { lines, note }) {
+    const box = document.createElement("details");
+    box.className = "payload pushlist";
+    box.open = true;
+    const summary = document.createElement("summary");
+    summary.textContent = heading;
+    const list = document.createElement("ol");
+    list.hidden = !lines.length;
+    for (const text of lines) {
+      const item = document.createElement("li");
+      item.textContent = text;
+      list.append(item);
+    }
+    const rest = document.createElement("div");
+    rest.className = "resultnote";
+    rest.textContent = note;
+    rest.hidden = !note;
+    box.append(summary, list, rest);
+    return box;
+  }
+
+  // One builder per card kind.
   const CARD_BUILDERS = {
     tool: buildToolCard,
     egress: buildLadderCard,
     repo: buildLadderCard,
+    push: buildPushCard,
   };
 
   function buildCard(a) {
@@ -503,34 +580,16 @@ function start() {
       : [a.proto || null, `requested ${fmtTime(a.ts)}`, who, a.url || null])
       .filter(Boolean).join(" · ");
 
-    // The hold countdown, hidden until /api/config has told us the window — the page
-    // does not invent a deadline it cannot know.
-    const cd = document.createElement("div");
-    cd.className = "countdown";
-    cd.hidden = true;
-    const cdText = document.createElement("span");
-    cdText.className = "cdtext";
-    const bar = document.createElement("span");
-    bar.className = "bar";
-    const fill = document.createElement("i");
-    bar.append(fill);
-    cd.append(cdText, bar);
-
     // Immediately above the buttons, not up with the host line: it qualifies what the
     // click does, so it belongs where the eye already is at the moment of clicking.
     const dup = document.createElement("div");
     dup.className = "dup";
     dup.hidden = true;
 
-    const actions = document.createElement("div");
-    actions.className = "actions";
-
-    const msg = document.createElement("div");
-    msg.className = "cardmsg";
-    msg.hidden = true;
-
+    const controls = buildControls();
+    const { cd, actions, msg } = controls;
     const entry = {
-      el, actions, msg, cd, cdText, fill, dup,
+      el, ...controls, dup,
       kind,
       state: "pending", staleAt: null, dwell: 0,
       ts: a.ts,
@@ -790,7 +849,7 @@ function start() {
     entry.el.classList.add("stale");
     // A card nobody can act on any more shows neither a deadline nor a half-finished
     // confirmation — the message below replaces both.
-    entry.confirm.hidden = true;
+    if (entry.confirm) entry.confirm.hidden = true;
     entry.cd.hidden = true;
     if (entry.cred) entry.cred.hidden = true;
     disableActions(entry, true);
@@ -841,7 +900,7 @@ function start() {
     const entry = cards.get(a.id);
     if (!entry || (entry.state !== "pending" && entry.state !== "confirming")) return;
     entry.state = "resolving";
-    entry.confirm.hidden = true;
+    if (entry.confirm) entry.confirm.hidden = true;
     if (entry.cred) entry.cred.hidden = true;
     entry.el.classList.remove("confirming");
     entry.el.classList.add("busy");
@@ -897,6 +956,13 @@ function start() {
           refreshAudit();
           // A pin is standing policy in the Tools tab's table, so it appears there now.
           if (d.pin) refreshToolPins();
+          return;
+        }
+        if (entry.kind === "push") {
+          // Its own sentence too: the allow is not the push's result.
+          const m = pushOutcomeMessage(d, a.id);
+          setMessage(entry, m.text, m.tone);
+          refreshAudit();
           return;
         }
         // The pattern comes back from the BACKEND, so this reports what was stored
@@ -960,7 +1026,9 @@ function start() {
       // A repo persist or lease updates the repo rules and live repo leases tables.
       refreshRepoRules();
       refreshRepoLeases();
-    } else {
+    } else if (entry.kind !== "push") {
+      // A push's answer writes no rule and no lease.
+      //
       // A "+ persist" action just changed standing policy. Refresh it at once so the
       // Policy badge marks the change while you are still on the approvals view.
       refreshRules();
@@ -1020,10 +1088,10 @@ function start() {
     // under a click that has already been sent would be a lie in the other direction.
     for (const a of list) {
       const entry = cards.get(a.id);
-      // Tool cards are skipped rather than defaulted to 1: nothing blocks on an ask,
-      // so a joiner adds no waiter and there is no count to keep current. A badge
-      // saying "1 request" would be inventing a number the backend never sends.
-      if (entry && entry.kind !== "tool"
+      // Only a card with a badge (`dup`) has a count to keep current. A tool or push
+      // card has none: nothing blocks on an ask, and a push joins no other
+      // (holds._authorize_push), so each of its cards is one request.
+      if (entry && entry.dup
           && (entry.state === "pending" || entry.state === "confirming")) {
         setRequests(entry, a.requests);
       }
@@ -1109,7 +1177,7 @@ function start() {
           || entry.state === "granted") continue;
       updateToolCredential(entry, now);
       // A tool card carries its own absolute deadline, so it counts down whether or
-      // not the config fetch ever succeeded. An egress or repo card cannot — its
+      // not the config fetch ever succeeded. An egress, repo or push card cannot — its
       // window is configuration — so it stays hidden rather than inventing a deadline.
       const tool = entry.kind === "tool";
       const remaining = tool ? toolRemaining(entry.deadline, now) : null;

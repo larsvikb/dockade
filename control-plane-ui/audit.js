@@ -46,11 +46,13 @@ const ORDINARY_PORT = 443;
 // The bound is the status shape's 20 characters below, one bound for both prefixes.
 const AUDIT_STAGE_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/;
 
-// An outcome row's own shape. `kind` says only that this is a result; the STATUS
-// is the information — `ok` against `tool-error` is the difference between "a human
-// approved a PR being opened" and "a PR was opened". Same bound and charset as the
+// An outcome row's own shape, a tool call's result or a git push's. `kind` says only
+// that this is a result; the STATUS is the information — `ok` against `tool-error` is
+// the difference between "a human approved a PR being opened" and "a PR was opened",
+// and `pushed` against `rejected` the same for a branch. Same bound and charset as the
 // stage shape above.
 const AUDIT_OUTCOME = "outcome";
+const AUDIT_PUSH_RESULT = "git-push-result";
 const AUDIT_STATUS_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/;
 
 // WHAT THE ROW IS ABOUT, for the `target` column.
@@ -88,9 +90,9 @@ function ingestSubject(r) {
 // The qualifier in front of the target — `http · example.com`, `tool-call ·
 // mcp-github__get_me`. The prefix says HOW, the cell says WHAT.
 //
-// An OUTCOME row qualifies itself by STATUS instead of by stage: `tool-result` is
-// implied by the `outcome` already in the tag, while `ok` against `tool-error` is the
-// whole point of the row.
+// An OUTCOME row qualifies itself by STATUS instead of by stage: `tool-result` or
+// `git-push-result` is implied by the `outcome` already in the tag and the target
+// beside it, while `ok` against `tool-error` is the whole point of the row.
 //
 // Suppressed entirely when there is no target, because a separator with nothing on its
 // right is not a separator — the same rule the grouped view's `first seen` follows.
@@ -105,7 +107,7 @@ function auditPrefix(r, stage) {
          ? `${stage} · ` : "";
 }
 
-// What an outcome row is ABOUT, in the column where an egress row names its host. The
+// What a tool-shaped row is ABOUT, in the column where an egress row names its host. The
 // flattened `server__tool` is deliberate: it is the name the agent was served and the
 // name a transcript will contain, so an operator searching for what they saw finds it.
 // Falls back rather than inventing — a row missing either half says so.
@@ -345,10 +347,14 @@ export function eventRow(r) {
     //                     reason: the record view searches the hash on every row
     //                     (audit.EVENT_SEARCH), and it shows what it searches.
     //
-    // An outcome with no approval renders `—` rather than blank, because there the
-    // absence is the information: policy allowed that call outright.
+    // An outcome with no approval renders words rather than blank, because there the
+    // absence is the information. For a tool call, `—`: policy allowed it outright. For
+    // a push, which is always held, that the control plane could not credit the result
+    // to an allowed push; the row's reason says why.
     request: r && r.kind === AUDIT_OUTCOME
-             ? [approvalId || "—", ...resultFacts(r)].join(" · ")
+             ? [approvalId || (r.stage === AUDIT_PUSH_RESULT ? "not credited to a push"
+                                                             : "—"),
+                ...resultFacts(r)].join(" · ")
              : [asked, approvalId, ...resultFacts(r)].filter(Boolean).join(" · "),
   };
 }

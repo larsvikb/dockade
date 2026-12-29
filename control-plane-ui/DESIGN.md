@@ -214,6 +214,14 @@ must equal exactly, so a U+0430 CYRILLIC SMALL LETTER A in a pinned `owner` is a
 for a different owner than the one on screen, and there is no prose to protect. Task
 prose is a third rule, between the two (`tasks-ui/DESIGN.md`).
 
+**A push card uses both rules** (`pushWords` in `control-plane-ui/holds.js`). The branch,
+the default branch and the paths are identifiers, spelled as a pin is; a commit's subject
+is prose, so only its hidden characters are spelled, a line break included, or one
+subject could pass for two. Both SHAs are whole, since another commit can be made to match
+a shortened one. A list the control plane could not read back says "could not be read",
+never nothing, and the card can still be answered. What the card shows is the git
+service's word, and the card says so.
+
 **`[hidden]` wins globally, and the test guards the rule rather than a list.** The
 script hides things by setting `.hidden`, which relies on the user-agent rule
 `[hidden] { display: none }` — and that rule loses to *any* author rule setting
@@ -312,7 +320,8 @@ assert at the boundaries.
 
 **`start()` has expected-value tests in a browser, and `make test` stays browser-free.**
 `tests/ui-harness/approval.test.js` drives the approval page's cards against values
-worked out by hand from the harness's fixture and this spec: each persist pattern's
+worked out by hand from the harness's fixture and this spec: a push card's fields, its
+two answers and its unreadable lists, each persist pattern's
 preview against the select's value and the pattern its confirm sends, the confirm
 panels' cancel and confirm, the pins sent, both kinds of countdown, and what a card says
 once its resolve is answered. `tests/ui-harness/failing-state.test.js` drives the

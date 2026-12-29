@@ -131,10 +131,10 @@ def tool_authorize(req: ToolCallRequest) -> dict:
     """Decide one tool call: allow, deny, or ask (registered, with a resume token to
     return with).
 
-    Always a 200 and always an answer, like ``authorize``. A malformed name, an
-    unregistered or disabled server and an oversized payload come back as `deny` with
-    a reason; a saturated queue's `deny` (when waiting can clear it) also carries
-    ``refusal: "busy"`` and ``cap``, and the gateway words it apart.
+    Always a 200 and always an answer, like ``authorize``. A malformed name, a request
+    with no client, an unregistered or disabled server and an oversized payload come
+    back as `deny` with a reason; a saturated queue's `deny` (when waiting can clear
+    it) also carries ``refusal: "busy"`` and ``cap``, and the gateway words it apart.
 
     NOTHING HERE IS CACHEABLE: an operator's `deny` that waits for a TTL is not a deny
     (DESIGN.md, "The gateway pulls"). The roster is the half that may be polled.
@@ -173,6 +173,8 @@ def tool_authorize(req: ToolCallRequest) -> dict:
     # decided on".
     if store._unencodable(req.server, req.tool, req.client):
         decision, reason, pin_card = "deny", store.UNENCODABLE, None
+    elif store._no_client(req.client):
+        decision, reason, pin_card = "deny", store.NO_CLIENT, None
     else:
         decision, reason, pin_card = policy._tool_ruling(
             server, tool, req.args if showable else None, digest, sandbox)
@@ -324,25 +326,28 @@ def tool_inventory(req: InventoryRequest, request: Request) -> JSONResponse:
 def _own_ask(resume_token: str, client: str | None, verb: str,
              stage: str) -> dict | JSONResponse:
     """The ask ``resume_token`` names, if ``client`` raised it; otherwise the 404 to
-    answer with.
+    answer with. A caller with no client owns nothing, not even an ask stored with none.
 
     Every refusal is the same 404: every tier shares `sandbox-net`, so a token leaked
     between sandboxes must not confirm it exists. The operator gets a row per kind,
-    because each says something different. A FOREIGN token is the one sign a token leaked. An
+    because each says something different. A FOREIGN token is the one sign a token leaked;
+    a request with no client says nothing of the token, so its row claims no leak. An
     OPERATOR ID presented here means the id reached the agent side, which nothing
-    should hand it, or is a handle from before the upgrade to resume tokens. Both rows
+    should hand it, or is a handle from before the upgrade to resume tokens. These rows
     carry the ask's server, tool and id, so they join that approval's history. An
     unknown value names no ask, so its row has no id."""
     ask = holds._ask_by_token(resume_token)
-    if ask is not None and (ask["client"] or None) == (client or None):
+    no_client = store._no_client(client)
+    if ask is not None and not no_client and ask["client"] == client:
         return ask
     if ask is not None:
+        why = (store.NO_CLIENT if no_client else
+               f"it was raised by {ask['client'] or 'no client'}, not by this caller "
+               f"— a leaked or guessed resume token")
         store._audit("deny", stage=stage, client=client,
                      client_class=policy._client_class(client),
                      server=ask["server"], tool=ask["tool"], approval_id=ask["id"],
-                     reason=f"{verb} for approval {ask['id']} refused: it was "
-                            f"raised by {ask['client'] or 'no client'}, not by "
-                            f"this caller — a leaked or guessed resume token; "
+                     reason=f"{verb} for approval {ask['id']} refused: {why}; "
                             f"answered as unknown")
     elif (presented := holds._get_tool_ask(resume_token)) is not None:
         # A by-id read on the agent path, and only to word this row: the answer is the

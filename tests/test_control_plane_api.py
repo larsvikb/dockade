@@ -128,9 +128,8 @@ def _auth_req(host, **kw):
     """An /authorize request that classifies as ``CLASS`` unless a test says otherwise.
 
     The client defaults to a real sandbox-net address rather than being left unset,
-    because the class is derived from it: an absent client is UNCLASSIFIED, matches no
-    rule and is held, so every decision test would otherwise be testing the
-    unclassified path by accident."""
+    because the class is derived from it, and a request with no client is refused before
+    any rule is read (``NoClientTests``)."""
     kw.setdefault("client", CLASS_IP)
     return cp.api_authorize.AuthorizeRequest(host=host, **kw)
 
@@ -4291,7 +4290,7 @@ class SaturationTests(_CPTestCase):
     the refusal never becomes a card and the approvals page shows the same empty list
     as a quiet afternoon. These assert the record that makes it visible."""
 
-    def _over_cap(self, host="pypi.org", client=None, cap="MAX_WAITERS"):
+    def _over_cap(self, host="pypi.org", client=CLASS_IP, cap="MAX_WAITERS"):
         """Drive one rejection by zeroing ``cap``. Zero on a GLOBAL cap refuses
         everything (see the cap block in holds.py), which is what makes it the cheap
         way to exercise the refusal path — and the cap is named rather than assumed,
@@ -15529,7 +15528,7 @@ class RepoHoldTests(_RepoHoldCase):
         self.assertEqual(results[0].decision, "deny")
 
     def test_an_unclassified_client_is_denied_with_no_card(self):
-        for client in ("10.9.9.9", None, "not-an-address"):
+        for client in ("10.9.9.9", "not-an-address"):
             with self.subTest(client=client):
                 answer = self._fetch(client=client)
                 self.assertEqual((answer.decision, answer.refusal), ("deny", "policy"))
@@ -16450,7 +16449,7 @@ class PushHoldTests(_PushCase):
 
     def test_an_unclassified_client_gets_a_card_it_can_be_allowed_on(self):
         # Unlike a fetch's: allow-once needs no class to scope a grant to.
-        for client in ("10.9.9.9", None):
+        for client in ("10.9.9.9", "not-an-address"):
             with self.subTest(client=client):
                 with self._held(client=client) as (card, answers):
                     self.assertEqual((card["client"], card["client_class"]),
@@ -17030,6 +17029,219 @@ class PushSurfaceMigrationTests(_FreshStoreTestCase):
             conn.execute(sql, ("p2", "t"))
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute(sql, ("p3", "t"))
+
+
+class NoClientTests(_ToolBridgeTestCase):
+    """A request that names no client, on every enforcer route that carries one: an
+    audited deny that raises no card and acts on no ask. The per-client caps count the
+    client and an ask's ownership compares it, so neither may meet a missing one."""
+
+    audits = True
+
+    #: Carries no client: it speaks for the gateway, not for a sandbox.
+    EXEMPT: ClassVar[set] = {("POST", "/tool/inventory")}
+    #: "No client", in each form a request can send it.
+    FORMS: ClassVar[dict] = {"absent": {}, "null": {"client": None},
+                             "empty": {"client": ""}}
+    #: Route -> the stage its rows carry, and each call that is well formed but for its
+    #: client, with the first row the same call writes when it has one. ``_call`` makes it.
+    ROUTES: ClassVar[dict] = {
+        ("POST", "/authorize"): ("http", {"allowed.example": "allow",
+                                          "unmatched.example": "hold"}),
+        ("POST", "/tool/authorize"): ("tool-call", {"get_me": "allow",
+                                                    "create_pull_request": "hold"}),
+        ("POST", "/tool/asks/{resume_token}/claim"): ("tool-resume", {"": "allow"}),
+        ("POST", "/tool/asks/{resume_token}/withdraw"): ("tool-withdraw",
+                                                         {"": "withdraw"}),
+        ("POST", "/tool/asks/{resume_token}/result"): ("tool-held", {"": "hold"}),
+        ("POST", "/git/authorize"): ("git-advertise", {REPO: "allow",
+                                                       f"{REPO}-2": "hold"}),
+        ("POST", "/git/push"): ("git-push", {"": "hold"}),
+    }
+    ASK_ROUTES: ClassVar[list] = [r for r in ROUTES if "/asks/" in r[1]]
+
+    def setUp(self):
+        super().setUp()
+        # A hold that should not have been raised ends at once, on an assertion.
+        patch = mock.patch.object(cp.holds, "HOLD_TIMEOUT", 0.05)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _fresh(self, route):
+        """An empty store with the policy ``ROUTES`` assumes, no audit rows, and for an
+        ask's route the ask it acts on, raised by ``CLASS_IP``: (its token, its id)."""
+        _clear_all()
+        _register()
+        _enable()
+        _set_rules([("allowed.example", "allow")])
+        _set_repo_rules([(REPO, "allow")])
+        _tool_rule("get_me", "allow")
+        _tool_rule("create_pull_request", "ask")
+        token = ask = None
+        if route in self.ASK_ROUTES:
+            tool = "create_pull_request"
+            if route[1].endswith("/result"):
+                tool = "get_message"
+                _read_only(tool)
+                _run_first_rule(tool)
+            answer = _tool_call(tool=tool, args={"n": 1})
+            token, ask = answer["resume_token"], _ask_id(answer)
+            if route[1].endswith("/claim"):
+                _resolve(ask, "allow")
+        with cp.store._connect() as conn:
+            conn.execute("DELETE FROM audit")
+            conn.commit()
+        return token, ask
+
+    @staticmethod
+    def _call(route, subject, token, who):
+        """One request to ``route``; ``who`` is its client field, or nothing."""
+        tool, git = cp.api_tool, cp.api_git
+        match route[1]:
+            case "/authorize":
+                return cp.api_authorize.authorize(cp.api_authorize.AuthorizeRequest(
+                    host=subject, port=443, proto="https", method="GET",
+                    url=f"https://{subject}/", stage="http", **who))
+            case "/tool/authorize":
+                return tool.tool_authorize(tool.ToolCallRequest(
+                    server="mcp-github", tool=subject, args={"n": 1}, **who))
+            case "/tool/asks/{resume_token}/claim":
+                return tool.tool_claim(token, tool.ToolAskRequest(**who))
+            case "/tool/asks/{resume_token}/withdraw":
+                return tool.tool_withdraw(token, tool.ToolAskRequest(**who))
+            case "/tool/asks/{resume_token}/result":
+                return tool.tool_result(token, tool.ToolResultRequest(
+                    held=True, view="From: acme", cut=False, size=321,
+                    sha256=_HELD_SHA, **who))
+            case "/git/authorize":
+                return git.git_authorize(git.GitAuthorizeRequest(
+                    repo=subject, service="git-upload-pack", stage="advertise", **who))
+            case "/git/push":
+                body = _push()
+                del body["client"]
+                return git.git_push(git.GitPushRequest(**body, **who))
+        raise AssertionError(f"no call for {route}")
+
+    @staticmethod
+    def _audit():
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM audit ORDER BY id")]
+
+    @staticmethod
+    def _cards():
+        """Every row a card is made of, on every surface."""
+        with cp.store._connect() as conn:
+            return {table: [tuple(r) for r in conn.execute(
+                        f"SELECT * FROM {table} ORDER BY id")]  # noqa: S608
+                    for table in ("approvals", "tool_approvals", "repo_approvals",
+                                  "push_approvals")}
+
+    def _each(self, routes=None):
+        """(route, subject, form, client field) for every call and form of no client."""
+        for route in routes or self.ROUTES:
+            for subject in self.ROUTES[route][1]:
+                for form, who in self.FORMS.items():
+                    yield route, subject, form, who
+
+    def test_every_post_route_an_enforcer_reaches_is_here_or_exempt(self):
+        served = {r for listener in (cp.authorize_app, cp.tool_app, cp.git_app)
+                  for r in _routes(listener) if r[0] == "POST"}
+        self.assertEqual(served, set(self.ROUTES) | self.EXEMPT)
+        self.assertEqual(set(self.ROUTES) & self.EXEMPT, set())
+
+    def test_every_route_refuses_it_with_one_deny_row_and_no_card(self):
+        for route, subject, form, who in self._each():
+            with self.subTest(route=route[1], subject=subject, client=form):
+                token, _ = self._fresh(route)
+                before = self._cards()
+                self._call(route, subject, token, who)
+                [row] = self._audit()
+                self.assertEqual(
+                    (row["kind"], row["stage"], row["client"], row["client_class"]),
+                    ("deny", self.ROUTES[route][0], who.get("client"),
+                     cp.policy.UNCLASSIFIED))
+                self.assertIn(cp.store.NO_CLIENT, row["reason"])
+                self.assertEqual(self._cards(), before)
+                self.assertEqual((cp.holds._GROUPS, cp.holds._PENDING_EVENTS,
+                                  cp.holds._PENDING_WAITERS), ({}, {}, {}))
+                self.assertEqual(cp.holds._saturation()["rejections"], 0)
+
+    def test_the_same_calls_with_a_client_are_decided(self):
+        for route, (stage, subjects) in self.ROUTES.items():
+            for subject, kind in subjects.items():
+                with self.subTest(route=route[1], subject=subject):
+                    token, _ = self._fresh(route)
+                    self._call(route, subject, token, {"client": CLASS_IP})
+                    row = self._audit()[0]
+                    self.assertEqual((row["kind"], row["stage"], row["client"]),
+                                     (kind, stage, CLASS_IP))
+
+    def test_the_answer_is_a_policy_deny_in_each_surface_s_shape(self):
+        why = cp.store.NO_CLIENT
+        push_why = f"{BRANCH} {OLD}..{NEW} (fast-forward): {why}"
+        for route, subject, form, who in self._each(
+                [r for r in self.ROUTES if r not in self.ASK_ROUTES]):
+            with self.subTest(route=route[1], subject=subject, client=form):
+                self._fresh(route)
+                answer = self._call(route, subject, None, who)
+                if route[1] == "/tool/authorize":
+                    self.assertEqual(answer, {"decision": "deny", "reason": why})
+                    continue
+                self.assertEqual(
+                    (answer.decision, answer.refusal, answer.reason),
+                    ("deny", "policy", push_why if route[1] == "/git/push" else why))
+
+    def test_an_ask_s_routes_answer_as_for_an_unknown_token(self):
+        for route, subject, form, who in self._each(self.ASK_ROUTES):
+            with self.subTest(route=route[1], client=form):
+                token, _ = self._fresh(route)
+                unknown = self._call(route, subject, "f" * 32, {"client": CLASS_IP})
+                answer = self._call(route, subject, token, who)
+                self.assertEqual((answer.status_code, answer.body),
+                                 (404, unknown.body))
+
+    def test_an_ask_stored_with_no_client_is_owned_by_nobody(self):
+        verbs = dict(zip(self.ASK_ROUTES, ("claim", "withdrawal", "result report"),
+                         strict=True))
+        callers = {**self.FORMS, "an address": {"client": CLASS_IP}}
+        for route, verb in verbs.items():
+            for stored in (None, ""):
+                for form, who in callers.items():
+                    with self.subTest(route=route[1], stored=stored, client=form):
+                        token, ask = self._fresh(route)
+                        with cp.store._connect() as conn:
+                            conn.execute("UPDATE tool_approvals SET client=?", (stored,))
+                            conn.commit()
+                        before = self._cards()
+                        self.assertEqual(
+                            self._call(route, "", token, who).status_code, 404)
+                        self.assertEqual(self._cards(), before)
+                        [row] = self._audit()
+                        self.assertEqual((row["kind"], row["approval_id"], row["server"]),
+                                         ("deny", ask, "mcp-github"))
+                        # Only a caller with an address can show that a token leaked.
+                        why = (cp.store.NO_CLIENT if form in self.FORMS else
+                               "it was raised by no client, not by this caller — a "
+                               "leaked or guessed resume token")
+                        self.assertEqual(row["reason"],
+                                         f"{verb} for approval {ask} refused: {why}; "
+                                         f"answered as unknown")
+
+    def test_authorize_records_the_request_s_other_fields(self):
+        # A port no row could hold is recorded as NULL, not raised on.
+        sent = {"host": "unmatched.example", "proto": "https", "method": "GET",
+                "url": "https://unmatched.example/", "stage": "http"}
+        for port in (443, None, *_OUT_OF_RANGE):
+            for form, who in self.FORMS.items():
+                with self.subTest(port=port, client=form):
+                    self._fresh(None)
+                    answer = cp.api_authorize.authorize(
+                        cp.api_authorize.AuthorizeRequest(port=port, **sent, **who))
+                    self.assertEqual((answer.decision, answer.reason, answer.refusal),
+                                     ("deny", cp.store.NO_CLIENT, "policy"))
+                    [row] = self._audit()
+                    self.assertEqual({k: row[k] for k in (*sent, "port")},
+                                     {**sent, "port": 443 if port == 443 else None})
 
 
 if __name__ == "__main__":

@@ -46,10 +46,10 @@ class AuthorizeResponse(BaseModel):
     reason: str
     # What a deny tells the requester, which the proxy turns into the response the
     # client sees: ``policy`` is an answer (a rule, a human rejection, a field that
-    # cannot be recorded, a global hold cap at 0 or below, which refuses every hold),
-    # ``unanswered`` a hold nobody decided in its window, ``busy`` a hold a full cap
-    # refused to register. The last two are "ask again later", the first is not. None
-    # on an allow. The reason stays the full record.
+    # cannot be recorded, a request with no client, a global hold cap at 0 or below,
+    # which refuses every hold), ``unanswered`` a hold nobody decided in its window,
+    # ``busy`` a hold a full cap refused to register. The last two are "ask again
+    # later", the first is not. None on an allow. The reason stays the full record.
     refusal: str | None
 
 
@@ -101,6 +101,8 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
     if store._unencodable(req.host, req.proto, req.client, req.method, req.url,
                           req.stage):
         decision, reason, lease_card = "deny", store.UNENCODABLE, None
+    elif store._no_client(req.client):
+        decision, reason, lease_card = "deny", store.NO_CLIENT, None
     elif not port_fits:
         decision, reason, lease_card = "deny", PORT_OUT_OF_RANGE, None
     else:

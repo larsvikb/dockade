@@ -1153,9 +1153,10 @@ class ClientClassDecisionTests(unittest.TestCase):
 
 
 class ClientClassMappingTests(unittest.TestCase):
-    """Peer address -> class. Everything unplaceable lands on UNCLASSIFIED, which
-    matches no rule and is therefore held: a caller that cannot be identified gets
-    governed, not exempted."""
+    """Peer address -> class. Everything unplaceable lands on UNCLASSIFIED: a caller
+    that cannot be identified gets governed, not exempted. An address in no range
+    matches no rule and is therefore held; a missing one the routes refuse before any
+    rule is read (``NoClientTests`` in tests/test_control_plane_api.py)."""
 
     def _classify(self, client, spec="sandbox=172.30.0.0/24,mcp=172.28.0.0/24"):
         saved = cp.policy.CLIENT_CLASSES
@@ -1544,6 +1545,20 @@ class ToolAskCapTests(_ToolAskTestCase):
         cp.holds._expire_tool_asks()
         self.assertEqual(len(self._rows("expired")), 1)
         self.assertIsNotNone(self._ask(2).approval_id)
+
+    def test_asks_with_no_client_share_one_per_client_budget(self):
+        # As for holds: one pending ask and one just withdrawn fill it together.
+        cp.holds.MAX_TOOL_PENDING = 100
+        cp.holds.MAX_TOOL_PENDING_PER_CLIENT = 2
+        cp.holds.TOOL_WITHDRAW_COOLDOWN = 60
+        self._withdraw_ago(self._ask(1, client=None), 20)
+        self.assertIsNotNone(self._ask(2, client=None).approval_id)
+        refused = self._ask(3, client=None)
+        self.assertIsNone(refused.approval_id)
+        self.assertEqual(refused.cap, "client")
+        self.assertIn("client None tool asks, 2 at once; 1 of them withdrawn",
+                      refused.refused)
+        self.assertIsNotNone(self._ask(3).approval_id)
 
     def test_a_finite_cooldown_filled_by_withdrawals_alone_is_still_busy(self):
         cp.holds.MAX_TOOL_PENDING = 100
@@ -1987,14 +2002,22 @@ class HoldCapTests(_HoldRegistryTestCase):
         self.assertEqual((joined.joined, joined.refused, joined.refusal),
                          (True, None, None))
 
-    def test_none_client_bypasses_per_client_cap_but_not_global(self):
-        self._caps(cards=3, cards_per_client=1)
-        # client=None never counts against the per-client cap...
-        self.assertIsNone(self._reserve("n1", None).refused)
-        self.assertIsNone(self._reserve("n2", None).refused)
-        self.assertIsNone(self._reserve("n3", None).refused)
-        # ...but still hits the global cap.
-        self.assertIsNotNone(self._reserve("n4", None).refused)
+    def test_holds_with_no_client_share_one_per_client_budget(self):
+        # The routes refuse such a request, so this is for a later caller that forgets
+        # the client: counted under one shared entry, never uncounted.
+        for cap, noun in (("cards_per_client", "cards"),
+                          ("waiters_per_client", "waiters")):
+            with self.subTest(cap=cap):
+                self._wipe()
+                self._caps(**{cap: 2})
+                self.assertIsNone(self._reserve("n1", None).refused)
+                self.assertIsNone(self._reserve("n2", None).refused)
+                over = self._reserve("n3", None)
+                self.assertEqual(
+                    (over.refusal, over.refused),
+                    ("busy", f"hold capacity exceeded (client None {noun}) — "
+                             f"fail-closed"))
+                self.assertIsNone(self._reserve("c1", "A").refused)
 
     def test_release_frees_a_global_slot(self):
         self._caps(cards=1)

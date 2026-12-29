@@ -793,9 +793,9 @@ def _is_lifeline(host: str, client: str | None) -> bool:
 
 def _refused_client(client: str | None) -> str | None:
     """The deny reason if this client never gets egress, else None. An absent or
-    unparseable peer is not refused here: it goes to the control plane, which holds
-    it as unclassified. Why: proxies/egress/DESIGN.md, "Clients refused whatever
-    policy says"."""
+    unparseable peer is not refused here: it goes to the control plane, which refuses
+    an absent one and holds an unparseable one as unclassified. Why:
+    proxies/egress/DESIGN.md, "Clients refused whatever policy says"."""
     if _in_cidrs(client, REFUSED_CLIENTS):
         return (f"client {client} never has egress, whatever policy says "
                 f"(EGRESS_REFUSED_CLIENTS)")

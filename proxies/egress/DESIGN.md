@@ -163,11 +163,11 @@ Every hook is therefore wrapped to refuse the flow and write a local deny row on
 any exception (`_fail_closed` in `proxies/egress/addon.py`).
 
 **Two refusal shapes: an answer, or nobody decided.** A deny from `/authorize` carries
-`refusal`: `policy` for a rule, a human rejection, a field the store cannot record or
-a global hold cap at 0 or below, which refuses every hold and so never clears,
-`unanswered` for a hold that expired (every waiter on the card, not only the one that
-won the expiry), `busy` for a hold a full cap refused; the proxy adds `unavailable` when
-it cannot reach or read the control plane. `_deny` answers `policy` with the 403 and
+`refusal`: `policy` for a rule, a human rejection, a field the store cannot record, a
+request with no client or a global hold cap at 0 or below, which refuses every hold and
+so never clears, `unanswered` for a hold that expired (every waiter on the card, not
+only the one that won the expiry), `busy` for a hold a full cap refused; the proxy adds
+`unavailable` when it cannot reach or read the control plane. `_deny` answers `policy` with the 403 and
 body it always had, and the other three with a 503, `Retry-After: 60` and a body
 naming which and ending "retry later". Every refusal the proxy makes alone (a refused
 client, the relay guard, the port gate, a resolve into a forbidden range, a crashed

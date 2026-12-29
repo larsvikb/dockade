@@ -314,19 +314,23 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request) -> JSONRespo
                 f"UPDATE rules SET pattern=?, action=? WHERE {_RULE_AS_CHECKED}",  # noqa: S608
                 (pattern, action, *_as_checked(rule_id, row))).rowcount:
             return _lost(conn, rule_id)
+        # As in ``create_rule``. After the UPDATE, which took the write lock, so no
+        # other writer comes between this read and the commit.
+        landing, decisions = _landing_words(conn, pattern, row["client_class"])
         conn.commit()
 
     # ONE row carrying both states. ``host`` is the NEW pattern, since that decides
-    # from now on, and the reason says what it replaced.
+    # from now on, and the reason says what it replaced and where its hosts land.
     store._audit("edit", stage="policy", host=pattern, actor=actor,
                  reason=f"rule edited; {row['pattern']} ({row['action']}) is "
-                        f"now {pattern} ({action}, {policy._pattern_scope(pattern)}) "
-                        f"for client class {row['client_class']}")
+                        f"now {pattern} ({action}, {policy._pattern_scope(pattern)}); "
+                        f"{landing}")
     return JSONResponse({"ok": True, "changed": True, "id": rule_id,
                          "pattern": pattern, "action": action,
                          "client_class": row["client_class"],
                          "previous": {"pattern": row["pattern"],
-                                      "action": row["action"]}})
+                                      "action": row["action"]},
+                         "landing": landing, "landing_decisions": decisions})
 
 
 @router.post("/api/egress/rules/{rule_id}/revoke")

@@ -2249,6 +2249,60 @@ class EditRuleTests(_CPTestCase):
             resp = self._edit(rid, "example.com", "allow")
         self.assertEqual(resp.status_code, 200)
         self.assertIs(resp.body["changed"], False)
+        # Nothing was written, so there is no landing to report.
+        self.assertNotIn("landing", resp.body)
+        self.assertNotIn("landing_decisions", resp.body)
+        audit.assert_not_called()
+
+    def _assert_lands(self, resp, audit, host, client_class, decision):
+        """The answer and the one audit reason say where ``host`` lands, as
+        ``_decide`` answers it after the write."""
+        after = cp.policy._decide(host, client_class)
+        self.assertEqual(after[0], decision)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.body["landing_decisions"], [decision])
+        self.assertEqual(resp.body["landing"],
+                         f"for client class {client_class}, {host}: {after[1]}")
+        self.assertEqual(audit.call_count, 1)
+        self.assertIn(resp.body["landing"], audit.call_args.kwargs["reason"])
+
+    def test_the_reason_and_the_response_say_where_the_new_pattern_lands(self):
+        # As for a create: an edit into an allow under a wider block is still denied.
+        wider = (".example.com", "block")
+        for name, standing, before, after, decision in (
+                ("allow under a wider block", [wider], "block", "allow", "deny"),
+                ("allow with no wider block", [], "block", "allow", "allow"),
+                ("into a block", [], "allow", "block", "deny")):
+            with self.subTest(case=name):
+                _set_rules(standing)
+                rid = self._rule("old.example.com", before)
+                with mock.patch.object(cp.store, "_audit") as audit:
+                    resp = self._edit(rid, "api.example.com", after)
+                self._assert_lands(resp, audit, "api.example.com", CLASS, decision)
+
+    def test_an_edit_to_a_wildcard_reports_apex_and_subtree_decisions(self):
+        _set_rules([("example.com", "block")])
+        rid = self._rule("api.example.com", "allow")
+        resp = self._edit(rid, ".example.com", "allow")
+        self.assertEqual(resp.body["landing_decisions"], ["deny", "allow"])
+
+    def test_the_landing_is_for_the_rules_own_class(self):
+        # The block is another population's, so it does not decide for this rule.
+        _set_rules([(".example.com", "block")])
+        rid = self._rule("old.example.com", "block", client_class="mcp")
+        with mock.patch.object(cp.store, "_audit") as audit:
+            resp = self._edit(rid, "api.example.com", "allow")
+        self._assert_lands(resp, audit, "api.example.com", "mcp", "allow")
+
+    def test_a_landing_that_cannot_be_computed_leaves_the_rule_as_it_was(self):
+        # It is computed before the commit, so the write goes with it.
+        rid = self._rule("evil.example", "block")
+        with mock.patch.object(cp.store, "_audit") as audit, \
+                mock.patch.object(cp.api_egress, "_landing_words",
+                                  side_effect=RuntimeError("no landing")), \
+                self.assertRaises(RuntimeError):
+            self._edit(rid, "api.example.com", "allow")
+        self.assertEqual(_rules(), {("evil.example", "block")})
         audit.assert_not_called()
 
     def test_the_edit_is_audited_once_with_both_states(self):
@@ -2257,15 +2311,15 @@ class EditRuleTests(_CPTestCase):
         with nothing tying them together."""
         rid = self._rule(".example.com", "allow")
         with mock.patch.object(cp.store, "_audit") as audit:
-            self._edit(rid, "api.example.com", "block",
-                       request=_FakeRequest(peer="172.31.0.9"))
+            resp = self._edit(rid, "api.example.com", "block",
+                              request=_FakeRequest(peer="172.31.0.9"))
         self.assertEqual(audit.call_count, 1)
         self.assertEqual(audit.call_args.args[0], "edit")
-        reason = audit.call_args.kwargs["reason"]
-        self.assertIn(".example.com", reason)          # what it was
-        self.assertIn("api.example.com", reason)       # what it is
-        self.assertIn("allow", reason)
-        self.assertIn("block", reason)
+        # The whole reason: the landing names the new pattern too, so a looser check
+        # would pass with the new state missing.
+        self.assertEqual(audit.call_args.kwargs["reason"],
+                         "rule edited; .example.com (allow) is now api.example.com "
+                         f"(block, exact host); {resp.body['landing']}")
         self.assertIn("peer=172.31.0.9", audit.call_args.kwargs["actor"])
         # `host` is the NEW pattern: it is what decides from now on.
         self.assertEqual(audit.call_args.kwargs["host"], "api.example.com")

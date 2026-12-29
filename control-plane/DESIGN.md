@@ -747,7 +747,9 @@ difference from what it replaces: the record now says what a rule was, not only 
 became. The UI's confirm says the same thing in the same shape, which is why
 `editPreview` flags *both* loosening directions where `createPreview` only has a new
 action to judge — narrowing a block loosens too, since the hosts falling out from under
-it stop being denied.
+it stop being denied. Like a create's and a revoke's, the row also says where the hosts
+land, here the new pattern's, since an edit into an allow can leave them denied by a
+wider block.
 
 ## The tool surface: its own tables, the one queue
 

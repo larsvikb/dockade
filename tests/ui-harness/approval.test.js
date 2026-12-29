@@ -4,9 +4,10 @@
 // sends, the countdowns, and what a card says once its resolve is answered; and the
 // Tools view's tool rules table, which
 // shows the rules of the server picked in its form, and how the Tools tab's three tables
-// fit a 390 px window. ui-diff's oracle is the previous version of the page; this
-// one's is the fixture in backend.js and the spec in the page's comments, so every
-// expected value below is worked out from those by hand and none is copied from a run.
+// fit a 390 px window; and the notice a saved egress rule edit leaves. ui-diff's oracle
+// is the previous version of the page; this one's is the fixture in backend.js and the
+// spec in the page's comments, so every expected value below is worked out from those by
+// hand and none is copied from a run.
 //
 //   node approval.test.js <served dir>
 //
@@ -2028,3 +2029,28 @@ test("tool ask card warns once the clock passes expiry, clears after renewal, "
   await helpers.settle();
   assert.equal(await card.locator(".dup").isVisible(), false);
 });
+
+// ── a saved egress rule edit: the notice says where the hosts land ──────────
+
+// The fixture's operator block edited into an allow, by where backend.js lands it, and
+// whether the notice is styled as a warning (`wild`).
+for (const [pattern, landing, bad] of [
+  ["api.blocked.example", "blocked by rule (.blocked.example for agent)", true],
+  ["api.evil.example", "allowed by rule (api.evil.example for agent)", false],
+]) {
+  test(`a block edited to allow ${pattern} says where it lands`, TIMEOUT, async t => {
+    const { page, helpers } = await approvals(t);
+    await page.click("#tab-policy");
+    await page.click('#rules button.edit[data-rule="2"]');
+    await page.fill("#rule-pattern", pattern);
+    await page.selectOption("#rule-action", "allow");
+    helpers.accept();
+    await page.click("#rule-add");
+    await helpers.settle();
+    const notice = page.locator("#rule-preview");
+    assert.equal(await text(notice),
+                 `Saved: evil.example (block) is now ${pattern} (allow) for agent. `
+                 + `Now, for client class agent, ${pattern}: ${landing}.`);
+    assert.equal(await notice.getAttribute("class"), bad ? "empty wild" : "empty");
+  });
+}

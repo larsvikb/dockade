@@ -437,10 +437,11 @@ def request(server: str, entry: dict, message: dict, sessionless, exchange, ende
     """The response to ``message``, sent to ``server`` the way it needs.
 
     ``sessionless()`` sends it without a session, as the gateway always has, and
-    returns the response; ``exchange(message, headers, notification, expected_tag)``
-    sends a message with ``headers`` added and returns the response (None for a
-    ``notification``), the reply's session id, and the HMAC tag of the auth header it
-    built. ``ender(entry, headers, budget)`` sends the DELETE that ends a session.
+    returns the response; ``exchange(message, headers, notification, expected_tag,
+    issued=None)`` sends a message with ``headers`` added and returns the response
+    (None for a ``notification``), the reply's session id, and the HMAC tag of the
+    auth header it built; if ``issued`` is given and the reply carries one, it is
+    called with that id once the headers are in and before the body is read. ``ender(entry, headers, budget)`` sends the DELETE that ends a session.
     Both dialers raise ``error``, whose ``status`` is the HTTP status of a refusal and
     whose ``credential_changed`` marks a dial stopped because the credential no longer
     matched ``expected_tag``. Every call of the round is under the caller's one
@@ -542,24 +543,39 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
     unmarked with no DELETE, nothing more is sent, and the round fails with ``first``,
     the 400. Any other way the handshake fails refuses it, with the reason, the id
     hidden in it as the module docstring says, and leaves the mark as it was; an id
-    `initialize` had issued by then is ended (``_end_failed``), under the offered
-    version until the server's is checked."""
+    `initialize` had issued by then — including on a reply whose body could not be read
+    — is ended (``_end_failed``), under the offered version until the server's is
+    checked."""
+    def build_session(session_id: str | None, auth_tag: str) -> _Session:
+        return _Session(
+            session_id=session_id or "",
+            version=protocol.PROTOCOL_VERSIONS[0],
+            endpoint=copy.deepcopy(entry.get("endpoint")),
+            auth=copy.deepcopy(_auth_of(entry)),
+            auth_tag=auth_tag,
+            ender=ender,
+        )
+
     params = {"protocolVersion": protocol.PROTOCOL_VERSIONS[0], "capabilities": {},
               "clientInfo": dict(CLIENT_INFO)}
+    issued_id: str | None = None
+
+    def remember(sid: str) -> None:
+        nonlocal issued_id
+        issued_id = sid
+
     try:
         response, session_id, auth_tag = exchange(
             {"jsonrpc": "2.0", "method": "initialize", "params": params}, {}, False,
-            None)
-    except error as exc:
-        raise error(f"initialize failed: {exc}") from exc
-    session = _Session(
-        session_id=session_id or "",
-        version=protocol.PROTOCOL_VERSIONS[0],
-        endpoint=copy.deepcopy(entry.get("endpoint")),
-        auth=copy.deepcopy(_auth_of(entry)),
-        auth_tag=auth_tag,
-        ender=ender,
-    )
+            None, remember)
+    except Exception as exc:
+        if issued_id:
+            _end_failed(server, build_session(issued_id, ""),
+                        "initialize's reply could not be read")
+        if isinstance(exc, error):
+            raise error(f"initialize failed: {exc}") from exc
+        raise
+    session = build_session(session_id, auth_tag)
     if "error" in response:
         _end_failed(server, session, "initialize answered with an error")
         raise error(f"initialize was answered with an error: "

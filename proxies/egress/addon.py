@@ -111,6 +111,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import NamedTuple
 
@@ -199,6 +200,13 @@ AUTHORIZE_URL = CONTROL_PLANE_URL + "/authorize"
 CONTROL_TIMEOUT = _number("EGRESS_CONTROL_TIMEOUT", "130", _seconds,
                           f"a number of seconds above 0 and at most "
                           f"{threading.TIMEOUT_MAX:.0f}")
+
+# How many characters of a request's URL ``_authorize`` sends. The control plane refuses
+# a body over ``AUTHORIZE_BODY_MAX`` (64 KiB) with a 413, and one character is up to 12
+# bytes of it (a surrogate pair of ``\uXXXX`` escapes), so this many are 48 KiB at worst
+# and leave room for the other fields. Not an env var: it bounds what a card shows and
+# grants nothing.
+REQUEST_URL_MAX = 4096
 
 # Permanent lifeline — allowed locally, BEFORE the control plane is consulted,
 # so an outage of the control plane can never sever Anthropic's API/auth lifeline.
@@ -815,9 +823,9 @@ class Verdict(NamedTuple):
     allowed: bool
     reason: str
     # Did the CONTROL PLANE write this decision to the central audit store? True
-    # only when the /authorize call actually returned a decision — the two local
-    # paths below are false, and their audit lines are the sole record until the
-    # control plane ingests this file. Never inferred at the call site: whether a
+    # only when the /authorize call actually returned a decision — every other path
+    # below is false, and its audit line is the sole record until the control plane
+    # ingests this file. Never inferred at the call site: whether a
     # given host short-circuits as a lifeline is knowable only here.
     central: bool
     # On a deny, the kind ``_deny`` shapes the response by: ``policy``, or one of
@@ -835,12 +843,28 @@ async def _authorize(host: str, *, stage: str, client: str | None = None,
 
     ``client`` is named explicitly rather than left to ``**fields`` because it is
     now read here and not merely forwarded. It still travels to the control plane
-    in the payload below, which both hooks depend on for audit attribution."""
+    in the payload below, which both hooks depend on for audit attribution.
+
+    A ``url`` in ``fields`` is sent cut to ``REQUEST_URL_MAX``, marked as cut: it is what
+    a person deciding the card reads, and a cut must not pass for the whole URL."""
     if _is_lifeline(host, client):
         return Verdict(True, "permanent lifeline (local)", False)
+    url = fields.get("url")
+    if url is not None and len(url) > REQUEST_URL_MAX:
+        fields["url"] = (f"{url[:REQUEST_URL_MAX]}… [cut by the egress proxy, "
+                         f"{len(url)} characters in all]")
     payload = {"host": host, "stage": stage, "client": client, **fields}
     try:
         resp = await asyncio.to_thread(_post_authorize, payload)
+    except urllib.error.HTTPError as e:
+        if 400 <= e.code <= 499:
+            # The control plane answered, and refused the question itself, so asking it
+            # again unchanged cannot help: ``policy``, which sends no client back. A 4xx
+            # is answered before any audit row is written, hence not ``central``.
+            return Verdict(False, f"control plane refused the question (HTTP {e.code}), "
+                                  f"fail-closed", False, "policy")
+        return Verdict(False, f"control-plane unreachable, fail-closed ({e})", False,
+                       "unavailable")
     except Exception as e:  # noqa: BLE001 — any failure must fail closed
         return Verdict(False, f"control-plane unreachable, fail-closed ({e})", False,
                        "unavailable")

@@ -3128,6 +3128,36 @@ class ProxyOutlastsTheHoldWindowTests(unittest.TestCase):
             f"CONTROL_HOLD_TIMEOUT")
 
 
+class LongUrlFitsTheAuthorizeBodyCapTests(unittest.TestCase):
+    """The longest URL the egress proxy sends must fit the control plane's body cap.
+
+    ``REQUEST_URL_MAX`` is in the proxy's image and the cap in the control plane's, so
+    neither can check the other. Past the cap the answer is a 413, and a request policy
+    would have decided is refused for the length of its URL."""
+
+    #: The most bytes one character takes in the JSON body: an escaped surrogate pair.
+    BYTES_PER_CHARACTER = 12
+    #: Room for every other field, the cut's marker and the JSON around them.
+    OTHER_FIELDS = 8 * 1024
+
+    def _cap(self) -> int:
+        override = _environment_of("control-plane").get("CONTROL_AUTHORIZE_BODY_MAX")
+        if override is not None:
+            self.assertRegex(override, r"^[0-9]+$", "compose sets the cap in a form this "
+                             "cannot compare: inline the value or teach this the form")
+            return int(override)
+        source = (ROOT / "control-plane" / "app.py").read_text()
+        m = re.search(r'"CONTROL_AUTHORIZE_BODY_MAX",\s*"(\d+)"', source)
+        self.assertIsNotNone(m, "no default for the cap in control-plane/app.py")
+        return int(m[1])
+
+    def test_the_longest_url_sent_fits_the_cap(self):
+        m = re.search(r"^REQUEST_URL_MAX = (\d+)$", ADDON, re.MULTILINE)
+        self.assertIsNotNone(m, "no REQUEST_URL_MAX in proxies/egress/addon.py")
+        self.assertLessEqual(int(m[1]) * self.BYTES_PER_CHARACTER + self.OTHER_FIELDS,
+                             self._cap())
+
+
 REGISTRY = ROOT / "task-registry"
 
 

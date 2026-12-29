@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // The approval page's cards, against values written down in advance: what a push card
-// shows and sends, what a confirm panel says it will write and what the click then
-// sends, the countdowns, and what a card says once its resolve is answered; and the
-// Tools view's tool rules table, which
-// shows the rules of the server picked in its form, and how the Tools tab's three tables
-// fit a 390 px window. ui-diff's oracle is the previous version of the page; this
+// shows and sends, how an egress card shows its URL, what a confirm panel says it will
+// write and what the click then sends, the countdowns, and what a card says once its
+// resolve is answered; and the Tools view's tool rules table, which shows the rules of
+// the server picked in its form, and how the Tools tab's three tables fit a 390 px
+// window. ui-diff's oracle is the previous version of the page; this
 // one's is the fixture in backend.js and the spec in the page's comments, so every
 // expected value below is worked out from those by hand and none is copied from a run.
 //
@@ -132,6 +132,84 @@ test("the persist panel opens on the narrowest pattern", TIMEOUT, async t => {
   assert.equal(await panel.locator("select").inputValue(), "registry.example.org");
   assert.equal(await text(panel.locator(".cwhat")),
                "Writes a standing rule to allow registry.example.org — exact host.");
+});
+
+// ── an egress card's URL ────────────────────────────────────────────────────
+
+test("a long URL is cut on the card, with the whole of it one click away", TIMEOUT,
+     async t => {
+  const { page, helpers, click } = await approvals(t);
+  const { url } = backend.LONG_URL_HOLD;
+  assert.equal(url.length, 4000);
+  await helpers.push([backend.LONG_URL_HOLD, backend.SHORT_URL_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-long"]');
+  const meta = await text(card.locator(".meta"));
+  assert.ok(meta.endsWith(` · from 172.28.0.5 (agent) · ${url.slice(0, 200)}…`), meta);
+  const whole = card.locator("details.payload");
+  const pre = whole.locator("pre");
+  assert.equal(await text(whole.locator("summary")), "URL as the proxy sent it · 4000 characters");
+  assert.equal(await pre.isVisible(), false);
+  // Between what was asked and the countdown to deciding it.
+  assert.deepEqual(await card.evaluate(el => [...el.children].slice(1, 4)
+    .map(c => c.className)), ["meta", "payload", "countdown"]);
+  await click(whole.locator("summary"));
+  assert.equal(await pre.isVisible(), true);
+  assert.equal(await pre.textContent(), url);
+});
+
+test("a short URL stays whole on the card's meta line, with nothing to open", TIMEOUT,
+     async t => {
+  const { page, helpers } = await approvals(t);
+  await helpers.push([backend.LONG_URL_HOLD, backend.SHORT_URL_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-short"]');
+  const meta = await text(card.locator(".meta"));
+  assert.ok(meta.endsWith(
+    " · from 172.28.0.5 (agent) · http://files.example.org/index.html"), meta);
+  assert.equal(await card.locator("details").count(), 0);
+});
+
+test("a URL is drawn as text, markup in it included", TIMEOUT, async t => {
+  const { page, helpers, click } = await approvals(t);
+  const url = "http://files.example.org/?q=<b>x</b>&pad=".padEnd(300, "y");
+  await helpers.push([{ ...backend.LONG_URL_HOLD, url }]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-long"]');
+  await click(card.locator("details.payload summary"));
+  assert.equal(await card.locator("details.payload pre").textContent(), url);
+  assert.equal(await card.locator("b").count(), 0);
+});
+
+test("at 390 px a long URL fits the window, closed and opened, and scrolls in its box",
+     TIMEOUT, async t => {
+  backend.reset();
+  const run = await openPage(browser, uiDir, backend, { viewport: PHONE });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  await helpers.push([backend.LONG_URL_HOLD]);
+  await helpers.settle();
+  const card = page.locator('#pending .card[data-id="egress-long"]');
+  const tooWide = () => card.evaluate(el => {
+    const width = document.documentElement.clientWidth;
+    return [el, ...el.querySelectorAll("*")]
+      .filter(e => e.getClientRects().length)
+      .filter(e => e.getBoundingClientRect().right > width + 0.5
+                   || e.scrollWidth > e.clientWidth + 1)
+      .filter(e => getComputedStyle(e).display !== "inline")
+      .map(e => `${e.tagName}.${e.className}`);
+  });
+  assert.deepEqual(await tooWide(), []);
+  await card.locator("details.payload summary").click();
+  await helpers.settle();
+  assert.deepEqual(await tooWide(), []);
+  const box = await card.locator("details.payload pre").evaluate(el => ({
+    height: el.getBoundingClientRect().height, limit: 0.4 * window.innerHeight,
+    scrolls: el.scrollHeight > el.clientHeight + 1 }));
+  assert.ok(box.height <= box.limit + 0.5, JSON.stringify(box));
+  assert.equal(box.scrolls, true);
 });
 
 // ── the confirm panel: cancel, confirm, the pins sent ───────────────────────

@@ -254,7 +254,9 @@ _NOT_DECIDED = ("503", "000", 56)
 _HELD_MSG = ("held for approval (no CONNECT reply): approve it with a persisted rule,"
              " since once or a lease passes only for now, and rerun")
 _REFUSED_MSG = ("refused by the egress proxy (CONNECT 403): a deny rule, a human rejection,"
-                " a destination the relay guard forbids, or a global hold cap at 0 or below")
+                " a destination the relay guard forbids, a global hold cap at 0 or below, or the"
+                " control plane refusing the question (the proxy's audit line gives its HTTP"
+                " status)")
 _NOT_DECIDED_MSG = ("not decided by the egress proxy (CONNECT 503): a hold cap reached, the"
                     " control plane unreachable, or an approval nobody answered; rerun later")
 

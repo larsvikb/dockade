@@ -351,7 +351,7 @@ const owner = {
                "approvalNotices", "shouldNotify", "notifyButton"],
   "payload.js": ["nestingDepth", "payloadDisclosure", "payloadTokens",
                  "indentPayload", "resultLayout", "payloadHazards",
-                 "renderPayload", "resultDisclosure"],
+                 "renderPayload", "resultDisclosure", "urlDisclosure"],
   "provenance.js": ["shortActor"],
   "time.js": ["fmtTime", "fmtStamp", "fmtInstant", "durationWords"],
 };
@@ -855,6 +855,14 @@ console.log(JSON.stringify({
     short: m.payloadDisclosure('{"a":1}'),
     long: m.payloadDisclosure("x".repeat(5000)),
     missing: m.payloadDisclosure(undefined),
+    url: {
+      at_max: m.urlDisclosure("u".repeat(200)),
+      past_max: m.urlDisclosure("u".repeat(200) + "v"),
+      emoji_at_max: m.urlDisclosure("\u{1F600}".repeat(200)),
+      emoji_past_max: m.urlDisclosure("u" + "\u{1F600}".repeat(200)),
+      missing: m.urlDisclosure(undefined),
+      none: m.urlDisclosure(null),
+    },
     nesting: {
       scalar: m.nestingDepth("null"),
       number: m.nestingDepth("123"),
@@ -8240,6 +8248,19 @@ class PayloadIndentTests(unittest.TestCase):
             r"const raw = payloadTokens\(a\.args_json, \{ breaks: true \}\);\s*"
             r"const escaped = payloadTokens\(hazards\.escaped\);",
         )
+
+    def test_a_long_url_is_cut_by_code_point_with_its_length_in_the_summary(self):
+        # Cut by UTF-16 unit, the odd one before the emoji would leave half a pair.
+        self.assertEqual(self.probe["tool"]["url"], {
+            "at_max": {"shown": "u" * 200, "summary": None},
+            "past_max": {"shown": "u" * 200 + "…",
+                         "summary": "URL as the proxy sent it · 201 characters"},
+            "emoji_at_max": {"shown": "\U0001f600" * 200, "summary": None},
+            "emoji_past_max": {"shown": "u" + "\U0001f600" * 199 + "…",
+                               "summary": "URL as the proxy sent it · 201 characters"},
+            "missing": {"shown": "", "summary": None},
+            "none": {"shown": "", "summary": None},
+        })
 
     def test_nesting_depth_counts_open_brackets_outside_strings(self):
         n = self.probe["tool"]["nesting"]

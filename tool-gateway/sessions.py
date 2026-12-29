@@ -24,9 +24,24 @@ when its credential rotates, when the handshake that issued it fails (``_open``)
 shutdown (``end_all``, in parallel). A session the server already refused (4xx) or one
 on a server that answered without a session is dropped with no DELETE, except that an id
 refused at `notifications/initialized`, with a 4xx too, is still ended. A failed or
-timed-out DELETE is logged and left to the server to expire. The id is never printed,
-pushed or written anywhere: the log carries a short hash of it (``_hash``), and a
-server's error text quoting it reaches a round's status with the hash in its place.
+timed-out DELETE is logged and left to the server to expire.
+
+Of its own accord the gateway prints, pushes and writes only a short hash of the id
+(``_hash``). Two kinds of server text are searched for an id, and show its hash instead:
+what an error quotes of a refused or malformed reply, or of a protocol version
+`initialize` offers that the gateway does not speak; and what is logged of a request the
+server sends on a call's stream, a failure to answer it included. The id is the one the
+request went under or, if it went under none, the one its own reply issues; for a
+server's request, the call's in the same way. It is found as sent or JSON-escaped
+(``_redact_text``), but not where decoded JSON holds it as a number (``_redacted``). A
+JSON-RPC error is such a quote when it answers `initialize` or a request under a
+session; one that answers any other request is quoted with no id replaced.
+
+Nothing else a server sends is searched, so it may show an id: any other session's, such
+as the kept one's in the answer to a round's first `tools/list` or to a tool call; a
+tool call's result; a tool's name, description or schema. Accepted, since the server has
+to name its own id unprompted, and the id is no use to a reader with no route to the
+server.
 
 No network: the caller hands ``request`` the ways it dials and ends a session, and
 the exception they raise, so this module imports none."""
@@ -116,8 +131,8 @@ def _headers(session: _Session) -> dict[str, str]:
 
 
 def _hash(session_id: str) -> str:
-    """What the log and a round's status say of a session id: enough to tell two apart,
-    nothing to send."""
+    """What the gateway itself says of a session id, and shows in its place where it
+    hides one (``_mask``): enough to tell two apart, nothing to send."""
     return hashlib.sha256(session_id.encode()).hexdigest()[:12]
 
 
@@ -525,9 +540,10 @@ def _open(server: str, entry: dict, exchange, ender, error, first,
 
     An `initialize` answered with no session id says the server needs none: it is
     unmarked with no DELETE, nothing more is sent, and the round fails with ``first``,
-    the 400. Any other way the handshake fails refuses it, with the reason and never
-    the id, and leaves the mark as it was; an id `initialize` had issued by then is
-    ended (``_end_failed``), under the offered version until the server's is checked."""
+    the 400. Any other way the handshake fails refuses it, with the reason, the id
+    hidden in it as the module docstring says, and leaves the mark as it was; an id
+    `initialize` had issued by then is ended (``_end_failed``), under the offered
+    version until the server's is checked."""
     params = {"protocolVersion": protocol.PROTOCOL_VERSIONS[0], "capabilities": {},
               "clientInfo": dict(CLIENT_INFO)}
     try:

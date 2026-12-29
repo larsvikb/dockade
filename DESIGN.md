@@ -2221,17 +2221,17 @@ edit applies to the very next call. But two questions travel this path, and only
 is per-call. **Execution policy must never be cached** — a `deny` set in the UI that
 waits for a TTL is not a deny. The **roster and tool list** are needed at session
 start and on change, so they may be polled — and polled is all they are: the gateway
-re-reconciles on an interval and a client re-lists, because the stateless transport
-has no server-to-client stream and `notifications/tools/list_changed` is deliberately
-not advertised (`tool-gateway/protocol.py`). The gateway's bridge therefore answers
-six endpoints where the proxy's answers one — decide, roster, inventory, claim,
-withdraw, and the report of a held result — and the criterion that keeps that width
-honest is that none of them *grants*: the inventory push records a claim `_decide_tool`
-never reads (its `readOnlyHint` is read at a call only to take run first away), no
-rule is written there and no approval is decided there, which is why `resolve` stays
-off it, why the claim can only release what a human already approved, why a
-withdrawal can only retire an ask, and why the report only puts a card in front of a
-human. Nor does any of them carry the policy export, whole or cut, toward the agent:
+re-reconciles on an interval and a client re-lists, because the gateway serves no
+server-to-client stream in any revision and `notifications/tools/list_changed` is
+deliberately not advertised (`tool-gateway/protocol.py`). The gateway's bridge
+therefore answers six endpoints where the proxy's answers one — decide, roster,
+inventory, claim, withdraw, and the report of a held result — and the criterion that
+keeps that width honest is that none of them *grants*: the inventory push records a
+claim `_decide_tool` never reads (its `readOnlyHint` is read at a call only to take run
+first away), no rule is written there and no approval is decided there, which is why
+`resolve` stays off it, why the claim can only release what a human already approved,
+why a withdrawal can only retire an ask, and why the report only puts a card in front of
+a human. Nor does any of them carry the policy export, whole or cut, toward the agent:
 the roster is the gateway's own configuration and never reaches it, and the agent gets
 no read on the export, for the reason given after "One id at a time" below. A claim
 refused by policy may retire a pending ask too, because its agent is told the ask is
@@ -2682,9 +2682,11 @@ identifier is left unresolved — is the page's own code, and is designed in
   response bodies out of the control plane's container, out of the store, and out of
   anything that renders it, bar one bounded exception the operator opts into: a call
   run first puts a cut view of its result on its card until the ask closes (see "Run
-  then ask"). The hash is over the bytes the agent was sent
+  then ask"). The hash is over the result's bytes as the agent was sent them
   (`protocol.encode` encodes the result once and splices those same bytes into the
-  reply), so it finds the body, and proves it when the record kept the body whole.
+  reply), so it finds the body, and proves it when the record kept the body whole. The
+  `resultType` that MCP revision 2026-07-28 adds is outside it
+  (`tool-gateway/DESIGN.md` → "Two revisions, one path to a call").
 
 **Which servers may be admitted: narrow, named tools.** The three states only have
 purchase when a tool is narrow and named. A tool whose payload is a **program** —

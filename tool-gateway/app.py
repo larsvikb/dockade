@@ -9,9 +9,10 @@ capability. See DESIGN.md, "MCP gateway".
 
 THIS MODULE IS THE PLACEMENT. It stands the service up on its three legs and
 refuses to start on a configuration that undoes the split; beside that it owns the
-reconcile loop and the shutdown lifespan. The wire is `protocol.py`, what the agent
-may see is `surface.py`, and what the servers said is `discovery.py`. That order is
-deliberate and matches how both control-plane bridges landed — the surface is asserted while it is still cheap to
+reconcile loop and the shutdown lifespan. The wire is `protocol.py`, with
+`agent_modern.py` for MCP revision 2026-07-28, what the agent may see is `surface.py`,
+and what the servers said is `discovery.py`. That order is deliberate and matches how
+both control-plane bridges landed — the surface is asserted while it is still cheap to
 change, and the placement is the part that is expensive to retrofit because every
 other component's guard has to agree with it.
 
@@ -61,6 +62,7 @@ import sys
 import threading
 import time
 
+import agent_modern
 import discovery
 import execute
 import gateway_settings
@@ -294,7 +296,8 @@ async def read_body(request: Request, cap: int | None = None) -> bytes:
 
 @app.post(MCP_PATH)
 async def mcp(request: Request) -> Response:
-    """One JSON-RPC message in, one out. The decisions are in ``protocol.handle``.
+    """One JSON-RPC message in, one out. The decisions are in ``protocol.handle``, or in
+    ``agent_modern.handle`` for a request that speaks revision 2026-07-28.
 
     Deliberately thin, and the thinness is the point: everything worth asserting about
     this surface — what is served, what is refused, what a notification does — is
@@ -303,8 +306,9 @@ async def mcp(request: Request) -> Response:
     NO `GET` COUNTERPART, so a client asking for the server→client SSE stream gets the
     405 the transport specifies for a server that does not offer one. That is honest
     rather than minimal: the stream's only use here would be `list_changed`, which is
-    not advertised (see protocol.py). An unimplemented handler returning 200 and never
-    sending an event would look to a client like a healthy stream that says nothing.
+    not advertised (see protocol.py), and 2026-07-28 has no such stream at all. An
+    unimplemented handler returning 200 and never sending an event would look to a client
+    like a healthy stream that says nothing.
 
     NO ORIGIN CHECK, and the reason it is unnecessary is placement rather than
     diligence. The DNS-rebinding guidance for local MCP servers protects a listener a
@@ -322,7 +326,7 @@ async def mcp(request: Request) -> Response:
             {"error": f"request body exceeds {BODY_MAX} bytes and was not read"},
             status_code=413)
     except (ValueError, RecursionError):
-        # The other case answered with a non-200: an unparseable body is a transport
+        # Also a non-200, in either revision: an unparseable body is a transport
         # failure rather than a protocol answer, and there is no id to reply under. A
         # body nested too deep to parse is one: RecursionError is a RuntimeError, not a
         # ValueError, and the depth that raises it is the interpreter's.
@@ -344,22 +348,29 @@ async def mcp(request: Request) -> Response:
         return asyncio.run_coroutine_threadsafe(
             request.is_disconnected(), loop).result()
 
+    # The one executor for both revisions.
+    def run(name: str, arguments: object) -> dict | protocol.EncodedResult:
+        return execute.call(name, arguments, client, sandbox, disconnected)
+
     # OFF THE EVENT LOOP. A tool call is blocking stdlib HTTP to the control plane and
     # then to a server, and a server call crosses the internet through the egress proxy
     # — which may itself be holding it for a human. Run inline, one slow call would
     # stall every other request this process is serving, `/healthz` included, and the
     # symptom would be an unhealthy gateway rather than a slow tool.
-    answer = await run_in_threadpool(
-        protocol.handle, message, surface.listing(),
-        lambda name, arguments: execute.call(
-            name, arguments, client, sandbox, disconnected))
+    if agent_modern.selected(request.headers, message):
+        status, answer = await run_in_threadpool(
+            agent_modern.handle, request.headers, message, surface.listing(), run)
+    else:
+        status, answer = 200, await run_in_threadpool(
+            protocol.handle, message, surface.listing(), run)
     if answer is None:
         # A notification. Accepted with no body, which is what the transport asks for
         # and what keeps a client from waiting on a reply that is not coming.
         return Response(status_code=202)
     # Serialized by `protocol.encode`, which splices an `EncodedResult`'s pre-encoded
-    # bytes verbatim so the outcome record's hash is over what goes out.
-    return Response(protocol.encode(answer), media_type="application/json")
+    # bytes verbatim so the outcome record's hash is over bytes that go out.
+    return Response(protocol.encode(answer), status_code=status,
+                    media_type="application/json")
 
 
 #: The BACKSTOP, not the cadence. A report is normally triggered by the roster

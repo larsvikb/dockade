@@ -47,7 +47,8 @@ traffic goes, not what it carries. So `_run` encodes the result once
 (`protocol.encode`), hands those wire bytes to `outcomes.record` (the outcome line gets
 their size and hash and the dial's duration, and the gateway's own content file gets
 the body — `outcomes.py` says where each goes and why), and returns them in a
-`protocol.EncodedResult` that `protocol.encode` splices verbatim into the reply.
+`protocol.EncodedResult` that `protocol.encode` splices verbatim into the reply. A
+server's own `resultType` is dropped first: `agent_modern.py` writes the gateway's.
 """
 from __future__ import annotations
 
@@ -402,7 +403,7 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
          disposition: str | None = None) -> tuple[protocol.EncodedResult, str]:
     """Dial the server, make the call, and RECORD HOW IT ENDED. The only side effect
     in this file. Returns the ``EncodedResult`` (the result paired with the exact wire
-    bytes sent and recorded) and the status it was recorded under.
+    bytes recorded, and sent within the reply) and the status it was recorded under.
 
     Deliberately reachable from three places and no others, each of which holds a
     decision — ``call`` on an `allow` or a `run_first`, and ``resume`` on a claim the
@@ -498,6 +499,9 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
              "params": {"name": tool, "arguments": arguments}},
             deadline=discovery.Deadline(CALL_TIMEOUT))
         result, status = parse_call(response)
+        # The gateway's to say, per revision: kept, a 2026-07-28 reply would hold two, and
+        # the recorded hash would depend on it.
+        result.pop("resultType", None)
     except discovery.DiscoveryError as exc:
         # No usable reply FROM the server (unreached, lost after the connect, HTTP
         # error, an answer that is not an MCP reply, timed out, or too large), told
@@ -1238,8 +1242,8 @@ def _release(resume_token: str, answer: dict,
     the one the card showed. Never dials. The claim spent the approval either way, so
     a result missing (the gateway restarted, or dropped it) or not matching releases
     nothing and writes the line that ends the card on it. Returns an
-    ``EncodedResult`` carrying the held wire bytes and no dict, so the reply is byte
-    for byte what the card's hash names."""
+    ``EncodedResult`` carrying the held wire bytes and no dict, so what is released is
+    byte for byte what the card's hash names."""
     entry = held.take(resume_token, client)
     want = answer.get("result_sha256")
     server = answer.get("server") or (entry.server if entry else "(unknown)")

@@ -1535,6 +1535,19 @@ becomes trivially true. That last case was found by reading real output rather t
 by design — the check reported `PASS management API is not served on the
 authorize-net address` about a name that had not resolved.
 
+**An enforcer is trusted for its own surface and nothing past it.** The bridge per
+enforcer (the design note above), the split listeners, the constant `kind` on the
+gateway's and the git service's outcome rows, and the tokens the control plane mints
+bound what one compromised enforcer reaches. They do not make its reports true. It
+carries the governed action, so it can act without asking and write nothing; and it is
+dockade's only witness to how a call or a push ended (see "Only the gateway can say how
+a call ended") or to what the proxy decided on its own. So ingest takes its word, the
+proxy's own decision word included. Checking reports against the store would catch bugs
+and careless forgeries, not a careful liar: a gateway that claims an approved ask, never
+makes the call and reports `ok` contradicts nothing there. What is accepted for that
+reason, and what stays in scope, is in `SECURITY.md`, "A compromised enforcer lying
+about, or not reporting, its own surface".
+
 How the proxy uses its bridge — `POST /authorize` on every connection, with no cache;
 the permanent lifeline it allows without asking, and scopes by client; failing closed
 on its own errors as well as the control plane's — is the proxy's own code, in
@@ -1850,6 +1863,10 @@ corroborates the audit, each part of it partial:
   migration inserts. A compromised process can add lines but not take back earlier ones,
   unless the host's Docker rotates its logs. The log is in no backup and goes when the
   container is recreated.
+
+On an enforcer's own work, each of these repeats what that enforcer reported, so none
+corroborates it once the enforcer is compromised: see "An enforcer is trusted for its
+own surface and nothing past it" above.
 
 It follows that a separate audit database, a retention rule or an export has no chain to
 preserve.

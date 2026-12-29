@@ -1023,8 +1023,12 @@ class SessionTests(unittest.TestCase):
         result, lines = self.round()
         self.upstream.delete_status = 500
         self.upstream.delete_reason = lambda sid: f"refused {sid}"
-        self.discovery.sessions.retire([])
-        delete_lines = self._drain_with_logs()
+        # One redirect: the ender may print during the retire, the drain or between them.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.discovery.sessions.retire([])
+            self.assertTrue(self.discovery.sessions._drain(5.0))
+        delete_lines = out.getvalue().splitlines()
         self.upstream.delete_status = 200
         self.upstream.delete_reason = None
         self.round()

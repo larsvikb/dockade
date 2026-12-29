@@ -2,7 +2,7 @@
   "enableTerminalSandbox": false,
   "agentMode": "",
   "permissions": {
-    "allow": ["read_file(/refs)"]
+    "allow": ["read_file(/refs)", "mcp(gateway/*)"]
   },
   "statusLine": {
     "type": "command",

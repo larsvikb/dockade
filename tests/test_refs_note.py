@@ -138,7 +138,12 @@ class RefsReadAllowTests(unittest.TestCase):
         # Once: an agent's own `permission` block could grant a second, wider one.
         self.assertEqual(text.count("external_directory"), 1)
         text = (ROOT / "antigravity-sandbox" / "settings.json").read_text()
-        self.assertEqual(json.loads(text)["permissions"], {"allow": ["read_file(/refs)"]})
+        perms = json.loads(text)["permissions"]
+        # Exact allow list is held by SettingsTests in tests/test_antigravity_setup.py.
+        self.assertEqual(set(perms), {"allow"})
+        self.assertEqual(
+            [r for r in perms["allow"] if r.startswith("read_file(")],
+            ["read_file(/refs)"])
         self.assertEqual(text.count("read_file("), 1)
 
     @unittest.skipUnless(_GIT or _STRICT, "git is not installed")

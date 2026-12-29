@@ -107,8 +107,9 @@ def _is_doc(name: str) -> bool:
 
 class RefsReadAllowTests(unittest.TestCase):
     """Each tier tested below may read /refs without asking, and nothing else about
-    the refs loads. Claude's read allow is measured to load nothing from a ref, and
-    agy's is not yet (DESIGN.md, "Reference mounts"); the
+    the refs loads. Claude's and agy's read allows are measured to load nothing from
+    a ref (DESIGN.md, "Reference mounts"; NOTES.md, "agy behind dockade's proxy,
+    measured before its tier"); the
     command-line flag loads a directory's skills, agents and commands (NOTES.md, "An
     allowed read directory loads nothing from it"); the environment variable exists to
     load the allowed directories' CLAUDE.md files. So each tier's allow is held to

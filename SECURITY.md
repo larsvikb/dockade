@@ -209,8 +209,10 @@ report.
   execution: accepted governance blind spots" in `DESIGN.md`.
 - **agy's server-side tools.** In the Antigravity tier, `read_url_content`, remote
   agents and remote control are accepted for now with their reach stated, though the
-  first may fetch a URL the agent chose on Google's side, and refusing remote
-  control's own host may not switch it off. See "Antigravity
+  first may fetch a URL the agent chose on Google's side. On agy 1.6.4, denying remote
+  control's own host (`jetski-webchannel.googleapis.com`) keeps `--remote-control`
+  (session mode) disconnected with no fallback host (`agy remote-control start` daemon
+  mode was not tested). See "Antigravity
   (`run-antigravity-sandbox.sh`)" in `DESIGN.md`.
 - **Every cloud tier reaching Anthropic's lifeline unheld.** The lifeline is scoped
   to the agent class every cloud tier shares, so an agy or Codex sandbox reaches

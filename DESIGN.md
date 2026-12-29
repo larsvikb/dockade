@@ -663,10 +663,14 @@ of the boundary — provided what is mounted is only files.
   `tests/test_refs_note.py` keeps it, the flag and any second allow out of the
   tree. The operator's own settings can still add the variable as an `env` entry,
   or a second allow: their choice, on their machine, outside the tree. In agy's
-  tier it is unmeasured: agy loads a directory's `AGENTS.md`, `GEMINI.md` and
-  skills when the command line adds it, and whether one it may only read through a
-  settings rule loads them too is open (`NOTES.md`). If it does,
-  agy's allow goes. Its content is still untrusted input — a ref can steer the agent
+  tier (measured on `agy 1.6.4`, `NOTES.md` → "agy behind dockade's proxy, measured
+  before its tier"), reading `/refs/dockade/NOTICE` under `read_file(/refs)` prompted
+  nothing and loaded neither `/refs/dockade/AGENTS.md` nor `.agents/skills.json`'s
+  skills; a `chmod -R a-w` canary directory holding `AGENTS.md`, `GEMINI.md`, and
+  `<canary>/.agents/skills/canary-b5/SKILL.md` under `read_file(<canary>)` likewise prompted
+  nothing and loaded none of them (weaker than a separate `:ro` mount; absence rests
+  on the model's report and tool transcript, not the raw prompt). So agy's
+  allow stays. Its content is still untrusted input — a ref can steer the agent
   the way any file it reads can — and is bounded by the same egress and tool
   governance as everything else.
 
@@ -1067,7 +1071,7 @@ spot is less acceptable than WebSearch's.
 
 ### Antigravity (`run-antigravity-sandbox.sh`)
 
-Measured in a tier-1 sandbox on agy 1.5.13, 1.5.16 and 1.5.30 (`NOTES.md` → "agy behind
+Measured in a tier-1 sandbox on agy 1.5.13, 1.5.16, 1.5.30 and 1.6.4 (`NOTES.md` → "agy behind
 dockade's proxy, measured before its tier"); re-test when agy adds or changes tools.
 Vendor console: Gemini Enterprise, for business accounts only, so a personal account
 has no switch for any row below.
@@ -1077,7 +1081,7 @@ has no switch for any row below.
 | `search_web` | server-side (Google's search grounding) | **No** | what WebSearch's row says. Accepted as WebSearch is: given a URL with a fresh marker, it returned no live field of the page; a second probe was inconclusive |
 | `read_url_content` | unmeasured: the model was never offered it | **No**, if server-side | if it fetches on Google's side, a GET to a URL the agent chooses: an ungoverned egress path, not only intake. **Accepted** by the operator's decision, not on WebSearch's terms |
 | Remote agents (`--remote-agent`) | server-side (Google-hosted agents) | **No** | whatever the account has connected at Google, such as GitHub repos and Drive files. **Accepted**; connect nothing there. The measured Starter account did not offer them |
-| Remote control (`--remote-control`, `agy remote-control`) | client-side, over a host of its own, `jetski-webchannel.googleapis.com` | at the transport, if refusing that host switches it off | a remote UI that prompts and approves in the sandbox. **Accepted**; the host stays unapproved. Whether refusing it switches remote control off is unmeasured, and if it does not, that hole is accepted for the tier's first version |
+| Remote control (`--remote-control`, `agy remote-control`) | client-side, over a host of its own, `jetski-webchannel.googleapis.com` | at the transport (on agy 1.6.4, denying its host keeps `--remote-control` disconnected) | a remote UI that prompts and approves in the sandbox. **Accepted**; the host stays unapproved. On agy 1.6.4, denying `jetski-webchannel.googleapis.com` keeps `--remote-control` (session mode) disconnected (`Failed before open`), with backoff retries and no fallback host; the UI still prints `"Remote control on for this session."` (`agy remote-control start` daemon mode was not tested) |
 | Browser tools (`open_browser_url`, `read_browser_page`, `browser_*`) | not offered to the model (in 1.5.13 or in 1.5.30 with `chromium-headless-shell` installed); `/browser` runs `npm exec chrome-devtools-mcp --autoConnect` through the governed proxy and fails with no running Chrome | — | none while built-in browser tools are not offered and `/browser` cannot attach |
 | `run_command` / file / subagent tools | client-side | Yes | — (local, firewall-governed) |
 | MCP tools via the gateway | client-side | Yes | — (the gateway is the choke point; see "MCP gateway") |

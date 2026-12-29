@@ -10236,10 +10236,35 @@ class RefusedClaimAuditTests(_ToolBridgeTestCase):
     def test_polling_a_pending_ask_writes_nothing(self):
         # What keeps the new rows from becoming a flood: an agent waiting on a human
         # re-claims its own pending id, and that answer is a delay, not a refusal.
-        ask = self._ask()
-        for _ in range(3):
-            _claim(ask)
-        self.assertEqual(self._resume_rows(ask), [])
+        # It takes no write lock either: a second connection holds BEGIN IMMEDIATE
+        # across the claims, so any write (even a zero-row UPDATE) fails locked.
+        pending = self._ask()
+        _read_only("get_message")
+        _run_first_rule()
+        preparing = _ask_id(_tool_call(tool="get_message", args={"id": "1a"}))
+        self.assertEqual(_ask_row(preparing)["status"], "preparing")
+        rule_id = _tool_rule("edit_issue", "ask").body["id"]
+        allowed = _ask_id(_tool_call(tool="edit_issue", args={"title": "y"}))
+        self.assertEqual(_edit_tool_rule(rule_id, "allow").status_code, 200)
+        self.assertEqual(
+            cp.policy._decide_tool("mcp-github", "edit_issue")[0], "allow")
+
+        for name, ask in (("pending", pending),
+                          ("preparing", preparing),
+                          ("pending under allow", allowed)):
+            with self.subTest(case=name):
+                writer = cp.store._connect()
+                try:
+                    writer.execute("BEGIN IMMEDIATE")
+                    for _ in range(3):
+                        resp = _claim(ask)
+                        self.assertEqual(resp.status_code, 409)
+                        self.assertEqual(resp.body["status"], "pending")
+                        self.assertFalse(resp.body["terminal"])
+                finally:
+                    writer.rollback()
+                    writer.close()
+                self.assertEqual(self._resume_rows(ask), [])
 
 
 class ResumeTokenSeparationTests(_ToolBridgeTestCase):

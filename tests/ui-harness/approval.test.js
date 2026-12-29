@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// The approval page's cards, against values written down in advance: what a confirm
-// panel says it will write and what the click then sends, the countdowns, and what a
-// card says once its resolve is answered; and the Tools view's tool rules table, which
+// The approval page's cards, against values written down in advance: what a push card
+// shows and sends, what a confirm panel says it will write and what the click then
+// sends, the countdowns, and what a card says once its resolve is answered; and the
+// Tools view's tool rules table, which
 // shows the rules of the server picked in its form, and how the Tools tab's three tables
 // fit a 390 px window. ui-diff's oracle is the previous version of the page; this
 // one's is the fixture in backend.js and the spec in the page's comments, so every
@@ -1623,6 +1624,254 @@ test("at 390 px the repo card and repo rule form stay within the viewport width"
   const formRight = await page.locator("#repo-rule-form")
     .evaluate(el => el.getBoundingClientRect().right);
   assert.ok(formRight <= 390, `repo rule form right edge ${formRight} > 390`);
+});
+
+// ── push cards ──────────────────────────────────────────────────────────────
+
+// `gitPage`, with each request the page makes in `asked`, and `answer` standing in for
+// backend.js's when it returns one. A script error fails the test once it is done.
+async function pushPage(t, { answer = () => null } = {}) {
+  backend.reset();
+  const asked = [];
+  const errors = [];
+  const run = await openPage(browser, uiDir, {
+    respond: (method, path, body, query) => {
+      asked.push({ method, path, body });
+      return answer(method, path) || backend.respond(method, path, body, query);
+    },
+    answeredLast: backend.answeredLast,
+  });
+  run.page.on("pageerror", e => errors.push(e.message));
+  t.after(async () => {
+    await run.close();
+    assert.deepEqual(errors, []);
+  });
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  const push = async holds => { await helpers.push(holds); await helpers.settle(); };
+  const card = id => page.locator(`#pending .card[data-id="${id}"]`);
+  // Clicks `label` on card `id`; what the page asked for because of it.
+  const answerCard = async (id, label) => {
+    asked.length = 0;
+    await card(id).getByRole("button", { name: label }).click();
+    await helpers.settle();
+    return asked.slice();
+  };
+  return { page, helpers, push, card, answerCard };
+}
+
+const buttons = card => card.locator("button").evaluateAll(
+  bs => bs.map(b => [b.dataset.action, b.textContent, b.disabled]));
+const PUSH_BUTTONS = [["allow_once", "Allow this push", false],
+                      ["deny_once", "Deny this push", false]];
+const UNCHECKED = "As the git service reported it, unchecked by the control plane. The "
+  + "default branch, by the same report: trunk.";
+const NO_GRANT = "No rule or lease can grant a push. The answer covers this push only.";
+// Every line of a push card above its countdown, and what each list shows.
+const pushFacts = async card => ({
+  title: await text(card.locator(".host")),
+  meta: await text(card.locator(".meta")),
+  how: await text(card.locator(".pushhow")),
+  shas: await text(card.locator(".pushshas")),
+  lists: await card.locator(".pushlist").evaluateAll(boxes => boxes.map(b => ({
+    open: b.open,
+    heading: b.querySelector("summary").textContent,
+    lines: [...b.querySelectorAll("li")].map(li => li.textContent),
+    boxed: !b.querySelector("ol").hidden,
+    note: [...b.querySelectorAll(".resultnote")].filter(n => !n.hidden)
+      .map(n => n.textContent),
+  }))),
+  notes: await card.locator(".pushnote").allTextContents(),
+});
+
+test("a forced push card shows every field, spelled, with a caution and two buttons",
+     TIMEOUT, async t => {
+  const { page, helpers, push, card } = await pushPage(t);
+  await push([backend.PUSH_HOLD]);
+  const forced = card("push-1");
+  // 10:00:00 UTC less 6 s, in the harness's zone (UTC+5:30).
+  assert.deepEqual(await pushFacts(forced), {
+    title: "Force push to task-1-g\\u0430dgets on github.com/acme/widgets",
+    meta: "requested 15:29:54 · from 172.28.0.5 (agent)",
+    how: "force push",
+    shas: `${"a1".repeat(20)} → ${"b2".repeat(20)}`,
+    lists: [
+      { open: true, heading: "5 new commits", boxed: true,
+        lines: ["Fix the café <b>menu</b>\\u202e", "Add\\u000aa widget"],
+        note: ["3 more not shown"] },
+      { open: true, heading: "3 files changed, 12 insertions, 1 deletion", boxed: true,
+        lines: ["src/g\\u0430dget.py · +12 -1", "logo.png · binary"],
+        note: ["1 more not shown"] },
+    ],
+    notes: [UNCHECKED, NO_GRANT],
+  });
+  assert.equal(await forced.locator(".dup").isVisible(), true);
+  assert.equal(await text(forced.locator(".dup")),
+               "⚠ Force push: any commit on the branch that is not in this push is lost, "
+               + "one written through the GitHub API included.");
+  // Right above the buttons, where the eye is at the click.
+  assert.equal(await forced.locator(".actions").evaluate(
+    el => el.previousElementSibling.className), "dup");
+  assert.deepEqual(await buttons(forced), PUSH_BUTTONS);
+  assert.equal(await text(page.locator("#pending-live")),
+               "Approval needed for a force push to task-1-g\\u0430dgets on "
+               + "github.com/acme/widgets.");
+  // The hold window is the config's 120 s, and the card was raised 6 s before.
+  await helpers.clock(1000);
+  assert.equal(await text(forced.locator(".cdtext")), "expires in 113s");
+});
+
+test("a push that is not forced has no caution, and an uncut list no remainder",
+     TIMEOUT, async t => {
+  const { push, card } = await pushPage(t);
+  await push([backend.PUSH_HOLD_PLAIN]);
+  const plain = card("push-2");
+  const facts = await pushFacts(plain);
+  assert.equal(facts.title, "Push to task-2-tidy on github.com/acme/widgets");
+  assert.equal(facts.how, "fast-forward");
+  assert.deepEqual(facts.lists.map(l => [l.lines, l.note]),
+                   [[["Tidy"], []], [["tidy.py · +1 -0"], []]]);
+  // The attribute, as an empty box is no height and reads as not visible either way.
+  assert.equal(await plain.locator(".dup").evaluate(el => el.hidden), true);
+  assert.deepEqual(await buttons(plain), PUSH_BUTTONS);
+});
+
+test("a fresh card shows no countdown while the hold window is unknown, and no message",
+     TIMEOUT, async t => {
+  const { helpers, push, card } = await pushPage(t, {
+    answer: (method, path) => path === "/api/config" ? { abort: true } : null });
+  await push([backend.PUSH_HOLD, backend.HOLDS[0]]);
+  // Past a tick, which is what would draw a countdown.
+  await helpers.clock(1000);
+  for (const id of ["push-1", "egress-1"]) {
+    // The attribute, as an empty box reads as not visible either way.
+    assert.deepEqual(await card(id).locator(".countdown, .cardmsg").evaluateAll(
+      els => els.map(el => [el.className, el.hidden])),
+                     [["countdown", true], ["cardmsg", true]], id);
+  }
+});
+
+test("a push card draws markup and spacing as text, and names a client it lacks",
+     TIMEOUT, async t => {
+  const { push, card } = await pushPage(t);
+  await push([{ ...backend.PUSH_HOLD_PLAIN, branch: "task-<b>2</b>",
+                client: null, client_class: null,
+                paths: [{ path: "two  spaces.py", insertions: 1, deletions: 0 }] }]);
+  const plain = card("push-2");
+  assert.equal(await text(plain.locator(".host")),
+               "Push to task-<b>2</b> on github.com/acme/widgets");
+  assert.equal(await text(plain.locator(".meta")),
+               "requested 15:29:54 · from an unknown client");
+  // As rendered: a collapsed run of spaces would show another path.
+  assert.equal(await plain.locator(".pushlist li").last().innerText(),
+               "two  spaces.py · +1 -0");
+});
+
+for (const [label, action, message, done] of [
+  ["Allow this push", "allow_once",
+   "✓ allowed · this push only · the record will show its result under push-1 once the "
+   + "git service reports one", "done-allow"],
+  ["Deny this push", "deny_once", "✕ denied · this push only", "done-deny"],
+]) {
+  test(`${label} sends its action alone, reports this push only and reads no policy`,
+       TIMEOUT, async t => {
+    const { push, card, answerCard } = await pushPage(t);
+    await push([backend.PUSH_HOLD]);
+    const asked = await answerCard("push-1", label);
+    assert.deepEqual(asked.filter(r => r.method === "POST"),
+                     [{ method: "POST", path: "/approvals/push-1/resolve",
+                        body: { action } }]);
+    // The decisions, and no rule or lease of either surface.
+    assert.deepEqual(asked.filter(r => r.method === "GET").map(r => r.path),
+                     ["/api/audit"]);
+    const resolved = card("push-1");
+    assert.equal(await text(resolved.locator(".cardmsg")), message);
+    assert.ok((await resolved.getAttribute("class")).split(" ").includes(done));
+    assert.deepEqual((await buttons(resolved)).map(b => b[2]), [true, true]);
+    assert.equal(await resolved.locator(".countdown").isVisible(), false);
+  });
+}
+
+test("a 409 marks a push card stale and reads no policy", TIMEOUT, async t => {
+  const { push, card, answerCard } = await pushPage(t, {
+    answer: (method, path) => method === "POST" && path === "/approvals/push-1/resolve"
+      ? { status: 409, json: { ok: false, detail: "raced — no longer pending" } } : null });
+  await push([backend.PUSH_HOLD]);
+  const asked = await answerCard("push-1", "Allow this push");
+  assert.deepEqual(asked.map(r => r.path), ["/approvals/push-1/resolve", "/api/audit"]);
+  const stale = card("push-1");
+  assert.ok((await stale.getAttribute("class")).split(" ").includes("stale"));
+  assert.equal(await text(stale.locator(".cardmsg")),
+               "no longer pending — the hold expired or was already resolved");
+  assert.deepEqual((await buttons(stale)).map(b => b[2]), [true, true]);
+});
+
+test("an egress card leaving beside a pending push card goes stale", TIMEOUT, async t => {
+  const { push, card } = await pushPage(t);
+  await push([backend.HOLDS[0], backend.PUSH_HOLD]);
+  await push([backend.PUSH_HOLD]);
+  assert.ok((await card("egress-1").getAttribute("class")).split(" ").includes("stale"));
+  assert.equal(await card("push-1").getAttribute("class"), "card push");
+  assert.deepEqual(await buttons(card("push-1")), PUSH_BUTTONS);
+});
+
+test("a push card whose lists could not be read is drawn, as are the cards after it, "
+     + "and can be denied", TIMEOUT, async t => {
+  const { push, card, answerCard } = await pushPage(t);
+  await push([backend.PUSH_HOLD_UNREADABLE, backend.HOLDS[0], backend.REPO_HOLD]);
+  const facts = await pushFacts(card("push-3"));
+  assert.deepEqual(facts.lists.map(l => [l.boxed, l.lines, l.note]),
+                   [[false, [], ["could not be read"]],
+                    [false, [], ["could not be read"]]]);
+  assert.equal(await card("egress-1").count(), 1);
+  assert.equal(await card("repo-1").count(), 1);
+  assert.deepEqual(await buttons(card("push-3")), PUSH_BUTTONS);
+  await answerCard("push-3", "Deny this push");
+  assert.equal(await text(card("push-3").locator(".cardmsg")),
+               "✕ denied · this push only");
+});
+
+test("beside a repo card for the same repo, only the repo card offers a lease or a rule",
+     TIMEOUT, async t => {
+  const { push, card } = await pushPage(t);
+  await push([backend.REPO_HOLD, backend.PUSH_HOLD]);
+  const standing = async id => (await buttons(card(id))).map(b => b[0])
+    .filter(action => /lease|persist/.test(action));
+  assert.deepEqual(await standing("repo-1"),
+                   ["allow_lease", "allow_persist", "deny_persist"]);
+  assert.deepEqual(await standing("push-1"), []);
+  assert.equal(await card("push-1").locator(".confirm").count(), 0);
+});
+
+test("at 390 px a push card fits the window, and full lists scroll above its buttons",
+     TIMEOUT, async t => {
+  const { page, push, card } = await pushPage(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const long = "w".repeat(100);
+  // SHA-256 ids, the longest a SHA gets, and names with nowhere to break.
+  await push([{ ...backend.PUSH_HOLD, branch: long, default_branch: long,
+                old_sha: "a".repeat(64), new_sha: "b".repeat(64),
+                subjects: Array(20).fill(long),
+                paths: Array(20).fill({ path: long, insertions: 1, deletions: 1 }) }]);
+  const fits = await card("push-1").evaluate(el => ({
+    right: el.getBoundingClientRect().right,
+    // Text running out of its own box does not widen the card.
+    spills: [...el.querySelectorAll("div, summary, ol, li")]
+      .filter(c => c.scrollWidth > c.clientWidth).map(c => c.className || c.tagName),
+    lists: [...el.querySelectorAll("ol")].map(
+      // Too tall for its box, which it is with or without a scrollbar to reach the rest.
+      l => [l.scrollHeight > l.clientHeight, getComputedStyle(l).overflowY,
+            l.getBoundingClientRect().height]),
+  }));
+  assert.ok(fits.right <= 390, `push card right edge ${fits.right} > 390`);
+  assert.deepEqual(fits.spills, []);
+  assert.equal(fits.lists.length, 2);
+  for (const [overflows, overflowY, height] of fits.lists) {
+    assert.equal(overflows, true);
+    assert.equal(overflowY, "auto");
+    assert.ok(height <= 844 * 0.2, `a list ${height} px tall`);
+  }
 });
 
 // ── credential expiry: servers table and tool ask cards ─────────────────────

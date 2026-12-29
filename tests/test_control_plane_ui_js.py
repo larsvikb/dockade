@@ -47,7 +47,7 @@ import types
 import unittest
 import urllib.parse
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -291,9 +291,10 @@ def _code_outside_literals(js: str) -> str:
 # the policy and its parser live with the guards, so this module does not restate them.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # ``cp`` is the loaded control plane, for the two places this page duplicates a backend
-# rule and has to be held equal to it: `normalizePattern` and the wildcard floor.
-# Borrowed from the sibling test module rather than loaded a second time: this module
-# uses only ``cp.policy``, never the store.
+# rule and has to be held equal to it, `normalizePattern` and the wildcard floor, and
+# for a push card as the queue serves it (`PushCardTests`). Borrowed from the sibling
+# test module rather than loaded a second time. The store is that module's too, so the
+# one test here that writes a row uses a store of its own.
 from test_control_plane_api import cp  # noqa: E402 (path set above)
 from test_control_plane_ui import ui  # noqa: E402 (path set above)
 from test_ui_guards import _directives  # noqa: E402 (path set above)
@@ -688,11 +689,12 @@ console.log(JSON.stringify({
   },
   kinds: {
     known: m.RENDERABLE_KINDS,
-    // The queue is one list over three builders, so a payload can carry a kind this
+    // The queue is one list over four builders, so a payload can carry a kind this
     // script has never seen — a backend one step ahead of a tab left open.
     all: m.renderableHolds([{ id: "a", kind: "egress" },
                             { id: "b", kind: "repo" },
-                            { id: "c", kind: "tool" }]).map(a => a.id),
+                            { id: "c", kind: "tool" },
+                            { id: "d", kind: "push" }]).map(a => a.id),
     unknown_dropped: m.renderableHolds([{ id: "a", kind: "egress" },
                                         { id: "b", kind: "seance" }]).map(a => a.id),
     // No kind at all is the shape every payload had before the tool surface existed.
@@ -1230,7 +1232,17 @@ console.log(JSON.stringify({
                                     approval_id: "a".repeat(32) }).request,
         outcome_event_unapproved: m.eventRow({ ts: 1e9, kind: "outcome",
                                                server: "s", tool: "t",
+                                               stage: "tool-result",
                                                status: "ok" }).request,
+        // A push is always held, so its result with no approval is one the control
+        // plane could not credit.
+        push_event: m.eventRow({ ts: 1e9, kind: "outcome", stage: "git-push-result",
+                                 host: "github.com", repo: "github.com/acme/widgets",
+                                 status: "pushed", approval_id: "b".repeat(32) }),
+        push_event_uncredited: m.eventRow({ ts: 1e9, kind: "outcome",
+                                            stage: "git-push-result",
+                                            host: "github.com",
+                                            status: "rejected" }),
         // The client class, which is what the decision was actually taken against.
         classed: m.auditRow({ ts: 1e9, kind: "allow", host: "api.github.com",
                               client: "172.28.0.11", client_class: "mcp" }),
@@ -2388,14 +2400,14 @@ class PageScriptTests(unittest.TestCase):
         self.assertEqual(diff["gone"], ["a"])
 
     def test_all_card_kinds_are_rendered(self):
-        # The queue is ONE list over three builders (egress, repo, tool), and the page
-        # draws all three. If this ever drops a kind the backend can raise, that
+        # The queue is ONE list over four builders (egress, repo, tool, push), and
+        # the page draws all four. If this ever drops a kind the backend can raise, that
         # surface's decisions are held by governance and invisible to the human — which
         # is the failure the single merged stream exists to prevent, arriving by the
         # other door.
-        self.assertEqual(self.probe["kinds"]["all"], ["a", "b", "c"])
+        self.assertEqual(self.probe["kinds"]["all"], ["a", "b", "c", "d"])
         self.assertEqual(sorted(self.probe["kinds"]["known"]),
-                         ["egress", "repo", "tool"])
+                         ["egress", "push", "repo", "tool"])
 
     def test_an_unknown_card_kind_is_dropped_rather_than_drawn(self):
         # A backend one step ahead of the page — in this repo, a container rebuilt
@@ -3262,6 +3274,16 @@ class PageScriptTests(unittest.TestCase):
         a = self.probe["saturation"]["audit"]
         self.assertEqual(a["outcome_event"], "a" * 32)
         self.assertEqual(a["outcome_event_unapproved"], "—")
+
+    def test_a_push_result_with_no_approval_is_not_shown_as_an_outright_allow(self):
+        a = self.probe["saturation"]["audit"]
+        credited, uncredited = a["push_event"], a["push_event_uncredited"]
+        self.assertEqual(credited["request"], "b" * 32)
+        self.assertEqual((credited["stagePrefix"], credited["target"]),
+                         ("pushed · ", "github.com/acme/widgets"))
+        self.assertEqual(uncredited["request"], "not credited to a push")
+        self.assertEqual((uncredited["stagePrefix"], uncredited["target"]),
+                         ("rejected · ", "github.com"))
 
     def test_only_a_short_plain_word_can_prefix_the_host(self):
         """`stage` is unvalidated free text from the API model all the way to this
@@ -8861,6 +8883,198 @@ console.log(JSON.stringify({
   valid: m.credentialState({ credential: { expires_at: future, unusable: false } }, nowMs),
 }));
 """
+
+
+@unittest.skipIf(not _NODE and not _STRICT,
+                 "node is not installed — skipping the push card tests")
+class PushCardTests(unittest.TestCase):
+    """What a push card says, worked out from the card the control plane serves."""
+
+    CARD: ClassVar[dict] = {
+        "id": "push-1", "kind": "push", "repo": "github.com/acme/widgets",
+        "branch": "task-1", "new_branch": False, "force": False,
+        "old_sha": "a" * 40, "new_sha": "b" * 40, "default_branch": "trunk",
+        "commits": 1, "subjects": ["Add it"], "subjects_left": 0,
+        "files": 1, "insertions": 2, "deletions": 1,
+        "paths": [{"path": "a.py", "insertions": 2, "deletions": 1}], "paths_left": 0,
+    }
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not _NODE:
+            raise AssertionError("node is not installed and DOCKADE_REQUIRE_TOOLS is set")
+
+    @staticmethod
+    def _run(script: str, data: object) -> Any:
+        proc = subprocess.run(  # noqa: S603 (absolute path, fixed args)
+            [_NODE, "--input-type=module", "-e",
+             'import { pathToFileURL } from "node:url";\n'
+             "const h = await import(pathToFileURL("
+             "`${process.env.DOCKADE_UI_DIR}/holds.js`).href);\n"
+             "const data = JSON.parse(process.env.DOCKADE_DATA);\n"
+             f"console.log(JSON.stringify({script}));"],
+            env={**os.environ, "DOCKADE_UI_DIR": str(_served_dir()),
+                 "DOCKADE_DATA": json.dumps(data)},
+            capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"node could not run the push probe:\n{proc.stderr}")
+        return json.loads(proc.stdout)
+
+    def _words(self, *changes: dict) -> list[dict]:
+        """`pushWords` of the card with each change; a value of ``...`` drops the key."""
+        cards = [{k: v for k, v in {**self.CARD, **c}.items() if v is not ...}
+                 for c in changes]
+        return self._run("data.map(h.pushWords)", cards)
+
+    def test_the_actions_are_the_backend_s(self):
+        actions = self._run("h.PUSH_ACTIONS", None)
+        self.assertEqual([a[0] for a in actions], list(cp.api_approvals.PUSH_ACTIONS))
+        self.assertEqual([a[2] for a in actions], ["allow", "deny"])
+
+    def test_every_word_of_a_plain_push(self):
+        self.assertEqual(self._words({}), [{
+            "title": "Push to task-1 on github.com/acme/widgets",
+            "how": "fast-forward",
+            "shas": f"{'a' * 40} → {'b' * 40}",
+            "caution": "",
+            "commits": "1 new commit",
+            "subjects": {"lines": ["Add it"], "note": ""},
+            "diffstat": "1 file changed, 2 insertions, 1 deletion",
+            "paths": {"lines": ["a.py · +2 -1"], "note": ""},
+            "report": "As the git service reported it, unchecked by the control plane. "
+                      "The default branch, by the same report: trunk.",
+            "grants": "No rule or lease can grant a push. The answer covers this push "
+                      "only.",
+        }])
+
+    def test_only_an_explicit_false_reads_as_not_forced(self):
+        zero = {"old_sha": "0" * 40, "new_branch": True}
+        got = self._words({}, zero, {"force": True}, {**zero, "force": True},
+                          {"force": ...}, {"force": None}, {"force": 0})
+        self.assertEqual([w["how"] for w in got],
+                         ["fast-forward", "new branch", *["force push"] * 5])
+        self.assertEqual([bool(w["caution"]) for w in got],
+                         [False, False, *[True] * 5])
+        self.assertEqual([w["title"].split(" to ")[0] for w in got],
+                         ["Push", "Push", *["Force push"] * 5])
+        self.assertIn("that is not in this push is lost", got[2]["caution"])
+        self.assertIn("GitHub API", got[2]["caution"])
+
+    def test_the_how_agrees_with_the_audit_row(self):
+        for force in (True, False):
+            for old in ("a" * 40, "0" * 40):
+                with self.subTest(force=force, old=old[0]):
+                    how = self._words({"force": force, "old_sha": old,
+                                       "new_branch": old == "0" * 40})[0]["how"]
+                    row = cp.store._update_words("refs/heads/x", old, "b" * 40, force)
+                    self.assertIn(f"({how.removesuffix(' push')})", row)
+
+    def test_hidden_characters_are_spelled_in_a_subject_and_accents_are_not(self):
+        subject = "caf\u00e9 \u202eevil\nsecond\tline"
+        self.assertEqual(self._words({"subjects": [subject]})[0]["subjects"]["lines"],
+                         ["caf\u00e9 \\u202eevil\\u000asecond\\u0009line"])
+
+    def test_an_identifier_spells_every_non_ascii_character(self):
+        words = self._words({
+            "branch": "\u0430pple", "default_branch": "m\u0430in",
+            "paths": [{"path": "caf\u00e9.py", "insertions": 1, "deletions": 0}]})[0]
+        self.assertEqual(words["title"],
+                         "Push to \\u0430pple on github.com/acme/widgets")
+        self.assertIn("same report: m\\u0430in.", words["report"])
+        self.assertEqual(words["paths"]["lines"], ["caf\\u00e9.py · +1 -0"])
+
+    def test_a_list_not_of_the_served_shape_could_not_be_read(self):
+        unread = {"lines": [], "note": "could not be read"}
+        path = self.CARD["paths"][0]
+        for key, values in (
+                ("subjects", (None, ..., 5, "abc", {"length": 0}, ["ok", 1], [None])),
+                ("paths", (None, ..., 5, "abc", {}, [path, "x"], [None],
+                           [{**path, "path": 1}], [{**path, "insertions": "2"}],
+                           [{**path, "deletions": -1}], [{**path, "deletions": 1.5}],
+                           [{"path": "a.py"}]))):
+            for value, words in zip(
+                    values, self._words(*({key: v, f"{key}_left": None}
+                                          for v in values)), strict=True):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(words[key], unread)
+
+    def test_an_empty_list_says_none_and_a_cut_one_its_remainder(self):
+        got = self._words({"subjects": [], "paths": [], "commits": 0},
+                          {"subjects_left": 4, "paths_left": 7},
+                          {"subjects": [], "subjects_left": 3})
+        self.assertEqual(got[0]["commits"], "0 new commits")
+        self.assertEqual(got[0]["subjects"], {"lines": [], "note": "none"})
+        self.assertEqual(got[0]["paths"], {"lines": [], "note": "none"})
+        self.assertEqual(got[1]["subjects"],
+                         {"lines": ["Add it"], "note": "4 more not shown"})
+        self.assertEqual(got[1]["paths"]["note"], "7 more not shown")
+        self.assertEqual(got[2]["subjects"], {"lines": [], "note": "3 more not shown"})
+
+    def test_a_path_with_a_null_count_is_binary(self):
+        path = {"path": "logo.png", "insertions": None, "deletions": None}
+        got = self._words({"paths": [path, {**path, "insertions": 3},
+                                     {**path, "deletions": 0}]})[0]
+        self.assertEqual(got["paths"]["lines"], ["logo.png · binary"] * 3)
+
+    def test_a_field_that_is_missing_is_named_rather_than_thrown_on(self):
+        words = self._run("h.pushWords(data)", {"id": "x", "kind": "push"})
+        self.assertEqual(words["title"],
+                         "Force push to an unnamed branch on an unnamed repo")
+        self.assertEqual(words["shas"], "unknown → unknown")
+        self.assertEqual(words["commits"], "an unknown number of new commits")
+        self.assertEqual(words["diffstat"],
+                         "an unknown number of files changed, an unknown number of "
+                         "insertions, an unknown number of deletions")
+        self.assertIn("same report: unknown.", words["report"])
+
+    def test_a_push_a_force_push_and_a_fetch_of_one_repo_announce_apart(self):
+        repo = "github.com/acme/widgets"
+        push = {**self.CARD, "branch": "t\u0430sk-1"}
+        said = self._run("data.map(a => h.pendingAnnouncement([a], 1))",
+                         [push, {**push, "force": True}, {"kind": "repo", "repo": repo}])
+        self.assertEqual(said, [
+            f"Approval needed for a push to t\\u0430sk-1 on {repo}.",
+            f"Approval needed for a force push to t\\u0430sk-1 on {repo}.",
+            f"Approval needed for {repo}."])
+
+    def test_an_allow_is_not_reported_as_pushed(self):
+        allow, deny = self._run(
+            'data.map(outcome => h.pushOutcomeMessage({ outcome }, "push-1"))',
+            ["allow", "deny"])
+        self.assertEqual(allow, {
+            "text": "✓ allowed · this push only · the record will show its result under "
+                    "push-1 once the git service reports one", "tone": "ok"})
+        self.assertEqual(deny, {"text": "✕ denied · this push only", "tone": "bad"})
+
+    def test_a_card_the_queue_served_reads_whole(self):
+        # The real builder over a stored row, so a field renamed there fails here.
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(cp.store, "DB_PATH", str(Path(tmp) / "push.db")):
+            cp.store._init_db()
+            with cp.store._connect() as conn:
+                conn.execute(
+                    "INSERT INTO push_approvals(id, ts, repo, ref, old_sha, new_sha, force, "
+                    "default_branch, commits, subjects, files, insertions, deletions, paths, "
+                    "client, client_class, status) VALUES "
+                    "('push-1', 0, 'github.com/acme/widgets', 'refs/heads/task-1', ?, ?, 0, "
+                    "'trunk', 5, ?, 4, 10, 2, 'x', '172.28.0.5', 'agent', 'pending')",
+                    ("0" * 40, "b" * 40, json.dumps(["Add it", "Test it"])))
+                conn.commit()
+            card, = cp.holds._list_push_holds()
+        self.assertEqual(self._run("h.renderableHolds([data]).map(h.pushWords)", card), [{
+            "title": "Push to task-1 on github.com/acme/widgets",
+            "how": "new branch",
+            "shas": f"{'0' * 40} → {'b' * 40}",
+            "caution": "",
+            "commits": "5 new commits",
+            "subjects": {"lines": ["Add it", "Test it"], "note": "3 more not shown"},
+            "diffstat": "4 files changed, 10 insertions, 2 deletions",
+            "paths": {"lines": [], "note": "could not be read"},
+            "report": "As the git service reported it, unchecked by the control plane. "
+                      "The default branch, by the same report: trunk.",
+            "grants": "No rule or lease can grant a push. The answer covers this push "
+                      "only.",
+        }])
 
 
 @unittest.skipIf(not _NODE and not _STRICT,

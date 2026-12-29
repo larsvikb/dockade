@@ -10,7 +10,7 @@
  * (tests/test_control_plane_ui_js.py).
  */
 import { resultFacts } from "./audit.js";
-import { escapeNonAscii } from "./escape.js";
+import { escapeNonAscii, isHidden } from "./escape.js";
 import { durationWords, fmtStamp, fmtTime } from "./time.js";
 
 // What changed between the pending list on screen and the one just pushed, keyed by
@@ -22,7 +22,7 @@ import { durationWords, fmtStamp, fmtTime } from "./time.js";
 // ~120s — shifted every card below it upwards between the operator's eye and their
 // click, on a row of buttons that GRANT EGRESS. It also discarded the `disabled`
 // state a resolve in flight had just set.
-// Card kinds this page knows how to draw. The queue is ONE list over three builders
+// Card kinds this page knows how to draw. The queue is ONE list over four builders
 // (holds.py, `_pending_payload`), so the payload can carry a kind this version of the
 // script has never seen — a backend one step ahead of the page, which in this repo
 // means a container rebuilt while the browser tab stayed open.
@@ -78,13 +78,97 @@ export const LADDER_KINDS = {
   },
 };
 
-export const RENDERABLE_KINDS = [...Object.keys(LADDER_KINDS), "tool"];
+export const RENDERABLE_KINDS = [...Object.keys(LADDER_KINDS), "tool", "push"];
 
 // A card with no `kind` at all is treated as egress, and that is not leniency for its
 // own sake: it is the shape every payload had before the tool surface existed, so a
 // page held in cache across that upgrade keeps working instead of blanking its queue.
 export function renderableHolds(list) {
   return (list || []).filter(a => !a.kind || RENDERABLE_KINDS.includes(a.kind));
+}
+
+// A push card's answers, the whole of `api_approvals.PUSH_ACTIONS`. Its own list and not
+// a ladder: nothing standing grants a push, so there is no lease, pattern or persist.
+export const PUSH_ACTIONS = [
+  ["allow_once", "Allow this push", "allow"],
+  ["deny_once", "Deny this push", "deny"],
+];
+
+// The branch and the repo, as a card, its announcement and its notice name them. The
+// branch is an identifier, so every non-ASCII character in it is spelled, as in a pin
+// (`pinPreview` below): a lookalike letter names another branch.
+function pushTarget(a) {
+  return `${escapeNonAscii(a.branch || "an unnamed branch")} on `
+    + (a.repo || "an unnamed repo");
+}
+
+// Only an explicit `false` reads as not forced: a card that does not say gets the caution.
+const isForced = a => a.force !== false;
+
+const isCount = n => Number.isSafeInteger(n) && n >= 0;
+
+const counted = (n, one, many) =>
+  isCount(n) ? `${n} ${n === 1 ? one : many}` : `an unknown number of ${many}`;
+
+// One of a push card's lists: a line for each entry, and a note. A list the control plane
+// could not read back is served as null (holds._stored_list), and it or any value not
+// of the served shape says so, since an empty list would say there is nothing to show.
+function pushList(entries, left, isEntry, line) {
+  if (!Array.isArray(entries) || !entries.every(isEntry)) {
+    return { lines: [], note: "could not be read" };
+  }
+  return { lines: entries.map(line),
+           note: left > 0 ? `${left} more not shown` : entries.length ? "" : "none" };
+}
+
+const isPushPath = p => Boolean(p) && typeof p.path === "string"
+  && [p.insertions, p.deletions].every(n => n === null || isCount(n));
+
+// A subject is prose, so an accent stays; a hidden character is spelled, line breaks and
+// tabs among them, so one subject cannot pass for two.
+const subjectLine = text =>
+  [...text].map(ch => (isHidden(ch) ? escapeNonAscii(ch) : ch)).join("");
+
+// A path is an identifier, as the branch is. Null counts are a binary file's.
+const pathLine = p => `${escapeNonAscii(p.path)} · `
+  + ([p.insertions, p.deletions].includes(null) ? "binary"
+                                                : `+${p.insertions} -${p.deletions}`);
+
+// Everything a push card says, from the card as served (holds._list_push_holds). `how`
+// is in the order `store._update_words` takes, so the card and the audit row agree.
+// Both SHAs are whole, since another commit can be made to match a shortened one.
+// `commits` counts what no branch of the repo has yet, not old..new, hence "new".
+export function pushWords(a) {
+  const forced = isForced(a);
+  return {
+    title: `${forced ? "Force push" : "Push"} to ${pushTarget(a)}`,
+    how: forced ? "force push" : a.new_branch ? "new branch" : "fast-forward",
+    shas: `${a.old_sha || "unknown"} → ${a.new_sha || "unknown"}`,
+    caution: forced
+      ? "⚠ Force push: any commit on the branch that is not in this push is lost, "
+        + "one written through the GitHub API included."
+      : "",
+    commits: counted(a.commits, "new commit", "new commits"),
+    subjects: pushList(a.subjects, a.subjects_left, s => typeof s === "string",
+                       subjectLine),
+    diffstat: `${counted(a.files, "file", "files")} changed, `
+      + `${counted(a.insertions, "insertion", "insertions")}, `
+      + counted(a.deletions, "deletion", "deletions"),
+    paths: pushList(a.paths, a.paths_left, isPushPath, pathLine),
+    report: "As the git service reported it, unchecked by the control plane. The "
+      + `default branch, by the same report: ${escapeNonAscii(a.default_branch
+                                                              || "unknown")}.`,
+    grants: "No rule or lease can grant a push. The answer covers this push only.",
+  };
+}
+
+// What a resolved push card says. "Allowed" is not "pushed": the git service pushes
+// after the answer and reports how it ended, which the record files under the card's id.
+export function pushOutcomeMessage(d, id) {
+  return d.outcome === "allow"
+    ? { text: "✓ allowed · this push only · the record will show its result under "
+            + `${id} once the git service reports one`, tone: "ok" }
+    : { text: "✕ denied · this push only", tone: "bad" };
 }
 
 // How much of a tool ask's window is left. Read off the card's OWN `deadline`, which
@@ -509,12 +593,16 @@ export function requestsLabel(n) {
 // it. Per kind, because the surfaces name their subject differently and the
 // announcement is the only place a screen-reader user learns which decision arrived:
 // a tool ask or repo hold read out as "an unnamed host" is worse than no announcement,
-// since it describes the wrong sort of thing entirely.
+// since it describes the wrong sort of thing entirely. A push says that it is one, and
+// whether it is forced, so it never sounds like a fetch of the same repo.
 export function cardSubject(a) {
   if (!a) return "an unnamed host";
   if (a.kind === "tool") {
     const tool = a.tool || "an unnamed tool";
     return a.server ? `${tool} on ${a.server}` : tool;
+  }
+  if (a.kind === "push") {
+    return `${isForced(a) ? "a force push" : "a push"} to ${pushTarget(a)}`;
   }
   const spec = LADDER_KINDS[a.kind] || LADDER_KINDS.egress;
   return spec.subject(a);

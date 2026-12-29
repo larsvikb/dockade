@@ -7,13 +7,15 @@
 // A PR that moves a surface out of `start()` adds the steps that exercise it here,
 // in the PR that moves it.
 
-import { HOLDS, LOAD, NOW_MS, REPO_HOLD, REPO_LEASES, REPO_RULES, RULES, SATURATION,
-         STALE_HOLD, abortConfig, answerConfig, answerOrder, answerToolRulesLast,
-         failRules, serveOutcomeWait, setRepoLeases, setRepoRules, setRules }
+import { HOLDS, LOAD, NOW_MS, PUSH_HOLD, PUSH_HOLD_PLAIN, REPO_HOLD, REPO_LEASES,
+         REPO_RULES, RULES, SATURATION, STALE_HOLD, abortConfig, answerConfig,
+         answerOrder, answerToolRulesLast, failRules, serveOutcomeWait, setRepoLeases,
+         setRepoRules, setRules }
   from "./backend.js";
 
 const egressCard = page => page.locator("#pending .card:not(.tool):not(.repo)");
 const repoCard = page => page.locator("#pending .card.repo");
+const pushCard = (page, id) => page.locator(`#pending .card.push[data-id="${id}"]`);
 const toolCard = page => page.locator("#pending .card.tool");
 // A push with no holds that says how the tool asks allowed lately stand.
 const grant = (page, granted, granted_cut = 0) =>
@@ -434,8 +436,7 @@ export const STEPS = [
     await page.evaluate(s => window.__harnessPush({ holds: [], saturation: s }), LOAD);
   }],
 
-  // Repo cards and the git surface's rules/leases (git.js). Last so main's ui-diff
-  // sees every step above before failing on the repo steps it cannot draw.
+  // Repo cards and the git surface's rules/leases (git.js).
   ["a repo hold arrives", async ({ push }) => {
     setRepoRules(REPO_RULES);
     setRepoLeases(REPO_LEASES);
@@ -468,5 +469,18 @@ export const STEPS = [
   }],
   ["repo lease revoked", async ({ page }) => {
     await page.click('#repo-leases button.revoke[data-repo-lease="1"]');
+  }],
+
+  // Push cards. Last, so a base that draws none still runs every step above.
+  ["two pushes arrive, one forced", async ({ push }) => {
+    await push([PUSH_HOLD, PUSH_HOLD_PLAIN]);
+  }],
+  ["the forced push is denied", async ({ page }) => {
+    await pushCard(page, PUSH_HOLD.id).getByRole("button", { name: "Deny this push" })
+      .click();
+  }],
+  ["the other push is allowed", async ({ page }) => {
+    await pushCard(page, PUSH_HOLD_PLAIN.id)
+      .getByRole("button", { name: "Allow this push" }).click();
   }],
 ];

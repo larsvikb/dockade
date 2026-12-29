@@ -146,8 +146,8 @@ export const POLICY_EXPORT = `{
 }
 `;
 
-// One hold of each kind the page draws a card for, both with something to confirm:
-// the egress hold two persist patterns, the tool ask two pinnable fields.
+// An egress hold and a tool ask, both with something to confirm: the egress hold two
+// persist patterns, the tool ask two pinnable fields. The repo and push holds are below.
 export const HOLDS = [
   { id: "egress-1", kind: "egress", host: "registry.example.org", port: 443,
     proto: "https", ts: NOW - 10, client: "172.28.0.5", client_class: "agent",
@@ -283,6 +283,35 @@ export const REPO_HOLD = {
   ],
 };
 
+// A push hold card, shaped as `holds._list_push_holds` serves it, for the repo above.
+// Forced, with both lists cut and a binary file; a subject with an accent, markup and a
+// U+202E override and one with a line break; and a U+0430 CYRILLIC SMALL LETTER A for
+// the Latin one in the branch and in a path.
+export const PUSH_HOLD = {
+  id: "push-1", kind: "push", repo: "github.com/acme/widgets", ts: NOW - 6,
+  client: "172.28.0.5", client_class: "agent",
+  ref: "refs/heads/task-1-g\u0430dgets", branch: "task-1-g\u0430dgets", new_branch: false,
+  old_sha: "a1".repeat(20), new_sha: "b2".repeat(20), force: true,
+  default_branch: "trunk", commits: 5,
+  subjects: ["Fix the café <b>menu</b>\u202e", "Add\na widget"], subjects_left: 3,
+  files: 3, insertions: 12, deletions: 1,
+  paths: [{ path: "src/g\u0430dget.py", insertions: 12, deletions: 1 },
+          { path: "logo.png", insertions: null, deletions: null }],
+  paths_left: 1, requests: 1,
+};
+// The same repo's fast-forward, with nothing cut.
+export const PUSH_HOLD_PLAIN = {
+  ...PUSH_HOLD, id: "push-2", ref: "refs/heads/task-2-tidy", branch: "task-2-tidy",
+  force: false, commits: 1, subjects: ["Tidy"], subjects_left: 0,
+  files: 1, insertions: 1, deletions: 0,
+  paths: [{ path: "tidy.py", insertions: 1, deletions: 0 }], paths_left: 0,
+};
+// One whose stored lists could not be read back: null, and so are their counts.
+export const PUSH_HOLD_UNREADABLE = {
+  ...PUSH_HOLD_PLAIN, id: "push-3",
+  subjects: null, subjects_left: null, paths: null, paths_left: null,
+};
+
 // Fixtures for the repo rules and live repo leases views. Empty by default in GETS so
 // earlier harness steps and tests start with an empty git policy; tests and the last
 // scenario steps install these via setRepoRules / setRepoLeases.
@@ -344,6 +373,8 @@ function resolved(id, body) {
   if (id === REPO_HOLD.id) {
     Object.assign(answer, { kind: "repo", repo: REPO_HOLD.repo });
   }
+  const push = [PUSH_HOLD, PUSH_HOLD_PLAIN, PUSH_HOLD_UNREADABLE].find(h => h.id === id);
+  if (push) Object.assign(answer, { kind: "push", repo: push.repo, ref: push.ref });
   if (body.action.endsWith("_persist")) {
     Object.assign(answer, { persisted: true, pattern: body.pattern });
   }

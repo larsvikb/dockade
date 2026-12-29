@@ -346,15 +346,17 @@ def _release_hold(approval_id: str) -> bool:
         return True
 
 
-def _retire_abandoned_card(table: str, approval_id: str, **fields) -> None:
+def _retire_abandoned_card(table: str, approval_id: str, words: str | None = None,
+                           **fields) -> None:
     """Expire a card whose last waiter is leaving on an exception, and audit that as a
     deny with ``fields``, the failing request's own. Left pending, the card would sit on
     the page with no event for ``api_approvals.resolve`` to find, and every answer to it
     would be a 409.
 
     For the last waiter alone: while another remains, the card is still a live question.
-    ``table`` is the caller's literal. Audited only if this UPDATE retired the row: the
-    INSERT may be what failed, or a ``resolve`` already under way may have won."""
+    ``table`` is the caller's literal, and ``words`` a push's update, which opens the
+    reason as it opens every push reason. Audited only if this UPDATE retired the row:
+    the INSERT may be what failed, or a ``resolve`` already under way may have won."""
     with store._connect() as conn:
         retired = conn.execute(
             f"UPDATE {table} SET status='expired', resolved_at=? "  # noqa: S608
@@ -362,9 +364,10 @@ def _retire_abandoned_card(table: str, approval_id: str, **fields) -> None:
             (time.time(), approval_id)).rowcount
         conn.commit()
     if retired:
+        why = ("the control plane failed while this hold was open — default-deny; "
+               "no request is left waiting on its card")
         store._audit("deny", **fields, approval_id=approval_id,
-                     reason="the control plane failed while this hold was open — "
-                            "default-deny; no request is left waiting on its card")
+                     reason=why if words is None else f"{words}: {why}")
 
 
 def _expire_orphaned_holds() -> int:
@@ -888,6 +891,7 @@ def _authorize_push(client: object, repo: object, updates: object,
         return refused(slot.refused, slot.refusal)
     approval_id, event = slot.approval_id, slot.event
     # Reserved from here, and the `finally` gives it back, as in ``_authorize_repo``.
+    settled = False
     try:
         with store._connect() as conn:
             conn.execute(
@@ -915,8 +919,12 @@ def _authorize_push(client: object, repo: object, updates: object,
             conn.commit()
         if expired:
             _close_group(approval_id)
+        settled = True
     finally:
+        # Nothing joins a push, so this waiter is always its card's last.
         _release_hold(approval_id)
+        if not settled:
+            _retire_abandoned_card("push_approvals", approval_id, words, **where)
 
     if row["status"] == "allowed":
         final, why, refusal = "allow", "human approval (this push only)", None

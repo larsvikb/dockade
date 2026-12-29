@@ -48,6 +48,53 @@ upsert is harmless rather than a silent no-write bug — and, in the other direc
 at all. One of these was written as a mutation-testing case and reported SURVIVED before
 it turned out to be a no-op.
 
+## How long a prune keeps a SQLite writer waiting
+
+Measured 2026-12-30 on CPython 3.13.5 / SQLite 3.46.1 in the tier-1 container, with other
+work on the machine (load 12 to 13 on 8 cores), so read the figures as sizes and not
+limits. A WAL store of 1 kB audit rows, half of them past the window, was pruned while a
+second process inserted a row every 10 ms with a 5 s busy timeout. "Longest wait" is the
+slowest of those inserts. "In batches" is 5000 rows to a transaction, then up to 2000
+pages or 50 ms to a reclaim step, with 0.15 s after each.
+
+| Store | Prune | Took | Longest wait | Inserts failed |
+|---|---|---|---|---|
+| 0.5 GB | one `DELETE`, then `VACUUM` | 3.1 s | 1.3 s | 0 |
+| 0.5 GB | in batches | 17.3 s | 0.08 s | 0 |
+| 1.4 GB, two runs | one `DELETE`, then `VACUUM` | 7.7 and 9.1 s | 5.4 and 5.0 s | 0 and 1 |
+| 1.4 GB, two runs | in batches | 45.7 and 47.8 s | 0.11 and 0.10 s | 0 |
+
+The time limit on a reclaim step matters, because equal steps take unequal time. With
+2000 pages and no limit, an insert waited 0.5 s at 1.4 GB in one run and up to 1.35 s in
+another, each of the longest beside one step of about that length, and 2.4 s at 5.2 GB.
+Fewer pages to a step cost more than a limit did. Reclaiming half of a 1.38 GB store with
+no other writer, two runs each:
+
+| Step | Longest step | All steps |
+|---|---|---|
+| 2000 pages | 0.37 and 0.35 s | 20 s |
+| 500 pages | 0.19 and 0.26 s | 61 s |
+| 2000 pages or 50 ms | 0.12 and 0.19 s | 20 to 21 s |
+
+Turning an existing store to incremental auto-vacuum takes one full `VACUUM`: 1.8 s at
+0.5 GB, and 10.7 and 15.9 s in two runs at about 1.4 GB. It needs free disk of about twice
+the store: a 1,461 MB store peaked at 4,397 MB in all.
+
+Earlier figures, taken while the batches were being planned, with a separate script on a
+busier machine (load 12 to 16): at 1.4 GB the one `DELETE` held its lock for 6.6 s and
+`VACUUM` for 9.2 s, 10 inserts failed, and the conversion took 15 s.
+
+Three things about the mode, from the same SQLite:
+
+- `PRAGMA incremental_vacuum(N)` frees one page per row stepped, so from Python an
+  `execute` whose rows are not fetched frees one page, not N. Closing the cursor partway
+  commits the pages freed so far; until then the write lock is held, though
+  `in_transaction` says `False`.
+- `PRAGMA auto_vacuum = 2` on an empty file writes its first page, so `page_count` tells
+  an empty store from an existing one only before it. After the switch to WAL the setting
+  alone changes nothing; it waits for a `VACUUM`.
+- `VACUUM INTO` keeps the mode in the copy.
+
 ## A cached `.pyc` can stand in for a mutant, and `-B` alone does not stop it
 
 CPython reuses `__pycache__/<module>.cpython-*.pyc` while the source's size and

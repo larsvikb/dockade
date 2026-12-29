@@ -1390,7 +1390,7 @@ destroy: ## Stop infra AND delete its volumes: egress audit, tool audit, tool re
 # one place the number lives (numbers in prose rot; AGENTS.md).
 AUDIT_RETENTION_DAYS ?= 30
 
-audit-prune: ## Trim audit rows and unspent call tokens older than AUDIT_RETENTION_DAYS (default 30) and reclaim disk; leaves policy + approvals intact (operator-run)
+audit-prune: ## Trim audit rows and unspent call tokens older than AUDIT_RETENTION_DAYS (default 30) and reclaim disk, in short batches beside a live stack; leaves policy + approvals intact (operator-run)
 	@# Retention for the audit table, and for the call tokens a pinned call's outcome
 	@# never came back to spend (store._TOOL_CALL_TOKENS_DDL). This is NOT `make
 	@# destroy`: that deletes the whole volume — policy rules, approvals and the
@@ -1402,9 +1402,9 @@ audit-prune: ## Trim audit rows and unspent call tokens older than AUDIT_RETENTI
 	@#
 	@# Runs against the LIVE control plane over docker exec, using the image's own
 	@# python3 and stdlib sqlite3, plus one file it ships only to be run
-	@# (control-plane/audit_prune.py, which says why it VACUUMs). exec starts in the
-	@# image's WORKDIR, where the file and the two modules it imports, store and
-	@# env_numbers, are.
+	@# (control-plane/audit_prune.py). It works in short batches, so a decision waits
+	@# for one batch, never for the whole prune. exec starts in the image's WORKDIR,
+	@# where the file and the two modules it imports, store and env_numbers, are.
 	@#
 	@# exec runs the CONTAINER's filesystem, not the image's, so the check is of the
 	@# running container: a rebuilt image under an old container would pass an image

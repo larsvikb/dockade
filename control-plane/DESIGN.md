@@ -1112,6 +1112,20 @@ says why). So the way back past a step takes both an older image and `make resto
 a backup from before the step. The older image alone refuses to start, and a restore
 under the newer image migrates forward again at the next boot.
 
+**One database, and maintenance on the live store takes the write lock only in short
+transactions.** Every decision writes its audit row before it answers, so a write lock
+held past `store._connect`'s 5 s wait turns decisions into denials. A separate audit
+database would not end that: each decision would still wait on the file being pruned. It
+would also split transactions that must stay whole. Ingest commits audit rows with its
+cursor (root `DESIGN.md`, "Pulling makes the ingest exactly-once for free"), and SQLite
+does not keep a transaction over two attached WAL files atomic across a host crash. Nor
+can the wait simply grow, because other bounds count on it: the gateway's
+`GATEWAY_DECIDE_TIMEOUT` over a pinned call's two writes, the proxies' control timeouts
+over an expiring hold's two, and the page's `STREAM_SILENT_MS` over two waits in one
+tick. So `audit_prune.py` deletes and reclaims in small batches with a pause after each,
+and never runs `VACUUM`. That needs the store in incremental auto-vacuum, which
+`_init_db` sets; an existing store takes one `VACUUM` for it, before any listener binds.
+
 Standing egress policy has all three verbs — create, revoke, and change as one atomic
 operation rather than revoke-then-create (see "Changing a rule is one operation, not
 two") — and no config surface beside them: the per-proxy values are fail-closed bounds

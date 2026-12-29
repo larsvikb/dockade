@@ -13039,7 +13039,7 @@ class CallTokenTableTests(_FreshStoreTestCase):
                          (fresh, 0, [(1.0, "outcome", "ok")], cp.store.SCHEMA_VERSION))
 
 
-from test_sqlite_transaction_control import under_the_announced_default  # noqa: E402 (beside its one user)
+from test_sqlite_transaction_control import under_the_announced_default  # noqa: E402 (beside its users)
 
 
 class AnnouncedAutocommitDefaultTests(_FreshStoreTestCase):
@@ -13085,6 +13085,146 @@ class AnnouncedAutocommitDefaultTests(_FreshStoreTestCase):
                 ("allow", CLASS))
             self.assertEqual(conn.execute("SELECT status FROM approvals WHERE id = ?",
                                           (approval,)).fetchone()[0], "allowed")
+
+
+class _MeetsALockAtVacuum:
+    """A real connection whose ``VACUUM`` meets another's write lock and does not wait:
+    a real failure of the rebuild, with nothing else in its way."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._conn.__exit__(*exc)
+
+    def execute(self, sql, *args):
+        if sql != "VACUUM":
+            return self._conn.execute(sql, *args)
+        other = sqlite3.connect(cp.store.DB_PATH)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            self._conn.execute("PRAGMA busy_timeout = 0")
+            return self._conn.execute(sql)
+        finally:
+            other.close()
+
+
+class ReclaimableStoreTests(_FreshStoreTestCase):
+    """``_init_db`` leaves the store in incremental auto-vacuum, which is what lets a
+    live prune give space back without a ``VACUUM``."""
+
+    def _init(self):
+        """Run ``_init_db``: what it printed."""
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cp.store._init_db()
+        return out.getvalue()
+
+    def _modes(self):
+        with cp.store._connect() as conn:
+            return tuple(conn.execute(f"PRAGMA {name}").fetchone()[0]
+                         for name in ("auto_vacuum", "journal_mode", "user_version"))
+
+    READY = (cp.store.INCREMENTAL, "wal", cp.store.SCHEMA_VERSION)
+
+    def _store_from_before(self, name):
+        """A store in the default mode, NONE, holding a rule and an audit row."""
+        self._use_store(name)
+        self._init()
+        _set_rules([("kept.example", "allow")])
+        with cp.store._connect() as conn:
+            conn.execute("INSERT INTO audit(ts, kind) VALUES (1.0, 'allow')")
+            conn.commit()
+            conn.execute("PRAGMA auto_vacuum = 0")
+            conn.execute("VACUUM")
+        self.assertEqual(self._modes(), (0, *self.READY[1:]))
+
+    def _assert_rows_kept(self):
+        self.assertEqual(_rules(), {("kept.example", "allow")})
+        with cp.store._connect() as conn:
+            self.assertEqual([tuple(r) for r in conn.execute("SELECT ts, kind FROM audit")],
+                             [(1.0, "allow")])
+
+    def test_a_new_store_is_created_in_it_without_a_rebuild(self):
+        for name, default in (("today", contextlib.nullcontext),
+                              ("announced", under_the_announced_default)):
+            with self.subTest(default=name):
+                self._use_store(f"reclaimable-new-{name}.db")
+                with default():
+                    self.assertEqual(self._init(), "")
+                self.assertEqual(self._modes(), self.READY)
+
+    def test_an_existing_store_is_rebuilt_into_it_once(self):
+        for name, default in (("today", contextlib.nullcontext),
+                              ("announced", under_the_announced_default)):
+            with self.subTest(default=name):
+                self._store_from_before(f"reclaimable-old-{name}.db")
+                with default():
+                    self.assertEqual(
+                        self._init(),
+                        "control-plane: rebuilding the store once, so make audit-prune "
+                        "can return space while it is live; a large store takes a "
+                        "while\n")
+                self.assertEqual(self._modes(), self.READY)
+                self._assert_rows_kept()
+                self.assertEqual(self._init(), "")
+
+    def test_a_failed_rebuild_is_said_and_the_store_still_decides(self):
+        self._store_from_before("reclaimable-failed.db")
+        real = cp.store._connect
+        with mock.patch.object(cp.store, "_connect",
+                               lambda: _MeetsALockAtVacuum(real())):
+            printed = self._init()
+        self.assertIn("control-plane: the rebuild failed (database is locked); going on "
+                      "without it, and the next start tries again\n", printed)
+        self.assertEqual(self._modes(), (0, *self.READY[1:]))
+        self._assert_rows_kept()
+        with mock.patch.object(cp.store, "_audit"):
+            resp = cp.api_authorize.authorize(_auth_req("kept.example"))
+        self.assertEqual(resp.decision, "allow")
+        self._init()
+        self.assertEqual(self._modes(), self.READY)
+
+
+class DecisionUnderAWriteLockTests(_ToolBridgeTestCase):
+    """A decision whose audit row meets another writer's lock waits for it rather than
+    failing, which the enforcer would turn into a deny."""
+
+    audits = True
+
+    def _assert_waits(self, decide, stage):
+        def rows():
+            with cp.store._connect() as conn:
+                return [r[0] for r in conn.execute(
+                    "SELECT kind FROM audit WHERE stage = ?", (stage,))]
+
+        answers = []
+        asked = threading.Thread(target=lambda: answers.append(decide()), daemon=True)
+        holder = sqlite3.connect(cp.store.DB_PATH)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        asked.start()
+        asked.join(0.5)
+        self.assertTrue(asked.is_alive(), answers)
+        self.assertEqual((answers, rows()), ([], []))
+        holder.rollback()
+        asked.join(10)
+        self.assertEqual((answers, rows()), (["allow"], ["allow"]))
+
+    def test_an_allowed_host_is_allowed_once_the_lock_is_released(self):
+        _set_rules([("example.com", "allow")])
+        self._assert_waits(lambda: cp.api_authorize.authorize(
+            _auth_req("example.com", stage="connect")).decision, "connect")
+
+    def test_an_allowed_tool_is_allowed_once_the_lock_is_released(self):
+        _tool_rule("get_me", "allow")
+        self._assert_waits(lambda: _tool_call()["decision"], "tool-call")
 
 
 class LegacyClassNameTests(unittest.TestCase):

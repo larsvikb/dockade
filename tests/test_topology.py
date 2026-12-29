@@ -2459,6 +2459,27 @@ class RelayGuardAgreesWithComposeTests(unittest.TestCase):
             "CONTROL_MANAGE_FROM", _environment_of("control-plane"),
             "docker-compose.yml must not override CONTROL_MANAGE_FROM")
 
+    def _assert_from_is_the_enforcers_pin(self, var: str, network: str,
+                                          enforcer: str) -> None:
+        # Held equal to the enforcer's pin, so moving the pin cannot leave every tool
+        # call or fetch refused with every healthcheck green.
+        default = re.search(rf'"{var}", "([^"]+)"', APP)
+        self.assertIsNotNone(default, f"could not find the {var} default")
+        listed = [c.strip() for c in default.group(1).split(",") if c.strip()]
+        self.assertEqual(
+            listed, [f"{_pin(enforcer, network)}/32"],
+            f"{var} default must equal {enforcer}'s {network} pin")
+        self.assertNotIn(var, _environment_of("control-plane"),
+                         f"docker-compose.yml must not override {var}")
+
+    def test_the_tool_from_default_is_the_gateways_pin_and_compose_leaves_it_unset(self):
+        self._assert_from_is_the_enforcers_pin(
+            "CONTROL_TOOL_FROM", "tool-authorize-net", "tool-gateway")
+
+    def test_the_git_from_default_is_the_git_services_pin_and_compose_leaves_it_unset(self):
+        self._assert_from_is_the_enforcers_pin(
+            "CONTROL_GIT_FROM", "git-authorize-net", "git-service")
+
     def _assert_pool_inside_subnet(self, network: str) -> None:
         subnet = ipaddress.ip_network(_subnet_of(network))
         pool = ipaddress.ip_network(_pool_of(network))
@@ -2827,6 +2848,34 @@ class ControlNetworksAreDerivedTests(unittest.TestCase):
                   "      CONTROL_MANAGE_FROM: 172.31.0.0/24\n"), cls, method)
         self.assertIsNotNone(overridden, "a compose override passes")
         self.assertIn("must not override", overridden)
+
+    def test_each_enforcer_from_guard_fails_on_each_way_to_drift(self):
+        cls = RelayGuardAgreesWithComposeTests
+        cases = (
+            ("CONTROL_TOOL", "tool-authorize-net", "172.27.0",
+             "test_the_tool_from_default_is_the_gateways_pin_and_compose_leaves_it_unset"),
+            ("CONTROL_GIT", "git-authorize-net", "172.23.0",
+             "test_the_git_from_default_is_the_git_services_pin_and_compose_"
+             "leaves_it_unset"),
+        )
+        for var, network, prefix, method in cases:
+            bind = f"      {var}_BIND: {prefix}.2\n"
+            drifts = (
+                ("bridge renumbered", f"{network} pin",
+                 self.failure_with(self.renumbered(network), cls, method)),
+                ("default widened", f"{network} pin",
+                 self.failure_in_source(
+                     "APP", f'"{var}_FROM", "{prefix}.3/32"',
+                     f'"{var}_FROM", "{prefix}.0/24"', cls, method)),
+                ("override added", "must not override",
+                 self.failure_with(
+                     _swap(bind, f"{bind}      {var}_FROM: {prefix}.0/24\n"),
+                     cls, method)),
+            )
+            for drift, says, failure in drifts:
+                with self.subTest(variable=f"{var}_FROM", drift=drift):
+                    self.assertIsNotNone(failure, f"{drift} passes")
+                    self.assertIn(says, failure)
 
     def test_widening_authorize_from_fails_the_overlap_guard(self):
         failure = self.failure_in_source(
@@ -3614,7 +3663,9 @@ class EveryServiceDropsEveryCapabilityTests(unittest.TestCase):
     reach a listener bound to another network's address through the leg they share: an
     MCP server reaching the task registry's operator listener or the gateway's agent
     listener, the egress proxy the control plane's management listener, the control
-    plane the UI's page. Routing takes
+    plane the UI's page. The control plane's listeners and the registry's also refuse
+    a routed packet by its source address (``OnlyFrom``), but not one forged with the
+    address they admit. Routing takes
     NET_ADMIN and forging takes NET_RAW, which Docker grants by default. So every
     service drops them all, and none adds one back or runs privileged."""
 

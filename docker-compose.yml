@@ -503,12 +503,14 @@ services:
       # listener does, and it is the narrower case of the two: this surface can
       # release an approved call (the claim endpoint), so serving it on the
       # wildcard would put it within the egress proxy's reach. app.py refuses to
-      # start on a wildcard here too.
+      # start on a wildcard here too, and OnlyFrom answers tool-gateway's pinned
+      # address (CONTROL_TOOL_FROM) and no other peer.
       CONTROL_TOOL_BIND: 172.27.0.2
       # The git service's bridge binds ONE address for the same reason: its holds
       # share the hold registry's caps and raise cards, so serving it on the
       # wildcard would expose it on the other control networks. app.py refuses to
-      # start on a wildcard here too.
+      # start on a wildcard here too, and OnlyFrom answers git-service's pinned
+      # address (CONTROL_GIT_FROM) and no other peer.
       CONTROL_GIT_BIND: 172.23.0.2
     volumes:
       - control-state:/var/lib/control-plane
@@ -536,7 +538,8 @@ services:
     # that keeps each off the others' networks. The tool and git bridges therefore
     # have no health probe from here — worth stating, because that is a consequence
     # of the bind rule rather than an omission, and any probe for them would have to
-    # come from their own side of the bridge.
+    # come from their own side of the bridge, where only the enforcer's address is
+    # answered.
     #
     # `main` seeds the policy rules and expires stale approvals BEFORE any of the
     # sockets bind, so "answers /healthz" is strictly later, and more
@@ -727,7 +730,9 @@ services:
       mcp-net:
         ipv4_address: 172.28.0.2
       # Dialled OUT to reach the control plane's /tool/* bridge — the one built in
-      # #37. The control plane is .2 here; nothing else is on this network.
+      # #37. The control plane is .2 here; nothing else is on this network. Pinned
+      # because the control plane admits this address alone: moving it moves the
+      # CONTROL_TOOL_FROM default in control-plane/app.py.
       tool-authorize-net:
         ipv4_address: 172.27.0.3
       # NO egress-net leg, and that is not an omission. The gateway only ever dials
@@ -863,7 +868,9 @@ services:
       # it; below the pool, so its traffic is never the agent's class.
       sandbox-net:
         ipv4_address: 172.30.0.12
-      # Dialled OUT to the control plane's /git/authorize and /git/push; .2 is the control plane.
+      # Dialled OUT to the control plane's /git/authorize and /git/push; .2 is the control
+      # plane. Pinned because it admits this address alone: moving it moves the
+      # CONTROL_GIT_FROM default in control-plane/app.py.
       git-authorize-net:
         ipv4_address: 172.23.0.3
       # Dialled OUT to the egress proxy, which decides this leg as class `git`.

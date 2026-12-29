@@ -59,9 +59,13 @@ self-approve, while an enforcer's bridge can only answer a policy question:
     other peer — including the gateway and the git service — gets a static 403
     before FastAPI runs.
   - the TOOL listener (CONTROL_TOOL_PORT, on tool-authorize-net) serves the MCP
-    gateway's bridge and nothing else — ``tool_app`` below.
+    gateway's bridge and nothing else — ``tool_app`` below. It binds that network's
+    address alone, and ``OnlyFrom`` answers the gateway's address
+    (``CONTROL_TOOL_FROM``) and no other.
   - the GIT listener (CONTROL_GIT_PORT, on git-authorize-net) serves exactly
-    POST /git/authorize, POST /git/push and GET /healthz — ``git_app`` below.
+    POST /git/authorize, POST /git/push and GET /healthz — ``git_app`` below. Bound
+    and wrapped the same way: ``OnlyFrom`` answers the git service's address
+    (``CONTROL_GIT_FROM``) and no other.
   - the MANAGEMENT listener (CONTROL_MANAGE_PORT, bound to the control-net address
     ALONE — a wildcard bind is refused at startup) serves everything else. The bind
     keeps it off the enforcers' bridges; ``OnlyFrom`` answers control-plane-ui
@@ -73,9 +77,10 @@ self-approve, while an enforcer's bridge can only answer a policy question:
 The enforcer bridges are separate networks and sockets, not one shared "ask
 policy" surface. The proxy's relay guard is best-effort by construction, and a
 bypassed proxy must not gain a route to the gateway's claim endpoint (the one place
-a side effect is released) or to the git service's repo-hold listener. That is why
-the TOOL and GIT listeners bind ONE address where the authorize listener keeps the
-wildcard behind ``OnlyFrom`` (``_assert_listeners_separated``).
+a side effect is released) or to the git service's listener, which raises repo and
+push holds. That is why the TOOL and GIT listeners bind ONE address where the
+authorize listener keeps the wildcard (``_assert_listeners_separated``). ``OnlyFrom``
+wraps all four, since a bind says which address is answered on and not who is asking.
 
 This is blast-radius containment, not the primary control: the agent is kept off
 this service by network topology, by the proxy's relay guard and by the proxy's
@@ -151,14 +156,15 @@ MANAGE_PORT = env_numbers.count(
 # The other direction is closed by peer address: ``OnlyFrom`` wraps the authorize
 # listener so a peer on tool-authorize-net or git-authorize-net (or any other
 # control bridge) gets a static 403 before any handler runs, and cannot raise egress
-# cards naming another client.
+# cards naming another client. It wraps this listener too, for the gateway's address
+# alone (``CONTROL_TOOL_FROM``).
 TOOL_BIND = os.environ.get("CONTROL_TOOL_BIND", "127.0.0.1")
 TOOL_PORT = env_numbers.count(
     "CONTROL_TOOL_PORT", "8092",
     "The MCP gateway dials this port.", low=1, high=65535)
 # The git service's bridge binds ONE address too, defaulting to loopback so
 # forgetting to set it fails visibly rather than exposing repo and push holds on another
-# bridge.
+# bridge. ``OnlyFrom`` answers the git service's address alone (``CONTROL_GIT_FROM``).
 GIT_BIND = os.environ.get("CONTROL_GIT_BIND", "127.0.0.1")
 GIT_PORT = env_numbers.count(
     "CONTROL_GIT_PORT", "8093",
@@ -203,6 +209,12 @@ _AUTHORIZE_FROM = os.environ.get("CONTROL_AUTHORIZE_FROM", "172.29.0.0/24")
 #: hold an address too. Startup refuses only an enforcer's network here, so an override
 #: naming the whole subnet starts, and admits the host.
 _MANAGE_FROM = os.environ.get("CONTROL_MANAGE_FROM", "172.31.0.10/32")
+#: The one peer each enforcer's bridge exists for, in the same shape and with the same
+#: limit on an override: tool-gateway's tool-authorize-net pin and git-service's
+#: git-authorize-net pin. The listener's own address is not admitted, unlike the
+#: management one's: nothing calls these two from inside this container.
+_TOOL_FROM = os.environ.get("CONTROL_TOOL_FROM", "172.27.0.3/32")
+_GIT_FROM = os.environ.get("CONTROL_GIT_FROM", "172.23.0.3/32")
 #: Always admitted to the authorize listener so the container's own healthcheck
 #: reaches /healthz over loopback. Kept out of the bind-overlap check in
 #: ``_assert_listeners_separated`` so a bind left at its 127.0.0.1 default fails
@@ -322,6 +334,10 @@ _OFF_MANAGEMENT = (
     b'{"ok": false, "detail": "the management listener answers control-plane-ui and '
     b'its own address only"}'
 )
+#: What the tool and git listeners answer every peer but their enforcer. Static too, and
+#: neither carries a decision for the enforcer to read.
+_OFF_TOOL = b'{"ok": false, "detail": "the tool listener answers the MCP gateway only"}'
+_OFF_GIT = b'{"ok": false, "detail": "the git listener answers the git service only"}'
 
 
 class OnlyFrom:
@@ -329,7 +345,8 @@ class OnlyFrom:
 
     The authorize listener keeps its wildcard bind so the container's loopback
     healthcheck reaches it, which also puts its socket on the other control bridges.
-    The management listener binds one address, which any peer on control-net can dial.
+    The other three bind one address each, which any peer on that network can dial, the
+    host included if it holds an address there.
     This sits outside FastAPI, so a refused peer reaches no handler, ``_body_cap``,
     validation handler or threadpool worker, and raises no hold, card or audit row; it
     is answered ``refusal``, the listener's own static body.
@@ -578,6 +595,14 @@ def _manage_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, 
     return _from_nets("CONTROL_MANAGE_FROM", _MANAGE_FROM, "management")
 
 
+def _tool_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    return _from_nets("CONTROL_TOOL_FROM", _TOOL_FROM, "tool")
+
+
+def _git_from_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    return _from_nets("CONTROL_GIT_FROM", _GIT_FROM, "git")
+
+
 def _manage_admitted() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
     """Who the management listener answers: ``CONTROL_MANAGE_FROM`` and its own
     address, the source of a ``docker exec control-plane`` call to a route the relay
@@ -721,16 +746,26 @@ def _assert_listeners_separated() -> None:
                     f"{var}={address}, which is another listener's network — the "
                     f"authorize listener must refuse peers on other bridges. "
                     f"Refusing to start (fail closed).")
-    # Overlap, not containment of a bind: one admitted enforcer address is enough to
-    # hand it `resolve` should a packet of its reach this listener.
-    for net in _manage_from_nets():
-        for forbidden in _forbidden_manage_nets():
-            if net.overlaps(forbidden):
-                raise SystemExit(
-                    f"control-plane: CONTROL_MANAGE_FROM entry {net} overlaps "
-                    f"{forbidden}, which is an enforcer's network — the management "
-                    f"listener (including /approvals/{{id}}/resolve) must refuse every "
-                    f"enforcer. Refusing to start (fail closed).")
+    # Each one-address listener's admitted peers against the networks it must not be
+    # served on. Overlap, not containment of a bind: one admitted address on another
+    # listener's network is enough to hand that peer this surface (`resolve`, the claim
+    # endpoint) should a packet of its reach this listener.
+    admissions = (
+        ("CONTROL_MANAGE_FROM", _manage_from_nets(), _forbidden_manage_nets(),
+         "management listener (including /approvals/{id}/resolve)"),
+        ("CONTROL_TOOL_FROM", _tool_from_nets(), _forbidden_tool_nets(),
+         "tool listener (including the claim endpoint)"),
+        ("CONTROL_GIT_FROM", _git_from_nets(), _forbidden_git_nets(),
+         "git listener (which raises repo and push holds)"),
+    )
+    for var, admitted, forbidden_nets, surface in admissions:
+        for net in admitted:
+            for forbidden in forbidden_nets:
+                if net.overlaps(forbidden):
+                    raise SystemExit(
+                        f"control-plane: {var} entry {net} overlaps {forbidden}, which "
+                        f"is another listener's network — the {surface} must refuse "
+                        f"every peer there. Refusing to start (fail closed).")
 
 
 # ── entry point ─────────────────────────────────────────────────────────────
@@ -745,12 +780,15 @@ async def main() -> None:
 
     _assert_listeners_separated()
     admitted = (*_authorize_from_nets(), *_LOOPBACK_NETS)
+    tool_admitted, git_admitted = _tool_from_nets(), _git_from_nets()
     manage_admitted = _manage_admitted()
     _bootstrap()
     print(f"control-plane: authorize on {AUTHORIZE_BIND}:{AUTHORIZE_PORT} "
           f"(from {', '.join(str(n) for n in admitted)}), "
-          f"tool on {TOOL_BIND}:{TOOL_PORT}, "
-          f"git on {GIT_BIND}:{GIT_PORT}, "
+          f"tool on {TOOL_BIND}:{TOOL_PORT} "
+          f"(from {', '.join(str(n) for n in tool_admitted)}), "
+          f"git on {GIT_BIND}:{GIT_PORT} "
+          f"(from {', '.join(str(n) for n in git_admitted)}), "
           f"management on {MANAGE_BIND}:{MANAGE_PORT} "
           f"(from {', '.join(str(n) for n in manage_admitted)})", flush=True)
 
@@ -783,9 +821,13 @@ async def main() -> None:
             host=AUTHORIZE_BIND, port=AUTHORIZE_PORT,
             proxy_headers=False, log_level="info")),
         uvicorn.Server(uvicorn.Config(
-            tool_app, host=TOOL_BIND, port=TOOL_PORT, log_level="info")),
+            OnlyFrom(tool_app, tool_admitted, _OFF_TOOL),
+            host=TOOL_BIND, port=TOOL_PORT,
+            proxy_headers=False, log_level="info")),
         uvicorn.Server(uvicorn.Config(
-            git_app, host=GIT_BIND, port=GIT_PORT, log_level="info")),
+            OnlyFrom(git_app, git_admitted, _OFF_GIT),
+            host=GIT_BIND, port=GIT_PORT,
+            proxy_headers=False, log_level="info")),
         uvicorn.Server(uvicorn.Config(
             OnlyFrom(app, manage_admitted, _OFF_MANAGEMENT),
             host=MANAGE_BIND, port=MANAGE_PORT,

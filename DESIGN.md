@@ -1730,7 +1730,7 @@ under load, the audit views, and the three verbs over standing policy. The page 
 those decisions and the backend enforces them. The frontend's own design, its browser
 boundary and the page's mechanics and tests, is in `control-plane-ui/DESIGN.md`. What
 stays here is why the frontend is a container of its own, when a lease stops counting,
-and what no guard in a browser can do.
+what no guard in a browser can do, and what the audit proves.
 
 **Why the frontend is a separate container.** The approval UI and the API/SSE relay
 live in a distinct **`control-plane-ui`** container (FastAPI + httpx: serves the
@@ -1817,6 +1817,42 @@ the fact. The tasks UI's relay asserts the
 same header to the task registry, which records it, in the same fields, on every
 operator write's history row (`tasks-ui/DESIGN.md`, "Where an operator write came
 from").
+
+**What the audit proves, and against whom.** The audit is trustworthy in this sense: it
+is meant to be complete and accurate as the services write it, short of gaps such as a
+stream's lines rotated out before ingest read them, and the agent cannot reach it. It is
+not proof once something else has written the store, and that is accepted. Only the
+`control-plane` service mounts the store's volume, which leaves two writers short of the
+host:
+
+- **A compromised control plane.** It writes every row, so a hash chain or a signing key
+  kept beside the store proves nothing, and it can drop the triggers of an append-only
+  table. An anchor out of its reach, such as a digest recorded on the host by
+  `make backup`, would show a later change to rows older than the anchor. It would say
+  nothing about rows written after the break-in, which the intruder words as it likes.
+- **An edited snapshot, put back by `make restore`**, which checks a file's shape and not
+  its origin. A signature or a digest kept apart from the backups would show the edit.
+  The backups directory is the operator's, and a process running as the operator is past
+  the ceiling above, so this gains something only for a copy kept elsewhere.
+
+Any chain would also need checkpoints for `make audit-prune` and `make restore`, which
+drop rows honestly. On a developer's machine that buys little over what already
+corroborates the audit, each part of it partial:
+
+- Older backups.
+- The streams the control plane mounts read-only, which rotate by size: the egress
+  proxy's decisions, how the gateway's calls ended, and how allowed git pushes ended.
+  None holds an approval, an operator write or the git service's per-repo decisions. The
+  proxy's line for a held host that was answered says that a human approved or rejected
+  it, but not who, nor on which card.
+- The control plane's container log, which mirrors the rows `store._audit` and ingest
+  write, approvals and operator writes included, though not every field, nor the rows a
+  migration inserts. A compromised process can add lines but not take back earlier ones,
+  unless the host's Docker rotates its logs. The log is in no backup and goes when the
+  container is recreated.
+
+It follows that a separate audit database, a retention rule or an export has no chain to
+preserve.
 
 ### MCP gateway — governed tool capability
 

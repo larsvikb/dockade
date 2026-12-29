@@ -117,6 +117,21 @@ agy-yolo              # agy --dangerously-skip-permissions — a conscious opt-i
   `…us-central1.run.app` update host unapproved: the image turns updates off, so a
   rebuild is the update (`--remote-control` still requested the update host even with
   auto-update disabled).
+
+  `github.com` is a separate case. In a repo with a github.com remote, agy itself
+  connects to it when a conversation or a subagent starts, a card nobody asked for. It
+  does not go through git, so the git service's rewrite misses it and it is held as
+  class `sandbox`. Refusing it did no harm in short runs on agy 1.6.4; longer
+  sessions and other features were not tested (NOTES.md, "agy behind dockade's proxy,
+  measured before its tier"). To stop the cards, you can add a `block` rule for
+  `github.com`, with no leading dot, for class `sandbox` in the approval page's rules
+  view. It refuses without a card and wins over any allow rule or lease of that class.
+  - *Unaffected:* fetches and pushes through the git service, whose upstream is class
+    `git`, and subdomains such as `api.github.com`, which `.github.com` would block too.
+  - *The cost:* Claude and agy sandboxes share class `sandbox`, so in both it also
+    refuses github.com pages, release downloads and any git fetch or clone that does not
+    go through the git service, as in a sandbox launched while it was down. Without the
+    rule these are held for your approval.
 - **Which account.** Everything agy sends, the workspace, `/refs` and gateway results
   included, goes to Google under the terms of the account you sign in with, and a
   personal account's terms may let Google use and review it. dockade checks nothing
@@ -652,8 +667,9 @@ authorization error instead of the reason. A governed sandbox launched while it 
 is pointed at it: its boot rewrites every `https://github.com/`, `git@github.com:` and
 `ssh://git@github.com/` remote to the service in `/etc/gitconfig`, so `git fetch` on an
 SSH-remote checkout works there. The rewrite is a convenience, not the boundary: a
-fetch that steps around it is held by the proxy like any unknown host. A service
-started after the sandbox goes unused until the sandbox is relaunched.
+fetch that steps around it is held by the proxy like any unknown host, unless a rule or
+lease for class `sandbox` decides it. A service started after the sandbox goes unused
+until the sandbox is relaunched.
 
 - **Allow your own repos ahead** with a repo rule. Claude Code fetches the default
   branch when it creates a worktree, giving up after a few seconds for the cached ref,

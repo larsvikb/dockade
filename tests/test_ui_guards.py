@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for the browser guards every UI serves behind (``ui-common/guards.py``):
 the Host allowlist, the refusal of a cross-origin state change and of being embedded,
-the security headers, ``install`` that puts them on an app, and the bind and peer
-checks a UI's ``main`` starts with. Why each exists is the module's docstring.
+the security headers, ``install`` that puts them on an app, the port check at import,
+and the bind and peer checks a UI's ``main`` starts with. Why each exists is the
+module's docstring.
 
 Run with the control-plane UI's allowlist and network, the case each was written for,
 under a name and variables no UI has, so one written into the module shows; that the UI
@@ -373,6 +374,27 @@ class InstallTests(unittest.TestCase):
     def test_a_refusal_carries_the_name_of_the_ui_that_refused(self):
         self.assertEqual(guards.refuse("some-ui", "why").body,
                          "refused by some-ui: why\n")
+
+
+class PortTests(unittest.TestCase):
+    """The port setting a UI reads at import: a TCP port from 1 to 65535, refused in
+    the given UI's name and variable otherwise."""
+
+    def test_valid_edges_come_back_as_ints(self):
+        for raw, expected in (("1", 1), ("65535", 65535)):
+            with self.subTest(raw=raw):
+                got = guards.port("SOME_UI_PORT", raw, name=NAME)
+                self.assertEqual(got, expected)
+                self.assertIs(type(got), int)
+
+    def test_anything_outside_the_range_or_not_a_whole_number_is_refused(self):
+        for raw in ("0", "-1", "65536", "", "abc"):
+            with self.subTest(raw=raw), self.assertRaises(SystemExit) as caught:
+                guards.port("SOME_UI_PORT", raw, name=NAME)
+            self.assertEqual(
+                str(caught.exception),
+                f"{NAME}: SOME_UI_PORT={raw!r} is not a port from 1 to 65535. "
+                f"Refusing to start (fail closed).")
 
 
 def _check_bind(bind: str, net: str):

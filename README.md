@@ -788,8 +788,8 @@ dockade/
     NOTES.md                #   the evidence behind the page's decisions
     requirements.txt        #   pinned deps and their resolved closure, held equal to the approval UI's
   ui-common/                # what every UI shares, copied in beside its own files
-    guards.py               #   the browser guards, the security headers, the bind and
-                            #   peer checks a UI starts with
+    guards.py               #   the browser guards, the security headers, the port, bind
+                            #   and peer checks a UI starts with
     escape.js               #   non-ASCII spelled `\uXXXX`, as JSON writes it, and the
                             #   hidden-character set both pages spell
     list-status.js          #   empty, stale or not yet loaded: one decision, one renderer
@@ -809,7 +809,7 @@ dockade/
     requirements.txt        #   pinned deps and their resolved closure, held equal to the control plane's
   task-registry/            # TASK REGISTRY — the work list agent sessions and the operator share
     Dockerfile              #   FastAPI + uvicorn; mcp-net + tasks-operator-net, behind a profile
-    serve.py                #   the bind check, then both listeners in one process
+    serve.py                #   the port and bind checks, then both listeners in one process
     taskdb.py               #   SQLite — schema, the write transaction, the history every write leaves
     tasks.py                #   fields, states, parent and blockers; the plain writes
     claims.py               #   a claim's token, expiry and footprint; the plain claim writes;

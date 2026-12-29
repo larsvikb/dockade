@@ -439,6 +439,21 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(tui.UI_NET, UI_NET)
         self.assertEqual(tui.PORT, 8091)
 
+    def test_a_port_outside_range_stops_the_import(self):
+        with mock.patch.dict(os.environ, {"TASKS_UI_PORT": "0"}), \
+                self.assertRaises(SystemExit) as caught:
+            _load("dockade_tasks_ui_bad_port")
+        self.assertEqual(
+            str(caught.exception),
+            "tasks-ui: TASKS_UI_PORT='0' is not a port from 1 to 65535. "
+            "Refusing to start (fail closed).")
+
+    def test_a_valid_port_setting_is_read(self):
+        with mock.patch.dict(os.environ, {"TASKS_UI_PORT": "18091"}):
+            fresh = _load("dockade_tasks_ui_port")
+        self.assertEqual(fresh.PORT, 18091)
+        self.assertIs(type(fresh.PORT), int)
+
 
 if __name__ == "__main__":
     unittest.main()

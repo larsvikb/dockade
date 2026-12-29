@@ -635,6 +635,21 @@ class EntryTests(unittest.TestCase):
     def test_the_port_defaults_to_the_one_the_image_exposes(self):
         self.assertEqual(ui.PORT, 8090)
 
+    def test_a_port_outside_range_stops_the_import(self):
+        with mock.patch.dict(os.environ, {"CONTROL_UI_PORT": "0"}), \
+                self.assertRaises(SystemExit) as caught:
+            _load_ui("dockade_control_plane_ui_bad_port")
+        self.assertEqual(
+            str(caught.exception),
+            "control-plane-ui: CONTROL_UI_PORT='0' is not a port from 1 to 65535. "
+            "Refusing to start (fail closed).")
+
+    def test_a_valid_port_setting_is_read(self):
+        with mock.patch.dict(os.environ, {"CONTROL_UI_PORT": "18090"}):
+            fresh = _load_ui("dockade_control_plane_ui_port")
+        self.assertEqual(fresh.PORT, 18090)
+        self.assertIs(type(fresh.PORT), int)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -25,6 +26,74 @@ agent_api, operator_api, taskdb = serve.agent_api, serve.operator_api, serve.tas
 AGENT_NET, OPERATOR_NET = "172.28.0.0/24", "172.26.0.0/24"
 AGENT, OPERATOR = "172.28.0.3", "172.26.0.2"
 SECRET = "s3cret-" * 6
+SERVE_PATH = Path(__file__).resolve().parents[1] / "task-registry" / "serve.py"
+
+
+def _load_serve(name: str = "dockade_task_registry_serve_test") -> types.ModuleType:
+    """Load ``serve.py`` under a private name so the shared ``serve`` stays put."""
+    spec = importlib.util.spec_from_file_location(name, SERVE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(name, None)
+    return module
+
+
+class PortTests(unittest.TestCase):
+    def test_valid_edges_come_back_as_ints(self):
+        for raw, expected in (("1", 1), ("65535", 65535)):
+            with self.subTest(raw=raw):
+                got = serve._port("SOME_PORT", raw)
+                self.assertEqual(got, expected)
+                self.assertIs(type(got), int)
+
+    def test_anything_outside_the_range_or_not_a_whole_number_is_refused(self):
+        for raw in ("0", "-1", "65536", "", "abc"):
+            with self.subTest(raw=raw), self.assertRaises(SystemExit) as caught:
+                serve._port("SOME_PORT", raw)
+            self.assertEqual(
+                str(caught.exception),
+                f"task-registry: SOME_PORT={raw!r} is not a port from 1 to 65535. "
+                f"Refusing to start (fail closed).")
+
+    def test_the_port_defaults_are_the_ones_compose_uses(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TASKS_AGENT_PORT", None)
+            os.environ.pop("TASKS_OPERATOR_PORT", None)
+            fresh = _load_serve("dockade_task_registry_serve_defaults")
+        self.assertEqual(fresh.AGENT_PORT, 8110)
+        self.assertIs(type(fresh.AGENT_PORT), int)
+        self.assertEqual(fresh.OPERATOR_PORT, 8111)
+        self.assertIs(type(fresh.OPERATOR_PORT), int)
+
+    def test_each_port_setting_is_checked_at_import(self):
+        cases = (
+            ("TASKS_AGENT_PORT", "AGENT_PORT", "18110", "OPERATOR_PORT", 8111),
+            ("TASKS_OPERATOR_PORT", "OPERATOR_PORT", "18111", "AGENT_PORT", 8110),
+        )
+        for var, attr, valid, other_attr, other_default in cases:
+            with self.subTest(var=var, value="0"), \
+                    mock.patch.dict(os.environ, {var: "0"}, clear=False):
+                other_var = ("TASKS_OPERATOR_PORT" if var == "TASKS_AGENT_PORT"
+                             else "TASKS_AGENT_PORT")
+                os.environ.pop(other_var, None)
+                with self.assertRaises(SystemExit) as caught:
+                    _load_serve(f"dockade_task_registry_serve_bad_{var}")
+                self.assertEqual(
+                    str(caught.exception),
+                    f"task-registry: {var}='0' is not a port from 1 to 65535. "
+                    f"Refusing to start (fail closed).")
+            with self.subTest(var=var, value=valid), \
+                    mock.patch.dict(os.environ, {var: valid}, clear=False):
+                other_var = ("TASKS_OPERATOR_PORT" if var == "TASKS_AGENT_PORT"
+                             else "TASKS_AGENT_PORT")
+                os.environ.pop(other_var, None)
+                fresh = _load_serve(f"dockade_task_registry_serve_ok_{var}")
+                self.assertEqual(getattr(fresh, attr), int(valid))
+                self.assertIs(type(getattr(fresh, attr)), int)
+                self.assertEqual(getattr(fresh, other_attr), other_default)
 
 
 class BindTests(unittest.TestCase):

@@ -301,7 +301,7 @@ def _ask_control(path: str, payload: dict) -> dict:
         f"{CONTROL_URL}{path}", data=data,
         headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=DECIDE_TIMEOUT) as response:  # noqa: S310
+        with discovery.CONTROL_OPENER.open(request, timeout=DECIDE_TIMEOUT) as response:
             answer = json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
         try:
@@ -313,7 +313,7 @@ def _ask_control(path: str, payload: dict) -> dict:
     except urllib.error.URLError as exc:
         raise discovery.DiscoveryError(
             f"the control plane could not be reached ({exc.reason})") from exc
-    # RecursionError as above. This try holds urlopen and the read too, and that is by
+    # RecursionError as above. This try holds the dial and the read too, and that is by
     # design: anything unusable once the request is out is Unanswered.
     except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
         raise Unanswered(f"{type(exc).__name__}: {exc}") from exc

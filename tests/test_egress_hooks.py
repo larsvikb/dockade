@@ -8,14 +8,22 @@ and the mitmproxy hooks that carry the real anti-domain-fronting logic
 Kept dependency-free: mitmproxy is stubbed (``tests/_loader.py``), the flow /
 context objects the hooks read are small ``SimpleNamespace`` fakes, ``getaddrinfo``
 is mocked so the guard runs offline, and ``_post_authorize`` is monkeypatched so
-no network round-trip happens. The hooks' ``http.Response.make`` deny sentinel is
+no network round-trip happens, except in ``PostAuthorizeTests``, which makes one over
+loopback. The hooks' ``http.Response.make`` deny sentinel is
 the stub's object, so "response set" == "denied"."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import http.server
+import json
 import logging
+import os
 import re
+import sys
+import threading
 import unittest
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1300,6 +1308,64 @@ class ResolveAfterAllowTests(unittest.TestCase):
         self.assertIn("not a resolvable hostname", audited.call_args[1]["reason"])
         posted.assert_not_called()
         resolved.assert_not_called()
+
+
+@contextlib.contextmanager
+def inherited_proxy(port: int):
+    """The environment a Docker client's `proxies` config gives a container, naming the
+    proxy on loopback ``port``. Load the module under test INSIDE it: an opener reads
+    the variables when it is built. ``NO_PROXY`` goes, since a sandbox's covers
+    127.0.0.1, and so does urllib's cached opener, which a bare ``urlopen`` would reuse;
+    either would send a dial direct whatever the code under test does."""
+    url = f"http://127.0.0.1:{port}"
+    env = {name: value for name, value in os.environ.items()
+           if name.lower() != "no_proxy"}
+    env.update(http_proxy=url, HTTP_PROXY=url)
+    with mock.patch.dict(os.environ, env, clear=True), \
+            mock.patch.dict(sys.modules), \
+            mock.patch.object(urllib.request, "_opener", None):
+        yield
+
+
+def answering_on_loopback(test: unittest.TestCase, reply: bytes) -> tuple[int, list]:
+    """An HTTP server on loopback answering every request 200 with ``reply``, and the
+    list it records each request line in."""
+    seen: list[str] = []
+
+    class Answer(http.server.BaseHTTPRequestHandler):
+        def _answer(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.requestline)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        do_GET = do_POST = do_DELETE = _answer
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Answer)
+    test.addCleanup(server.server_close)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.shutdown)
+    return server.server_address[1], seen
+
+
+class PostAuthorizeTests(unittest.TestCase):
+    def test_post_authorize_ignores_proxy_environment(self):
+        reply = {"decision": "allow", "reason": "rule"}
+        body = json.dumps(reply).encode()
+        proxy_port, proxy_seen = answering_on_loopback(self, body)
+        control_port, control_seen = answering_on_loopback(self, body)
+        with inherited_proxy(proxy_port):
+            fresh = load_egress_addon()
+            fresh.AUTHORIZE_URL = f"http://127.0.0.1:{control_port}/authorize"
+            answer = fresh._post_authorize({"host": "example.com"})
+        self.assertEqual(proxy_seen, [])
+        self.assertEqual(control_seen, ["POST /authorize HTTP/1.1"])
+        self.assertEqual(answer, reply)
 
 
 class ClientDisconnectedTests(unittest.TestCase):

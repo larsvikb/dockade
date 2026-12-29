@@ -253,7 +253,7 @@ def fetch_roster() -> list[dict]:
     prevent."""
     request = urllib.request.Request(  # noqa: S310 - fixed http:// scheme, not user input
         f"{CONTROL_URL}/tool/roster", headers={"Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:  # noqa: S310
+    with CONTROL_OPENER.open(request, timeout=TIMEOUT) as response:
         roster = json.loads(response.read())
     if not isinstance(roster, list):
         raise ValueError(f"a {type(roster).__name__} where a list was expected")
@@ -914,12 +914,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-#: The opener every dial goes through: urlopen's default handlers, with redirects
-#: refused, proxies off, and HTTP through ``_BoundedHandler``. Compose sets no proxy env
-#: on the gateway, but a Docker client's `proxies` config injects one into every
+#: The opener every dial to a tool server goes through: urlopen's default handlers, with
+#: redirects refused, proxies off, and HTTP through ``_BoundedHandler``. Compose sets no
+#: proxy env on the gateway, but a Docker client's `proxies` config injects one into every
 #: container, and a dial through a proxy is not a dial to the address ``_placed`` chose.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect,
                                       _BoundedHandler)
+
+#: The opener every dial to the control plane goes through, ``execute._ask_control``'s
+#: included: urlopen's default handlers with proxies off, for the reason above, since
+#: through an injected proxy no decision could be asked for. Not ``_OPENER``, whose
+#: handler needs a ``_Watch`` on each request and whose refusal of redirects is about
+#: tool servers.
+CONTROL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _body(message: dict) -> bytes:
@@ -1662,7 +1669,7 @@ def push_inventory(results: list[dict]) -> str:
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:  # noqa: S310
+        with CONTROL_OPENER.open(request, timeout=TIMEOUT) as response:
             answer = json.loads(response.read() or b"{}")
     except _CONTROL_FAILURES as exc:
         return f"tool-gateway: inventory not accepted by {CONTROL_URL} — {exc}"

@@ -22,8 +22,9 @@ socket, and (by design) no route to a control plane.
 > **Status.** The sandbox has no direct egress: a governed **egress proxy** is the
 > sole path off-box, and it defers every decision to a **control plane** the agent
 > cannot reach, where a human approves an unknown host in a live UI and every
-> decision is audited and browsable. Third-party tools reach the agent only through
-> the **MCP gateway**, under per-tool allow/deny/ask policy. What has landed and what
+> decision is audited and browsable. Third-party tools reach the agent through the
+> **MCP gateway**, under per-tool allow/deny/ask policy; what a vendor runs on its own
+> side is outside both ("Known blind spots" below). What has landed and what
 > is still planned is one table, [`DESIGN.md` → "Status"](DESIGN.md#status).
 
 ## Quickstart
@@ -215,9 +216,12 @@ mistake-prevention/steering. See [`DESIGN.md`](DESIGN.md) and
 
 **Known blind spots:** each cloud tier's CLI runs some tools on its vendor's side,
 where the firewall cannot see or block them. Claude's is `WebSearch`, read-only and
-consciously left enabled. agy's are `search_web`, `read_url_content`, remote agents
-and remote control, accepted for now with their reach stated. Each tier's table is in
-[`DESIGN.md` → "Server-side execution: accepted governance blind spots"](DESIGN.md#server-side-execution-accepted-governance-blind-spots).
+consciously left enabled. Not accepted, and still open: a request the agent writes
+itself with the Claude login can have Anthropic fetch a URL or call an MCP server it
+chose. agy's are `search_web`, `read_url_content`, remote agents and remote control,
+accepted for now with their reach stated. Each tier's table is in [`DESIGN.md` →
+"Server-side execution: accepted governance blind
+spots"](DESIGN.md#server-side-execution-accepted-governance-blind-spots).
 
 **Verifying the boundary:** run `boundary-check.sh` inside the container (as the
 agent, from the directory the session started in, which one of its checks reads)

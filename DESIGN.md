@@ -89,12 +89,14 @@ the internal sandbox network. Meaningful/risky capabilities are exposed as
 **ungoverned tools**. Capabilities are surfaced to the agent as **skills**.
 
 **MCP reaches the sandbox only through the governed MCP gateway** (see "MCP
-gateway" under Governance surfaces). Skills stay the interface for capabilities
-we design; the gateway is for third-party tool surfaces we did not. Nothing is lost
-by the agent adding an MCP server of its own: one it spawns in its own container
-inherits the sandbox's capability, which is no egress and no credentials. The
-gateway is therefore not merely the *sanctioned* MCP path — it is the only one with
-anything behind it.
+gateway" under Governance surfaces), with one open exception: the Messages API's own MCP
+connector, which Anthropic runs (see "Server-side execution: accepted governance blind
+spots"). Skills stay the interface for capabilities we design; the gateway is for
+third-party tool surfaces we did not. Nothing is lost by the agent adding an MCP server
+of its own: one it spawns in its own container inherits the sandbox's capability, which
+is no egress and no credentials. The gateway is therefore not merely the *sanctioned*
+MCP path — of those that start in the container, it is the only one with anything behind
+it.
 
 ## Architecture
 
@@ -952,7 +954,9 @@ Key correction: it is **not** true that both built-in web tools are server-side.
 **WebFetch is client-side** and already contained by the firewall/proxy.
 **WebSearch is server-side** — it runs on Anthropic infra and returns results
 over the allowed `api.anthropic.com` connection, so no local firewall or proxy
-can see or block it. WebSearch is the one genuine ungoverned web channel.
+can see or block it. Of the CLI's own tools it is the one ungoverned web channel. The
+API under it offers more to a request the agent writes itself: web fetch, URL images and
+an MCP connector (see "Server-side execution: accepted governance blind spots").
 
 This was verified thoroughly: every search provider (Google, Bing, DuckDuckGo,
 Brave, SerpAPI) is unreachable from the container (`000`), yet WebSearch still
@@ -971,8 +975,11 @@ Consequences:
   loaded** under org auth (see "Managed settings are NOT an enforcement lever
   here"). So the only real controls are the **org admin console** (server-managed) or
   **removing the capability**, replacing WebSearch with a governed `websearch` skill
-  (below). A user-scope deny stays available as *accident* prevention — none ships in
-  the baked template today — never as containment.
+  (below). Either may stop only the CLI's tool: web search is also a tool of the
+  Messages API, which a request the agent writes can name, and whether managed settings
+  or anything but the Claude Console's own switch reaches that is unmeasured. A
+  user-scope deny stays available as *accident* prevention — none ships in the baked
+  template today — never as containment.
 - **Disabling it is a threat-model choice, not automatic.** WebSearch is
   read-only: the agent cannot POST/upload through it. Realistic risks are narrow
   — low-bandwidth exfil via crafted query strings (to Anthropic's search, not an
@@ -997,7 +1004,8 @@ governance of those actions is lost.** We accept some of this, but enumerate it
 explicitly so each is a conscious tradeoff, revisited as the setup matures.
 
 The registry is **per tier-1 CLI**, since each vendor offers its own hosted tools, and
-each tier's table is complete against its own CLI's tools. A tier is not built without
+each tier's table is complete against its own CLI's tools, and Claude's also against what
+its login can ask `/v1/messages` for. A tier is not built without
 its table: the change that adds a launcher to the tier table under "Tier 2, and what it
 shares with tier 1" adds its rows here, each tested client- vs server-side.
 
@@ -1009,6 +1017,18 @@ networks are the two web tools, both tested in this sandbox — plus **hosted MC
 connectors**, whose calls originate on Anthropic infra rather than here, which is why
 the transport carrying them is blocked rather than accepted — and Claude Code's
 **cloud and remote sessions**, which are not yet measured.
+
+The tools are not the whole list, because the agent also holds the login: it can write a
+`/v1/messages` request of its own, with `curl` or through the CLI's own
+`CLAUDE_CODE_EXTRA_BODY`, and name any tool Anthropic's servers run. It rides the inference
+host, so the proxy sees only inference. Web fetch, the MCP connector and images by URL
+were measured and are accepted; each has a row. Three things have none of their own. Code
+execution was accepted as a tool, but every call came back `too_many_requests` and nothing
+was seen to run, so its reach is unmeasured (the docs give its container no internet
+access). Web search by this route was not measured, and would have WebSearch's reach. The
+login's other endpoints on that host, such as Managed Agents and Files, are not covered.
+The measurement is in `NOTES.md` → "The Messages API's server-side tools, asked for with a
+subscription login".
 
 **The kinds a tier's rows fall into**, and the decision each kind takes:
 
@@ -1042,9 +1062,13 @@ tier's table. If no, it is local by construction.
 
 ### Claude (`run-claude-sandbox.sh`)
 
-Re-test when Claude Code adds/changes tools. Vendor console: Anthropic's org admin
-console, through the org's remote managed settings (see "Managed settings are NOT an
-enforcement lever here").
+Re-test when Claude Code adds/changes tools, when the Messages API adds or changes a
+server-side tool, and when what a subscription login is accepted for may have changed,
+which needs no CLI release. Vendor console: Anthropic's org admin console, through the
+org's remote managed settings (see "Managed settings are NOT an enforcement lever here");
+and, for what the API runs, the Claude Console's Capabilities page, whose documented
+switches cover web search, web fetch, the MCP connector and media by URL. Whether those
+govern a subscription login's requests is unmeasured.
 
 | Tool | Executes | Governed? | If allowed, governance lost over… |
 |------|----------|-----------|-----------------------------------|
@@ -1054,6 +1078,15 @@ enforcement lever here").
 | MCP tools via the gateway | client-side | Yes | — (the gateway is the choke point; see "MCP gateway") |
 | claude.ai MCP connectors (hosted) | server-side | **No** | everything a connector does — which is why this one is **closed at the transport** rather than accepted as WebSearch is |
 | Claude Code cloud and remote sessions (e.g. `--cloud`, `--environment`, `--remote-control`, `ultrareview`) | unmeasured | **Open** | **not accepted**: this row is an open question under an "accepted" heading, pending a measurement of what they reach and whether their transport can be closed |
+| Messages API web fetch, in a request the agent writes | server-side | **Open** | **not accepted**: a GET to a URL the agent wrote (250 characters at most, per the docs), and the page read back. The proxy sees only inference |
+| Messages API MCP connector, in a request the agent writes | server-side | **Open** | **not accepted**: tool calls to an MCP server at a URL the agent chose, with arguments it wrote, and the results read back: a two-way path past the MCP gateway's policy, holds and audit |
+| Messages API images by URL (measured) and PDFs by URL (documented, not measured), in a request the agent writes | server-side | **Open** | **not accepted**: a GET to a URL the agent chose; the image, or the document's text, reaches the model |
+
+**The three Messages API rows stay open** until the cloud-session row's options are
+compared, since they bear on that choice: these requests ride on inference itself, so
+neither an inference-only token nor a path allowlist that admits `/v1/messages` would
+obviously stop them. Measured in `NOTES.md` → "The Messages API's server-side tools,
+asked for with a subscription login".
 
 **Decision (standing):** WebSearch runs server-side and is left enabled. It is
 read-only (no upload/POST), its risk is narrow (see Web access section), and its
@@ -1065,9 +1098,10 @@ and the `websearch`-skill open decision keep it revisitable, not open by default
 **If that ever changes** (a threat model where unaudited intake or query-string
 leakage matters): there is no client-side hard-block here, so the move would be to
 block it via the org admin console and *replace* it with a client-side `websearch`
-skill (third-party search API through the egress proxy) so search becomes governed
-and audited. The same pattern applies to any *future* server-side tool whose blind
-spot is less acceptable than WebSearch's.
+skill (third-party search API through the egress proxy) so the CLI's search becomes
+governed and audited. A raw request may still reach the API's own web search (see "Web
+access (verified empirically in-sandbox)"). The same pattern applies to any *future*
+server-side tool whose blind spot is less acceptable than WebSearch's.
 
 ### Antigravity (`run-antigravity-sandbox.sh`)
 
@@ -1119,7 +1153,7 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   service, no hold and no audit, so its human fetches on the host. A push token is a
   write-capable credential and never enters the sandbox; a read token for a private repo
   lives in the git service alone.
-- **MCP gateway** *(see "MCP gateway")* — the sole MCP surface offered to
+- **MCP gateway** *(see "MCP gateway")* — the sole MCP surface dockade offers
   the sandbox, exposing a curated tool set from configured MCP servers under
   per-tool allow/deny/ask policy. It holds those servers' credentials so the
   sandbox never does, which makes it the first concrete instance of the
@@ -1256,10 +1290,11 @@ consequences are this repo's:
   ride `mcp-proxy.anthropic.com`, which no rule allows — and not merely because they
   are unused here. A connector's tool call executes **server-side**, so it never
   crosses this container's network boundary and the MCP gateway can neither see,
-  audit nor hold it; refusing the transport is what keeps the gateway the only MCP
-  path with capability behind it (see "Server-side execution: accepted governance
-  blind spots"). `ENABLE_CLAUDEAI_MCP_SERVERS=false` is the switch if their deny-log
-  noise ever becomes a nuisance. The CLI's other hosts stay out of that log by the
+  audit nor hold it; refusing the transport closes that path. It does not close the
+  Messages API's own MCP connector, which rides the inference host and is open (see
+  "Server-side execution: accepted governance blind spots").
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false` is the switch if the connectors' deny-log noise
+  ever becomes a nuisance. The CLI's other hosts stay out of that log by the
   image's `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and
   `CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1` (`claude-sandbox/Dockerfile`),
   except the official marketplace's on a config volume without it, when one of its
@@ -1802,7 +1837,9 @@ spawns in its own container inherits the sandbox's capability, which is no egres
 and no credentials, so it can do nothing `Bash` could not already do. The invariant
 therefore needs no client-side enforcement — it rests on the same impoverishment
 everything else here rests on. This is why the Core-idea line says the gateway is
-the only MCP path *with anything behind it*, rather than the only one permitted.
+the only MCP path from the container *with anything behind it*, rather than the only one
+permitted. A server Anthropic dials for the agent is outside that argument, and open (see
+"Server-side execution: accepted governance blind spots").
 
 **One server, one container, and `mcp-net` is the boundary.** Each MCP server runs
 as its own container on `mcp-net` (internal), never inside the gateway and never on

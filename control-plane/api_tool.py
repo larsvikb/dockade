@@ -389,8 +389,10 @@ def tool_claim(resume_token: str, req: ToolAskRequest) -> JSONResponse:
     or the rule revoked or flipped to `deny`, and none of those touch
     `tool_approvals`. Without this check the switch an operator reaches for would not
     reach the one surface that releases a side effect."""
-    # A PENDING claim under a rule that still asks writes nothing; it is refused
-    # further down, and agents poll it. A `preparing` ask answers as pending.
+    # Its own client's claim on an ask still waiting writes nothing and takes no write
+    # lock, unless policy now denies the call and the ask is retired, or the sweep
+    # finds an ask whose window has run out. The policy branch below turns it away
+    # without touching the claim's UPDATE, and a `preparing` ask answers as pending.
     ask = _own_ask(resume_token, req.client, "claim", "tool-resume")
     if isinstance(ask, JSONResponse):
         return ask
@@ -410,6 +412,8 @@ def tool_claim(resume_token: str, req: ToolAskRequest) -> JSONResponse:
         decision, why = policy._decide_tool(ask["server"], ask["tool"])
         if decision == "deny":
             return _refused_by_policy(ask, client_class, why)
+        if ask["status"] in ("pending", "preparing"):
+            return _not_claimable(approval_id, ask)
 
     # The claim is one conditional UPDATE (`status='allowed' AND claimed_at IS NULL`),
     # so exactly one resumption performs the side effect. Reading the status first

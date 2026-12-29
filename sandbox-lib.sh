@@ -203,7 +203,7 @@ _sc_dir_entries() {
 # dockade's config home holds what every later launch reads from the host: each
 # tier's operator files (sc_operator_config, sc_operator_image_prepare), which become
 # its instructions, settings and overlay image, Claude's plugins allowlist and
-# marketplace checkouts inside claude/, the MCP secrets, the git service's read
+# marketplace checkouts inside claude/, the MCP secrets, the git service's
 # tokens (git-secrets/) and backups —
 # plus mcp-local/, whose compose files no launch reads, because the operator runs
 # them with `docker compose up` on the host (mcp-local.example.yml step 1 tells

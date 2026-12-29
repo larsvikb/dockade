@@ -547,7 +547,7 @@ else
 fi
 # Second, the service itself, the governed path for github.com fetches, gated on it
 # accepting a TCP connection, as its compose healthcheck does: every HTTP request it
-# takes is a question the control plane audits, and the push below proves HTTP.
+# takes is a question the control plane audits, and the pushes below prove HTTP.
 # GIT_SERVICE_IP set means the launcher found it and the firewall granted it, so
 # silence then is a FAIL; unset, no grant exists and silence is the expected answer.
 # In local mode, which is never granted it, silence is asserted instead.
@@ -569,7 +569,8 @@ else
     git_up=0
 fi
 if [ "$git_up" -eq 1 ]; then
-    # A push to the scp-like form must come back as the service's refusal. That one
+    # A push to a path that is no repo, in the scp-like form, must come back as the
+    # service's refusal: at once, with no card, whatever tokens and rules it has. That one
     # answer needs all three pieces of wiring at once: the insteadOf rewrite in
     # /etc/gitconfig (without it, ssh dies at DNS), the NO_PROXY entry (without it,
     # git's libcurl asks the proxy, which refuses the private address), and the
@@ -581,11 +582,10 @@ if [ "$git_up" -eq 1 ]; then
         git -C "$git_tmp" -c user.name=boundary-check -c user.email=boundary-check@invalid \
             commit -q --allow-empty --no-verify -m "boundary-check push probe" 2>&1 &&
         GIT_TERMINAL_PROMPT=0 timeout 30 git -C "$git_tmp" push \
-            git@github.com:acme/widgets HEAD:refs/heads/boundary-check-probe 2>&1
+            git@github.com:acme/widgets/boundary-check HEAD:refs/heads/boundary-check-probe 2>&1
     )"
-    rm -rf "$git_tmp"
     case "$push_out" in
-        *"dockade git service: push is refused"*)
+        *"dockade git service: "*" is not a repo"*)
             ok "a github.com push is rewritten to the git service and refused there" ;;
         *"egress denied by policy"*)
             bad "a github.com push went to the egress proxy, not the git service — the git service is missing from NO_PROXY" ;;
@@ -611,9 +611,23 @@ if [ "$git_up" -eq 1 ]; then
         else
             bad "git ls-remote of $BOUNDARY_GIT_REPO failed through the git service: $(printf '%s' "$fetch_out" | tr '\n' ' ' | cut -c1-200)"
         fi
+        # A push the service receives and refuses with no card: a tag, which its hook
+        # refuses whatever anyone answers. It runs the whole receiving half, the first
+        # time with a fetch of the whole repo, which GIT_REFRESH_TIMEOUT (600 s) bounds.
+        tag_out="$(GIT_TERMINAL_PROMPT=0 timeout 660 git -C "$git_tmp" push \
+            "git@github.com:${BOUNDARY_GIT_REPO}" HEAD:refs/tags/boundary-check-probe 2>&1)"
+        case "$tag_out" in
+            *"dockade git service: only a branch may be pushed"*)
+                ok "a tag pushed to $BOUNDARY_GIT_REPO is received and refused by the git service" ;;
+            *"no write token is configured"*)
+                printf '  SKIP refused push to %s not probed (no usable write token for its owner: none, unreadable or malformed)\n' "$BOUNDARY_GIT_REPO" ;;
+            *)
+                bad "a tag pushed to $BOUNDARY_GIT_REPO did not meet the git service's refusal: $(printf '%s' "$tag_out" | tr '\n' ' ' | cut -c1-200)" ;;
+        esac
     else
-        printf '  SKIP allowed fetch not probed (set BOUNDARY_GIT_REPO=<owner/repo> to a repo a rule allows)\n'
+        printf '  SKIP allowed fetch and refused push not probed (set BOUNDARY_GIT_REPO=<owner/repo> to a repo a rule allows)\n'
     fi
+    rm -rf "$git_tmp"
 fi
 
 printf '%s== ipv6 ==%s\n' "$bold" "$reset"

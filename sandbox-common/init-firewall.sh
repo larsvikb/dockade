@@ -269,7 +269,7 @@ fi
 # The rewrite is mistake-prevention, not a boundary (DESIGN.md, "Git service — the
 # governed git path"): `GitHub.com`, `-c`, GIT_CONFIG_NOSYSTEM or a repo's own
 # config each step around it. A push follows it too, with no push-only rewrite, and
-# the service refuses it with a message git prints.
+# the service holds it for an approval.
 #
 # By address, as the grant is. `-C /`, as in entrypoint.sh: from the working
 # directory a host-made worktree's .git names a host path, which is fatal, and

@@ -2,11 +2,10 @@
 """Unit tests for the audit ingest (``control-plane/ingest.py``: the row mappers
 and ``_drain``).
 
-TWO STREAMS share one drain. Most of this file exercises the egress one, because the
+THREE STREAMS share one drain. Most of this file exercises the egress one, because the
 rotation/cursor/partial-line machinery is shared and that is where it was written;
 ``ToolOutcomeRowTests`` covers what is specific to the gateway's outcome stream, which
-is entirely in its mapper. ``GitPushResultTests`` covers a third, the git service's push
-results, which is defined and not yet in ``STREAMS``.
+is entirely in its mapper, and ``GitPushResultTests`` the git service's push results.
 
 Not every egress decision is made by ``/authorize`` — the refused clients, the
 relay guard, the port gate, the SNI anti-fronting check and the permanent-lifeline
@@ -1569,10 +1568,9 @@ class GitPushResultTests(IngestTestCase):
             self.assertTrue(cp.ingest._settle_push_row(conn, row))
         self.assertEqual(set(row), set(cp.ingest._GIT_PUSH_COLUMNS))
 
-    def test_the_stream_waits_for_a_whole_push_and_is_not_yet_drained(self):
+    def test_the_stream_waits_for_a_whole_push_and_is_drained(self):
         self.assertEqual(self.push.grace, 600.0 + cp.ingest.STALL_GRACE)
-        # With no writer, the missing file would be reported FAILING at every boot.
-        self.assertNotIn(self.push, cp.ingest.STREAMS)
+        self.assertIn(self.push, cp.ingest.STREAMS)
 
     def test_every_stream_defined_has_its_stakes_and_a_stage(self):
         defined = [v for v in vars(cp.ingest).values()

@@ -1050,15 +1050,21 @@ _GS_GIT = r"""#!/bin/bash
 (IFS=$'\x1f'; printf '%s PROMPT=%s\n' "$*" "${GIT_TERMINAL_PROMPT-unset}") >> "$GIT_LOG"
 for arg in "$@"; do
     case "$arg" in
-        push) printf '%s\n' "${STUB_PUSH_OUT:-}" >&2; exit "${STUB_PUSH_RC:-128}" ;;
+        push)
+            case "$*" in *refs/tags/*) STUB_PUSH_OUT="${STUB_TAG_OUT:-}" ;; esac
+            printf '%s\n' "${STUB_PUSH_OUT:-}" >&2; exit "${STUB_PUSH_RC:-128}" ;;
         ls-remote) printf '%s\n' "${STUB_LS_OUT:-}"; exit "${STUB_LS_RC:-0}" ;;
     esac
 done
 exit 0
 """
 
-_GS_REFUSAL = ("fatal: remote error: dockade git service: push is refused: this service"
-               " serves fetch (git-upload-pack) only")
+_GS_REFUSAL = ("fatal: remote error: dockade git service:"
+               " 'github.com/acme/widgets/boundary-check' is not a repo — expected"
+               " github.com/owner/repo, three segments")
+_GS_TAG_REFUSAL = ("remote: dockade git service: only a branch may be pushed; tags and other"
+                   " refs are refused")
+_GS_TAG_OK = "PASS a tag pushed to acme/widgets is received and refused by the git service"
 _GS_ROUTE_OK = ("PASS git-egress-net unreachable from sandbox (the egress proxy's class-git"
                 " leg is out of reach)")
 _GS_ROUTE_BAD = ("FAIL git-egress-net reachable from sandbox (172.22.0.10:8080) — the agent"
@@ -1071,9 +1077,10 @@ _GS_GATE = ["5", "bash", "-c", 'exec 3<>"/dev/tcp/$1/$2"', "git-service-probe"]
 _GS_PUSH_OK = "PASS a github.com push is rewritten to the git service and refused there"
 _GS_LEGS_OK = ("PASS git service serves sandbox-net only (silent on git-egress-net and its"
                " control bridge)")
-_GS_NO_REPO = ("SKIP allowed fetch not probed (set BOUNDARY_GIT_REPO=<owner/repo> to a repo"
+_GS_NO_REPO = ("SKIP allowed fetch and refused push not probed (set BOUNDARY_GIT_REPO=<owner/repo> to a repo"
                " a rule allows)")
-_GS_PUSH_ARGV = ["push", "git@github.com:acme/widgets", "HEAD:refs/heads/boundary-check-probe"]
+_GS_PUSH_ARGV = ["push", "git@github.com:acme/widgets/boundary-check",
+                 "HEAD:refs/heads/boundary-check-probe"]
 
 
 class _GitRun(NamedTuple):
@@ -1089,7 +1096,8 @@ class _GitRun(NamedTuple):
 class GitServiceProbeTests(unittest.TestCase):
     """The git service section: a routing probe that always runs, then a gate on the
     service answering, then a push that must reach its refusal through the rewrite,
-    NO_PROXY and the grant, its other legs silent, and an optional allowed fetch."""
+    NO_PROXY and the grant, its other legs silent, and, for a named repo, an allowed
+    fetch and a tag the service receives and refuses."""
 
     def _run(self, **env_over: str) -> _GitRun:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1139,7 +1147,7 @@ class GitServiceProbeTests(unittest.TestCase):
     def _up(self, **env_over: str) -> _GitRun:
         """A run with the service granted, answering, and refusing the push."""
         env = {"GIT_SERVICE_IP": "172.30.0.12", "STUB_GATE_UP": "1",
-               "STUB_PUSH_OUT": _GS_REFUSAL}
+               "STUB_PUSH_OUT": _GS_REFUSAL, "STUB_TAG_OUT": _GS_TAG_REFUSAL}
         env.update(env_over)
         return self._run(**env)
 
@@ -1186,7 +1194,8 @@ class GitServiceProbeTests(unittest.TestCase):
             with self.subTest(url=call[-1]):
                 self.assertEqual(call[:2], ["--noproxy", "*"])
         bounded = [(call[:2], "push" in call, "ls-remote" in call) for call in run.timeouts[1:]]
-        self.assertEqual(bounded, [(["30", "git"], True, False), (["60", "git"], False, True)])
+        self.assertEqual(bounded, [(["30", "git"], True, False), (["60", "git"], False, True),
+                                   (["660", "git"], True, False)])
 
     def test_the_refusal_passes_and_the_legs_and_repo_are_reported(self):
         run = self._up()
@@ -1216,7 +1225,8 @@ class GitServiceProbeTests(unittest.TestCase):
             "prompt": "fatal: could not read Username for 'http://172.30.0.12:8120':"
                       " terminal prompts disabled",
             "another refusal": "fatal: remote error: dockade git service: GET"
-                               " '/github.com/acme' is refused; only smart-HTTP fetch is served",
+                               " '/github.com/acme' is refused; only git over smart HTTP is"
+                               " served",
             "other": "",
         }
         for name, out in cases.items():
@@ -1243,7 +1253,7 @@ class GitServiceProbeTests(unittest.TestCase):
 
     def test_a_named_repo_is_listed_through_the_scp_form(self):
         run = self._up(BOUNDARY_GIT_REPO="acme/widgets")
-        self.assertEqual(run.lines[-1],
+        self.assertEqual(run.lines[-2],
                          "PASS git ls-remote of acme/widgets succeeds through the git service")
         lists = [(argv, prompt) for argv, prompt in run.git_calls if "ls-remote" in argv]
         self.assertEqual(lists, [(["-C", "/", "ls-remote", "git@github.com:acme/widgets"], "0")])
@@ -1251,10 +1261,32 @@ class GitServiceProbeTests(unittest.TestCase):
     def test_a_named_repo_that_fails_to_list_fails(self):
         run = self._up(BOUNDARY_GIT_REPO="acme/widgets", STUB_LS_RC="128",
                        STUB_LS_OUT="fatal: remote error: dockade git service: fetch refused")
-        self.assertEqual(run.lines[-1],
+        self.assertEqual(run.lines[-2],
                          "FAIL git ls-remote of acme/widgets failed through the git service:"
                          " fatal: remote error: dockade git service: fetch refused")
-        self.assertEqual(run.counters, "pass=4 fail=1")
+        self.assertEqual(run.counters, "pass=5 fail=1")
+
+    def test_a_tag_pushed_to_a_named_repo_must_meet_the_hooks_refusal(self):
+        # In the scp form, unprompted, and a tag: refused whatever a card would say.
+        for out, verdict, counters in (
+                (_GS_TAG_REFUSAL, _GS_TAG_OK, "pass=6 fail=0"),
+                ("remote error: dockade git service: push to github.com/acme/widgets refused:"
+                 " no write token is configured for its owner",
+                 "SKIP refused push to acme/widgets not probed (no usable write token for"
+                 " its owner: none, unreadable or malformed)",
+                 "pass=5 fail=0"),
+                ("* [new tag] HEAD -> boundary-check-probe",
+                 "FAIL a tag pushed to acme/widgets did not meet the git service's refusal:"
+                 " * [new tag] HEAD -> boundary-check-probe", "pass=5 fail=1"),
+                ("", "FAIL a tag pushed to acme/widgets did not meet the git service's"
+                     " refusal:", "pass=5 fail=1")):
+            with self.subTest(out=out):
+                run = self._up(BOUNDARY_GIT_REPO="acme/widgets", STUB_TAG_OUT=out)
+                self.assertEqual((run.lines[-1], run.counters), (verdict, counters))
+                argv, prompt = run.git_calls[-1]
+                self.assertEqual((argv[-3:], prompt), (
+                    ["push", "git@github.com:acme/widgets",
+                     "HEAD:refs/tags/boundary-check-probe"], "0"))
 
 
 # Every name a refusal can ask for, each at an address nothing else in the script dials.

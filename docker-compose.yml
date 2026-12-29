@@ -246,6 +246,15 @@ volumes:
   # rotate on independent schedules.
   tool-audit:
     name: dockade-tool-audit
+  # How each allowed git push ended upstream, which only the git service sees. Its own
+  # volume, for `tool-audit`'s reason.
+  git-audit:
+    name: dockade-git-audit
+  # The git service's mirrors of the repos pushed to, and the pushes being received,
+  # mounted by nothing else. A cache: removed, the next push fetches its repo again. It
+  # holds private repos' contents, and is outside `make backup`.
+  git-mirror:
+    name: dockade-git-mirror
   # What each tool call RETURNED, the bodies, written by the gateway and mounted by
   # nothing else (tool-gateway/outcomes.py). Not `tool-audit`, which the control plane
   # mounts: response bodies must not reach the crown jewel's container. The exception
@@ -515,6 +524,8 @@ services:
       # knowable only to the gateway — the claim row is written before the call runs,
       # so the authority cannot witness the result of what it authorised.
       - tool-audit:/var/log/tool-gateway:ro
+      # The git service's push results, READ-ONLY, for the same reason.
+      - git-audit:/var/log/git-service:ro
     # /healthz on the AUTHORIZE listener (8091), which is the one the proxy's
     # service_healthy gate is actually about. Probed over loopback, which reaches it
     # because that listener binds the wildcard and OnlyFrom admits loopback. It is
@@ -822,9 +833,9 @@ services:
       net.ipv4.ip_forward: "0"
 
   # ── Git service (GOVERNED data-plane tool) ──────────────────────────────────
-  # A fetch-only smart-HTTP pass-through: serves git-upload-pack for github.com repos
-  # to the sandbox, asks the control plane per repo, and fetches through the egress
-  # proxy as client class `git`. See proxies/git/DESIGN.md, and DESIGN.md, "Git service
+  # Git over smart HTTP for github.com repos, served to the sandbox: it asks the control
+  # plane per repo for a fetch and per push for a push, and reaches GitHub through the
+  # egress proxy as client class `git`. See proxies/git/DESIGN.md, and DESIGN.md, "Git service
   # — the governed git path".
   #
   # TRIPLE-HOMED, as the gateway is, and with the same asymmetry: served on one leg,
@@ -844,7 +855,7 @@ services:
       # it; below the pool, so its traffic is never the agent's class.
       sandbox-net:
         ipv4_address: 172.30.0.12
-      # Dialled OUT to the control plane's /git/authorize; .2 is the control plane.
+      # Dialled OUT to the control plane's /git/authorize and /git/push; .2 is the control plane.
       git-authorize-net:
         ipv4_address: 172.23.0.3
       # Dialled OUT to the egress proxy, which decides this leg as class `git`.
@@ -863,7 +874,8 @@ services:
     # user's, mode 0600. `:-`, never `:?`; the Makefile exports the real ids.
     user: "${DOCKADE_UID:-1000}:${DOCKADE_GID:-1000}"
     volumes:
-      # Read tokens, one `<owner>.read` per owner, READ-ONLY and this service's alone.
+      # An owner's tokens, `<owner>.read` and, to push, `<owner>.write`, READ-ONLY and
+      # this service's alone.
       # The long form, so a missing directory fails the start rather than being made
       # by dockerd as root; `make` makes it, or under an age store refuses until its
       # tmpfs is unlocked (git-secrets-dir). The fallback is an absent ABSOLUTE path,
@@ -874,10 +886,14 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # The push result stream: this service writes it, the control plane drains it.
+      - git-audit:/var/log/git-service
+      # The mirrors and the pushes being received (see `git-mirror` above).
+      - git-mirror:/var/lib/git-service
     # Which unlocked tmpfs generation this container holds (see tool-gateway above).
     labels:
       dockade.secrets-epoch: "${DOCKADE_SECRETS_EPOCH:-}"
-    # Writes nothing: its record is stdout and the control plane's audit.
+    # Writes to its two volumes alone.
     read_only: true
     tmpfs:
       - /tmp
@@ -895,8 +911,10 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
-    # See egress-proxy for the rationale. Request bodies are held whole, up to
-    # GIT_BODY_MAX each and GIT_CONCURRENCY_MAX at once; answers stream.
+    # See egress-proxy for the rationale. A fetch's request bodies are held whole, up to
+    # GIT_BODY_MAX each and GIT_CONCURRENCY_MAX at once; answers stream. A push's body
+    # goes to disk, and what its git processes may hold is bounded in push.py (`_env`)
+    # and by GIT_PUSH_CONCURRENCY_MAX.
     mem_limit: 512m
     memswap_limit: 512m
     pids_limit: 128

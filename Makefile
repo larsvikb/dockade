@@ -76,7 +76,7 @@ export MCP_SECRETS
 # epoch `secrets-unlock` wrote into the tmpfs to `up`'s containers.
 DOCKADE_SECRETS_EPOCH = $(shell [ -d "$(SECRETS_STORE)" ] && [ -r "$(MCP_SECRETS)/.dockade-epoch" ] && cat "$(MCP_SECRETS)/.dockade-epoch" || true)
 export DOCKADE_SECRETS_EPOCH
-# The git service's tokens, `<owner>.read` and, for when push is built, `<owner>.write`,
+# The git service's tokens, `<owner>.read` and, to push, `<owner>.write`,
 # outside this repo for MCP_SECRETS's reason. Bind-mounted read-only into the git service
 # alone, so EXPORTED for compose, whose fallback is an absent absolute path.
 # Under $(SECRETS_STORE) they rest encrypted in its git/ and this is a tmpfs of its own,
@@ -212,6 +212,8 @@ REFFILES := $(SCRIPTS) \
             antigravity-sandbox/dotfiles/.bashrc.tier \
             proxies/egress/addon.py \
             proxies/git/app.py \
+            proxies/git/push.py \
+            proxies/git/shared.py \
             control-plane/app.py \
             control-plane/env_numbers.py \
             control-plane/store.py \
@@ -1728,7 +1730,7 @@ opencode: ## Launch a tier-2 (opencode + local LLM, no egress) sandbox (WORKSPAC
 agy: ## Launch a tier-1 (Antigravity agy, governed egress) sandbox (WORKSPACE=/path)
 	./run-antigravity-sandbox.sh "$(WORKSPACE)"
 
-boundary: ## Run boundary-check.sh in a running sandbox (SANDBOX=<container name>, default claude-sandbox; GIT_REPO=<owner/repo> a rule allows, to probe a fetch through the git service)
+boundary: ## Run boundary-check.sh in a running sandbox (SANDBOX=<container name>, default claude-sandbox; GIT_REPO=<owner/repo> a rule allows, to probe a fetch and a refused push through the git service)
 	docker exec -it --user sandbox $(if $(GIT_REPO),-e BOUNDARY_GIT_REPO="$(GIT_REPO)") "$(SANDBOX)" /usr/local/bin/boundary-check.sh
 
 check-boundary: up ## Stand the infra up and assert containment from inside a throwaway tier-1 sandbox (what CI runs)
@@ -1901,8 +1903,8 @@ check("172.27.0.2", 8092, "dropped",
       "tool bridge unreachable at its own address - the proxy cannot spend an "
       "approved ask")
 # The git service's bridge, probed the same two ways: a bypassed relay guard must
-# not reach /git/authorize, which raises repo cards and can pin workers under the
-# shared hold caps.
+# not reach /git/authorize or /git/push, which raise repo and push cards and can pin
+# workers under the shared hold caps.
 check("control-plane", 8093, "refused",
       "git bridge is not served on the authorize-net address")
 check("172.23.0.2", 8091, "dropped",

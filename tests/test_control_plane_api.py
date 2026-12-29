@@ -13636,21 +13636,31 @@ class ListenerSeparationTests(unittest.TestCase):
     def test_a_pinned_management_address_is_accepted(self):
         self._check(manage_bind="172.31.0.2")
 
+    def test_a_concrete_ipv6_address_is_accepted_for_each_one_address_bind(self):
+        # The wildcard check refuses the unspecified address, not IPv6.
+        self._check(manage_bind="fd00::2")
+        self._check(manage_bind="172.31.0.2", tool_bind="fd00::2")
+        self._check(manage_bind="172.31.0.2", git_bind="fd00::2")
+
     def test_a_wildcard_tool_bind_is_refused(self):
         # The gateway's bridge carries the claim endpoint, which releases an approved
         # call. On the wildcard it would answer on authorize-net too, where the
         # egress proxy could spend an approval the agent is coming back for — the
         # lateral edge between two enforcers that the second bridge exists to prevent.
-        for spelling in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+        for spelling in ("0.0.0.0", "::", "*", "", "::0", "0:0:0:0:0:0:0:0"):  # noqa: S104
             with self.assertRaises(SystemExit, msg=spelling) as caught:
                 self._check(manage_bind="172.31.0.2", tool_bind=spelling)
-            self.assertIn("CONTROL_TOOL_BIND", str(caught.exception), spelling)
+            msg = str(caught.exception)
+            self.assertIn("CONTROL_TOOL_BIND", msg, spelling)
+            self.assertIn("is a wildcard", msg, spelling)
 
     def test_a_wildcard_git_bind_is_refused(self):
-        for spelling in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+        for spelling in ("0.0.0.0", "::", "*", "", "::0", "0:0:0:0:0:0:0:0"):  # noqa: S104
             with self.assertRaises(SystemExit, msg=spelling) as caught:
                 self._check(manage_bind="172.31.0.2", git_bind=spelling)
-            self.assertIn("CONTROL_GIT_BIND", str(caught.exception), spelling)
+            msg = str(caught.exception)
+            self.assertIn("CONTROL_GIT_BIND", msg, spelling)
+            self.assertIn("is a wildcard", msg, spelling)
 
     def test_a_tool_bind_on_another_enforcers_network_is_refused(self):
         # The spelling a wildcard check misses, and the whole reason the assertion
@@ -13742,7 +13752,7 @@ class ListenerSeparationTests(unittest.TestCase):
                                   f"IP address", str(caught.exception))
 
     def test_the_authorize_bind_may_be_any_wildcard_or_an_address(self):
-        for bind in ("0.0.0.0", "::", "*", "", "172.29.0.2", "fd00::2"):  # noqa: S104
+        for bind in ("0.0.0.0", "::", "*", "", "::0", "172.29.0.2", "fd00::2"):  # noqa: S104
             with self.subTest(bind=bind):
                 self._check(manage_bind="172.31.0.2", authorize_bind=bind)
 
@@ -13761,13 +13771,16 @@ class ListenerSeparationTests(unittest.TestCase):
                 self._check(manage_bind="172.31.0.2", git_port=port)
 
     def test_every_wildcard_spelling_is_refused(self):
-        # All four reach every interface, authorize-net included. Listing them
-        # explicitly beats a substring test, which would also reject a legitimate
-        # address that merely contains one of these.
-        for spelling in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+        # Each reaches every interface, authorize-net included. Listing the
+        # non-address spellings explicitly beats a substring test, which would also
+        # reject a legitimate address that merely contains one of them; _is_wildcard
+        # catches the unspecified address however it is spelled.
+        for spelling in ("0.0.0.0", "::", "*", "", "::0", "0:0:0:0:0:0:0:0"):  # noqa: S104
             with self.assertRaises(SystemExit, msg=spelling) as caught:
                 self._check(manage_bind=spelling)
-            self.assertIn("CONTROL_MANAGE_BIND", str(caught.exception), spelling)
+            msg = str(caught.exception)
+            self.assertIn("CONTROL_MANAGE_BIND", msg, spelling)
+            self.assertIn("is a wildcard", msg, spelling)
 
     def test_the_two_listeners_may_not_be_the_same_socket(self):
         # Same address AND same port means one listener serving both apps' worth

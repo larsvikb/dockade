@@ -162,9 +162,11 @@ GIT_BIND = os.environ.get("CONTROL_GIT_BIND", "127.0.0.1")
 GIT_PORT = env_numbers.count(
     "CONTROL_GIT_PORT", "8093",
     "The git service dials this port.", low=1, high=65535)
-#: Every spelling of "listen on every interface", including the empty string, which
-#: uvicorn treats as one. Listed rather than substring-matched: a substring test
-#: would also reject a legitimate address that happens to contain one of these.
+#: Spellings of "listen on every interface" refused as written, including the empty
+#: string, which uvicorn treats as one. Listed rather than substring-matched: a
+#: substring test would also reject a legitimate address that happens to contain one
+#: of these. ``_is_wildcard`` also catches any other spelling of the unspecified
+#: address (such as ``::0`` or ``0:0:0:0:0:0:0:0``).
 _WILDCARDS = ("", "0.0.0.0", "::", "*")  # noqa: S104
 #: Where the tool bridge must NOT be served, as CIDRs. A wildcard is one way to put
 #: the claim endpoint on authorize-net; binding that network's address outright is
@@ -573,6 +575,17 @@ def _manage_admitted() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, .
     return (*_manage_from_nets(), ipaddress.ip_network(_manage_address()))
 
 
+def _is_wildcard(bind: str) -> bool:
+    """Whether ``bind`` asks to listen on every interface: a listed spelling in
+    ``_WILDCARDS``, or an IP address whose ``is_unspecified`` is true."""
+    if bind in _WILDCARDS:
+        return True
+    try:
+        return ipaddress.ip_address(bind).is_unspecified
+    except ValueError:
+        return False
+
+
 def _bind_address(var: str, bind: str, instead: str,
                   ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     """``bind`` as the address the guards test (``var`` names it for the error, and
@@ -606,21 +619,21 @@ def _assert_listeners_separated() -> None:
     address on an enforcer's network, and a shared port. Every one-address bind gets
     all three checks. A bind that is a name, which the address check cannot read, is
     refused on every listener, the authorize one included."""
-    if MANAGE_BIND in _WILDCARDS:
+    if _is_wildcard(MANAGE_BIND):
         raise SystemExit(
             f"control-plane: CONTROL_MANAGE_BIND={MANAGE_BIND!r} is a wildcard, "
             f"which would serve the management API (including "
             f"/approvals/{{id}}/resolve) on authorize-net, where the egress proxy "
             f"can reach it. Bind the control-net address instead. Refusing to "
             f"start (fail closed).")
-    if TOOL_BIND in _WILDCARDS:
+    if _is_wildcard(TOOL_BIND):
         raise SystemExit(
             f"control-plane: CONTROL_TOOL_BIND={TOOL_BIND!r} is a wildcard, which "
             f"would serve the gateway's bridge (including the claim endpoint that "
             f"releases an approved call) on authorize-net, where the egress proxy "
             f"can reach it — a lateral edge between enforcers. Bind the "
             f"tool-authorize-net address instead. Refusing to start (fail closed).")
-    if GIT_BIND in _WILDCARDS:
+    if _is_wildcard(GIT_BIND):
         raise SystemExit(
             f"control-plane: CONTROL_GIT_BIND={GIT_BIND!r} is a wildcard, which "
             f"would serve the git service's bridge on another network — a lateral "
@@ -632,7 +645,7 @@ def _assert_listeners_separated() -> None:
                                  "the tool-authorize-net address")
     git_address = _bind_address("CONTROL_GIT_BIND", GIT_BIND,
                                 "the git-authorize-net address")
-    if AUTHORIZE_BIND not in _WILDCARDS:
+    if not _is_wildcard(AUTHORIZE_BIND):
         # Not the authorize-net address: compose's healthcheck probes loopback.
         _bind_address("CONTROL_AUTHORIZE_BIND", AUTHORIZE_BIND, "the wildcard 0.0.0.0")
     # The same mistake spelled as an address on an enforcer's network, which a

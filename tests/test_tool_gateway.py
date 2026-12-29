@@ -57,11 +57,11 @@ class BindGuardTests(unittest.TestCase):
     def test_a_wildcard_bind_is_refused(self):
         # A wildcard serves the agent-facing MCP endpoint on mcp-net too, where the
         # server containers live. Each of those holds a write-capable credential.
-        for wildcard in ("0.0.0.0", "::", "*", ""):  # noqa: S104
+        for wildcard in ("0.0.0.0", "::", "*", "", "::0", "0:0:0:0:0:0:0:0"):  # noqa: S104
             with self.subTest(bind=wildcard):
                 with self.assertRaises(SystemExit) as caught:
                     self._guard({"GATEWAY_AGENT_BIND": wildcard})
-                self.assertIn("wildcard", str(caught.exception))
+                self.assertIn("is a wildcard", str(caught.exception))
 
     def test_an_address_on_mcp_net_is_refused(self):
         # The OTHER spelling, and the one a wildcard test misses. This is the exact

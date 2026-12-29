@@ -79,9 +79,11 @@ AGENT_PORT = gateway_settings.count(
     "The sandbox dials this port, and 0 would bind one it cannot know.",
     low=1, high=65535)
 
-#: Spellings of "every interface" that uvicorn treats as one. Listed rather than
+#: Spellings of "every interface" refused as written. Listed rather than
 #: substring-matched, for the reason control-plane/app.py lists them: a substring
-#: test calls a legitimate address containing "::" a wildcard.
+#: test calls a legitimate address containing "::" a wildcard. ``_is_wildcard`` also
+#: catches any other spelling of the unspecified address (such as ``::0`` or
+#: ``0:0:0:0:0:0:0:0``).
 _WILDCARDS = ("", "0.0.0.0", "::", "*")  # noqa: S104
 
 #: Networks the agent-facing listener must never be served on. Defaults mirror
@@ -126,6 +128,17 @@ def _forbidden_nets() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ..
     return tuple(nets)
 
 
+def _is_wildcard(bind: str) -> bool:
+    """Whether ``bind`` asks to listen on every interface: a listed spelling in
+    ``_WILDCARDS``, or an IP address whose ``is_unspecified`` is true."""
+    if bind in _WILDCARDS:
+        return True
+    try:
+        return ipaddress.ip_address(bind).is_unspecified
+    except ValueError:
+        return False
+
+
 def _agent_address() -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     """``GATEWAY_AGENT_BIND`` as the address the guards test.
 
@@ -152,7 +165,7 @@ def _assert_bind_is_agent_facing_only() -> None:
     between the two.) Both end with a server container able to reach the
     agent-facing endpoint, and nothing downstream can detect either: the agent's own
     calls keep working and every healthcheck stays green."""
-    if AGENT_BIND in _WILDCARDS:
+    if _is_wildcard(AGENT_BIND):
         raise SystemExit(
             f"tool-gateway: GATEWAY_AGENT_BIND={AGENT_BIND!r} is a wildcard, which "
             f"would serve the agent-facing MCP endpoint on mcp-net, where the server "

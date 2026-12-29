@@ -40,6 +40,11 @@ def env_names:
   | ($doc | getpath($p) | keys_unsorted[]) as $k
   | ($p + [$k] | shown) + "\t" + ($k | clean);
 
+# Each top-level key the file sets that is on the spec credential_keys, in every
+# document that is an object.
+def credential_keys($spec):
+  .[] | objects | keys_unsorted[] | select(IN(($spec.credential_keys // [])[]));
+
 # The first reason to refuse the file, or nothing.
 def refusal($spec):
   if length != 1 or (.[0] | type) != "object" then "it is not exactly one JSON object"
@@ -97,6 +102,8 @@ def merged($spec; $b; $o):
 #     hooks, one list per event).
 #   "dropped": top-level key -> the route to use instead. Such a key is left out,
 #     with a warning naming the route.
+#   "credential_keys": top-level keys whose value is a command that supplies a
+#     credential. Such a key is merged, with a warning. Absent means none.
 # Every other object merges key by key, and anything else the operator sets wins,
 # an array outside the lists included.
 #
@@ -113,8 +120,8 @@ def merged($spec; $b; $o):
 # sibling's install caught half way leaves it; and a write that fails.
 #
 # Every env or environment object in a file that parses, refused or not, has its
-# names checked against credential-names.sh, since the file is in the sandbox
-# either way.
+# names checked against credential-names.sh, and its top-level keys against the
+# spec's credential_keys, since the file is in the sandbox either way.
 merge_operator_settings() {
     local src="$1" dest="$2" spec="$3" docs baked merged problem kept tmp path name key route
     [[ -e "$src" || -L "$src" ]] || return 0
@@ -136,6 +143,10 @@ merge_operator_settings() {
         credential_shaped_name "$name" || continue
         echo "WARNING: $src sets $path, a name that looks like a credential. Every session in this sandbox can read it, and a write-capable credential must never be in the sandbox." >&2
     done < <(jq -r "$_OPERATOR_SETTINGS_JQ"' env_names' <<<"$docs")
+    # Quiet: rules that cannot be read are the refusal below's to report.
+    while IFS= read -r key; do
+        echo "WARNING: $src sets $key, a command that supplies a credential. This tier's vendor credential comes from the CLI's session login, never an injected API key, and a write-capable credential must never be in the sandbox." >&2
+    done < <(jq -r --argjson spec "$spec" "$_OPERATOR_SETTINGS_JQ"' credential_keys($spec)' <<<"$docs" 2>/dev/null)
 
     problem="$(jq -r --argjson spec "$spec" "$_OPERATOR_SETTINGS_JQ"' refusal($spec)' <<<"$docs" 2>/dev/null)" \
         || problem="the merge rules could not be read"

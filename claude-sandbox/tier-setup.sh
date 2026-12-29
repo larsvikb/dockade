@@ -488,7 +488,10 @@ install -m 0644 /etc/claude-code/user-settings.json "$CONFIG_DIR/settings.json"
 # it is per machine, so every sibling merges the same file. The permission lists
 # and each hook event's list only grow, so the template's entries stay. The plugin
 # keys are dropped, since they would bypass the host's allowlist and the launch
-# settings root installs above.
+# settings root installs above. The credential keys are Claude Code's top-level
+# settings whose value is a command run to get or refresh a credential or auth
+# headers, from its settings reference (code.claude.com/docs/en/settings-reference),
+# which names proxyAuthHelper without an entry of its own; they warn and are kept.
 OPERATOR_SETTINGS_SPEC='{
   "lists": [["permissions", "allow"], ["permissions", "deny"], ["permissions", "ask"],
             ["permissions", "additionalDirectories"]],
@@ -496,7 +499,10 @@ OPERATOR_SETTINGS_SPEC='{
   "dropped": {
     "enabledPlugins": "~/.config/dockade/claude/plugins on the host",
     "extraKnownMarketplaces": "~/.config/dockade/claude/marketplaces on the host"
-  }
+  },
+  "credential_keys": ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
+                      "customHeadersHelper", "gcpAuthRefresh", "otelHeadersHelper",
+                      "proxyAuthHelper"]
 }'
 # shellcheck source=sandbox-common/operator-settings.sh
 source /usr/local/lib/dockade/operator-settings.sh

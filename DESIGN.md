@@ -799,8 +799,11 @@ alternative it replaces is editing the repo, which ships the change to everyone.
   or `environment` object in the settings), a name that looks like a credential
   draws a warning naming it, from one shared name list
   (`sandbox-common/credential-names.sh`). A warning, because a name heuristic
-  cannot be trusted to block a launch. The invariant it points at stands:
-  write-capable credentials never live in the sandbox (`AGENTS.md`).
+  cannot be trusted to block a launch. A settings key whose value is a command that
+  supplies a credential, listed per tier in its spec (Claude's `apiKeyHelper`),
+  warns and is kept too. It is not dropped as the plugin keys are: a dropped key's
+  warning names the route to use instead, and these have none. The invariant both
+  point at stands: write-capable credentials never live in the sandbox (`AGENTS.md`).
 - **Readable by the agent, and paid for in context.** Instructions exist to be read,
   and the settings are a file in the sandbox too, so nothing secret belongs in
   either (nor in the overlay build context, `ENV`, or `ARG`, which are readable in

@@ -103,7 +103,10 @@ class SpecTests(unittest.TestCase):
                       ["permissions", "ask"], ["permissions", "additionalDirectories"]],
             "list_maps": [["hooks"]],
             "dropped": {"enabledPlugins": "~/.config/dockade/claude/plugins on the host",
-                        "extraKnownMarketplaces": "~/.config/dockade/claude/marketplaces on the host"}})
+                        "extraKnownMarketplaces": "~/.config/dockade/claude/marketplaces on the host"},
+            "credential_keys": ["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
+                                "customHeadersHelper", "gcpAuthRefresh",
+                                "otelHeadersHelper", "proxyAuthHelper"]})
         self.assertEqual(_spec("opencode-sandbox"),
                          {"lists": [], "list_maps": [], "dropped": {}})
         self.assertEqual(_spec("antigravity-sandbox"), {
@@ -208,6 +211,23 @@ class ClaudeMergeTests(_Merge):
         self.assertTrue(warnings[0].startswith(f"WARNING: {self.src} sets env.GITHUB_TOKEN, "),
                         warnings[0])
         self.assertIn("write-capable credential must never be in the sandbox", warnings[0])
+
+    def test_each_credential_command_key_warns_once_and_is_kept(self):
+        for key in ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport",
+                    "customHeadersHelper", "gcpAuthRefresh", "otelHeadersHelper",
+                    "proxyAuthHelper"):
+            with self.subTest(key=key):
+                doc, proc = self.merged({key: "echo sk"})
+                self.assertEqual(doc[key], "echo sk")
+                self.assertEqual(proc.stderr, (
+                    f"WARNING: {self.src} sets {key}, a command that supplies a credential. "
+                    "This tier's vendor credential comes from the CLI's session login, never "
+                    "an injected API key, and a write-capable credential must never be in the "
+                    "sandbox.\n"))
+
+    def test_a_credential_command_name_below_the_top_level_never_warns(self):
+        _, proc = self.merged({"statusLine": {"apiKeyHelper": "echo sk"}})
+        self.assertEqual(proc.stderr, "")
 
     def test_a_baked_credential_name_never_warns(self):
         self.dest.write_text(json.dumps(self.before | {"env": {"SOME_TOKEN": "baked"}}))
@@ -364,25 +384,42 @@ class RefusalTests(_Merge):
     def test_rules_that_cannot_be_read_refuse_the_merge(self):
         self.operator({"model": "opus"})
         self.spec = "not json"
-        self.assertRefused(self.merge(), f"{self.src}: the merge rules could not be read")
+        proc = self.merge()
+        self.assertRefused(proc, f"{self.src}: the merge rules could not be read")
+        # The one warning is all of it: no error of jq's own beside it.
+        self.assertEqual(proc.stderr.splitlines(), self.warnings(proc))
 
     def test_a_refused_file_still_warns_on_its_credential_names(self):
-        self.operator({"permissions": None, "env": {"GITHUB_TOKEN": "x"},
+        self.operator({"permissions": None, "apiKeyHelper": "echo sk",
+                       "env": {"GITHUB_TOKEN": "x"},
                        "enabledPlugins": {"env": {"NPM_TOKEN": "y"}}})
         proc = self.merge()
         self.assertEqual(proc.stdout, _WENT_ON)
         self.assertEqual(self.dest.read_bytes(), self.before)
         warnings = self.warnings(proc)
-        self.assertEqual(len(warnings), 3, warnings)
+        self.assertEqual(len(warnings), 4, warnings)
         self.assertIn(" sets env.GITHUB_TOKEN, ", warnings[0])
         self.assertIn(" sets enabledPlugins.env.NPM_TOKEN, ", warnings[1])
-        self.assertIn("permissions is not an object", warnings[2])
+        self.assertIn(" sets apiKeyHelper, ", warnings[2])
+        self.assertIn("permissions is not an object", warnings[3])
         # One that parses as two documents is checked whole.
-        self.src.write_text('{"env": {"A_SECRET": 1}} {"env": {"B_KEY": 2}}')
+        self.src.write_text('{"env": {"A_SECRET": 1}} {"env": {"B_KEY": 2}, "awsAuthRefresh": "x"}')
         warnings = self.warnings(self.merge())
-        self.assertEqual(len(warnings), 3, warnings)
+        self.assertEqual(len(warnings), 4, warnings)
         self.assertIn(" sets env.A_SECRET, ", warnings[0])
         self.assertIn(" sets env.B_KEY, ", warnings[1])
+        self.assertIn(" sets awsAuthRefresh, ", warnings[2])
+        self.assertIn("it is not exactly one JSON object", warnings[3])
+        self.assertEqual(self.dest.read_bytes(), self.before)
+
+    def test_a_document_with_no_keys_does_not_hide_a_credential_command_after_it(self):
+        # A scalar: jq lists an array's indices as keys without an error.
+        self.src.write_text('1 {"apiKeyHelper": "echo sk"}')
+        warnings = self.warnings(self.merge())
+        self.assertEqual(len(warnings), 2, warnings)
+        self.assertIn(" sets apiKeyHelper, ", warnings[0])
+        self.assertIn("it is not exactly one JSON object", warnings[1])
+        self.assertEqual(self.dest.read_bytes(), self.before)
 
 
 @unittest.skipUnless((_BASH and _JQ) or _STRICT, "bash or jq is not installed")

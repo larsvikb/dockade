@@ -96,7 +96,7 @@ is caught and can be skipped, and the item says how.
   `git@github.com:` and `ssh://git@github.com/` remote to that service, so `git
   remote -v` shows its `http://` address rather than the real remote. Skipping the
   rewrite (another spelling of the host, `-c`, `GIT_CONFIG_NOSYSTEM=1`) leaves
-  github.com to the egress proxy's own rules. A fetch, pull or clone of a repo
+  github.com to the egress proxy's own rules (unless bypassed by `NO_PROXY`, below). A fetch, pull or clone of a repo
   can wait on an approval for the repo and then one for github.com, so give that
   `run_command` call several minutes. Your CLI's own fetch when it creates a
   worktree gives up after a few seconds and uses the cached ref, but can leave a
@@ -117,8 +117,20 @@ is caught and can be skipped, and the item says how.
 - **`gh` is not installed**, deliberately — it will not run without a token, and
   no write-capable credential lives in this container. To read a repo, fetch or
   clone it with git, through the git service. GitHub's own hosts are held like any
-  unknown host: a page, a raw file, the API, a release download, or a package
+  unknown host, except where `NO_PROXY` bypasses `github.com` (below): a page, a raw file, the API, a release download, or a package
   hosted on GitHub (an npm `github:` dependency).
+- *paved road* — **Direct `github.com` requests bypass the egress proxy via `NO_PROXY`
+  / `no_proxy`.** The launcher adds `github.com` so `agy`'s own startup request does
+  not raise an approval card on every conversation and subagent start; this is noise
+  reduction, not containment (the firewall still drops direct outbound connections).
+  `git-service` fetches and pushes via `/etc/gitconfig` and `raw.githubusercontent.com`
+  / `objects.githubusercontent.com` are unaffected. Because most HTTP clients
+  (`curl`, `git`, `wget`, Python's `urllib`, Go, Node's `fetch`) match subdomains for a
+  bare `github.com` entry, direct `*.github.com` requests (such as `api.github.com`)
+  also fail at DNS without a card or audit row; Node's `http`/`https` modules match the
+  apex only. For an intentional proxied request, use `curl --noproxy ''`, or
+  `env -u NO_PROXY -u no_proxy` for one external command (which drops local and
+  service exemptions too, so never use it for `localhost` or the git service).
 - **No Docker.** Nothing that builds, runs or probes a container works here:
   `docker build`, `docker compose`, or a build or test that starts one. That needs
   the host, so ask rather than working around it. Lint and tests that need no

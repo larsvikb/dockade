@@ -2799,12 +2799,20 @@ sc_wait_healthy() {
 # Governed egress  ->  sets SC_PROXY_ENV_ARGS (array), SC_EGRESS_DESC, SC_TOOLS_DESC,
 #                      SC_NO_GATEWAY
 # ---------------------------------------------------------------------------
-# sc_governed_egress <net> [model-host ...]
+# sc_governed_egress <net> [--no-proxy <host>]... [model-host ...]
 #
 # How a governed tier reaches the data plane on <net>: the egress proxy, and in
 # governed mode the tool gateway and the git service. Run it after sc_ensure_network, which decides
 # whether <net> may be the standalone fallback; whether a tier calls this at all
 # stays in its launcher.
+#
+# Each repeatable --no-proxy <host> appends a host to NO_PROXY and no_proxy
+# (case-insensitively deduplicated) on the governed branch only; standalone emits
+# no proxy env. The value is validated as a plain DNS name (same rule as a model
+# host below) and refused if it matches any passed model host directly or as a
+# dot-bounded parent domain (case-insensitive), so a tier cannot bypass its own
+# boundary-check.sh probe. Validation runs before docker is asked anything, in
+# either mode.
 #
 # The model hosts are the tier's own inference endpoints, each a plain DNS name
 # with at least one dot (no scheme, port, IP literal or wildcard: what the proxy is
@@ -2828,7 +2836,9 @@ sc_wait_healthy() {
 # grants (DESIGN.md, "MCP gateway": firewall grants are mode-gated). A git service
 # found passes GIT_SERVICE_IP/PORT, which init-firewall.sh turns into its grant and
 # the github.com rewrites in /etc/gitconfig; none found passes nothing, and the
-# sandbox's git meets the egress proxy, which holds a GitHub host like any unknown one.
+# sandbox's git meets the egress proxy, which holds a GitHub host like any unknown one
+# (unless the tier bypassed github.com with --no-proxy, where it fails locally at
+# DNS/iptables instead).
 #
 # SC_NO_GATEWAY is "true" only when the proxy is present and the gateway is not,
 # and empty otherwise. SC_TOOLS_DESC states only that fact; what it means for the
@@ -2846,15 +2856,49 @@ sc_governed_egress() {
     local proxy_ip gateway_name gateway_port gateway_ip proxy_url no_proxy_list
     local git_name git_port git_ip
     local label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' model_host model_hosts=""
-    for model_host in "$@"; do
-        # The second test refuses a dotted quad, which the first reads as labels:
-        # no top-level domain is all digits.
-        if ! [[ "$model_host" =~ ^($label\.)+$label$ ]] || [[ "$model_host" =~ (^|\.)[0-9]+$ ]]; then
-            echo "ERROR: model host '$model_host' is not a plain DNS name." >&2
-            echo "       Name the host alone, with its domain: no scheme, port, IP literal or wildcard." >&2
-            exit 1
+    local np_host np_lc mh_lc
+    local -a no_proxy_extra=() model_host_list=()
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == "--no-proxy" ]]; then
+            shift
+            if [[ $# -eq 0 ]]; then
+                echo "ERROR: --no-proxy requires a host name." >&2
+                exit 1
+            fi
+            np_host="$1"
+            shift
+            # Same plain-DNS rule as model hosts: no comma, space, wildcard, leading
+            # or trailing dot, scheme, port, IP literal or dotless name.
+            if ! [[ "$np_host" =~ ^($label\.)+$label$ ]] || [[ "$np_host" =~ (^|\.)[0-9]+$ ]]; then
+                echo "ERROR: --no-proxy host '$np_host' is not a plain DNS name." >&2
+                echo "       Name the host alone, with its domain: no scheme, port, IP literal or wildcard." >&2
+                exit 1
+            fi
+            no_proxy_extra+=("$np_host")
+        else
+            model_host="$1"
+            shift
+            # The second test refuses a dotted quad, which the first reads as labels:
+            # no top-level domain is all digits.
+            if ! [[ "$model_host" =~ ^($label\.)+$label$ ]] || [[ "$model_host" =~ (^|\.)[0-9]+$ ]]; then
+                echo "ERROR: model host '$model_host' is not a plain DNS name." >&2
+                echo "       Name the host alone, with its domain: no scheme, port, IP literal or wildcard." >&2
+                exit 1
+            fi
+            model_hosts="${model_hosts:+$model_hosts }$model_host"
+            model_host_list+=("$model_host")
         fi
-        model_hosts="${model_hosts:+$model_hosts }$model_host"
+    done
+    for np_host in ${no_proxy_extra[@]+"${no_proxy_extra[@]}"}; do
+        np_lc="${np_host,,}"
+        for model_host in ${model_host_list[@]+"${model_host_list[@]}"}; do
+            mh_lc="${model_host,,}"
+            if [[ "$mh_lc" == "$np_lc" || "$mh_lc" == *."$np_lc" ]]; then
+                echo "ERROR: --no-proxy host '$np_host' overlaps model host '$model_host'." >&2
+                echo "       A tier cannot bypass the proxy for a model host." >&2
+                exit 1
+            fi
+        done
     done
     proxy_ip="$(sc_service_ip "$proxy_name" "$net")"
 
@@ -2906,6 +2950,11 @@ sc_governed_egress() {
             # the proxy refuses the private address with "egress denied by policy".
             no_proxy_list="${no_proxy_list},${git_name},${git_ip}"
         fi
+        for np_host in ${no_proxy_extra[@]+"${no_proxy_extra[@]}"}; do
+            if [[ ",${no_proxy_list,,}," != *",${np_host,,},"* ]]; then
+                no_proxy_list="${no_proxy_list},${np_host}"
+            fi
+        done
         # BOTH CASES of each, and the lowercase ones are not redundant styling.
         #
         # curl reads `http_proxy` in LOWER CASE ONLY, while honouring HTTPS_PROXY and

@@ -342,9 +342,10 @@ _NET = "widgets-net"
 
 def _governed_egress(*, ips: dict[str, str], internal: bool,
                      overrides: dict[str, str] | None = None,
-                     hosts: tuple[str, ...] = ()) -> _EgressRun:
+                     hosts: tuple[str, ...] = (),
+                     args: tuple[str, ...] | None = None) -> _EgressRun:
     """Run ``sc_governed_egress`` on _NET with these containers on it, naming
-    ``hosts`` as the tier's model hosts."""
+    ``hosts`` as the tier's model hosts (or raw ``args`` to pass flags too)."""
     with tempfile.TemporaryDirectory() as tmp:
         stub = Path(tmp) / "docker"
         stub.write_text(_EGRESS_STUB)
@@ -367,7 +368,8 @@ def _governed_egress(*, ips: dict[str, str], internal: bool,
         env.update({f"STUB_IP_{name.replace('-', '_')}": ip for name, ip in ips.items()})
         env.update(overrides or {})
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
-            [_BASH, "-c", _EGRESS_HARNESS, "sc_governed_egress", str(LIB), _NET, *hosts],
+            [_BASH, "-c", _EGRESS_HARNESS, "sc_governed_egress", str(LIB), _NET,
+             *(hosts if args is None else args)],
             capture_output=True, text=True, env=env, timeout=60)
         return _EgressRun(proc.returncode, proc.stdout, proc.stderr,
                           log.read_text().splitlines())
@@ -484,6 +486,99 @@ class GovernedEgressTests(unittest.TestCase):
                     self.assertEqual(run.status, 1, run.stderr)
                     self.assertIn(f"model host '{bad}' is not a plain DNS name", run.stderr)
                     self.assertEqual(run.docker_calls, [])
+
+    def test_no_proxy_flags_append_to_both_cases_with_case_insensitive_dedup(self):
+        ips = {"egress-proxy": _PROXY, "tool-gateway": _GATEWAY,
+               "git-service": _GIT_SERVICE}
+        run = _governed_egress(
+            ips=ips, internal=True,
+            args=("--no-proxy", "sub.github.com", "--no-proxy", "github.com.example",
+                  "--no-proxy", "github.com", "--no-proxy", "GitHub.com",
+                  "api.widgets.example"))
+        self.assertEqual(run.status, 0, run.stderr)
+        raw = [ln[4:] for ln in run.stdout.splitlines() if ln.startswith("ARG ")]
+        pairs = raw[1::2]
+        no_proxy_args = [p for p in pairs if p.startswith("NO_PROXY=")]
+        lower_args = [p for p in pairs if p.startswith("no_proxy=")]
+        expected = (f"localhost,127.0.0.1,::1,egress-proxy,tool-gateway,{_GATEWAY},"
+                    f"git-service,{_GIT_SERVICE},sub.github.com,github.com.example,github.com")
+        self.assertEqual(no_proxy_args, [f"NO_PROXY={expected}"])
+        self.assertEqual(lower_args, [f"no_proxy={expected}"])
+        self.assertEqual(run.env()["SANDBOX_MODEL_HOSTS"], "api.widgets.example")
+        # Accepting --no-proxy after a model host too keeps positional parsing simple.
+        after = _governed_egress(
+            ips=ips, internal=True,
+            args=("api.widgets.example", "--no-proxy", "github.com"))
+        self.assertEqual(after.status, 0, after.stderr)
+        self.assertTrue(after.env()["NO_PROXY"].endswith(f",{_GIT_SERVICE},github.com"))
+        self.assertEqual(after.env()["no_proxy"], after.env()["NO_PROXY"])
+        self.assertEqual(after.env()["SANDBOX_MODEL_HOSTS"], "api.widgets.example")
+
+    def test_standalone_mode_validates_no_proxy_and_emits_no_proxy_env(self):
+        run = _governed_egress(
+            ips={}, internal=False,
+            args=("--no-proxy", "github.com", "api.widgets.example"))
+        self.assertEqual(run.status, 0, run.stderr)
+        self.assertEqual(
+            [ln for ln in run.stdout.splitlines() if ln.startswith("ARG ")], [])
+
+    def test_no_proxy_missing_value_is_refused_before_docker(self):
+        modes = {"governed": ({"egress-proxy": _PROXY}, True), "standalone": ({}, False)}
+        for mode, (ips, internal) in modes.items():
+            with self.subTest(mode=mode):
+                run = _governed_egress(ips=ips, internal=internal, args=("--no-proxy",))
+                self.assertEqual(run.status, 1, run.stderr)
+                self.assertIn("--no-proxy requires a host name", run.stderr)
+                self.assertEqual(run.docker_calls, [])
+
+    def test_malformed_no_proxy_host_is_refused_before_docker(self):
+        modes = {"governed": ({"egress-proxy": _PROXY}, True), "standalone": ({}, False)}
+        for bad in ("", "*", "*.github.com", "a.example,b.example",
+                    "a.example b.example", ".github.com", "github.com.",
+                    "localhost", "egress-proxy", "192.0.2.10", "[2001:db8::1]",
+                    "https://github.com", "github.com:443", "github.com/org",
+                    "-github.com", "--no-proxy"):
+            for mode, (ips, internal) in modes.items():
+                with self.subTest(host=bad, mode=mode):
+                    run = _governed_egress(
+                        ips=ips, internal=internal,
+                        args=("--no-proxy", bad, "api.widgets.example"))
+                    self.assertEqual(run.status, 1, run.stderr)
+                    self.assertIn(f"--no-proxy host '{bad}' is not a plain DNS name",
+                                  run.stderr)
+                    self.assertEqual(run.docker_calls, [])
+        # An all-numeric non-TLD label is still a valid DNS name (not an IP literal).
+        ok = _governed_egress(
+            ips={"egress-proxy": _PROXY}, internal=True,
+            args=("--no-proxy", "123.github.com", "api.widgets.example"))
+        self.assertEqual(ok.status, 0, ok.stderr)
+        self.assertTrue(ok.env()["NO_PROXY"].endswith(",123.github.com"))
+
+    def test_no_proxy_overlapping_a_model_host_is_refused_before_docker(self):
+        modes = {"governed": ({"egress-proxy": _PROXY}, True), "standalone": ({}, False)}
+        for np_bad, mh in (("api.widgets.example", "api.widgets.example"),
+                           ("API.WIDGETS.EXAMPLE", "api.widgets.example"),
+                           ("widgets.example", "api.widgets.example"),
+                           ("WIDGETS.EXAMPLE", "api.widgets.example"),
+                           ("api.widgets.example", "API.WIDGETS.EXAMPLE")):
+            for mode, (ips, internal) in modes.items():
+                with self.subTest(np_host=np_bad, model_host=mh, mode=mode):
+                    run = _governed_egress(
+                        ips=ips, internal=internal,
+                        args=("--no-proxy", np_bad, mh))
+                    self.assertEqual(run.status, 1, run.stderr)
+                    self.assertIn(
+                        f"--no-proxy host '{np_bad}' overlaps model host '{mh}'",
+                        run.stderr)
+                    self.assertEqual(run.docker_calls, [])
+        # A subdomain of the model host and a non-dot-bounded suffix do not overlap it.
+        for ok in ("sub.api.widgets.example", "gets.example"):
+            with self.subTest(ok_host=ok):
+                run = _governed_egress(
+                    ips={"egress-proxy": _PROXY}, internal=True,
+                    args=("--no-proxy", ok, "api.widgets.example"))
+                self.assertEqual(run.status, 0, run.stderr)
+                self.assertTrue(run.env()["NO_PROXY"].endswith(f",{ok}"))
 
     def test_a_git_service_found_is_waited_on_exempted_and_passed(self):
         run = _governed_egress(
@@ -849,6 +944,10 @@ class LauncherProxyEnvTests(unittest.TestCase):
                      f"TOOL_GATEWAY_IP={_GATEWAY}", "TOOL_GATEWAY_PORT=8100"):
             with self.subTest(pair=pair):
                 self.assertIn(pair, passed)
+        self.assertEqual([p for p in passed if p.startswith("NO_PROXY=")],
+                         [f"NO_PROXY={no_proxy}"])
+        self.assertEqual([p for p in passed if p.startswith("no_proxy=")],
+                         [f"no_proxy={no_proxy}"])
         # Claude's model host is the lifeline boundary-check.sh already probes.
         self.assertFalse([p for p in passed if p.startswith("SANDBOX_MODEL_HOSTS=")])
         self.assertIn(f"Egress:    governed via egress-proxy ({_PROXY}:8080)", stdout)
@@ -866,6 +965,10 @@ class LauncherProxyEnvTests(unittest.TestCase):
                      f"GIT_SERVICE_IP={_GIT_SERVICE}", "GIT_SERVICE_PORT=8120"):
             with self.subTest(pair=pair):
                 self.assertIn(pair, passed)
+        self.assertEqual([p for p in passed if p.startswith("NO_PROXY=")],
+                         [f"NO_PROXY={no_proxy}"])
+        self.assertEqual([p for p in passed if p.startswith("no_proxy=")],
+                         [f"no_proxy={no_proxy}"])
 
 
 
@@ -889,7 +992,7 @@ class AntigravityLauncherTests(unittest.TestCase):
         self.assertIsNotNone(argv, "the launcher never reached docker run")
         passed = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
         url = "http://egress-proxy:8080"
-        no_proxy = f"localhost,127.0.0.1,::1,egress-proxy,tool-gateway,{_GATEWAY}"
+        no_proxy = f"localhost,127.0.0.1,::1,egress-proxy,tool-gateway,{_GATEWAY},github.com"
         for pair in (f"HTTPS_PROXY={url}", f"HTTP_PROXY={url}", f"NO_PROXY={no_proxy}",
                      f"https_proxy={url}", f"http_proxy={url}", f"no_proxy={no_proxy}",
                      "NODE_USE_ENV_PROXY=1", f"EGRESS_PROXY_IP={_PROXY}",
@@ -898,6 +1001,10 @@ class AntigravityLauncherTests(unittest.TestCase):
                      "SANDBOX_MODEL_HOSTS=daily-cloudcode-pa.googleapis.com"):
             with self.subTest(pair=pair):
                 self.assertIn(pair, passed)
+        self.assertEqual([p for p in passed if p.startswith("NO_PROXY=")],
+                         [f"NO_PROXY={no_proxy}"])
+        self.assertEqual([p for p in passed if p.startswith("no_proxy=")],
+                         [f"no_proxy={no_proxy}"])
         names = {pair.split("=", 1)[0] for pair in passed}
         self.assertEqual({n for n in names if n.startswith(("GEMINI", "GOOGLE", "AGY"))},
                          set())
@@ -907,6 +1014,24 @@ class AntigravityLauncherTests(unittest.TestCase):
         self.assertEqual(argv[-1], "antigravity-sandbox")
         self.assertIn(f"Tools:     governed via tool-gateway ({_GATEWAY}:8100)",
                       proc.stdout.splitlines())
+
+    def test_a_git_service_keeps_github_com_in_both_no_proxy_vars(self):
+        proc, argv, _ = _launch(
+            self.LAUNCHER,
+            ips={"egress-proxy": _PROXY, "tool-gateway": _GATEWAY,
+                 "git-service": _GIT_SERVICE},
+            internal=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNotNone(argv, "the launcher never reached docker run")
+        passed = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
+        no_proxy = (f"localhost,127.0.0.1,::1,egress-proxy,tool-gateway,{_GATEWAY},"
+                    f"git-service,{_GIT_SERVICE},github.com")
+        self.assertEqual([p for p in passed if p.startswith("NO_PROXY=")],
+                         [f"NO_PROXY={no_proxy}"])
+        self.assertEqual([p for p in passed if p.startswith("no_proxy=")],
+                         [f"no_proxy={no_proxy}"])
+        self.assertIn(f"GIT_SERVICE_IP={_GIT_SERVICE}", passed)
+        self.assertIn("GIT_SERVICE_PORT=8120", passed)
 
     def test_with_no_gateway_the_tools_line_claims_nothing_more(self):
         proc, argv, _ = _launch(self.LAUNCHER, ips={"egress-proxy": _PROXY}, internal=True)

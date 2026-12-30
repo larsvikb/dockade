@@ -16,7 +16,7 @@
   `git@github.com:` and `ssh://git@github.com/` remote to that service, so `git
   remote -v` shows its `http://` address rather than the real remote. Skipping the
   rewrite (another spelling of the host, `-c`, `GIT_CONFIG_NOSYSTEM=1`) leaves
-  github.com to the egress proxy's own rules. A fetch, pull or clone of a repo
+  github.com to the egress proxy's own rules{{github_rewrite_skip_clause}}. A fetch, pull or clone of a repo
   can wait on an approval for the repo and then one for github.com, so give that
   `{{shell_tool}}` call several minutes. Your CLI's own fetch when it creates a
   worktree gives up after a few seconds and uses the cached ref, but can leave a

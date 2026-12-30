@@ -9,6 +9,8 @@ session_id_var: $DOCKADE_SESSION_ID
 repo_instructions: `AGENTS.md` or `CLAUDE.md`
 id_shared_clause: , and your subagents and a chat started with `/new` share it; a new `agy` process gets a new one
 hang_clause:
+github_rewrite_skip_clause:  (unless bypassed by `NO_PROXY`, below)
+github_no_proxy_clause: , except where `NO_PROXY` bypasses `github.com` (below)
 ---
 # You are in a sandbox
 
@@ -28,6 +30,18 @@ is caught and can be skipped, and the item says how.
 {{include cloud-tier/no-push}}
 {{include cloud-tier/secret-scan}}
 {{include cloud-tier/no-gh}}
+- *paved road* — **Direct `github.com` requests bypass the egress proxy via `NO_PROXY`
+  / `no_proxy`.** The launcher adds `github.com` so `agy`'s own startup request does
+  not raise an approval card on every conversation and subagent start; this is noise
+  reduction, not containment (the firewall still drops direct outbound connections).
+  `git-service` fetches and pushes via `/etc/gitconfig` and `raw.githubusercontent.com`
+  / `objects.githubusercontent.com` are unaffected. Because most HTTP clients
+  (`curl`, `git`, `wget`, Python's `urllib`, Go, Node's `fetch`) match subdomains for a
+  bare `github.com` entry, direct `*.github.com` requests (such as `api.github.com`)
+  also fail at DNS without a card or audit row; Node's `http`/`https` modules match the
+  apex only. For an intentional proxied request, use `curl --noproxy ''`, or
+  `env -u NO_PROXY -u no_proxy` for one external command (which drops local and
+  service exemptions too, so never use it for `localhost` or the git service).
 {{include cloud-tier/no-docker}}
 {{include pipx-yamllint/yaml}}
 {{include every-tier/workspace}}

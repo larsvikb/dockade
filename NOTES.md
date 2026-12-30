@@ -3144,6 +3144,21 @@ leading-dot `.github.com` as the host and its subdomains, on a name that
 dots. The git service's own upstream is class `git`, which the rule does not touch. The
 image does not pin agy, so this holds for the version named.
 
+*`NO_PROXY` matching for bare `github.com` (measured in a container with a loopback
+403 stub proxy, `NO_PROXY=github.com` / `no_proxy=github.com`, `NODE_USE_ENV_PROXY=1`).*
+By its specification, Go's `golang.org/x/net/http/httpproxy` treats a leading dot
+(`.github.com`) as matching subdomains only and excluding the apex, so a bare
+`github.com` entry is required to bypass `agy`'s `CONNECT github.com:443` (and also
+matches `*.github.com`). Measured against the other clients in the container:
+
+- `curl 8.14.1`, `git 2.47.3` (with `GIT_CONFIG_NOSYSTEM=1`), GNU Wget `1.25.0`, Python `3.13.5`
+  `urllib`, and Node `v24.24.0` `fetch` (undici): bypassed both `github.com` and
+  `api.github.com`, and proxied `raw.githubusercontent.com` (`curl` was also checked on
+  `objects.githubusercontent.com` and proxied it).
+- `curl --noproxy ''`: proxied `github.com`.
+- Node `v24.24.0` `node:http` and `node:https`: bypassed `github.com` only, and proxied
+  `api.github.com` and `raw.githubusercontent.com`.
+
 ## Encrypted MCP secrets on tmpfs: host check on the reference machine
 
 On 2026-12-10 the maintainer ran the host check for #452 on the reference machine

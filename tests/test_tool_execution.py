@@ -155,6 +155,13 @@ def answering_on_loopback(test: unittest.TestCase, reply: bytes) -> tuple[int, l
     return server.server_address[1], seen
 
 
+#: ``execute.TIMEOUT_ADVICE``, spelled out: it is what the agent and the operator read.
+TIMEOUT_ADVICE = (
+    "; the call may have run, so call again only if running it twice does no harm. If "
+    "the server was reaching the internet, its own request may have been held for "
+    "approval, as an egress card from class `mcp`: tell the operator")
+
+
 class ExecutionTestCase(unittest.TestCase):
     """A gateway with both its peers replaced by recorders."""
 
@@ -1997,12 +2004,29 @@ class OutcomeRecordTests(ExecutionTestCase):
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 b"Connection: close\r\n\r\n" + b" " * 1001)
         self.assertTrue(self.unwrap(result)["isError"])
-        self.assertIn("the request was sent and may have run",
-                      self.text(result))
+        reason = ("the reply from mcp-github passed 1000 bytes and was not read "
+                  "further; the request was sent and may have run")
+        self.assertEqual(self.text(result),
+                         f"could not call get_issue on mcp-github: {reason}")
         self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
-                         [("too-large", "the reply from mcp-github passed 1000 "
-                           "bytes and was not read further; the request was sent and "
-                           "may have run")])
+                         [("too-large", reason)])
+
+    def _assert_timed_out(self, result):
+        """One ``timeout`` row, its reason and the agent's text both carrying the
+        overrun and then the advice."""
+        reason = f"no complete reply from mcp-github within 0.5s{TIMEOUT_ADVICE}"
+        self.assertTrue(self.unwrap(result)["isError"])
+        self.assertEqual(self.text(result),
+                         f"could not call get_issue on mcp-github: {reason}")
+        self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
+                         [("timeout", reason)])
+
+    def test_the_timeout_advice_fits_the_outcome_rows_reason(self):
+        # As a released row carries it, opening with the call: the longer of the two forms.
+        text = (f"could not call create_pull_request_review on mcp-github: no complete "
+                f"reply from mcp-github within {self.execute.CALL_TIMEOUT}s"
+                f"{self.execute.TIMEOUT_ADVICE}")
+        self.assertLessEqual(len(text), self.execute.outcomes.FIELD_MAX)
 
     def test_a_reply_overrunning_the_call_is_one_timeout_row(self):
         started = time.monotonic()
@@ -2011,9 +2035,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 b"Content-Length: 99999\r\n\r\n", b" ")
         self.assertLess(time.monotonic() - started, 0.5 + 1.0)
-        self.assertTrue(self.unwrap(result)["isError"])
-        self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
-                         [("timeout", "no complete reply from mcp-github within 0.5s")])
+        self._assert_timed_out(result)
 
     def test_a_connect_timeout_is_one_row_saying_nothing_was_sent(self):
         def create_connection(*_args, **_kwargs):
@@ -2036,9 +2058,7 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.addCleanup(silent.close)
         with mock.patch.object(self.execute, "CALL_TIMEOUT", 0.5):
             result = self._through_real_post(silent.getsockname()[1])
-        self.assertTrue(self.unwrap(result)["isError"])
-        self.assertEqual([(row["status"], row["reason"]) for row in self.rows],
-                         [("timeout", "no complete reply from mcp-github within 0.5s")])
+        self._assert_timed_out(result)
 
     def test_a_drop_after_the_call_is_read_is_one_row_saying_it_may_have_run(self):
         listener = socket.create_server(("127.0.0.1", 0))
@@ -2350,8 +2370,12 @@ class EnvelopedCallTests(ExecutionTestCase):
         self.status, self.stall = 400, 3
         with mock.patch.object(self.execute, "CALL_TIMEOUT", 0.5):
             started = time.monotonic()
-            self.assertEqual(self.run_call()[1]["status"], "timeout")
+            result, row = self.run_call()
         self.assertLess(time.monotonic() - started, 2)
+        reason = f"no complete reply from mcp-github within 0.5s{TIMEOUT_ADVICE}"
+        self.assertEqual((row["status"], row["reason"]), ("timeout", reason))
+        self.assertTrue(self.text(result).endswith(f" on mcp-github: {reason}"),
+                        self.text(result))
         self.assertEqual(len(self.requests), 1)
 
     def test_an_argument_no_header_can_carry_sends_nothing(self):
@@ -2731,6 +2755,23 @@ class RunFirstTests(ExecutionTestCase):
                           self.rows[-1]["disposition"]),
                          ("tool-error", long_err[:self.execute.outcomes.FIELD_MAX],
                           "released"))
+
+    def test_a_held_timeout_is_released_with_the_advice(self):
+        def overrun(_entry, _message, deadline):
+            raise deadline.overrun("mcp-github")
+
+        self.execute.discovery.post = overrun
+        text = (f"could not call create_pr on mcp-github: no complete reply from "
+                f"mcp-github within {round(self.execute.CALL_TIMEOUT, 1)}s"
+                f"{TIMEOUT_ADVICE}")
+        self.run_first()
+        self.granted(result_sha256=self.asked[-1][1]["sha256"])
+        released = self.resume()
+        self.assertEqual(self.text(released), text)
+        self.assertTrue(self.unwrap(released)["isError"])
+        self.assertEqual([(row["status"], row["disposition"], row["reason"])
+                          for row in self.rows],
+                         [("timeout", "held", None), ("timeout", "released", text)])
 
     def test_a_mismatch_or_a_missing_result_releases_nothing_and_never_dials(self):
         cases = {"mismatch": dict(result_sha256="0" * 64),

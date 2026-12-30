@@ -2761,6 +2761,34 @@ identifier is left unresolved — is the page's own code, and is designed in
   `resultType` that MCP revision 2026-07-28 adds is outside it
   (`tool-gateway/DESIGN.md` → "Two revisions, one path to a call").
 
+**A server's own egress can be held while a tool call waits on it.** The call's timeout
+is under the hold window, so the call whose request raises the card ends as the
+gateway's `timeout` if nobody answers while it waits, unless the server gives up sooner
+and reports an error of its own. A repeat while the card is up joins it and waits out
+only what is left of its window, usually less than one call timeout, so if nobody
+answers that either it usually ends the other way: the server gets the proxy's 503, and
+the agent the server's own error. The gateway is not in the server's egress path and
+cannot know which happened, so its `timeout` says what it may mean
+(`execute.TIMEOUT_ADVICE`), to the agent and on the outcome row, and nothing more
+connects the two:
+
+- **The call does not outlast the hold.** A client nobody can configure gives up at
+  about 60 s (NOTES.md's timer table), each waiting call pins a gateway worker, and a
+  server that needs two hosts meets two holds in turn.
+- **The hold does not shrink under the call.** The window is the human's time to answer.
+  A shorter one for class `mcp` alone would buy a clearer error by leaving under a
+  minute to prevent it.
+- **The page does not link them.** It could, by class and time, from the cards and
+  outcome rows it already reads. The hint would last only while the card is up, about a
+  minute after the timeout, and would show an overlap, not a cause, since a server also
+  makes requests with no call in flight. The row's reason says as much, and stays.
+  Naming the server in a link would also need the gateway to record the address it
+  dialled.
+
+The card outlives the call. An allow-once given after the timeout, with no repeat
+waiting on the card, releases a request whose caller has probably gone, so a lease or a
+rule is what makes the next call work.
+
 **Which servers may be admitted: narrow, named tools.** The three states only have
 purchase when a tool is narrow and named. A tool whose payload is a **program** —
 SQL, PromQL, a shell string, a generic `http_request` — collapses

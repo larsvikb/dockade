@@ -88,8 +88,8 @@ _NO_SUCH_METHOD = {"code": -32601,
 _METHOD_SHOWN = 120
 
 #: How much of why an answer was not delivered its log line carries, after escaping:
-#: the 200 characters the inventory keeps of a status. The reason can quote a reason
-#: phrase the server chose, of any length, once per request it sends.
+#: the 200 characters the inventory keeps of a status. The reason can quote text the
+#: server chose, once per request it sends.
 _FAILURE_SHOWN = 200
 
 #: How many lines one request may log of the server's requests refused and of answers
@@ -938,7 +938,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     301 to `http://mcp-github:8082/mcp/`) re-resolves the NAME, reopening the DNS
     question ``_placed`` closes; and a followed GET can reach anything on the gateway's
     three networks, the control plane's tool bridge included, with the start of the
-    answer handed back to the agent in an error."""
+    answer handed back to the agent in an error.
+
+    Refused before the `Location` is read: urllib's own ``http_error_302`` parses it
+    first, and one it cannot parse (`http://[acme]/`) raises a ValueError quoting it,
+    which is no failure ``_dial`` knows. ``redirect_request`` refuses too, for a handler
+    urllib may add that is not overridden here."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -1291,13 +1301,15 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
             if isinstance(exc, urllib.error.HTTPError):
                 # The reason phrase and the Location are the SERVER'S text, and this
                 # message is printed to the log an operator reads: repr, so a CR or an
-                # escape sequence cannot forge a line there, and capped and last, so a
-                # long one cannot push the explanation out of the 200 characters
-                # inventory keeps. The reason phrase is capped AFTER repr (latin-1
-                # decodes non-printable bytes to 4-char escapes) at 60 characters so
-                # `sessions.request`'s "{first}; then {exc}" still keeps the head of
-                # its second failure within those 200 characters. Closed at once so a
-                # refused request frees its socket immediately.
+                # escape sequence cannot forge a line there, and after the explanation,
+                # so a long one cannot push that out of the 200 characters inventory
+                # keeps. Each is capped at 60 characters AFTER repr, since latin-1
+                # decodes non-printable bytes to 4-char escapes. That leaves room for
+                # the head of the second failure in `sessions.request`'s "{first}; then
+                # {exc}", whose first is always a 400, and for a whole redirect message
+                # of its own unless the server's name is over 25 characters, when the
+                # Location's tail is what is lost. Closed at once so a refused request
+                # frees its socket immediately.
                 try:
                     code, reason = exc.code, exc.reason
                     location = (exc.headers.get("Location")
@@ -1307,7 +1319,7 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
                 finally:
                     exc.close()
                 if 300 <= code < 400:
-                    where = (f"to {_redact_session(location, quoted, 120)!r}"
+                    where = (f"to {_redact_session(location, quoted, 60)!r:.60}"
                              if location is not None else "with no Location")
                     raise DiscoveryError(
                         f"HTTP {code} from {server}, a redirect, not followed: its "

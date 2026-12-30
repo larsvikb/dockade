@@ -38,7 +38,8 @@ DEFAULTS = {"offer": None, "issue": "sid-0123456789abcdef", "init_error": False,
             "init_result": _BUILT, "init_reason": None, "init_body": None,
             "init_raw": None,
             "session_list_error": None, "session_list_body": None,
-            "session_list_raw": None, "list_error": None, "answer_raw": None}
+            "session_list_raw": None, "list_error": None, "answer_raw": None,
+            "ping": False}
 
 #: What a request in the envelope of 2026-07-28 is recorded as.
 ENVELOPE = "envelope tools/list"
@@ -753,6 +754,24 @@ class SessionTests(unittest.TestCase):
                         self._asked(stream, "ping", answer_raw=raw.encode()),
                         [f"tool-gateway: mcp-acme: the answer to its ping request was "
                          f"not delivered — {reason}"])
+
+    #: A redirect urllib cannot parse, its Location naming the id, and what is said of it.
+    UNPARSABLE = (f"HTTP/1.1 302 Found\r\nLocation: http://[{AWKWARD}]/\r\n"
+                  f"Content-Length: 0\r\n\r\n").encode()
+    UNPARSABLE_SAID = (f"HTTP 302 from mcp-acme, a redirect, not followed: its credential "
+                       f"goes only to the address it was dialled on; it pointed to "
+                       f"'http://[{AWKWARD_HASH}]/'")
+
+    def test_an_unparsable_redirect_of_a_request_fails_the_round_with_the_hash(self):
+        result = self._quoted(session_list_raw=self.UNPARSABLE)
+        self.assertEqual(result["status"], f"{REFUSED}; then {self.UNPARSABLE_SAID}")
+
+    def test_an_unparsable_redirect_of_an_answer_leaves_the_round_ok(self):
+        result, lines = self._quoted_round(ping=True, answer_raw=self.UNPARSABLE)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual([line for line in lines if " request " in line], [
+            f"tool-gateway: mcp-acme: the answer to its ping request was not delivered "
+            f"— {self.UNPARSABLE_SAID}"])
 
     def test_a_ping_is_answered_as_one_when_the_id_is_part_of_its_name(self):
         self.upstream.issue = "p"
@@ -2050,14 +2069,16 @@ class SessionEndingTests(unittest.TestCase):
 
         def redirect_hook(handler, _sid):
             handler.send_response(302)
-            handler.send_header("Location", f"http://127.0.0.1:9/{'p' * 80}/{sid}")
+            handler.send_header("Location", f"http://127.0.0.1:9/{'p' * 20}/{sid}")
             handler.send_header("Content-Length", "0")
             handler.end_headers()
 
         self.upstream.delete_hook = redirect_hook
         lines = self._retire_and_drain([])
         self.assertEqual(len(lines), 1)
-        self.assertIn(sid_hash, lines[0])
+        # The line opens with the id's hash whatever the Location says.
+        self.assertIn(f"it pointed to 'http://127.0.0.1:9/{'p' * 20}/{sid_hash}'",
+                      lines[0])
         self.assertNotIn("sid-a", lines[0])
         self.assertNotIn("z" * 10, lines[0])
 

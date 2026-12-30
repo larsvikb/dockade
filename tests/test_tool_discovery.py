@@ -21,6 +21,7 @@ import hashlib
 import http.client
 import http.server
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -619,14 +620,57 @@ class RedirectTests(unittest.TestCase):
                 self.assertIn("not followed", message)
         self.assertEqual(seen, [])
 
+    @staticmethod
+    def _refused(code: int, pointed: str) -> str:
+        """The whole message of a refused redirect that pointed ``pointed``."""
+        return (f"HTTP {code} from mcp-github, a redirect, not followed: its credential "
+                f"goes only to the address it was dialled on; it pointed {pointed}")
+
+    def test_a_redirect_urllib_cannot_parse_is_refused_as_any_other(self):
+        # urllib's own handlers parse the target before asking whether to follow it, and
+        # a bracketed host that is no IP address raised a ValueError out of the dial.
+        sid = "sid-0123456789abcdef"
+        digest = hashlib.sha256(sid.encode()).hexdigest()[:12]
+        bad = f"http://[{sid}]/"
+        cases = {
+            "Location": ([("Location", bad)], f"to {bad!r}"),
+            "Location naming the session the reply issues": (
+                [("Location", bad), ("Mcp-Session-Id", sid)],
+                f"to 'http://[{digest}]/'"),
+            "URI alone": ([("URI", bad)], "with no Location"),
+        }
+        # 300 and 399 have no handler in urllib: the ends of the range `_dial` refuses.
+        for code in (300, 301, 302, 303, 307, 308, 399):
+            for name, (headers, pointed) in cases.items():
+                with self.subTest(name, code=code):
+                    error = self._post_error(self._answering(code, headers))
+                    self.assertEqual(str(error), self._refused(code, pointed))
+                    self.assertEqual(error.status, code)
+                    self.assertTrue(error.__cause__.closed)
+
+    def test_urllibs_own_redirect_handler_would_be_refused_too(self):
+        # The backstop for a redirect code urllib adds: its handler, not overridden,
+        # still asks `redirect_request`.
+        discovery = load_discovery()
+        request = urllib.request.Request("http://127.0.0.1:9/mcp", data=b"{}")
+        self.assertIsNone(urllib.request.HTTPRedirectHandler.http_error_302(
+            discovery._NoRedirect(), request, io.BytesIO(), 302, "Found",
+            {"location": "http://127.0.0.1:9/elsewhere"}))
+
     def test_the_location_is_reported_capped_and_last(self):
-        # Last and capped, so a long one cannot push the explanation out of the 200
-        # characters the inventory keeps of a status.
-        long = "http://127.0.0.1:9/" + "a" * 500
-        message = self._post_to(self._answering(302, [("Location", long)]))
-        self.assertLess(message.index("not followed"), message.index("http://127"))
-        self.assertNotIn("a" * 200, message)
-        self.assertIn("with no Location", self._post_to(self._answering(302)))
+        # Last, and capped once escaped, so the whole message fits the 200 characters
+        # the inventory keeps of a status.
+        for name, tail in (("printable", "a" * 500), ("escape-heavy", "\x80" * 500)):
+            with self.subTest(name):
+                location = "http://127.0.0.1:9/" + tail
+                message = self._post_to(self._answering(302, [("Location", location)]))
+                self.assertEqual(message,
+                                 self._refused(302, f"to {repr(location)[:60]}"))
+                self.assertLessEqual(len(message), 200)
+        self.assertEqual(self._post_to(self._answering(302)),
+                         self._refused(302, "with no Location"))
+        self.assertEqual(self._post_to(self._answering(302, [("Location", "")])),
+                         self._refused(302, "to ''"))
 
     def test_a_reason_phrase_cannot_forge_a_log_line(self):
         # The reason phrase is server text, and the report is printed to the log.
@@ -1029,12 +1073,13 @@ class ServerRequestTests(unittest.TestCase):
             handler.event({"jsonrpc": "2.0", "id": message["id"],
                            "result": _result("done")})
 
-        for code in (301, 302, 303, 307, 308):
-            with self.subTest(code=code):
-                upstream = _Upstream(
-                    self, on_call, answer_status=code,
-                    answer_headers=[("Location", f"http://127.0.0.1:"
-                                                 f"{sink.server_address[1]}/x")])
+        followable = f"http://127.0.0.1:{sink.server_address[1]}/x"
+        for code, location in itertools.product(
+                (301, 302, 303, 307, 308),
+                (followable, "http://[acme]/")):  # one urllib cannot parse
+            with self.subTest(code=code, location=location):
+                upstream = _Upstream(self, on_call, answer_status=code,
+                                     answer_headers=[("Location", location)])
                 response, lines = self.post(upstream)
                 self.assertEqual(response["result"], _result("done"))
                 [line] = lines
@@ -1118,18 +1163,25 @@ class ServerRequestTests(unittest.TestCase):
                                  "within 3s; nothing was sent"])
 
     def test_why_an_answer_failed_is_logged_capped(self):
-        # A redirect's Location is server text and runs the message past _FAILURE_SHOWN.
+        # A long server name takes a redirect's message past _FAILURE_SHOWN.
+        server = "mcp-" + "w" * 40
         location = "http://127.0.0.1:9/" + "x" * 500
         upstream = _Upstream(self, self._ping_then_result, answer_status=302,
                              answer_headers=[("Location", location)])
-        response, lines = self.post(upstream)
+        entry = {**ENTRY, "server": server,
+                 "endpoint": {"port": upstream.port, "path": "/mcp"}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            response = self.discovery.post(entry, self.call, self.discovery.Deadline(10))
         self.assertEqual(response["result"], _result("done"))
-        [line] = lines
-        expected = (
-            "HTTP 302 from mcp-github, a redirect, not followed: its credential goes "
-            "only to the address it was dialled on; it pointed to "
-            f"{location[:120]!r}")[:self.discovery._FAILURE_SHOWN]
-        self.assertEqual(line, self.UNDELIVERED + expected)
+        whole = (
+            f"HTTP 302 from {server}, a redirect, not followed: its credential goes "
+            f"only to the address it was dialled on; it pointed to "
+            f"{repr(location)[:60]}")
+        self.assertGreater(len(whole), self.discovery._FAILURE_SHOWN)
+        self.assertEqual(out.getvalue().splitlines(), [
+            f"tool-gateway: {server}: the answer to its ping request was not delivered "
+            f"— {whole[:self.discovery._FAILURE_SHOWN]}"])
 
     def test_a_broken_log_during_a_call_raises_raw_not_as_a_dial_failure(self):
         # `_capped_log`'s print to a broken stdout is the caller's failure inside
@@ -3231,7 +3283,7 @@ class EndSessionTests(unittest.TestCase):
         for label, status, reason, headers in (
                 ("500-reason", 500, f"bad {sid} here", ()),
                 ("302-location", 302, "Found",
-                 [("Location", f"http://127.0.0.1:9/{'p' * 80}/{sid}/{'q' * 20}")])):
+                 [("Location", f"http://127.0.0.1:9/{'p' * 20}/{sid}/{'q' * 20}")])):
             with self.subTest(label):
                 class Answer(http.server.BaseHTTPRequestHandler):
                     def do_DELETE(self):
@@ -3254,8 +3306,8 @@ class EndSessionTests(unittest.TestCase):
                 self.assertIn(sid_hash, message)
                 self.assertNotIn("sid-a", message)
                 self.assertNotIn("z" * 10, message)
-                if status == 302:  # 120 characters of the Location, the hash counted
-                    self.assertTrue(message.endswith(f"/{sid_hash}/{'q' * 7}'"), message)
+                if status == 302:  # 60 characters of the quote, the hash counted
+                    self.assertTrue(message.endswith(f"/{sid_hash}/{'q' * 6}"), message)
 
     def test_an_error_reply_naming_another_session_shows_the_sent_ones_hash(self):
         class Answer(http.server.BaseHTTPRequestHandler):

@@ -116,11 +116,19 @@ _LAPSED_TEXT = "A human approved this request, but the approval lapsed before it
 #: order of magnitude above ``discovery.TIMEOUT``, because the two wait for different
 #: things: enumeration is a sibling answering from memory, and this is a server making
 #: a real internet request through the egress proxy — which may itself be holding the
-#: request for a human.
+#: request for a human, for longer than this (DESIGN.md, "A server's own egress can be
+#: held while a tool call waits on it").
 CALL_TIMEOUT = gateway_settings.seconds(
     "GATEWAY_CALL_TIMEOUT", 60,
     "It bounds a whole tool call; at 0 the time is up before the call is sent, and an "
     "approval already claimed for it is spent.")
+
+#: What follows a ``timeout``'s own words, in the agent's result and the outcome row's
+#: reason alike. "May", because the gateway is not in the server's egress path.
+TIMEOUT_ADVICE = (
+    "; the call may have run, so call again only if running it twice does no harm. If "
+    "the server was reaching the internet, its own request may have been held for "
+    "approval, as an egress card from class `mcp`: tell the operator")
 
 #: The control plane's tool bridge. Same address discovery dials, and by ADDRESS for
 #: the same reason: the control plane is multi-homed and only its tool-authorize-net
@@ -589,9 +597,10 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
         # `transport-error`; a `timeout` or `too-large` call may have landed upstream,
         # and a `transport-error` after the connect may have landed too, with its reason
         # saying so, whereas a refused connection cannot have.
+        why = f"{exc}{TIMEOUT_ADVICE}" if exc.kind == "timeout" else str(exc)
         return recorded(
-            text_result(f"could not call {tool} on {server}: {exc}", is_error=True),
-            exc.kind, str(exc))
+            text_result(f"could not call {tool} on {server}: {why}", is_error=True),
+            exc.kind, why)
     except Exception as exc:  # noqa: BLE001 — the record's own last line
         # Anything the two layers above did not foresee. The call may well have run —
         # the request was sent before whatever this is happened — so the one thing

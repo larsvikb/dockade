@@ -2131,6 +2131,20 @@ class OutcomeStreamWiringTests(unittest.TestCase):
                                 "CONTROL_TOOL_PREPARE_TIMEOUT", "control-plane")
         self.assertGreater(prepare, call + 2 * decide)
 
+    def test_the_call_timeout_is_under_the_hold_window(self):
+        # Not a safety property: DESIGN.md and the timeout's text say what follows from
+        # this order. Two images, no compiler.
+        call = self._seconds("tool-gateway/execute.py", "CALL_TIMEOUT",
+                             "GATEWAY_CALL_TIMEOUT", "tool-gateway")
+        hold = self._seconds("control-plane/holds.py", "HOLD_TIMEOUT",
+                             "CONTROL_HOLD_TIMEOUT", "control-plane")
+        self.assertLess(
+            call, hold,
+            f"a tool call may now wait {call}s and an egress hold {hold}s, so a call can "
+            f"outlast a hold on its server's own egress: revisit DESIGN.md, "
+            f'"A server\'s own egress can be held while a tool call waits on it", and '
+            f"execute.TIMEOUT_ADVICE")
+
     def test_the_gateways_image_creates_the_directory(self):
         # A fresh named volume inherits ownership and mode from the image path it
         # covers. Without this the volume is root-owned, and compose runs this service

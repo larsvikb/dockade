@@ -500,9 +500,31 @@ class PinnedAllowDecisionTests(unittest.TestCase):
                 _set_pins([("mcp-github", "create_pull_request", raw)])
                 self.assertEqual(self._decide({**_PR, "repo": "dockade"})[0], "ask")
 
+    def test_a_blob_pin_set_answers_no_call(self):
+        # The same JSON that answers a call as TEXT answers none as a UTF-8 or UTF-16
+        # BLOB: `_parse_pins` accepts `str` only.
+        raw_text = cp.policy._canonical_pins({"owner": "acme", "repo": "dockade"})
+        _set_pins([])
+        ask_alone = self._decide(_PR)
+        _set_pins([("mcp-github", "create_pull_request", raw_text)])
+        self.assertEqual(self._decide(_PR)[0], "allow")
+        for encoding in ("utf-8", "utf-16"):
+            with self.subTest(encoding=encoding):
+                _set_pins([])
+                with cp.store._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                        "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                        "VALUES ('mcp-github', 'create_pull_request', ?, 'blob', 0, "
+                        "'test', NULL, ?, '')",
+                        (raw_text.encode(encoding), _SCHEMA))
+                    conn.commit()
+                self.assertEqual(self._decide(_PR), ask_alone)
+
     def test_parse_pins_returns_none_on_recursion_error(self):
         # The depth at which json.loads raises is the interpreter's, so prove the
-        # catch with a stand-in as well as real deep TEXT and BLOB values.
+        # catch with a stand-in as well as real deep TEXT. A BLOB is refused before
+        # json.loads because `_parse_pins` accepts `str` only.
         with mock.patch.object(
             cp.policy.json, "loads",
             side_effect=RecursionError("maximum recursion depth exceeded"),

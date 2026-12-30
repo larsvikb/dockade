@@ -1165,3 +1165,38 @@ only place they are stored, and refused there rather than escaped: the escapes o
 unpaired high and low surrogate read back as one astral character, so the card would
 bind to a different call. Under `allow` or a pin the arguments are stored nowhere, so
 the call runs as sent.
+
+**Damaged policy rows fail unevenly, and decisions must not skip them.** SQLite can
+store text that is not valid UTF-8 (for example via `CAST(x'ff' AS TEXT)`) or a BLOB
+in a TEXT column. `store._connect` leaves Python's default UTF-8 decoder in place,
+so undecodable text raises `sqlite3.OperationalError` on every fetch that reads it,
+views and decisions alike. In the `pattern`, `action` or `client_class` of one
+`rules` or `repo_rules` row that stops every decision on that surface; for tools it
+stops the calls whose decision reads the damaged value. The proxy, the git service
+and the gateway refuse on that error, so it fails closed. `/tool/roster` can fail
+the same way; the gateway then keeps the last roster it read, which grants nothing
+because each call is still decided live. A decision must not skip an unreadable row,
+because it could be a block whose skip lets a wider allow through.
+
+A BLOB fails less evenly. As a `pattern` in `rules` or `repo_rules` it raises in the
+comparisons that reach it (`policy._match`, `policy._repo_covers`) and in the view
+(`policy._pattern_scope`, `policy._repo_scope`). As an `action` there it compares
+unequal to `block` and `allow`, so it matches nothing — a block damaged that way no
+longer blocks, letting a wider allow answer for its hosts or repos. As a
+`client_class` there it likewise matches nothing in `policy._rule_pass` (so a block
+stops blocking), and in `policy._held` it raises when its pattern covers a held name
+and the other classes are sorted and joined for the reason. For either, the view
+fails if the bytes are not UTF-8 and otherwise shows the row as if it were sound. A tool rule's
+BLOB `action` fails the `_TOOL_ACTIONS` check and denies. A BLOB
+`tool_pins.pins_json` answers nothing because `policy._parse_pins` accepts `str` only,
+and `/api/mcp/pins` still answers 200 with a fixed placeholder
+(`api_mcp._PIN_NOT_TEXT`), `pins: null` and `decides: false`. (A BLOB `schema_digest`
+answers no call either, though the pins view's `is not None` check still shows it as
+`decides: true`.)
+
+The way out of a damaged row is SQL on the store or `make restore` (a backup taken
+after the damage holds it too), though a BLOB pin can simply be revoked from the pins
+view, and a few other BLOB rows by id. `/api/policy/export` still reads damaged
+standing rows through its own `text_factory` (`api_export._decode_text`) and flags
+the damaged field (`fields_withheld` or a field's `..._withheld` flag), which helps
+locate one.

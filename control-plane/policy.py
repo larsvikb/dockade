@@ -805,13 +805,20 @@ def _canonical_pins(pins: dict) -> str:
     return json.dumps(pins, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _parse_pins(pins_json: str) -> dict | None:
+def _parse_pins(pins_json: str | bytes) -> dict | None:
     """A stored pin set, or None if the row does not hold one.
+
+    Only ``str`` is accepted: SQLite returns a BLOB as ``bytes``, and ``json.loads``
+    given bytes guesses UTF-16 or UTF-32 as well as UTF-8, so a hand-edited BLOB pin
+    set would otherwise parse and answer calls. Every write through the API stores
+    text.
 
     Nothing writes an invalid row through the API, so every None here is a store
     edited by hand or corrupted, and such a row must never grant. An EMPTY set above
     all: it would answer every call to the tool, which is promoting the tool to
     `allow` without its rule saying so."""
+    if not isinstance(pins_json, str):
+        return None
     try:
         pins = json.loads(pins_json)
     # RecursionError is a RuntimeError, not a ValueError, and the depth at which the

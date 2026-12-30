@@ -611,14 +611,22 @@ def revoke_mcp_rule(rule_id: int, request: Request) -> JSONResponse:
                          "tool": row["tool"], "action": row["action"]})
 
 
+# Fixed placeholder for a tool_pins.pins_json value that is not stored as text
+# (a BLOB, whether or not its bytes decode or parse): a BLOB can be large, decides
+# nothing (policy._parse_pins), and non-UTF-8 bytes fail JSON serialization.
+_PIN_NOT_TEXT = "(not stored as text)"
+
+
 @router.get("/api/mcp/pins")
 def api_mcp_pins() -> list[dict]:
     """Every pinned allow that has not expired, with whether it decides anything now.
 
     ``decides`` is the conditions ``policy._decide_tool`` reads a pin under, so the
-    view cannot call a pin live that the decision passes over: the tool's rule is
-    `ask`, its server is enabled, and the row holds a pin set bound to a digest of the
-    tool's arguments. ``pins`` is None for a row that holds no pin set
+    view cannot call a pin live that the decision passes over (except a BLOB
+    ``schema_digest``, which answers no call because ``==`` compares ``str`` to
+    ``bytes``, while ``is not None`` leaves ``bound`` and ``decides`` true): the
+    tool's rule is `ask`, its server is enabled, and the row holds a pin set bound to
+    a digest of the tool's arguments. ``pins`` is None for a row that holds no pin set
     (``policy._parse_pins``), and ``bound`` false for one with no digest. Which digest
     a call is made under is per call, so it is not among them. ``schema_moved`` is
     display only: the inventory's latest digest for the tool differs from the pin's,
@@ -627,8 +635,10 @@ def api_mcp_pins() -> list[dict]:
     ``api_egress.api_leases`` leaves out an expired lease: nothing will make it decide
     again.
 
-    ``pins_json`` is the row as stored, for the page to show without parsing: a
-    browser's JSON.parse rounds an integer past 2^53, and a pin is compared exactly.
+    ``pins_json`` is the stored text verbatim, for the page to show without parsing
+    (a browser's JSON.parse rounds an integer past 2^53, and a pin is compared
+    exactly), or ``_PIN_NOT_TEXT`` when the row does not hold text (a BLOB, whether
+    or not its bytes decode or parse).
     ``expires_at`` is absolute, None for a permanent pin. ``sandbox_prefix`` is which
     sandbox a timed pin answers, as the prefix that sandbox printed at boot, cut in
     the query so the whole id never leaves the store; None for a permanent pin, which
@@ -647,11 +657,13 @@ def api_mcp_pins() -> list[dict]:
     seen = inventory.snapshot()
     out = []
     for r in rows:
-        pins = policy._parse_pins(r["pins_json"])
+        raw_pins = r["pins_json"]
+        pins = policy._parse_pins(raw_pins)
+        pins_json = raw_pins if isinstance(raw_pins, str) else _PIN_NOT_TEXT
         bound = r["schema_digest"] is not None
         current = ((seen.get(r["server"]) or {}).get("digests") or {}).get(r["tool"])
         out.append({"id": r["id"], "server": r["server"], "tool": r["tool"],
-                    "pins": pins, "pins_json": r["pins_json"], "rule": r["action"],
+                    "pins": pins, "pins_json": pins_json, "rule": r["action"],
                     "decides": (pins is not None and bound and r["action"] == "ask"
                                 and bool(r["enabled"])),
                     "bound": bound,

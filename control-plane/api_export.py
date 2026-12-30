@@ -69,21 +69,13 @@ _EXPORT_PIN_VALUE_RE = re.compile(
 )
 
 
-class _Undecodable(bytes):
-    """Marker for a SQLite TEXT value whose bytes are not valid UTF-8.
-
-    Distinguishes undecodable TEXT from a BLOB so ``_export_pin`` withholds it
-    instead of letting ``json.loads`` try UTF-16 on the raw bytes.
-    """
-
-
-def _decode_text(raw: bytes) -> str | _Undecodable:
-    """``text_factory`` for ``_policy_export``: UTF-8 text as ``str``, else an
-    ``_Undecodable`` marker."""
+def _decode_text(raw: bytes) -> str | bytes:
+    """``text_factory`` for ``_policy_export``: UTF-8 text as ``str``, else the raw
+    ``bytes`` so every check withholds it."""
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return _Undecodable(raw)
+        return raw
 
 
 def _withheld(value, pattern) -> tuple:
@@ -99,8 +91,8 @@ def _withheld(value, pattern) -> tuple:
 
 def _as_stored(value) -> tuple:
     """``value`` and False if JSON can carry it as stored (null, str, int, or finite
-    float); else None and True. Covers BLOBs, undecodable TEXT (``_Undecodable``),
-    and non-finite floats."""
+    float); else None and True. Covers BLOBs, undecodable TEXT (returned as ``bytes``
+    by ``_decode_text``), and non-finite floats."""
     if value is None or isinstance(value, (str, int)):
         return value, False
     if isinstance(value, float) and math.isfinite(value):
@@ -175,12 +167,11 @@ def _export_pin(row) -> dict:
     server = _take_stored(row["server"], "server", withheld)
     tool = _take_stored(row["tool"], "tool", withheld)
     digest, digest_withheld = _withheld(row["schema_digest"], inventory._DIGEST_RE)
-    # Read as policy reads it (a BLOB of valid JSON included), except undecodable
-    # TEXT: policy's own connection raises on that row, and json.loads would read
-    # the raw bytes as UTF-16. A token-shaped field name withholds the whole `pins`
-    # list rather than dropping one entry, which would widen the pin.
-    raw_pins = row["pins_json"]
-    parsed = None if isinstance(raw_pins, _Undecodable) else policy._parse_pins(raw_pins)
+    # Read as policy reads it: `policy._parse_pins` rejects any non-str, so a BLOB or
+    # undecodable TEXT (returned as `bytes` by `_decode_text`) is withheld. A
+    # token-shaped field name withholds the whole `pins` list rather than dropping one
+    # entry, which would widen the pin.
+    parsed = policy._parse_pins(row["pins_json"])
     if parsed is None or any(
         policy._token_run(field, policy._HEADER_TOKEN_CHARS) is not None
         for field in parsed

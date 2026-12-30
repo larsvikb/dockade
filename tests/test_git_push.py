@@ -793,6 +793,23 @@ class UpstreamTests(_PushCase):
             "WWW-Authenticate": 'Basic realm="GitHub"'}))
         self.assertPushRefused(self.push(), "it is private and acme.read")
 
+    def test_a_push_to_a_sha256_repo_says_it_is_not_supported(self):
+        self.github = self.root / "acme" / "gadgets.git"
+        self.work = self.tmp / "gadgets"
+        self.url = f"{self.base}/github.com/acme/gadgets"
+        self.ok("init", "-q", "-b", "trunk", "--object-format=sha256", str(self.work))
+        self.commit("first", README="gadgets\n")
+        self.ok("clone", "-q", "--bare", str(self.work), str(self.github))
+        self.ok("-C", str(self.github), "config", "http.receivepack", "true")
+        run = self.push()
+        self.assertPushRefused(run, "dockade git service: a push to a SHA-256 repo is not "
+                                    "supported, as the service's push mirror holds SHA-1 "
+                                    "objects only; fetches from it work\n")
+        self.assertNotIn("could not be read", run.stderr)
+        self.assertEqual(self.questions(), [])
+        self.assertEqual(self.log.call_args.kwargs["upstream"], "refresh")
+        self.assertIsNone(self.upstream_ref())
+
     def test_an_empty_read_token_is_none_so_a_public_repo_is_read_without_one(self):
         self.commit("one")
         (self.secrets / "acme.read").write_text("\n")
@@ -1034,12 +1051,17 @@ class ConcurrencyTests(_PushCase):
         served = []
 
         def answer(ask):
-            served.append(self.run_git("ls-remote", self.url).returncode)
+            # One request: a second could arrive before the first releases its slot.
+            served.append(self.request("GET", base.ADVERTISE))
             return 200, {"decision": "deny", "reason": "no"}
         self.answer = answer
         with mock.patch.object(gs, "_SLOTS", threading.BoundedSemaphore(1)):
             self.push()
-        self.assertEqual(served, [0])
+        [(status, _, body)] = served
+        self.assertEqual(status, 200)
+        # A refusal is a 200 too, with an ERR line for a body.
+        self.assertNotIn(b"ERR ", body)
+        self.assertIn(b"refs/heads/trunk", body)
 
     def test_two_advertisements_at_once_refresh_one_at_a_time(self):
         real, running, most = push._git, [0], [0]

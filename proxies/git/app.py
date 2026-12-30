@@ -46,16 +46,26 @@ from typing import NamedTuple
 import push
 import shared
 
+#: The most a timeout setting may be, in seconds. Below ``threading.TIMEOUT_MAX``:
+#: ``subprocess`` waits on its pipes with ``poll(2)``, whose limit is a 32-bit count of
+#: milliseconds, and past it raises ``OverflowError`` in the middle of a push.
+_TIMEOUT_MAX = min(int(threading.TIMEOUT_MAX), (2**31 - 1) // 1000)
 
-def _number(name: str, default: str, kind=float):
-    """A positive number from the environment, or refuse to start (fail closed)."""
+
+def _number(name: str, default: str, kind=float, *, high: int | None = None):
+    """A number above 0, and at most ``high`` where one is given, from the environment,
+    or refuse to start (fail closed)."""
     raw = os.environ.get(name, default)
     try:
         value = kind(raw)
-        if not value > 0:
+        if not value > 0 or (high is not None and value > high):
             raise ValueError
     except ValueError:
-        raise SystemExit(f"git-service: {name}={raw!r} is not a number above 0. "
+        if kind is int:
+            expected = "a whole number from 1 " + ("up" if high is None else f"to {high}")
+        else:
+            expected = "a number above 0" + ("" if high is None else f" and at most {high}")
+        raise SystemExit(f"git-service: {name}={raw!r} is not {expected}. "
                          f"Refusing to start (fail closed).") from None
     return value
 
@@ -64,7 +74,7 @@ def _number(name: str, default: str, kind=float):
 #: would serve it on git-authorize-net and git-egress-net too. ``check_bind`` refuses
 #: a wildcard and any address outside ``SANDBOX_NET``.
 BIND = os.environ.get("GIT_BIND", "")
-PORT = _number("GIT_PORT", "8120", int)
+PORT = _number("GIT_PORT", "8120", int, high=65535)
 #: sandbox-net's subnet; held equal to compose by tests/test_topology.py.
 SANDBOX_NET = os.environ.get("GIT_SANDBOX_NET", "172.30.0.0/24")
 #: The control plane's git listener, by address (its git-authorize-net pin).
@@ -72,14 +82,14 @@ CONTROL_URL = os.environ.get("GIT_CONTROL_URL", "http://172.23.0.2:8093").rstrip
 #: How long one question may take. An advertisement may be HELD for a human, up to
 #: the control plane's CONTROL_HOLD_TIMEOUT (120 s), so this outlasts it, as the
 #: egress proxy's EGRESS_CONTROL_TIMEOUT does (tests/test_topology.py).
-CONTROL_TIMEOUT = _number("GIT_CONTROL_TIMEOUT", "130")
+CONTROL_TIMEOUT = _number("GIT_CONTROL_TIMEOUT", "130", high=_TIMEOUT_MAX)
 #: The egress proxy's git-egress-net pin: never its sandbox-net address, where it
 #: refuses this service whatever policy says.
 EGRESS_PROXY_URL = os.environ.get("GIT_EGRESS_PROXY_URL", "http://172.22.0.10:8080")
 #: A read timeout on the upstream connection. The proxy may HOLD the CONNECT while
 #: a human answers a class `git` egress card, up to its EGRESS_CONTROL_TIMEOUT
 #: (130 s), so this outlasts that.
-UPSTREAM_TIMEOUT = _number("GIT_UPSTREAM_TIMEOUT", "150")
+UPSTREAM_TIMEOUT = _number("GIT_UPSTREAM_TIMEOUT", "150", high=_TIMEOUT_MAX)
 #: The most an upload-pack request body may be, decoded from chunking or not.
 BODY_MAX = _number("GIT_BODY_MAX", str(16 * 1024 * 1024), int)
 #: How many requests are served at once; a held advertisement holds one.
@@ -91,7 +101,7 @@ PUSH_BODY_MAX = _number("GIT_PUSH_BODY_MAX", str(100 * 1024 * 1024), int)
 #: holds one for as long as its card waits.
 PUSH_CONCURRENCY_MAX = _number("GIT_PUSH_CONCURRENCY_MAX", "4", int)
 #: How long bringing a repo's mirror up to date may take: the first time, all of it.
-REFRESH_TIMEOUT = _number("GIT_REFRESH_TIMEOUT", "600")
+REFRESH_TIMEOUT = _number("GIT_REFRESH_TIMEOUT", "600", high=_TIMEOUT_MAX)
 #: How long a whole allowed push upstream may take. A constant: the control plane calls
 #: a result later than this stalled (control-plane/ingest.py, GIT_PUSH_STALL_GRACE; the
 #: two are held in order by tests/test_topology.py).

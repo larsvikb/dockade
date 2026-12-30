@@ -8,7 +8,7 @@
  * (tests/test_control_plane_ui_js.py).
  */
 
-import { notifyState, raiseNotice } from "./holds.js";
+import { notifyState, pendingCount, raiseNotice } from "./holds.js";
 
 // Which traffic-light lamp is lit. RED is the stream being down, not a denial:
 // being blind is worth more alarm than being busy, because a hold nobody sees
@@ -96,7 +96,6 @@ export function faviconURI(state) {
 // ── stream state and indicators ───────────────────────────────────────────
 let conn, favicon;
 export let streamUp = false; // is the SSE feed actually delivering?
-let pendingCount = 0;        // approvals waiting on a human
 let faviconState = null;
 let downSince = 0;
 let downNotice = null;
@@ -110,8 +109,6 @@ let retryTimer = null;
 let lastHeard = 0;
 let onOpenHandler = null;
 let onPendingHandler = null;
-
-export function setPendingCount(n) { pendingCount = n; }
 
 export function updateIndicators() {
   const state = lampState(streamUp, pendingCount);

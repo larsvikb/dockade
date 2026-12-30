@@ -7,10 +7,11 @@
 // A PR that moves a surface out of `start()` adds the steps that exercise it here,
 // in the PR that moves it.
 
-import { HOLDS, LOAD, NOW_MS, PUSH_HOLD, PUSH_HOLD_PLAIN, REPO_HOLD, REPO_LEASES,
-         REPO_RULES, RULES, SATURATION, STALE_HOLD, abortConfig, answerConfig,
-         answerOrder, answerToolRulesLast, failRules, serveOutcomeWait, setRepoLeases,
-         setRepoRules, setRules }
+import { DEEP_HOLD_33_DANGER, HOLDS, LOAD, LONG_URL_HOLD, NOW_MS, PUSH_HOLD,
+         PUSH_HOLD_PLAIN, REPO_HOLD, REPO_LEASES, REPO_RULES, RULES, RUN_FIRST_HOLD,
+         RUN_FIRST_JSON_DANGER, SATURATION, STALE_HOLD, abortConfig, answerConfig,
+         answerOrder, answerToolRulesLast, failRules, serveOutcomeWait, setConfig,
+         setInventory, setRepoLeases, setRepoRules, setRules }
   from "./backend.js";
 
 const egressCard = page => page.locator("#pending .card:not(.tool):not(.repo)");
@@ -29,6 +30,30 @@ const grant = (page, granted, granted_cut = 0) =>
 // The hour the last steps run at: later than anything the steps before them reach.
 const GRANT_AT_MS = NOW_MS + 3600 * 1000;
 const GRANT_AT = GRANT_AT_MS / 1000;
+
+// For the card steps at the end, whose cards are found by id. `arrive` pushes holds
+// asked `age` seconds before the page's own clock, which the steps before them moved far
+// past the fixtures' stamps. A step that sends two answers settles between them, since
+// whether the second went out before the first came back would be the harness's timing.
+// `leave` drops every hold and waits out a decided card's dwell with the pointer off the
+// list.
+const card = (page, id) => page.locator(`#pending .card[data-id="${id}"]`);
+const act = (page, id, action) =>
+  card(page, id).locator(`button[data-action="${action}"]`).click();
+const press = (page, id, name) =>
+  card(page, id).getByRole("button", { name, exact: true }).click();
+const arrive = async ({ page, push }, holds, age = 5) => {
+  const ts = await page.evaluate(() => Date.now() / 1000) - age;
+  await push(holds.map(h => ({ ...h, ts, ...("deadline" in h ? { deadline: ts + 120 }
+                                                             : {}) })));
+};
+const leave = async ({ page, push, clock }) => {
+  await push([]);
+  await page.mouse.move(0, 0);
+  await clock(20000);
+};
+const EGRESS = id => ({ ...HOLDS[0], id });
+const TOOL = id => ({ ...HOLDS[1], id });
 
 export const STEPS = [
   ["load", async ({ load }) => { await load(); }],
@@ -466,7 +491,7 @@ export const STEPS = [
     await page.click('#repo-leases button.revoke[data-repo-lease="1"]');
   }],
 
-  // Push cards. Last, so a base that draws none still runs every step above.
+  // Push cards.
   ["two pushes arrive, one forced", async ({ push }) => {
     await push([PUSH_HOLD, PUSH_HOLD_PLAIN]);
   }],
@@ -477,5 +502,151 @@ export const STEPS = [
   ["the other push is allowed", async ({ page }) => {
     await pushCard(page, PUSH_HOLD_PLAIN.id)
       .getByRole("button", { name: "Allow this push" }).click();
+  }],
+  ["the pushes leave", leave],
+
+  // The rest of the cards' answers (holds.js): each action the steps above leave out,
+  // and each way a resolve can come back.
+  ["a tool ask is denied", async run => {
+    await arrive(run, [TOOL("tool-deny")]);
+    await press(run.page, "tool-deny", "Deny");
+  }],
+  ["egress holds allowed once, denied once and leased", async run => {
+    await arrive(run, ["egress-once", "egress-deny", "egress-lease"].map(EGRESS));
+    await act(run.page, "egress-once", "allow_once");
+    await run.settle();
+    await act(run.page, "egress-deny", "deny_once");
+    await run.settle();
+    await act(run.page, "egress-lease", "allow_lease");
+  }],
+  ["the decided holds leave", leave],
+  // Its card waits for the call, which never comes, until its deadline a few steps on.
+  ["a timed pin is made", async run => {
+    await arrive(run, [TOOL("tool-timed")]);
+    await press(run.page, "tool-timed", "Allow + pin…");
+    await card(run.page, "tool-timed").locator(".cpins input").first().check();
+    await card(run.page, "tool-timed").locator("button.confirmgo").first().click();
+  }],
+  ["an egress hold is about to expire", async run => {
+    await arrive(run, [EGRESS("egress-expire")], 105);
+    await run.clock(1000);
+  }],
+  ["it expires", async ({ push, clock }) => {
+    await clock(14000);
+    await push([]);
+  }],
+  ["its longer dwell ends", async ({ clock }) => { await clock(61000); }],
+  ["a persist finds its rule already there, and one a contrary rule", async run => {
+    await arrive(run, ["egress-present", "egress-conflict"].map(EGRESS));
+    for (const id of ["egress-present", "egress-conflict"]) {
+      await act(run.page, id, "allow_persist");
+      await card(run.page, id).locator(".confirm button.confirmgo").press("Enter");
+      await run.settle();
+    }
+  }],
+  ["the refused persist opens again, and Escape closes it", async ({ page }) => {
+    await act(page, "egress-conflict", "allow_persist");
+    await page.keyboard.press("Escape");
+  }],
+  // One hold whose exact host has a contrary rule and whose wildcard has the same one.
+  ["a persist panel opens on a pattern a contrary rule holds", async run => {
+    await arrive(run, [{ ...EGRESS("egress-ruled"), persist_options: [
+      { pattern: "registry.example.org", scope: "exact host", existing: "block" },
+      { pattern: ".example.org", scope: "example.org and subdomains",
+        existing: "allow" },
+    ] }]);
+    await act(run.page, "egress-ruled", "allow_persist");
+  }],
+  ["the pattern whose rule is already there is picked", async ({ page }) => {
+    await card(page, "egress-ruled").locator(".confirm select")
+      .selectOption(".example.org");
+  }],
+  ["the persists leave", leave],
+  ["a client with no class is offered the once answers alone", async run => {
+    await arrive(run, [{ ...EGRESS("egress-unplaced"), client_class: null,
+                         persistable: false, leasable: false }]);
+  }],
+  ["a resolve meets a fault, and one gets no answer", async run => {
+    await arrive(run, ["egress-fault", "egress-lost"].map(EGRESS));
+    await act(run.page, "egress-fault", "allow_once");
+    await run.settle();
+    await act(run.page, "egress-lost", "allow_once");
+  }],
+  ["the unanswered leave", leave],
+  ["a pin is refused, its tool no longer ruled ask", async run => {
+    await arrive(run, [TOOL("tool-unruled")]);
+    await press(run.page, "tool-unruled", "Allow + pin…");
+    await card(run.page, "tool-unruled").locator(".cpins input").first().check();
+    await card(run.page, "tool-unruled").locator("button.confirmgo").nth(1).click();
+  }],
+  ["its pin panel opens again, and Escape closes it", async ({ page }) => {
+    await press(page, "tool-unruled", "Allow + pin…");
+    await page.keyboard.press("Escape");
+  }],
+  ["it opens once more, and Cancel closes it", async ({ page }) => {
+    await press(page, "tool-unruled", "Allow + pin…");
+    await press(page, "tool-unruled", "Cancel");
+  }],
+  ["the refused pin leaves", leave],
+
+  // What a card shows of text it did not write, each toggle on its own.
+  ["cards with text to escape arrive", async run => {
+    await arrive(run, [
+      { ...TOOL("tool-danger"), args_json: '{"title": "safe\u202eevil"}' },
+      DEEP_HOLD_33_DANGER, RUN_FIRST_HOLD, RUN_FIRST_JSON_DANGER, LONG_URL_HOLD]);
+  }],
+  ["escaped is unticked on each", async ({ page }) => {
+    for (const id of ["tool-danger", DEEP_HOLD_33_DANGER.id, RUN_FIRST_HOLD.id,
+                      RUN_FIRST_JSON_DANGER.id]) {
+      await card(page, id).getByLabel("escaped").uncheck();
+    }
+  }],
+  ["the JSON result is shown raw", async ({ page }) => {
+    await card(page, RUN_FIRST_JSON_DANGER.id).getByLabel("raw").check();
+  }],
+  ["and escaped again", async ({ page }) => {
+    await card(page, RUN_FIRST_JSON_DANGER.id).getByLabel("escaped").check();
+  }],
+  ["they leave", leave],
+
+  // The answers that reach a card already on screen: the config's windows, read again
+  // on a reconnect, and the inventory's credential expiry. Each is answered after the
+  // step's last tick, so only what the answer itself redraws shows.
+  ["the config changes under an egress card", async run => {
+    await arrive(run, [EGRESS("egress-config"), TOOL("tool-config")]);
+    setConfig({ hold_timeout: 300, lease_seconds: 7200, pin_lease_seconds: 10800 });
+    await run.drop();
+    await run.clock(1000);
+  }],
+  ["the pin panel offers the new window", async ({ page }) => {
+    await press(page, "tool-config", "Allow + pin…");
+    await card(page, "tool-config").locator(".cpins input").first().check();
+  }],
+  ["the server's credential is found expired", async ({ page, clock }) => {
+    const now = await page.evaluate(() => Date.now() / 1000);
+    setInventory({ "mcp-github": {
+      enumerated: true, status: "ok", seen_at: now, tools: ["create_pull_request"],
+      read_only: [], unnameable: 0,
+      credential: { expires_at: now - 60, unusable: false } } });
+    await clock(10000);
+  }],
+
+  // A departed card under the pointer stays past its dwell, and goes the moment the
+  // pointer or the focus leaves the list, not on the next tick.
+  ["the cards leave under the pointer", async ({ page, push, clock }) => {
+    await card(page, "egress-config").hover();
+    await push([]);
+    await clock(7000);
+  }],
+  ["the pointer moves away", async ({ page }) => { await page.mouse.move(0, 0); }],
+  ["a card leaves under the focus", async run => {
+    await arrive(run, [EGRESS("egress-focus")]);
+    await arrive(run, [EGRESS("egress-kept")]);
+    await card(run.page, "egress-kept").locator("button").first().focus();
+    await run.clock(7000);
+  }],
+  ["the focus moves away", async ({ page, clock }) => {
+    await page.focus("#tab-approvals");
+    await clock(1);
   }],
 ];

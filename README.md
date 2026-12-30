@@ -775,8 +775,9 @@ dockade/
                             #   built from the root, for ui-common/
     app.py                  #   static UI at / + streaming reverse proxy to the backend,
                             #   and the address of the tasks UI for the header's link
-    app.js                  #   the approval console's entry: mounts the surfaces and wires
-                            #   the pending queue — a file so the CSP can say script-src 'self'
+    app.js                  #   the approval console's entry: mounts the surfaces, and holds
+                            #   the tabs, the polls and the config read — a file so the CSP
+                            #   can say script-src 'self'
     audit.js                #   the record as browsed: what a row says, how rows fold, the
                             #   filters and their query, the pager, coverage and outage summaries
                             #   — and the decisions view itself, which start() mounts
@@ -791,14 +792,15 @@ dockade/
                             #   from every push — and the strip itself, which start() mounts
     holds.js                #   the pending queue's decisions: what a push changes, when a
                             #   card may go, how a countdown reads, how an arrival is announced
-                            #   — and the desktop notifications, which start() mounts
+                            #   — and the desktop notifications and the cards themselves,
+                            #   up to the resolve, which start() mounts
     leases.js               #   timed grants as shown: the button label, each lease's countdown,
                             #   sibling hosts folded into one line — and the live leases
                             #   table itself, which start() mounts
     mcp.js                  #   the MCP surface from the form: what a server registration
                             #   records, the tool picker, what a tool rule will do — and
                             #   the Tools tab itself, which start() mounts
-    payload.js              #   a tool ask's payload and held result as the operator sees them — imported by app.js
+    payload.js              #   a tool ask's payload and held result as the operator sees them — imported by holds.js
     policy-export.js        #   whole-policy JSON download across the Policy and Tools tabs
     provenance.js           #   who acted, cut to what a table cell can hold
     saturation.js           #   hold-cap pressure: when requests are being refused unheard,

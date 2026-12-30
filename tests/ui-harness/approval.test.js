@@ -5,10 +5,10 @@
 // resolve is answered; and the Tools view's tool rules table, which shows the rules of
 // the server picked in its form, and how the Tools tab's three tables fit a 390 px
 // window; and the notice a saved egress rule edit leaves; and the server edit sent when a
-// newer read overtakes the one made for it. ui-diff's oracle is the
-// previous version of the page; this one's is the fixture in backend.js and the spec in
-// the page's comments, so every expected value below is worked out from those by hand
-// and none is copied from a run.
+// newer read overtakes the one made for it; and what an add says when its answer was
+// lost. ui-diff's oracle is the previous version of the page; this one's is the fixture
+// in backend.js and the spec in the page's comments, so every expected value below is
+// worked out from those by hand and none is copied from a run.
 //
 //   node approval.test.js <served dir>
 //
@@ -2239,5 +2239,103 @@ for (const [pattern, landing, bad] of [
                  `Saved: evil.example (block) is now ${pattern} (allow) for agent. `
                  + `Now, for client class agent, ${pattern}: ${landing}.`);
     assert.equal(await notice.getAttribute("class"), bad ? "empty wild" : "empty");
+  });
+}
+
+// ── an add whose answer was lost: the notice says the rule may have been added ──
+
+const LANDED_AT = backend.NOW_MS / 1000;
+// Each add form: its page, the list its POST adds to, how to fill it in, what its button,
+// line and table are, the box its pattern is typed in (the tool form has none), the rule
+// as the notice names it, and the row it lands as. None allows, so only the notice can
+// mark the line `wild`.
+const ADD_FORMS = [
+  { form: "egress", hash: "#policy", path: "/api/egress/rules", button: "#rule-add",
+    line: "#rule-preview", table: "#rules", names: "lost.example",
+    box: "#rule-pattern",
+    fill: async page => {
+      await page.fill("#rule-pattern", "lost.example");
+      await page.selectOption("#rule-action", "block");
+    },
+    rule: "block rule lost.example for agent",
+    row: { id: 9, action: "block", pattern: "lost.example", scope: "exact host",
+           client_class: "agent", source: "operator", created_at: LANDED_AT } },
+  { form: "repo", hash: "#policy", path: "/api/git/rules", button: "#repo-rule-add",
+    line: "#repo-rule-preview", table: "#repo-rules", names: "github.com/acme/lost",
+    box: "#repo-rule-pattern",
+    fill: async page => {
+      await page.fill("#repo-rule-pattern", "github.com/acme/lost");
+      await page.selectOption("#repo-rule-action", "block");
+    },
+    rule: "block repo rule github.com/acme/lost for agent",
+    row: { id: 9, action: "block", pattern: "github.com/acme/lost", scope: "exact repo",
+           client_class: "agent", source: "operator", created_at: LANDED_AT } },
+  { form: "tool", hash: "#tools", path: "/api/mcp/rules", button: "#toolrule-add",
+    line: "#toolrule-preview", table: "#toolrules", names: "list_commits",
+    fill: async page => {
+      await page.selectOption("#toolrule-tool", "list_commits");
+      await page.selectOption("#toolrule-action", "ask");
+    },
+    rule: "ask rule for list_commits on mcp-github",
+    row: { id: 9, server: "mcp-github", tool: "list_commits", action: "ask",
+           created_at: LANDED_AT } },
+];
+
+// Sends one add on `f`'s form, answered with `answer`. The list has the rule from then
+// on if it `landed`. No timer runs, so only the submit's own refresh can show it.
+async function addAnswered(t, f, answer, landed) {
+  backend.reset();
+  const before = fixture(f.path);
+  let posts = 0;
+  const run = await openPage(browser, uiDir, {
+    respond: (method, path, body, query) => {
+      if (path !== f.path) return backend.respond(method, path, body, query);
+      if (method === "POST") { posts++; return answer; }
+      return { status: 200, json: posts && landed ? [...before, f.row] : before };
+    },
+  }, { hash: f.hash });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  await f.fill(page);
+  helpers.accept();
+  await page.click(f.button);
+  await helpers.settle();
+  assert.equal(posts, 1);
+  return { page, line: page.locator(f.line),
+           rows: page.locator(`${f.table} tr`, { hasText: f.names }) };
+}
+
+for (const f of ADD_FORMS) {
+  for (const [how, answer] of [
+    ["a 504", { status: 504, json: { ok: false, detail: "it may have landed" } }],
+    ["a 500", { status: 500, body: "Internal Server Error", contentType: "text/plain" }],
+    ["a dropped request", { abort: true }],
+    ["a 201 cut off in its body",
+     { status: 201, body: '{"ok": tr', contentType: "application/json" }],
+  ]) {
+    test(`${how} to an add on the ${f.form} form says the rule may have been added, and `
+         + "refreshes the list", TIMEOUT, async t => {
+      const { page, line, rows } = await addAnswered(t, f, answer, true);
+      const said = await text(line);
+      assert.ok(said.startsWith(`No clear answer came back, so the ${f.rule} may have `
+                                + "been added. Check the list of rules before adding it "
+                                + "again."), said);
+      assert.ok(!said.includes("Not added"), said);
+      assert.match(await line.getAttribute("class"), /\bwild\b/);
+      assert.equal(await rows.count(), 1);
+      if (f.box) assert.equal(await page.locator(f.box).inputValue(), f.names);
+    });
+  }
+
+  test(`a 502 to an add on the ${f.form} form says the rule was not added`, TIMEOUT,
+       async t => {
+    const { line } = await addAnswered(t, f, {
+      status: 502, body: "control-plane backend unreachable: ConnectError\n",
+      contentType: "text/plain" }, false);
+    const said = await text(line);
+    assert.ok(said.startsWith("Not added: the control plane answered 502"), said);
+    assert.ok(!said.includes("may have been added"), said);
   });
 }

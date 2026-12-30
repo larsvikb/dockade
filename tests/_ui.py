@@ -70,8 +70,8 @@ def install_stubs() -> None:
                 return _Resp()
 
         class RequestError(Exception):
-            """Stand-in for the base of httpx's transport errors — what the relay
-            catches to answer 502 when the backend is unreachable."""
+            """Stand-in for the base of httpx's transport errors — what each UI's
+            relay catches to answer 502, or 504 for a write that may have landed."""
 
         httpx.AsyncClient = AsyncClient
         httpx.RequestError = RequestError
@@ -81,8 +81,8 @@ def install_stubs() -> None:
     # module may have installed an httpx stub of its own first.
     if not hasattr(sys.modules["httpx"], "RequestError"):
         sys.modules["httpx"].RequestError = type("RequestError", (Exception,), {})
-    # httpx's transport errors, as much of its hierarchy as the tasks UI's relay splits
-    # on (`_NOT_SENT` there): what fails before a request is sent, and what after.
+    # httpx's transport errors, as much of its hierarchy as the two UIs' relays split
+    # on (`_NOT_SENT` in each): what fails before a request is sent, and what after.
     for name, parent in _HTTPX_ERRORS:
         if not hasattr(sys.modules["httpx"], name):
             base = getattr(sys.modules["httpx"], parent)

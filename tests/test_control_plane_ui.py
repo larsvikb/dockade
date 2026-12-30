@@ -398,29 +398,56 @@ class StaticRevalidationTests(unittest.TestCase):
 
 
 class BackendUnreachableTests(unittest.TestCase):
-    """A backend that is down/restarting must produce a legible 502, not a 500.
+    """A backend that is down/restarting must produce a legible 502, not a 500, and a
+    write it was sent and did not answer a 504, since that write may have landed.
 
-    Load-bearing for the SSE feed specifically: an EventSource treats ANY non-200 as a
-    PERMANENT close (readyState CLOSED, no built-in retry), so this path is what the
-    page's hand-rolled reconnect reconnects from. Before it existed the exception
-    became a 500 and the page sat blind on "reconnecting…" until a manual reload."""
+    The 502 is load-bearing for the SSE feed specifically: an EventSource treats ANY
+    non-200 as a PERMANENT close (readyState CLOSED, no built-in retry), so this path is
+    what the page's hand-rolled reconnect reconnects from. Before it existed the
+    exception became a 500 and the page sat blind on "reconnecting…" until a manual
+    reload."""
 
-    def _proxy_with_dead_backend(self, path="api/egress/rules", method="GET"):
+    NOT_SENT = ("ConnectError", "ConnectTimeout", "PoolTimeout")
+    # The base class too: an error the relay does not name counts as sent.
+    SENT = ("ReadTimeout", "WriteTimeout", "ReadError", "WriteError",
+            "RemoteProtocolError", "RequestError")
+
+    def _proxy_with_dead_backend(self, path="api/egress/rules", method="GET",
+                                 error="RequestError"):
         async def _boom(_req, stream=False):
-            raise sys.modules["httpx"].RequestError("connection refused")
+            raise getattr(sys.modules["httpx"], error)("no answer")
 
         _sent.clear()
         with mock.patch.object(ui._client, "send", _boom):
             return asyncio.run(ui.proxy(path, ok_host(method=method)))
 
-    def test_transport_error_becomes_502(self):
-        resp = self._proxy_with_dead_backend()
-        self.assertEqual(resp.status_code, 502)
+    def test_a_read_with_no_answer_is_a_502_whatever_the_error(self):
+        # The stream is the case that matters: EventSource is attached to it.
+        for path in ("api/egress/rules", "approvals/stream"):
+            for error in self.NOT_SENT + self.SENT:
+                with self.subTest(path=path, error=error):
+                    resp = self._proxy_with_dead_backend(path, error=error)
+                    self.assertEqual(resp.status_code, 502)
+                    self.assertEqual(
+                        resp.body, f"control-plane backend unreachable: {error}\n")
 
-    def test_stream_path_also_becomes_502(self):
-        # The case that matters: this is the endpoint EventSource is attached to.
-        resp = self._proxy_with_dead_backend("approvals/stream")
-        self.assertEqual(resp.status_code, 502)
+    def test_a_write_that_was_never_sent_is_a_502_too(self):
+        for error in self.NOT_SENT:
+            with self.subTest(error=error):
+                resp = self._proxy_with_dead_backend(method="POST", error=error)
+                self.assertEqual(resp.status_code, 502)
+                self.assertEqual(
+                    resp.body, f"control-plane backend unreachable: {error}\n")
+
+    def test_a_write_sent_and_not_answered_is_a_504_that_says_it_may_have_landed(self):
+        for error in self.SENT:
+            with self.subTest(error=error):
+                resp = self._proxy_with_dead_backend(method="POST", error=error)
+                self.assertEqual(resp.status_code, 504)
+                self.assertEqual(resp.body, {
+                    "ok": False,
+                    "detail": "the control plane did not answer a write it was sent "
+                              f"({error}): it may have landed"})
 
     def test_the_guards_still_run_first(self):
         # A dead backend must not turn a refusal into a 502 — the refusal happens

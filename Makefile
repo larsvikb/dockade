@@ -304,7 +304,7 @@ REFFILES := $(SCRIPTS) \
         print-config-home \
         mcp-up mcp-down mcp-ps mcp-tools gateway-tools tasks-up tasks-down \
         claude opencode agy boundary check-boundary split-check ui-diff ui-test \
-        instructions metrics test-egress-addon
+        instructions metrics test-egress-addon check-refusals
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -313,7 +313,7 @@ help: ## Show this help
 
 # ── static checks ───────────────────────────────────────────────────────────
 
-check: lint consistency test verify-build ## Run all static checks (linters + consistency guards + unit tests + build)
+check: lint consistency test verify-build ## Run all static checks (linters + consistency guards + unit tests + build + refusal checks)
 	@echo "== all checks passed =="
 
 check-strict: ## Like check, but a MISSING TOOL is a failure, not a skip — what CI runs
@@ -960,7 +960,7 @@ metrics: ## Print where the code's size and complexity sit, ranked (METRICS_TOP=
 	fi
 	$(METRICS_REPORT) --tools "$$tools" --top "$(METRICS_TOP)" --component "$(METRICS_COMPONENT)"
 
-verify-build: ## Assert every default image still builds (skipped if docker unavailable)
+verify-build: ## Assert every default image still builds, and each service image refuses bad settings (skipped if docker unavailable)
 	@if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 	  if [ -n "$(REQUIRE_TOOLS)" ]; then
 	    echo "  FAIL: docker is unavailable and DOCKADE_REQUIRE_TOOLS is set —"
@@ -986,6 +986,22 @@ verify-build: ## Assert every default image still builds (skipped if docker unav
 	  echo "== sandbox image build ($$launcher --build-only) =="
 	  $(DEFAULT_IMAGE_ENV) "./$$launcher" --build-only
 	done
+	echo "== service images refuse bad settings =="
+	$(CHECK_REFUSALS)
+
+# One container per refusal in the script's table, each expected to exit with its guard's
+# message. verify-build runs the script itself, so nothing is built twice.
+CHECK_REFUSALS ?= python3 tests/_refusal_cases.py
+check-refusals: ## Build the service images and assert each refuses to start on bad settings (skipped if docker unavailable)
+	@if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+	  if [ -n "$(REQUIRE_TOOLS)" ]; then
+	    echo "  FAIL: docker is unavailable and DOCKADE_REQUIRE_TOOLS is set"
+	    exit 1
+	  fi
+	  echo "SKIP refusal checks (docker unavailable)"; exit 0
+	fi
+	$(COMPOSE) --profile tasks build
+	$(CHECK_REFUSALS)
 
 # ── shared infrastructure (docker-compose.yml) ──────────────────────────────
 

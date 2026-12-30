@@ -74,6 +74,12 @@ change whether the PR merges. A check that could not, skip, and say under Checke
 that it did not run. Plan the checks before the brief, so the reviewer sees them; put
 them to the maintainer after triage, since a fix can change what the host must check.
 
+`make verify-build` also starts each service image on the bad settings in
+`tests/_refusal_cases.py` (`make check-refusals` does that alone), so CI host-checks a
+startup guard that has a case there. `make test` asks for one case per setting read
+through a checked reader. Add by hand the cases for a setting's further refusals, and
+for any refusal raised elsewhere.
+
 - Put the check to the maintainer in the conversation, not in the commit.
 - Where it is more than a command or two, write `host-check-<branch>.sh` in your
   worktree root, untracked, for the maintainer to run from the main checkout as

@@ -728,7 +728,7 @@ dockade/
   LICENSE, NOTICE           # Apache-2.0
   Makefile                  # task entry points (a launch target per tier, make check)
   ruff.toml, .yamllint, .hadolint.yaml, .shellcheckrc   # pinned linter configs (make check)
-  .github/workflows/        # CI: lint + consistency + tests + image builds (make check)
+  .github/workflows/        # CI: lint + consistency + tests + image builds and refusals (make check)
   docker-compose.yml        # shared infra, and optional services behind profiles
   mcp-servers.yml           # MCP server catalogue (one container + profile per server)
   mcp-local.example.yml     # an MCP server outside the catalogue, as a project of its own
@@ -937,7 +937,7 @@ dockade/
   metrics/                  # make metrics: where size and complexity sit, ranked; a map, not a gate
     report.py               #   the report: per component, file and function (scc and lizard)
     tools.lock              #   lizard and its closure, pinned with hashes; scc is pinned in the Makefile
-  tests/                    # dependency-free unit tests for the governance logic (make check)
+  tests/                    # dependency-free unit tests for the governance logic, and the images' refusal cases (make check)
   .metrics-tools/           # make metrics's installed tools (gitignored)
   .test-deps/               # the services' Python packages, installed by make ui-test (gitignored)
   models/                   # GGUF weights for the local LLM (gitignored)

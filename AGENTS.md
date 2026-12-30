@@ -82,7 +82,26 @@ only the invariants and conventions for working in the repo.
   - for new work, `tasks__propose`, its body saying in a sentence or two whether the
     finding was reproduced, by what command or test, or why not ("read from the code
     only" is enough; for an improvement, how the current state was seen), and
-    "Checked against" a short sha of `main` or of the branch it was found on;
+    "Checked against" a short sha of `main` or of the branch it was found on:
+    - **Worth:** the body also says who would notice and the smallest fix. If nobody
+      would notice, do not file it; name it in the report with the reason.
+    - **Nearby first:** if an unfinished task (not `closed` or `landing`) touches the
+      same function or file and the finding fits it as one small change, put it there
+      with `tasks__edit_proposal` (where the session has it and the task allows it) or
+      `tasks__add_note` (set `for_operator: true` on a `deferred` task; on a `refined`
+      or `open` task a note does not change the approved spec). This holds even where
+      `tasks__propose`'s description would file a new task for a related task claimed
+      by another agent, refined or later.
+    - **Hypotheticals:** do not file a guard for something that has not happened and
+      nothing planned would cause, unless it protects an invariant in this file; name
+      a skipped guard in the report with the reason.
+    - **Tiny fixes:** if the commit already changes a file, fix a wrong comment or
+      sentence there in that commit, where the task's scope allows.
+    - **Security:** always file a suspected breach of an invariant in this file,
+      however unlikely, as its own task unless that breach already has one, overriding
+      the four rules above.
+    Work the operator asks for is filed as asked; the worth and hypothetical tests
+    apply to anything not asked for by the operator;
   - asked whether proposed tasks are still relevant,
     `.claude/skills/relevance-pass/SKILL.md`, launching `relevance-checker` agents;
   - asked to help triage refined tasks, `.claude/skills/refined-triage/SKILL.md`, one

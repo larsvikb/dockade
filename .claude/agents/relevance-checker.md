@@ -125,7 +125,8 @@ For each assigned task id:
    against `AGENTS.md` invariants and conventions, `SECURITY.md`, "Out of scope", and
    `SECURITY.md`, "The relay guard's resolve branch is beatable by DNS rebinding" (which
    states the developer-machine target), plus `DESIGN.md` or a component's `DESIGN.md`
-   where relevant.
+   where relevant — and whether anyone would notice if it were left, or the fix would
+   cost more than the defect.
 6. **Blockers and readiness:** check whether all of the task's blockers have closed (so
    the task is ready and waiting unnoticed), and check whether the task — or a related
    refined/open task whose plan names a prerequisite — is missing a blocker.
@@ -156,10 +157,18 @@ Then one short block per assigned task. Use the **full block** by default:
       why
     - `ready (blockers closed)` — when all blockers are closed
     - `not applicable or not worth doing` — state why against dockade's invariants,
-      `SECURITY.md`, "Out of scope", or the developer-machine target
+      `SECURITY.md`, "Out of scope", or the developer-machine target, or because nobody
+      would notice or the fix costs more than the defect (never close a suspected breach
+      of an `AGENTS.md` invariant as not worth doing)
   - **Evidence:** symbol, test, or section name (a line number only where nothing else
     names the place) at the checked commit, or commit SHA, plus any reproduction result.
   - **Severity:** unchanged, or recommended change (`<old>` → `<new>`) with reason.
+  - **Worth:** `do`, `fold`, or `close`; the smallest change that would settle it; who
+    would notice if it were left. Agrees with the rest of the block: `close` with
+    `already fixed` or `not applicable or not worth doing`, `fold` with `fold into <N>`
+    or a `Batch` line recommending a fold, `do` with the rest. For `already fixed`,
+    `close` alone is enough. A suspected breach of an `AGENTS.md` invariant is never
+    closed as not worth doing.
   - **Overlaps / Blockers:** overlapping task ids, closed blockers, or missing blockers.
   - **Batch,** if applicable (omit when none): for `low`-severity tasks one PR would
     naturally land together, the task ids, what they share (function, file, or fix

@@ -33,7 +33,8 @@ does **not** catch:
 ## 1. Pick the range
 
 List proposed tasks with `tasks__list_tasks` (`repo: "dockade"`, `state: "proposed"`,
-paging with `before` if needed), or take the explicit range the operator named.
+paging with `before` if needed), or take the operator's range. A pass after about 30 to
+40 new proposals is suggested as easier on the operator (a judgement, not measured).
 
 Check each task's `claim` field: any task currently held by another session is
 **listed as skipped** (naming its holder and expiry) and excluded from the pass.
@@ -145,19 +146,19 @@ and is verified before any close is handed over:
       readable and each check traces to a commit.
     - Change `title` only where its figures or scope are wrong.
     - Update `severity` and `blocked_by` on `proposed` tasks where agreed.
-    - Settle any operator answer from the pass into the task's body as a dated
-      **operator direction** (e.g. `Operator direction (YYYY-MM-DD): …`), never only in
-      a note.
-  - **Folds:** follow both cases of the existing convention, with **no blocker** added:
-    - **When `<N>` is `proposed` (and unclaimed):** edit `<N>`'s body with
-      `tasks__edit_proposal` to incorporate the folded task under a dated operator
-      direction (updating `<N>`'s title, severity, or blockers if warranted). Mark the
-      folded task with a `"Folded into N"` header before listing it to close.
-    - **When `<N>` is `refined` or `open`:** `<N>`'s body cannot be edited by an agent,
-      so edit the folded task's body (`tasks__edit_proposal`) to open with a
-      `"Folded into N"` header and a dated operator direction that it lands as a further
-      commit on `<N>`'s branch (with no blocker added), and add a note on `<N>` with
-      `tasks__add_note` (`for_operator: false`) telling `<N>`'s worker.
+    - Settle any operator answer into the body as a dated **operator direction**
+      (e.g. `Operator direction (YYYY-MM-DD): …`), never only in a note. On every
+      non-fold close, put `Operator direction (YYYY-MM-DD): close` with its reason
+      after the dated `Relevance check` section, stating the reason once.
+  - **Folds:** add no blocker. In both cases, open the folded task's body
+    (`tasks__edit_proposal`) with the fold header `**Folded (YYYY-MM-DD) into N.**`:
+    - **`<N>` `proposed` (unclaimed):** edit `<N>`'s body (`tasks__edit_proposal`) to
+      incorporate it under a dated operator direction (updating title, severity, or
+      blockers if warranted).
+    - **`<N>` `refined` or `open`:** `<N>`'s body cannot be edited by an agent; follow
+      the fold header with a dated operator direction to land on `<N>`'s branch as a
+      further commit, and note `<N>` (`tasks__add_note`, `for_operator: false`) for its
+      worker.
   - **Batch parents (where not folded):** if the shared parent is new, propose the
     objective first with `tasks__propose` (it starts `proposed`). Set `parent` with
     `tasks__edit_proposal` on each member only when the member, the new parent, and any
@@ -173,20 +174,22 @@ and is verified before any close is handed over:
     tail (or body), changed fields, and notes against the agreed write; a moved
     `revision` proves only that something was written, not that the agreed text landed.
   - Confirm that each `proposed` fold target's body holds the folded content and the
-    folded task carries its `"Folded into N"` header; for each `refined` or `open` fold
-    target, confirm both the note on the target and the `"Folded into N"` header on the
-    folded task; confirm each agent-set batch member's `parent` field; and confirm
-    drift-only tasks received no appended `Relevance check` marker or section (and no
-    write at all where no field, `parent`, or operator-direction update was agreed).
+    folded task carries the fold header; for each `refined` or `open` fold target,
+    confirm both the note on the target and the fold header on the folded task; confirm
+    each agent-set batch member's `parent` field; and confirm drift-only tasks
+    received no appended `Relevance check` marker or section (and no write at all where
+    no field, `parent`, or operator-direction update was agreed).
   - Report any mismatch (including concurrent activity by another session) before
     moving on.
-- **Stage (c) — operator UI actions:** only after stage (b) confirms the writes (or any
-  mismatch is settled), list all closes (`already fixed`, `not applicable or not worth
-  doing`, `answered`, `moot`, `overtaken by <commit>`, and folded tasks ready to
-  close), all deferrals, all reparents an agent could not set (`refined`/`open` members,
-  or `proposed` members whose existing or new parent is past `proposed` or claimed),
-  and all blocker changes on `refined` or `open` tasks for the operator to apply in the
-  tasks UI.
+- **Stage (c) — operator UI actions:** after stage (b) confirms the writes (or settles
+  mismatches), give one checklist per move, headed by its count (omit empty ones,
+  except keep **close folded** with `0` to close if any fold stays open):
+  **close folded** (naming, with count, any staying open on a `refined`/`open` `<N>`'s
+  branch); **close others** (`already fixed`, `not applicable or not worth doing`,
+  `answered`, `moot`, `overtaken by <commit>`); **defer**; **reparent** (`refined`/
+  `open` members, or `proposed` ones whose old or new parent is past `proposed` or
+  claimed); **blockers** (changes on `refined`/`open` tasks). End with the expected
+  `proposed` total: `tasks__list_tasks`'s total then, less `proposed` closes/defers.
 
 ## 6. Afterwards: backstop check, cleanup, and outside findings
 
@@ -217,7 +220,18 @@ Run these steps cleanly and self-contained at the end of the pass:
 3. **File outside findings:** for each finding outside the checked tasks, search with
    `tasks__search_tasks`, then add a note to an existing task with `tasks__add_note` or
    file a new one with `tasks__propose`, its body saying whether the finding was
-   reproduced and on which commit, as AGENTS.md's `tasks__propose` bullet asks.
-4. **Closing read-back:** after the operator makes the UI moves from step 5 stage (c),
-   re-read every task on the UI list — closes, folds, deferrals, reparents, and blocker
-   changes — with `tasks__get_task`, and report what is still waiting.
+   reproduced and on which commit, as AGENTS.md's `tasks__propose` bullet asks. A
+   finding not worth filing by the Worth line's test is named in the pass's report with
+   the reason instead; a suspected breach of an `AGENTS.md` invariant is always filed.
+4. **Closing read-back:** after step 5 stage (c)'s moves, run `tasks__search_tasks`
+   (`repo: "dockade"`) for `**Folded (YYYY-MM-DD)` and
+   `Operator direction (YYYY-MM-DD): close` once per date the pass wrote on, plus
+   `tasks__list_tasks` for `proposed` and `deferred`, paged to the end. Compare hit ids
+   and states with the checklists, and each search's `total` with the expected count
+   (for folds, closed plus those staying open as `proposed`). Above a search's 50-hit
+   cap, those two lists show only that remaining ids are neither `proposed` nor
+   `deferred`, not their exact state. The `proposed` total is a cross-check only, since
+   step 6's filings and other sessions move it. Call `tasks__get_task` for any
+   unexpected state, any checklist id absent from both search hits and the two lists,
+   any search hit not on the checklists, any fold target outside the lists read, and
+   each reparent or blocker change. Report what is still waiting.

@@ -219,10 +219,13 @@ for (const [name, viewport] of [["desktop", DESKTOP], ["narrow", PHONE]]) {
     const at = await p.page.evaluate(() => {
       const rect = sel => document.querySelector(sel).getBoundingClientRect();
       return { strip: rect(".task-strip"), slot: rect(".notice-slot"),
-               back: rect("#task-back"), height: innerHeight };
+               back: rect("#task-back"), moves: rect("#task-moves"), height: innerHeight };
     });
     assert.equal(at.strip.top, 0);
     assert.ok(at.back.top >= 0 && at.back.bottom <= at.strip.bottom);
+    assert.deepEqual([at.moves.top, at.moves.bottom], [at.back.top, at.back.bottom],
+                     "the strip's two controls are one line");
+    assert.ok(at.moves.left > at.back.right);
     assert.ok(at.slot.top >= at.strip.bottom, "the line sits under the strip");
     assert.ok(at.slot.bottom <= at.height);
     assert.match(await text(p.page.locator(".notice-slot")), /^read it again/);
@@ -854,6 +857,290 @@ test("the edit holding the moves moves no box", TIMEOUT, async t => {
   }
 });
 
+// ── the way to the moves ────────────────────────────────────────────────────
+
+const NARROW_AND_WIDE = [["1280", { width: 1280, height: 900 }], ["390", PHONE]];
+
+// What of the moves block is out of reach where the page is scrolled now: a control or
+// a line outside the window, under the notice line's place atop it, or behind another
+// element. Empty, all of it can be read and pressed.
+const outOfReach = page => page.evaluate(() => {
+  const block = document.querySelector("[data-moves-head]").parentElement;
+  const parts = [...block.querySelectorAll(
+    "h3, button, input, .holder-line, .held-line, .empty")]
+    .filter(el => el.getClientRects().length);
+  return parts.filter(el => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    return r.top < 72 || r.bottom > innerHeight || r.left < 0
+      || r.right > document.documentElement.clientWidth || !el.contains(hit);
+  }).map(el => el.textContent.trim() || el.tagName);
+});
+
+for (const [name, viewport] of NARROW_AND_WIDE) {
+  test(`${name} px: one click brings every move into the window, from any scroll`,
+       { timeout: 180000 }, async t => {
+    const p = await tasksPage(t, { viewport });
+    const reach = async why => {
+      const end = await p.scrollTo(1e6);
+      for (const from of [0, Math.round(end / 2), end]) {
+        await p.scrollTo(from);
+        await p.page.click("#task-moves");
+        assert.deepEqual(await outOfReach(p.page), [], `${why}, from ${from} of ${end}`);
+      }
+      return end;
+    };
+    for (const [state, id, act] of [...STATES, ["in markdown", 18, null]]) {
+      await p.setHash(`#task=${id}`);
+      if (act) {
+        await act(p);
+        await p.settle();
+      }
+      await reach(`${state}, task ${id}`);
+    }
+    // An edit that holds the moves, on the longest body and on a claimed task's block.
+    for (const id of [20, 3]) {
+      await p.setHash(`#task=${id}`);
+      await p.click("#task-detail button[data-spec-open]");
+      await p.page.fill('#task-detail input[data-spec="title"]', "Another title");
+      await p.settle();
+      assert.notEqual(await text(p.page.locator("[data-spec-held]")), "");
+      assert.ok(await reach(`an edit open, task ${id}`) > viewport.height);
+      p.helpers.accept();
+    }
+  });
+
+  test(`${name} px: from the control by the keyboard, Tab goes to the first move`, TIMEOUT,
+       async t => {
+    const p = await tasksPage(t, { viewport, hash: "#task=3" });
+    await p.page.focus("#task-moves");
+    await p.page.keyboard.press("Enter");
+    const { y } = await p.state();
+    assert.ok(y > 0);
+    await p.page.keyboard.press("Tab");
+    assert.equal(await p.page.evaluate(
+      () => document.activeElement.querySelector(".main")?.textContent), "move to proposed");
+    assert.equal((await p.state()).y, y);
+  });
+
+  // Short, so the page scrolls far and does not end first.
+  test(`${name} px: no control comes under the pointer that went to the moves, and a `
+       + "second click there scrolls nothing", TIMEOUT, async t => {
+    const p = await tasksPage(t, { viewport: { ...viewport, height: 500 },
+                                   hash: "#task=10" });
+    const was = await p.page.locator("#task-moves").boundingBox();
+    const at = [was.x + was.width / 2, was.y + was.height / 2];
+    await p.page.mouse.click(...at);
+    const { y } = await p.state();
+    assert.ok(y > 0);
+    const under = await p.page.evaluate(b => [...document.querySelectorAll(
+      "#task-detail :is(button, input, textarea, select, summary)")].filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.width && r.left < b.x + b.width && r.right > b.x
+        && r.top < b.y + b.height && r.bottom > b.y;
+    }).map(el => el.textContent.trim()), was);
+    assert.deepEqual(under, []);
+    await p.page.mouse.click(...at);
+    assert.equal((await p.state()).y, y);
+  });
+
+  test(`${name} px: a double-click on the control leaves the focus on the moves' heading `
+       + "and selects no text", TIMEOUT, async t => {
+    const p = await tasksPage(t, { viewport: { ...viewport, height: 500 },
+                                   hash: "#task=10" });
+    await p.page.dblclick("#task-moves");
+    assert.deepEqual(await p.page.evaluate(
+      () => [document.activeElement.textContent, String(window.getSelection())]),
+                     ["Moves", ""]);
+  });
+
+  // Scrolled so that the control, clicked before the strip sticks, was where the strip's
+  // blank lower edge is once it does.
+  test(`${name} px: a double-click whose second click lands on the strip's edge leaves `
+       + "the focus on the heading", TIMEOUT, async t => {
+    const p = await tasksPage(t, { viewport: { ...viewport, height: 500 },
+                                   hash: "#task=10" });
+    const top = await p.page.locator("#task-moves").boundingBox();
+    await p.scrollTo(top.y + top.height / 2 - 41);
+    const now = await p.page.locator("#task-moves").boundingBox();
+    const at = [now.x + now.width / 2, now.y + now.height / 2];
+    await p.page.mouse.dblclick(...at);
+    assert.equal(await p.page.evaluate(
+      ([x, y]) => document.elementFromPoint(x, y).className, at), "task-strip");
+    assert.equal(await p.page.evaluate(() => document.activeElement.textContent), "Moves");
+    await p.page.keyboard.press("Tab");
+    assert.equal(await p.page.evaluate(
+      () => document.activeElement.dataset.verb), "approve");
+  });
+
+  test(`${name} px: no control the keyboard moves up to is behind the bands atop the page`,
+       TIMEOUT, async t => {
+    const p = await tasksPage(t, { viewport, hash: "#task=3" });
+    backend.editElsewhere(3);
+    await p.poll();
+    await p.page.focus("#task-detail textarea[data-note]");
+    const behind = [];
+    let steps = 0;
+    for (let id = ""; id !== "task-back"; steps++) {
+      assert.ok(steps < 300, "Shift+Tab never reached the strip");
+      await p.page.keyboard.press("Shift+Tab");
+      const now = await p.page.evaluate(() => {
+        const el = document.activeElement;
+        const r = el.getClientRects()[0];
+        const hit = document.elementFromPoint((r.left + r.right) / 2, r.top + 2);
+        return { id: el.id, seen: el.contains(hit), says: el.textContent.trim() };
+      });
+      id = now.id;
+      assert.notEqual(now.says, "Moves", "the heading is no stop of the Tab key's");
+      if (!now.seen) behind.push(now.says);
+    }
+    assert.ok(steps > 50, `only ${steps} controls: the timeline's folds are among them`);
+    assert.deepEqual(behind, []);
+  });
+
+  // At five decisions, the most a plan holds, the line is at its longest.
+  test(`${name} px: the line in approve's place lies in its row and the window`, TIMEOUT,
+       async t => {
+    const p = await tasksPage(t, { viewport, hash: "#task=10" });
+    const spills = () => p.page.evaluate(() => {
+      const row = document.querySelector("[data-approve-row]");
+      const box = row.getBoundingClientRect();
+      const said = document.createRange();
+      said.selectNodeContents(row.firstElementChild);
+      return [row.firstElementChild, said].map(el => el.getBoundingClientRect())
+        .filter(r => r.top < box.top || r.bottom > box.bottom || r.left < box.left
+                || r.right > Math.min(box.right, document.documentElement.clientWidth))
+        .length;
+    });
+    await p.page.uncheck('#task-detail input[data-decision="1"][data-option="0"]');
+    await p.page.uncheck('#task-detail input[data-decision="1"][data-option="1"]');
+    await p.settle();
+    assert.equal(await spills(), 0);
+    await p.page.evaluate(async () => {
+      const { incompleteText } = await import("/tasks.js");
+      document.querySelector("[data-approve-row] > span").textContent
+        = incompleteText([0, 1, 2, 3, 4]);
+    });
+    assert.match(await text(p.page.locator("[data-approve-row]")), /decisions 1, 2, 3, 4, 5 /);
+    assert.equal(await spills(), 0);
+  });
+
+  test(`${name} px: typing a parent and clearing it moves no move`, TIMEOUT, async t => {
+    for (const id of [3, 10]) {
+      const p = await tasksPage(t, { viewport, hash: `#task=${id}` });
+      const boxesNow = () => p.page.locator(
+        '#task-detail :is([data-write="move"], [data-write="break"], [data-write="approve"])')
+        .evaluateAll(bs => bs.map(b => {
+          const r = b.getBoundingClientRect();
+          return [r.left, r.top + window.scrollY, r.width, r.height];
+        }));
+      const before = await boxesNow();
+      const reparent = p.page.locator('#task-detail button[data-write="reparent"]');
+      await p.page.fill("#task-detail input[data-parent]", "#2");
+      assert.equal(await reparent.count(), 1);
+      assert.deepEqual(await boxesNow(), before, `task ${id}, typed`);
+      await p.page.fill("#task-detail input[data-parent]", "");
+      assert.deepEqual(await boxesNow(), before, `task ${id}, cleared`);
+    }
+  });
+}
+
+// The second click by its `detail`, on a button the detail's handler works, on a fold the
+// browser does, and on the strip's back control. A click of its own, and a double-click after one, work as ever.
+test("a double-click on the control works nothing on the page with its second click",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t, { hash: "#task=3" });
+  const clickWith = (selector, detail) => p.page.locator(selector).first().evaluate(
+    (el, n) => el.dispatchEvent(new MouseEvent("click",
+                                               { bubbles: true, cancelable: true, detail: n })),
+    detail);
+  const source = "#task-detail button[data-source-toggle]";
+  const fold = "#task-detail details:has(button[data-task]) > summary";
+  const shown = () => p.page.evaluate(([s, f]) => [
+    document.querySelector(s).textContent, document.querySelector(f).parentElement.open],
+                                      [source, fold]);
+  const first = await shown();
+  const other = ["show rendered", !first[1]];
+  assert.equal(first[0], "show source");
+  for (const selector of [source, fold]) {
+    await p.page.click("#task-moves");
+    await clickWith(selector, 2);
+    assert.deepEqual(await shown(), first, `${selector}, a second click`);
+  }
+  await p.page.click("#task-moves");
+  await clickWith("#task-back", 2);
+  assert.equal((await p.state()).hash, "#task=3");
+  await clickWith(source, 1);
+  await clickWith(fold, 1);
+  assert.deepEqual(await shown(), other);
+  await clickWith(source, 2);
+  await clickWith(fold, 2);
+  assert.deepEqual(await shown(), first);
+});
+
+// Enter's click has a `detail` of 0: it is no second click, on a control or on back.
+test("after a click on the control, Enter works a control in the detail and in the strip",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t, { hash: "#task=3" });
+  const source = p.page.locator("#task-detail button[data-source-toggle]");
+  await p.page.click("#task-moves");
+  await source.focus();
+  await p.page.keyboard.press("Enter");
+  assert.equal(await text(source), "show rendered");
+  await p.page.click("#task-moves");
+  await p.page.focus("#task-back");
+  await p.press("Enter");
+  assert.equal((await p.state()).list, true);
+});
+
+// The strip's own controls, under the same guard as the detail.
+test("back goes back on a click and on a double-click, after the way to the moves too",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  for (const press of ["click", "dblclick"]) {
+    for (const jump of [false, true]) {
+      await p.setHash("#task=3");
+      if (jump) await p.page.click("#task-moves");
+      // By the mouse, since the first click takes the control off the page.
+      const b = await p.page.locator("#task-back").boundingBox();
+      await p.page.mouse[press](b.x + b.width / 2, b.y + b.height / 2);
+      await p.settle();
+      const { list, task } = await p.state();
+      assert.deepEqual({ list, task }, { list: true, task: false }, `${press}, ${jump}`);
+    }
+  }
+  assert.deepEqual(p.writes, []);
+});
+
+test("the way to the moves is shown only while the task named is drawn", TIMEOUT,
+     async t => {
+  const p = await tasksPage(t, { hash: "#task=13" });
+  const shown = () => p.page.isVisible("#task-moves");
+  assert.equal(await text(p.page.locator("#task-detail")), "Could not load task #13.");
+  assert.equal(await shown(), false, "a failed first read");
+  await p.setHash("#task=3");
+  assert.equal(await shown(), true);
+  // As the page has just followed the hash to another task, its read not answered.
+  const loading = await p.page.evaluate(() => new Promise(done => {
+    window.addEventListener("hashchange",
+                            () => done(document.getElementById("task-moves").hidden),
+                            { once: true });
+    location.hash = "#task=6";
+  }));
+  assert.equal(loading, true, "another task loading");
+  await p.settle();
+  assert.equal(await shown(), true);
+  // The same task read again, and the read failed: the relay's own error, since a
+  // registry that stopped takes the whole task view off the screen.
+  backend.editElsewhere(6);
+  await p.poll();
+  await p.page.route("**/api/tasks/6", route => route.fulfill(
+    { status: 500, contentType: "application/json", body: "{}" }));
+  await p.click("#task-detail button[data-show]");
+  assert.equal(await text(p.page.locator("#task-detail")), "Could not load task #6.");
+  assert.equal(await shown(), false, "a failed read again");
+});
+
 // ── agent markdown ──────────────────────────────────────────────────────────
 
 // Task 18's fields drawn as markdown, in the order the detail draws them, each as its
@@ -1471,22 +1758,26 @@ test("a caret moved up stays out from under the bands atop the page", TIMEOUT,
   assert.ok(c.onTextarea, `the first line, at y ${c.y}`);
 });
 
-test("focusing a control in the bands atop the page scrolls nothing", TIMEOUT,
-     async t => {
-  const p = await specEdit(t);
-  backend.editElsewhere(20);
-  await p.poll();
-  const y = await p.scrollTo(1200);
-  assert.equal(y, 1200);
-  await p.page.locator("#task-detail h3 button.source-toggle")
-    .evaluate(b => b.focus({ preventScroll: true }));
-  await p.page.keyboard.press("Shift+Tab");
-  assert.equal(await p.page.evaluate(() => document.activeElement.dataset.show), "1");
-  assert.equal(await p.page.evaluate(() => window.scrollY), y);
-  await p.page.keyboard.press("Shift+Tab");
-  assert.equal(await p.page.evaluate(() => document.activeElement.id), "task-back");
-  assert.equal(await p.page.evaluate(() => window.scrollY), y);
-});
+for (const [name, open] of [
+  ["an edit open", specEdit],
+  ["no edit open", t => tasksPage(t, { viewport: { width: 1280, height: 900 },
+                                       hash: "#task=20" })]]) {
+  test(`focusing a control in the bands atop the page scrolls nothing, ${name}`, TIMEOUT,
+       async t => {
+    const p = await open(t);
+    backend.editElsewhere(20);
+    await p.poll();
+    const y = await p.scrollTo(700);
+    assert.equal(y, 700);
+    await p.page.locator("#task-detail h3 button.source-toggle")
+      .evaluate(b => b.focus({ preventScroll: true }));
+    for (const band of ["read it again", "go to moves", "← Inbox"]) {
+      await p.page.keyboard.press("Shift+Tab");
+      assert.deepEqual(await p.page.evaluate(
+        () => [document.activeElement.textContent, window.scrollY]), [band, y]);
+    }
+  });
+}
 
 test("save and discard follow the body and precede its preview", TIMEOUT, async t => {
   const p = await specEdit(t);

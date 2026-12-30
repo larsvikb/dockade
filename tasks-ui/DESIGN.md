@@ -102,6 +102,14 @@ lost-answer check above is what keeps one from being sent twice.
 
 **The moves are in the detail, below the plan, one at a time.** Only the open task
 carries them, never an inbox row, so a move is made on what was read.
+A long task puts them far down the page, so they are reached from any scroll by "go to
+moves" in the strip atop the task, one click that brings them into the window
+(`goToMoves` in `tasks.js`). They are not pinned in a bar along the window's bottom:
+whole, they would take a third or more of a phone's, over the text a move acts on. The
+control is no write, so it stays on while one is out. The scroll brings the detail under
+the pointer that clicked, so the heading lands lower than right under the strip, where
+no move is under it, and a double-click's second click does nothing, in the detail or on
+the strip. Focus goes to the heading, so the next Tab is on the first move.
 The moves on a note sit under it in the timeline, on every page of it, and a reparent,
 the parent typed as an id as blockers are, under the moves. Three kinds of write are
 outside the detail: the flagged list's bulk handle (below), which names the notes a page
@@ -144,7 +152,7 @@ is marked primary or caution, by one rule (`moveLabel` and the functions beside 
 line names the action and its outcome in the operator's words, and a smaller second
 line, where needed, the mechanism and its cost, such as the revision and plan an approve
 names. Each word means one thing: "close the task" moves it to closed, and the way to
-the list is the strip's control. A move that takes away what no move gives back is
+the list is the strip's back control. A move that takes away what no move gives back is
 bordered in the warning colour, which hover keeps, and says what in its second line: a
 move to proposed while a plan is current, and every move that ends a live claim. A write
 that adds a record that stays is told by its words instead, since the record is its
@@ -175,9 +183,9 @@ line naming what is missing, so nothing can send a partial answer or show a labe
 an outcome the choices do not reach. Approve has a row of its own, two lines high, above
 the other moves, so relabelling it, or send back as "send back without answering" once
 a choice differs from the assumed ones, moves neither: send back's second line is wider
-than either of its main lines. Only a refined task whose current
-plan has no answers draws choices; any other plan's decisions are text, with every
-answer the task has had.
+than either of its main lines. The line naming what is missing wraps inside that row.
+Only a refined task whose current plan has no answers draws choices; any other plan's
+decisions are text, with every answer the task has had.
 
 **Choices are kept by task and plan; another plan says so.** A redraw of the same plan,
 such as a stale revision's refusal, keeps the choices made on it. A draw that brings
@@ -274,13 +282,14 @@ marked. Opening a task, going back or changing view sets the URL's hash (`parseH
 agree with what was clicked. A task's parent, children and blockers open through the
 hash too, so the browser's back returns to the task they were opened from. The task it
 names is read once the registry answers, never before. The page places every scroll
-itself (`enterTask` in `tasks.js` says how), since a browser restoring the list's offset
-on back would apply it to a task first; so a reload of a scrolled list opens at its top,
-the price of placing scroll by hand. A hash naming no task the registry could have, or
-one it has not got, shows the list with a line saying so, under the list's URL, so back
-and a reload pass over it. The back control sets the list's hash rather than going back
-in history, since the entry before a linked or reloaded task is not the list; so the
-browser's back after it reopens the task, as after following any link.
+itself (`enterTask` in `tasks.js` says how, and `goToMoves` for the way to the moves),
+since a browser restoring the list's offset on back would apply it to a task first; so a
+reload of a scrolled list opens at its top, the price of placing scroll by hand. A hash
+naming no task the registry could have, or one it has not got, shows the list with a
+line saying so, under the list's URL, so back and a reload pass over it. The back
+control sets the list's hash rather than going back in history, since the entry before a
+linked or reloaded task is not the list; so the browser's back after it reopens the
+task, as after following any link.
 
 **The count is in the title, and quiet.** The page's title carries the number of tasks
 waiting on the operator, the inbox's first section, ahead of its name, as the approval
@@ -384,14 +393,15 @@ tokenizer, so the editor colours nothing the detail would not draw. A mirror, no
 editor library, since the page loads no third-party code. The mirror is the one place
 agent text is drawn unspelled: to line up with the textarea it must hold the characters
 the textarea holds, so it builds its runs as text, never markup, and the body's preview
-spells them (`drawMirror`). Since the page scrolls to the caret, while the form is open
-the page keeps it out from under the strip and notice line stuck atop it, by a scroll
-padding as tall as both, which the controls in that band take back, so focusing one
-scrolls nothing. Save and discard sit right under the body, not pinned to the window;
-to put them there without placing save above a field it sends, the body is the form's
-last field, and its spelled preview comes after them, so the line beside them counts
-what that preview has to show (`storedCount`) and keeps one line's height, so filling it
-moves neither button.
+spells them (`drawMirror`). Since the page scrolls to the caret, it keeps the caret out
+from under the strip and notice line stuck atop it, by a scroll padding as tall as both,
+which the controls in that band take back, so focusing one scrolls nothing. The padding
+holds for any drawn task, not only an open form, so a control the keyboard moves up to
+is never behind them either. Save and discard sit right under the body, not pinned to
+the window; to put them there without placing save above a field it sends, the body is
+the form's last field, and its spelled preview comes after them, so the line beside them
+counts what that preview has to show (`storedCount`) and keeps one line's height, so
+filling it moves neither button.
 
 **A revised plan opens whole, with what changed a toggle away.** A plan reaches the
 operator once, after its review rounds, and a new plan on a task usually follows a
@@ -457,8 +467,10 @@ read after a change of selection, overtaken answers and Older paging in the All 
 list, overtaken inbox answers, the Claims view at a desktop width and a phone's, and
 the spec editor:
 its field's height against its mirror's, the mirror drawn as text, the caret kept out
-from under the bands atop the page, and the save row. Unlike the approval page's, these read layout boxes
-and scroll offsets, since where the list and the task are is what they hold; still never
-pixels.
+from under the bands atop the page, and the save row; and the way to the moves: every
+move in the window from any scroll, focus on their heading, no control under the pointer
+that went there, a double-click's second click dropped, and no focused control behind
+the bands. Unlike the approval page's, these read layout boxes and scroll offsets, since
+where the list and the task are is what they hold; still never pixels.
 `make ui-diff UI_DIFF_PAGE=tasks` runs `tests/ui-harness/tasks-scenario.js` on the base
 and on the branch.

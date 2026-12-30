@@ -957,9 +957,10 @@ Key correction: it is **not** true that both built-in web tools are server-side.
 **WebFetch is client-side** and already contained by the firewall/proxy.
 **WebSearch is server-side** — it runs on Anthropic infra and returns results
 over the allowed `api.anthropic.com` connection, so no local firewall or proxy
-can see or block it. Of the CLI's own tools it is the one ungoverned web channel. The
-API under it offers more to a request the agent writes itself: web fetch, URL images and
-an MCP connector (see "Server-side execution: accepted governance blind spots").
+can see or block it. Of the CLI's own tools it is the one ungoverned web channel, apart
+from a cloud session the CLI starts, which reaches what its environment's network policy
+allows. The API under it offers more to a request the agent writes itself: web fetch, URL
+images and an MCP connector (see "Server-side execution: accepted governance blind spots").
 
 This was verified thoroughly: every search provider (Google, Bing, DuckDuckGo,
 Brave, SerpAPI) is unreachable from the container (`000`), yet WebSearch still
@@ -1015,11 +1016,13 @@ shares with tier 1" adds its rows here, each tested client- vs server-side.
 **Why each list is complete, not a sample:** a tool can only escape governance if
 it causes effects *outside* the container. File/process tools (Bash, Read, Edit,
 Write, Glob, Grep, Task, NotebookEdit) are inherently local — the firewall
-already governs anything they spawn. For Claude, the tools that reach external
+already governs anything they spawn — except Task with `isolation: "remote"`, which
+belongs to the cloud-session row. For Claude, the tools that reach external
 networks are the two web tools, both tested in this sandbox — plus **hosted MCP
 connectors**, whose calls originate on Anthropic infra rather than here, which is why
 the transport carrying them is blocked rather than accepted — and Claude Code's
-**cloud and remote sessions**, which are not yet measured.
+**cloud and remote sessions**. Of those, `--cloud` was measured to run on Anthropic's
+side; the others in that row were not measured.
 
 The tools are not the whole list, because the agent also holds the login: it can write a
 `/v1/messages` request of its own, with `curl` or through the CLI's own
@@ -1029,9 +1032,11 @@ were measured and are accepted; each has a row. Three things have none of their 
 execution was accepted as a tool, but every call came back `too_many_requests` and nothing
 was seen to run, so its reach is unmeasured (the docs give its container no internet
 access). Web search by this route was not measured, and would have WebSearch's reach. The
-login's other endpoints on that host, such as Managed Agents and Files, are not covered.
-The measurement is in `NOTES.md` → "The Messages API's server-side tools, asked for with a
-subscription login".
+login's other endpoints on that host, such as Managed Agents and Files, are not covered,
+except the one the CLI creates cloud sessions on, which has the cloud-session row; a
+request to it that the agent writes itself is unmeasured.
+The Messages API measurement is in `NOTES.md` → "The Messages API's server-side tools,
+asked for with a subscription login".
 
 **The kinds a tier's rows fall into**, and the decision each kind takes:
 
@@ -1077,10 +1082,10 @@ govern a subscription login's requests is unmeasured.
 |------|----------|-----------|-----------------------------------|
 | WebSearch | server-side | **No** | what the agent searches for; unaudited web *intake*; low-bandwidth exfil via query strings (read-only — no upload/POST) |
 | WebFetch | client-side | Yes | — (network-governed) |
-| Bash / file / Task / Notebook tools | client-side | Yes | — (local, firewall-governed) |
+| Bash / file / Task / Notebook tools | client-side | Yes | — (local, firewall-governed), except Task with `isolation: "remote"`: see the cloud-session row |
 | MCP tools via the gateway | client-side | Yes | — (the gateway is the choke point; see "MCP gateway") |
 | claude.ai MCP connectors (hosted) | server-side | **No** | everything a connector does — which is why this one is **closed at the transport** rather than accepted as WebSearch is |
-| Claude Code cloud and remote sessions (e.g. `--cloud`, `--environment`, `--remote-control`, `ultrareview`) | unmeasured | **Open** | **not accepted**: this row is an open question under an "accepted" heading, pending a measurement of what they reach and whether their transport can be closed |
+| Claude Code cloud and remote sessions (`--cloud`, `--environment`, `--remote-control`, `ultrareview`, scheduled cloud agents by the `RemoteTrigger` tool or the `schedule` skill, the Agent (Task) tool's `isolation: "remote"`) | server-side for `--cloud`, measured; the others unmeasured | **Open** | **not accepted**: code the agent chose runs on an Anthropic-hosted VM under a network policy dockade does not set. The prompt can carry anything the agent can read out of the sandbox, and the output comes back. By the CLI's code the create call goes to the inference host, so the proxy cannot tell that call from inference. See `NOTES.md` → "Claude Code cloud sessions, started from the sandbox with `--cloud`" |
 | Messages API web fetch, in a request the agent writes | server-side | **Open** | **not accepted**: a GET to a URL the agent wrote (250 characters at most, per the docs), and the page read back. The proxy sees only inference |
 | Messages API MCP connector, in a request the agent writes | server-side | **Open** | **not accepted**: tool calls to an MCP server at a URL the agent chose, with arguments it wrote, and the results read back: a two-way path past the MCP gateway's policy, holds and audit |
 | Messages API images by URL (measured) and PDFs by URL (documented, not measured), in a request the agent writes | server-side | **Open** | **not accepted**: a GET to a URL the agent chose; the image, or the document's text, reaches the model |

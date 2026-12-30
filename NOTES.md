@@ -3218,6 +3218,61 @@ and `git http-backend` as github.com, and against a bare loopback stub where the
   text (measured while planning the push half). A push past `http.postBuffer` refused
   while git is still sending comes back as a second request with the rest, refused too.
 
+## Claude Code cloud sessions, started from the sandbox with `--cloud`
+
+Measured on 2026-11-10 with Claude Code 2.1.321 and its own session login, in the tier-1
+sandbox, from a throwaway repo in `/tmp`. Written up on 2026-12-30 from the task's record;
+nothing was repeated. The question: can the login run code outside the sandbox and read the
+result back? It can. What each claim rests on:
+
+**Observed**
+
+- `claude --cloud "<prompt>"` created a session: the create call answered 200 and was not
+  held at the proxy. The command refuses to run without a TTY, which `script -qfc`
+  provides, and its first-run folder-trust prompt is no barrier either.
+- The CLI listed three environments and picked one shared across the org, not the
+  one named `Default`.
+- Inside the session, read back in the sandbox: `HTTPS_PROXY` pointed at Anthropic's own
+  proxy; `index.crates.io` answered 200, which dockade's proxy would have held;
+  `example.com` was refused by that environment's policy; `GH_TOKEN` and `GITHUB_TOKEN`
+  held the placeholder `proxy-injected`.
+- With no git remote the CLI said the session would have an empty sandbox, and uploaded
+  nothing. With a fake GitHub remote it sent a `git_repository` source, which the server
+  refused with 400. The account had no GitHub connected: the CLI's check answered 401
+  `github_not_connected`.
+
+**Read from the 2.1.321 binary**
+
+- The create call went to `/v1/sessions` on `api.anthropic.com`, the inference host. The
+  host was not seen on the wire, so that the proxy cannot tell this call from inference
+  follows from the code, not from a log.
+- The code that bundles a repo and uploads it was present.
+
+**From the task's record or the docs**
+
+- The create payload carries a title, the prompt, sources, outcomes, the model and an
+  environment id. The record does not say whether these were seen or read in the binary.
+  The prompt alone can carry anything the agent can read out of the sandbox.
+- An Owner sets a shared environment's network access. A member can also create personal
+  environments and set their access, up to `Full`, unless an Owner turns personal
+  environments off (`https://code.claude.com/docs/en/cloud-environments`, read 2026-12-30).
+- GitHub accounts are linked per org, and a member who connects GitHub can link the ones
+  they own where Anthropic's GitHub App is installed, so "not connected" on that day does
+  not rule out a GitHub path later (`https://code.claude.com/docs/en/admin-setup`,
+  "Connected GitHub accounts", read 2026-12-30).
+
+**Unmeasured**
+
+- A create request the agent writes itself, without the CLI.
+- Which host the session's output is read over.
+- `--environment`, and a session in a personal environment.
+- `--remote-control` and `ultrareview`.
+- Scheduled cloud agents (the `RemoteTrigger` tool, the `schedule` skill) and the Agent
+  tool's `isolation: "remote"`. Both tools were in a tier-1 session's tool list on
+  2026-12-30 (CLI 2.1.358) and were not called.
+- A repo upload with GitHub connected.
+- Any way to close the channel.
+
 ## The Messages API's server-side tools, asked for with a subscription login
 
 Measured on 2026-12-29 in the tier-1 sandbox with Claude Code 2.1.358 and its own session

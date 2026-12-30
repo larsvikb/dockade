@@ -558,94 +558,129 @@ def _drain(stream: _Stream) -> int:
         return 0
 
     with store._connect() as conn:
-        row = conn.execute("SELECT inode, offset FROM audit_cursor WHERE path=?",
-                           (stream.path,)).fetchone()
-        # Find the file we were reading by its inode. First run (no row) or a cursor
-        # whose file has aged out (deleted before we finished it) both start at the
-        # oldest file still present; the latter is a genuine unread gap, so it is
-        # reported LOUDLY rather than passed over in silence.
-        idx, offset = 0, 0
-        if row is not None:
-            found = next((i for i, (_, st) in enumerate(files)
-                          if st.st_ino == row["inode"]), None)
-            if found is None:
-                print("control-plane: audit ingest cursor lost its file (inode "
-                      f"{row['inode']} gone — a backup rotated out before it drained); "
-                      "resuming at the oldest file present, some decisions may be "
-                      "un-ingested", flush=True)
-            else:
-                idx, offset = found, row["offset"]
+        consumed, lost = _drain_block(conn, stream, files)
+        conn.commit()
+    if lost is not None:
+        # Only now: the row is a write transaction of its own, which the drain's would
+        # lock out, and the cursor that stops it repeating has to be in the store first.
+        _report(stream.name,
+                f"{stream.name} audit ingest cursor lost its file ({stream.path}, inode "
+                f"{lost} gone — a backup rotated out before it drained); resuming at the "
+                f"oldest file present, some {stream.name} records may be un-ingested and "
+                "missing from /api/audit")
+    return consumed
 
-        path, st = files[idx]
-        if st.st_size < offset:
-            # Truncated in place (same inode, fewer bytes) — start this file over.
-            offset = 0
-        # Caught up on a ROTATED file (one with newer files after it): it never grows
-        # again, so advance to the next-oldest at 0. Skips fully-drained/empty backups
-        # in one pass; lands on the active file, or a backup with bytes still to read.
-        while st.st_size == offset and idx < len(files) - 1:
-            idx += 1
-            path, st, offset = files[idx][0], files[idx][1], 0
-        if st.st_size == offset:
-            return 0                                  # active file, nothing new
 
-        is_active = path == stream.path
-        with open(path, "rb") as f:
-            # Between the scan and this open the file could have been rotated out from
-            # under the path. fstat the OPEN handle: if the inode moved, bail and let
-            # the next pass re-resolve, rather than read one file and credit another.
-            if os.fstat(f.fileno()).st_ino != st.st_ino:
-                return 0
-            f.seek(offset)
-            block = f.read(DRAIN_BLOCK)
-        cut = block.rfind(b"\n")
-        if cut < 0 and len(block) < DRAIN_BLOCK and is_active:
-            # No newline yet and the ACTIVE file ends here: the writer is mid-append.
-            # Consume nothing and pick it up next pass — parsing half a record, or
-            # dropping it as "oversized", would both be wrong. (A rotated file never
-            # grows, so an unterminated tail there is genuine and falls through below.)
-            return 0
-        if cut < 0:
-            # A full block with no newline: a line longer than the block. Skip past
-            # it — its fragments fail to parse and are dropped, which self-limits
-            # rather than wedging the cursor here and stalling every later line
-            # behind one oversized record.
-            print(f"control-plane: audit ingest skipping an oversized line at offset "
-                  f"{offset} in {path} (>{DRAIN_BLOCK} bytes)", flush=True)
-            consumed = len(block)
+def _drain_block(conn, stream: _Stream,
+                 files: list[tuple[str, os.stat_result]]) -> tuple[int, int | None]:
+    """``_drain``'s reads and writes, for it to commit: the bytes consumed, and the
+    inode of the file the cursor lost, or None. A lost file is returned only with the
+    cursor moved off it, so each loss is returned once."""
+    row = conn.execute("SELECT inode, offset FROM audit_cursor WHERE path=?",
+                       (stream.path,)).fetchone()
+    # Find the file we were reading by its inode. First run (no row) or a cursor
+    # whose file has aged out (deleted before we finished it) both start at the
+    # oldest file still present; the latter is a genuine unread gap, so ``_drain``
+    # reports it, once the cursor has moved.
+    idx, offset, lost = 0, 0, None
+    if row is not None:
+        found = next((i for i, (_, st) in enumerate(files)
+                      if st.st_ino == row["inode"]), None)
+        if found is None:
+            # The scan is not a snapshot: a rotation during it can rename the file from
+            # a name not yet looked at to one already passed. So look again, and leave
+            # a file that turns up to the next pass. Missing it twice takes a rotation
+            # in each of two scans on end, so a whole file written in between.
+            if any(st.st_ino == row["inode"] for _, st in _audit_log_files(stream.path)):
+                return 0, None
+            lost = row["inode"]
         else:
-            consumed = cut + 1
-            rows = [r for r in (stream.row(ln)
-                                for ln in block[:consumed].split(b"\n") if ln.strip())
-                    if r is not None]
-            if stream.settle is not None:
-                rows = [r for r in rows if stream.settle(conn, r)]
-            if rows:
-                conn.executemany(
-                    stream.insert,
-                    [tuple(r.get(c) for c in stream.columns) for r in rows])
-                # Mirror to stdout like store._audit does, so `make logs-cp` stays a live
-                # feed of what HAPPENED and not merely of this service's own
-                # round-trips. Marked `ingested` because it is: something another
-                # component recorded, arriving late and out of order relative to the
-                # lines around it.
-                for r in rows:
-                    print(f"AUDIT {stream.describe(r)}", flush=True)
+            idx, offset = found, row["offset"]
+
+    def move_cursor(to: int) -> None:
         conn.execute(
             "INSERT INTO audit_cursor(path, inode, offset) VALUES (?,?,?) "
             "ON CONFLICT(path) DO UPDATE SET inode=excluded.inode, "
             "offset=excluded.offset",
-            (stream.path, st.st_ino, offset + consumed))
-        conn.commit()
-    return consumed
+            (stream.path, st.st_ino, to))
+
+    path, st = files[idx]
+    if st.st_size < offset:
+        # Truncated in place (same inode, fewer bytes) — start this file over.
+        offset = 0
+    # Caught up on a ROTATED file (one with newer files after it): it never grows
+    # again, so advance to the next-oldest at 0. Skips fully-drained/empty backups
+    # in one pass; lands on the active file, or a backup with bytes still to read.
+    while st.st_size == offset and idx < len(files) - 1:
+        idx += 1
+        path, st, offset = files[idx][0], files[idx][1], 0
+    if st.st_size == offset:
+        if lost is not None:
+            move_cursor(offset)
+        return 0, lost                            # active file, nothing new
+
+    is_active = path == stream.path
+    with open(path, "rb") as f:
+        # Between the scan and this open the file could have been rotated out from
+        # under the path. fstat the OPEN handle: if the inode moved, bail and let
+        # the next pass re-resolve, rather than read one file and credit another.
+        # A lost file stays unreported too: the cursor has not moved.
+        if os.fstat(f.fileno()).st_ino != st.st_ino:
+            return 0, None
+        f.seek(offset)
+        block = f.read(DRAIN_BLOCK)
+    cut = block.rfind(b"\n")
+    if cut < 0 and len(block) < DRAIN_BLOCK and is_active:
+        # No newline yet and the ACTIVE file ends here: the writer is mid-append.
+        # Consume nothing and pick it up next pass — parsing half a record, or
+        # dropping it as torn, would both be wrong.
+        if lost is not None:
+            move_cursor(offset)
+        return 0, lost
+    if cut < 0 and len(block) < DRAIN_BLOCK:
+        # A ROTATED file ends here, and never grows: its writer left the record torn.
+        # The last piece of an oversized line left unterminated is reported so too.
+        print(f"control-plane: audit ingest skipping a torn record at offset {offset} "
+              f"in {path} ({len(block)} bytes, no newline)", flush=True)
+        consumed = len(block)
+    elif cut < 0:
+        # A full block with no newline: a line longer than the block (or, in a rotated
+        # file, a torn record of exactly its length). Skip past it — its fragments
+        # fail to parse and are dropped, which self-limits rather than wedging the
+        # cursor here and stalling every later line behind one oversized record.
+        print(f"control-plane: audit ingest skipping an oversized line at offset "
+              f"{offset} in {path} (>{DRAIN_BLOCK} bytes)", flush=True)
+        consumed = len(block)
+    else:
+        consumed = cut + 1
+        rows = [r for r in (stream.row(ln)
+                            for ln in block[:consumed].split(b"\n") if ln.strip())
+                if r is not None]
+        if stream.settle is not None:
+            rows = [r for r in rows if stream.settle(conn, r)]
+        if rows:
+            conn.executemany(
+                stream.insert,
+                [tuple(r.get(c) for c in stream.columns) for r in rows])
+            # Mirror to stdout like store._audit does, so `make logs-cp` stays a live
+            # feed of what HAPPENED and not merely of this service's own
+            # round-trips. Marked `ingested` because it is: something another
+            # component recorded, arriving late and out of order relative to the
+            # lines around it.
+            for r in rows:
+                print(f"AUDIT {stream.describe(r)}", flush=True)
+    move_cursor(offset + consumed)
+    return consumed, lost
 
 
 # ── what goes wrong with ingest, and how it is reported ──────────────────────────────
 #
-# Four things can stop part of the trail filling: a stream that will not drain, a file
-# that stops growing, the watch for that failing, and the loop itself dying. Each is
-# reported on its TRANSITIONS, once on the way in and once on the way out, never every
-# DRAIN_INTERVAL in between, and each transition is a row of the `ingest` kind
+# Five things can leave a gap in the trail. Four stop part of it filling: a stream that
+# will not drain, a file that stops growing, the watch for that failing, and the loop
+# itself dying. Each is reported on its TRANSITIONS, once on the way in and once on the
+# way out, never every DRAIN_INTERVAL in between. The fifth is over when it is found: a
+# cursor whose file rotated out before it was drained (``_drain``), reported once per
+# occurrence, with no recovery to follow. Each report is a row of the `ingest` kind
 # (``_report``): it marks a gap in the trail, in the trail itself, where an operator
 # reading the record will meet it. The state below is what makes a transition one.
 
@@ -662,13 +697,15 @@ _INGEST_STAGES = {
 
 
 def _report(about: str, reason: str) -> None:
-    """One ingest transition, as an `ingest` audit row whose reason says what changed;
-    ``store._audit`` mirrors it to stdout. ``about`` is a stream's name, or "loop".
+    """One ingest transition, or one lost file, as an `ingest` audit row whose reason
+    says what happened; ``store._audit`` mirrors it to stdout. ``about`` is a stream's
+    name, or "loop".
 
     Blocking, so never called on the event loop: a locked store holds a write for up to
     its busy timeout, and the loop serves every listener. Never raises: the store
     this reports on may be the thing failing, and then the plain line on stdout is all
-    that is left (the recovery row's "since" marks the gap afterwards)."""
+    that is left (for a transition, the recovery row's "since" marks the gap
+    afterwards; a lost file has no recovery row)."""
     try:
         store._audit("ingest", **_INGEST_STAGES[about], reason=reason)
     except Exception:  # noqa: BLE001 — the report must never take the loop down

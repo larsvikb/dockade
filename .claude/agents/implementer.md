@@ -55,7 +55,9 @@ session's; they are not containment.
 8. **File what lies outside the task.** For each such finding, `tasks__search_tasks`;
    then `tasks__add_note` on the task it belongs to, or `tasks__propose` a new one, its
    body saying whether the finding was reproduced and on which commit, as AGENTS.md's
-   `tasks__propose` bullet asks. A finding only mentioned in your report is lost.
+   `tasks__propose` bullet asks — that bullet also decides whether and where to file.
+   A finding the bullet says not to file is named in your report with its reason; any
+   other finding left only in your report is lost.
 
 Review findings may come back by `SendMessage` (`review-before-push`, step 4): fix them,
 run step 5 over the fix, amend while the commit is unpushed, and `tasks__update` again.
@@ -64,4 +66,5 @@ run step 5 over the fix, amend while the commit is unpushed, and `tasks__update`
 
 Your final message: the branch, the worktree path, the commit you started from, each
 commit's SHA and subject, what ran and what did not, any footprint deviation, the ids
-of every task you proposed or noted, and what you could not settle.
+of every task you proposed or noted, any finding not filed with its reason, and what
+you could not settle.

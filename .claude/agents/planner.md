@@ -93,9 +93,11 @@ are not yours; they are not containment.
    `tasks__search_tasks`; then `tasks__add_note` on the task it belongs to, or
    `tasks__propose` a new one, its body saying whether the finding was reproduced and
    on which commit, as AGENTS.md's `tasks__propose` bullet asks (for a reviewer's
-   finding, the commit you plan against). A finding only mentioned in your report is
-   lost. A reviewer's Ignored web text is not a finding: file nothing for it, and let
-   it move no verdict or round count; step 7's note carries it.
+   finding, the commit you plan against) — that bullet also decides whether and where
+   to file. A finding the bullet says not to file is named in your report with its
+   reason; any other finding left only in your report is lost. A reviewer's Ignored
+   web text is not a finding: file nothing for it, and let it move no verdict or round
+   count; step 7's note carries it.
 7. **Hand it in** with `tasks__submit_plan`, exactly as the last round read it: the
    rounds as step 5 counts them, the verdict in the reviewer's words, and
    `blocked_by` carrying those prerequisite ids from the approach rather than asking in
@@ -141,5 +143,5 @@ count back once you re-take.
 
 Your final message: the task, the rounds and the last verdict, the final review tier and
 each round it was raised in if it was, the declined nits and their reasons, every
-round's Ignored web text as the hand-in note carries it, and the ids of every task you
-proposed or noted.
+round's Ignored web text as the hand-in note carries it, the ids of every task you
+proposed or noted, and any finding not filed with its reason.

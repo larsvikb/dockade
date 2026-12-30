@@ -661,9 +661,9 @@ make git-token-set OWNER=acme KIND=read < token-file
 (`http://172.30.0.12:8120/github.com/<owner>/<repo>`). Each fetch asks the control
 plane about the repo, which raises a card on the approval page unless a rule or lease
 already decides it, and the service fetches from GitHub through the egress proxy as a
-client class of its own, `git`. A push is held for you, each one (below). Every host
-but github.com is refused with a message git prints; Git LFS is refused too, and
-git-lfs prints its own generic
+client class of its own, `git`. A push is held for you, unless a push rule covers it
+(below). Every host but github.com is refused with a message git prints; Git LFS is
+refused too, and git-lfs prints its own generic
 authorization error instead of the reason. A governed sandbox launched while it runs
 is pointed at it: its boot rewrites every `https://github.com/`, `git@github.com:` and
 `ssh://git@github.com/` remote to the service in `/etc/gitconfig`, so `git fetch` on an
@@ -693,17 +693,39 @@ until the sandbox is relaunched.
   `~/.config/dockade/git-secrets/<owner>.write`, as for `.read` (`make git-token-set
   OWNER=<owner> KIND=write` with the encrypted store). A fine-grained token with
   Contents read and write, limited to the repos you choose, is what bounds where a push
-  can reach. It also needs the Workflows permission for a push that touches
-  `.github/workflows`, which GitHub rejects otherwise. With no such file every push is
-  refused. Fetches never use it; the two files may hold the same token.
+  can reach. With no such file every push is refused. Fetches never use it; the two files
+  may hold the same token.
+- **The token's Workflows permission cuts both ways.** Without it GitHub rejects every
+  push that changes `.github/workflows`, in every repo the token covers and even one you
+  allowed on a card: those are yours to push. It can also reject a new branch that is
+  only behind a workflow change on `main`: seen once, and a rebase onto `main` cleared
+  it. With it, a pushed branch can edit a workflow file, so leave it off where a push
+  rule stands.
 - **Each push waits on its own card,** showing the branch, the old and new SHA, whether
-  it is a force, the commits and the diffstat, and answered for that push alone: no rule
-  or lease allows one. `main`, the default branch, tags and deletions are refused with
-  no card. An allowed push lands even if the agent's command has ended meanwhile, and
-  how it ended is in the record under the card's id. A push needs the repo's fetch
-  allowed too, so a first one can wait on three cards, the two above and then its own:
-  write the repo rule and the `github.com` rule ahead. An allow-once for `github.com`
-  can raise another card after you allowed the push, and unanswered, the push fails.
+  it is a force, the commits and the diffstat, and answered for that push alone, unless
+  a push rule covers it. No repo rule and no lease allows one. `main`, the default
+  branch, tags and deletions are refused with no card. An allowed push lands even if the
+  agent's command has ended meanwhile, and how it ended is in the record under the
+  card's id. A push needs the repo's fetch allowed too, so a first one can wait on three
+  cards, the two above and then its own: write the repo rule and the `github.com` rule
+  ahead. An allow-once for `github.com` can raise another card after you allowed the
+  push, and unanswered, the push fails.
+- **A push rule lets new task branches through with no push card.** Add one on the
+  approval page's Policy tab, for one exact repo and one client class. It covers a push
+  from that class that creates a new `task-…` branch there, whichever sandbox of the
+  class makes it. After `task-` only lowercase letters, digits and hyphens count, so
+  `task-12_fix` gets a card. An update of a branch, forced or not, and a branch of any
+  other name still wait on a card. The repo rule and the `github.com` rule above are
+  still needed, or the push can wait on those cards. Before adding one, check what
+  dockade cannot:
+  - every credential a workflow holds while it runs a branch's or a PR's code is
+    read-only, since that code can read it;
+  - the owner's write token lacks the Workflows permission, so a pushed branch cannot
+    edit a workflow file to choose its triggers, permissions or secrets.
+
+  On a public repo a push publishes: anything a sandbox of the class can read may end up
+  there with nobody asked. If PR creation is allowed at the gateway, the merge is the
+  next time you are asked. Revoking the rule, on the same tab, brings the card back.
 - **A repo's first push copies its branches** into the `dockade-git-mirror` volume,
   which is slow for a large one. The volume is a cache: once the `git-service` container is
   removed (Docker keeps a volume while even a stopped container uses it) it can be
@@ -747,7 +769,7 @@ dockade/
                             #   (git-authorize-net)
     api_approvals.py        #   the queue and resolve — the endpoint that grants
     api_egress.py           #   standing egress rules, and leases
-    api_repos.py            #   standing repo rules for the git surface, and leases
+    api_repos.py            #   standing repo and push rules for the git surface, and leases
     api_mcp.py              #   MCP servers and tool rules
     api_export.py           #   whole-policy JSON export across every surface
     api_views.py            #   the audit record, the UI's settings, /status — grants nothing
@@ -786,7 +808,7 @@ dockade/
     egress-rules.js         #   what creating, editing or revoking a standing rule is about
                             #   to do, said before the click — and the Policy view itself,
                             #   which start() mounts
-    git.js                  #   standing repo rules and live repo leases for the git surface
+    git.js                  #   standing repo and push rules, and live repo leases
                             #   — Policy tab section and Approvals strip, which start() mounts
     grants.js               #   live tool grants as shown: claimable grants and running calls
                             #   from every push — and the strip itself, which start() mounts

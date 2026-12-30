@@ -205,3 +205,30 @@ test("a card counts down from the hold window the control plane serves", TIMEOUT
   assert.ok(left > 120 && left <= HOLD_TIMEOUT_S, said);
   finish();
 });
+
+test("a push rule: added, added again and revoked from the Policy view, as the store has it",
+     TIMEOUT, async t => {
+  const { stack, page, finish } = await open(t);
+  const stored = async () => (await stack.relay("GET", "/api/git/push-rules"))
+    .map(r => [r.repo, r.client_class]);
+  page.on("dialog", d => d.accept());
+  await page.locator("#tab-policy").click();
+  await page.locator("#push-rule-class").selectOption("sandbox");
+  const line = page.locator("#push-rule-preview");
+  await page.locator("#push-rule-repo").fill("github.com/Acme/Widgets.git");
+  await page.locator("#push-rule-add").click();
+  await reads(line, /^Added the push rule for github\.com\/acme\/widgets from sandbox\.$/);
+  assert.deepEqual(await stored(), [["github.com/acme/widgets", "sandbox"]]);
+  const row = page.locator("#push-rules tr");
+  await row.waitFor();
+  assert.deepEqual((await cells(row)).slice(0, 2), ["github.com/acme/widgets", "sandbox"]);
+
+  await page.locator("#push-rule-repo").fill("github.com/acme/widgets");
+  await page.locator("#push-rule-add").click();
+  await reads(line, /already stood; nothing was written\.$/);
+
+  await row.locator("button.revoke").click();
+  await reads(page.locator("#push-rules-empty"), /^No push rules/);
+  assert.deepEqual(await stored(), []);
+  finish();
+});

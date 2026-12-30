@@ -1245,3 +1245,28 @@ def _repo_ruling_in(conn, repo: str, client_class: str) -> tuple[str, str, str |
                           f"{_short_duration(lease['expires_at'] - now)} left)"),
                 lease["approval_id"])
     return *_held(rows, client_class, lambda p: _repo_covers(repo, p)), None
+
+
+# ── push policy: what a `push_rules` row means ───────────────────────────────
+# The one push that can pass with no card. Neither reader sees the other's table: a rule
+# to fetch is not one to push, nor a push rule one to fetch (control-plane/DESIGN.md,
+# "The push surface").
+
+#: The branches a push rule covers, as a full ref. Fixed, not the operator's to write:
+#: the kebab-case AGENTS.md gives a task's branch. Any other spelling gets a card.
+_TASK_REF_RE = re.compile(r"refs/heads/task-[a-z0-9-]+")
+
+
+def _is_new_task_branch(ref: str, old: str, force: bool) -> bool:
+    """Whether one well-formed update creates a task branch, all a push rule can cover."""
+    return (store._ZERO_SHA_RE.fullmatch(old) is not None and not force
+            and _TASK_REF_RE.fullmatch(ref) is not None)
+
+
+def _push_rule(conn, repo: str, client_class: str) -> int | None:
+    """The id of the push rule for the normalised ``repo`` and ``client_class``, or None.
+    An unclassified client has none: its class is no name a rule can be written for
+    (``_class_names``)."""
+    row = conn.execute("SELECT id FROM push_rules WHERE repo=? AND client_class=?",
+                       (repo, client_class)).fetchone()
+    return None if row is None else row["id"]

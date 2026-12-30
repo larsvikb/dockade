@@ -4,7 +4,7 @@
 This is the crown-jewel state: the policy rules that decide egress, the timed
 leases that decide it for a while, the per-tool rules that decide the MCP
 gateway's surface and the pins that answer its asks in advance, the per-repo rules,
-leases and cards of the git surface, its push cards, the audit trail those decisions
+leases and cards of the git surface, its push rules and push cards, the audit trail those decisions
 are written to, the durable approvals rows that are the single source of truth for a hold's outcome,
 the call tokens that carry a pin's card to its calls' outcomes, and the ingest
 cursor. Everything else in this service reads
@@ -1020,18 +1020,19 @@ def _step_19_run_first(conn: sqlite3.Connection) -> None:
               f"tool_approvals (existing asks keep NULL — none ran first)", flush=True)
 
 
-# A push the governed git service holds: the card, its answer and its one upstream
-# result (control-plane/DESIGN.md, "The push surface"). No rules or leases beside it:
-# phase 1 holds every push. ONE definition, shared by the v20 step and the fresh-store
-# DDL, as `_REPO_APPROVALS_DDL` is and with its rule for a column added later.
+# A push the governed git service asked about and nothing refused: the card and its
+# answer, or the allow a push rule gave with no card, and its one upstream result
+# (control-plane/DESIGN.md, "The push surface"). ONE definition, shared by the v20 step
+# and the fresh-store DDL, as `_REPO_APPROVALS_DDL` is and with its rule for a column
+# added later.
 _PUSH_APPROVALS_DDL = """
     CREATE TABLE IF NOT EXISTS push_approvals (
         id             TEXT PRIMARY KEY,
         ts             REAL NOT NULL,
         repo           TEXT NOT NULL,        -- `policy._normalize_repo` form
         client         TEXT,
-        -- Settled when the hold is raised, as on `approvals`. Unlike a repo card's it
-        -- may be unclassified: a push card grants this one push, to no class.
+        -- Settled when the push is asked about, as on `approvals`. Unlike a repo
+        -- card's it may be unclassified: a push card grants this one push, to no class.
         client_class   TEXT,
         -- The one ref update asked about: the full ref in the caller's case, and
         -- lowercase hex SHAs. An all-zero `old_sha` is a branch being created.
@@ -1050,8 +1051,9 @@ _PUSH_APPROVALS_DDL = """
         paths          TEXT NOT NULL,        -- JSON list, the first of `files`
         status         TEXT NOT NULL,        -- pending | allowed | denied | expired
         resolved_at    REAL,
-        resolved_by    TEXT,                 -- provenance of the resolver
-        -- Minted by the allow, in the same write, so only an allowed card has one: what
+        -- Provenance of the resolver; NULL on an allow a push rule gave.
+        resolved_by    TEXT,
+        -- Minted by the allow, in the same write, so only an allowed push has one: what
         -- the git service writes on its result line (`ingest._settle_push_row`).
         result_token   TEXT,
         -- The first result recorded for the push, `ingest.PUSH_STATUSES`, and its
@@ -1085,6 +1087,23 @@ def _step_20_push_surface(conn: sqlite3.Connection) -> None:
     """v20 — the push surface: ``push_approvals``, created empty."""
     for ddl in (_PUSH_APPROVALS_DDL, *_PUSH_APPROVALS_INDEXES):
         conn.execute(ddl)
+
+
+# The one standing grant for a push: a row lets a class create task branches of one repo
+# with no card (`policy._is_new_task_branch`, `policy._push_rule`). A table of its own,
+# not a kind of `repo_rules` row, whose readers would each have to leave it out: one that
+# did not would read a push rule as a fetch allow (control-plane/DESIGN.md, "The push
+# surface"). New as a table, so it needs no `_STEPS` entry; a column added later does.
+_PUSH_RULES_DDL = """
+    CREATE TABLE IF NOT EXISTS push_rules (
+        -- Never reused, as on `repo_rules`; the audit names a rule by it too.
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        -- ONE exact repo, in `policy._normalize_repo` form, matched by equality.
+        repo         TEXT NOT NULL,
+        client_class TEXT NOT NULL,
+        created_at   REAL NOT NULL,
+        UNIQUE(repo, client_class)
+    )"""
 
 
 # What the policy seed allowed the agent's class before the governed git service, as the
@@ -1340,6 +1359,8 @@ def _init_db() -> None:
                 --     that card already asks about the same update, and the
                 --     upstream result ingest credits to an allowed card
                 --     (ingest._settle_push_row);
+                --   - a push a push rule allowed, and its result, under the id of the
+                --     push's own row, though no card was raised;
                 --   - an allow a lease decided, and a lease's revoke, egress or repo;
                 --   - a tool ask's rows: the hold, the operator's click, the claim,
                 --     a withdraw or retire, the held-result rows, and the expiry deny
@@ -1452,8 +1473,8 @@ def _init_db() -> None:
         for ddl in (_REPO_RULES_DDL, _REPO_LEASES_DDL, _REPO_APPROVALS_DDL,
                     _REPO_APPROVALS_INDEX):
             conn.execute(ddl)
-        # The push surface (``_PUSH_APPROVALS_DDL``).
-        for ddl in (_PUSH_APPROVALS_DDL, *_PUSH_APPROVALS_INDEXES):
+        # The push surface (``_PUSH_APPROVALS_DDL``, ``_PUSH_RULES_DDL``).
+        for ddl in (_PUSH_APPROVALS_DDL, *_PUSH_APPROVALS_INDEXES, _PUSH_RULES_DDL):
             conn.execute(ddl)
         # Call tokens (``_TOOL_CALL_TOKENS_DDL``). New as a table, so it needs no
         # `_STEPS` entry: a store from before it gains it here, and its version stays.

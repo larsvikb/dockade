@@ -68,9 +68,11 @@ class GitPushResponse(BaseModel):
     decision: str                  # allow | deny
     reason: str                    # what git shows the agent, as `remote:` lines
     refusal: str | None            # as GitAuthorizeResponse's
-    id: str | None                 # the push card, or the pending one a duplicate met
+    # The push's own row, a card or an allow a push rule gave, or the pending card a
+    # duplicate met.
+    id: str | None
     # On an allow alone: what the push's one result line must carry, so that ingest can
-    # credit it to the card. It names a card and grants nothing.
+    # credit it to the push. It names a push and grants nothing.
     result_token: str | None
 
 

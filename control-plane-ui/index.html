@@ -331,7 +331,8 @@
   /* The live tool grants strip sits below Live leases; keep a gap above its heading
      and a readable floor on the state column so narrow windows scroll sideways inside
      `.table-scroll` instead of wrapping the wording one word per line. */
-  #grants-heading, #repo-leases-heading, #repo-rules-heading { margin-top: 18px; }
+  #grants-heading, #repo-leases-heading, #repo-rules-heading, #push-rules-heading {
+    margin-top: 18px; }
   #grants-table td:last-child { min-width: 220px; }
   /* Quiet, like button.revoke: this one reveals rows and decides nothing, so it must
      not compete with the button beside it that ends a grant. */
@@ -619,8 +620,8 @@
       rebuilding changes only a fresh store; changing or retiring a seed rule on an
       existing store takes a migration shipped with the code.
     </div>
-    <!-- Every server registration, tool rule, permanent pin, and standing egress and
-         repo rule as a JSON file (control-plane/DESIGN.md, "The policy export").
+    <!-- Every server registration, tool rule, permanent pin, standing egress and repo
+         rule, and push rule as a JSON file (control-plane/DESIGN.md, "The policy export").
          Above the form, as on the Tools tab. Its status line says only why an
          export failed. -->
     <div class="ruleform">
@@ -706,6 +707,34 @@
       </table>
     </div>
     <div class="empty" id="repo-rules-empty" hidden></div>
+
+    <!-- Standing push rules: one exact repo and one client class, always an allow. The
+         conditions come from git.js, which repeats them in the confirm. -->
+    <h2 id="push-rules-heading">Push rules <span class="note" id="push-rulecount"></span></h2>
+    <div class="empty">
+      A push waits on its own card. A push rule takes the card off one kind: a push from
+      ONE client class that creates a new <code>task-&hellip;</code> branch in one exact
+      repo, the rest of the name being lowercase letters, digits and hyphens. It grants
+      no fetch: without a repo rule for the same class, and an egress rule for
+      <code>github.com</code> for class <code>git</code>, the push can still wait on
+      those cards. Before adding one:
+      <ul id="push-rule-conditions"></ul>
+    </div>
+    <form class="ruleform" id="push-rule-form" autocomplete="off">
+      <input type="text" id="push-rule-repo" spellcheck="false" autocapitalize="off"
+             placeholder="github.com/owner/repo" aria-label="Push rule repo">
+      <select id="push-rule-class"
+              aria-label="Client class this push rule decides for"></select>
+      <button type="submit" id="push-rule-add">add push rule</button>
+    </form>
+    <div class="empty" id="push-rule-preview" aria-live="polite" hidden></div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>repo</th><th>for</th><th>added</th><th></th></tr></thead>
+        <tbody id="push-rules"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="push-rules-empty" hidden></div>
   </section>
 
   <section id="view-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
@@ -720,8 +749,8 @@
       enabling does not permit: a server with no tool rules denies every call, because
       an unconfigured tool is denied rather than held.
     </div>
-    <!-- Every server registration, tool rule, permanent pin, and standing egress and
-         repo rule as a JSON file (control-plane/DESIGN.md, "The policy export").
+    <!-- Every server registration, tool rule, permanent pin, standing egress and repo
+         rule, and push rule as a JSON file (control-plane/DESIGN.md, "The policy export").
          Above the forms, since it is about the whole policy. Its status line says only
          why an export failed. -->
     <div class="ruleform">

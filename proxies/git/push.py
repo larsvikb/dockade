@@ -345,9 +345,9 @@ class _Hook:
             raise Refused(f"{update.ref} has moved on GitHub since this push began; fetch, "
                           f"then push again")
         facts = self.facts(update, default)
-        say(f"{update.ref} {update.old[:12]}..{update.new[:12]}"
-            f"{' (forced)' if facts['force'] else ''} is waiting for approval; this "
-            f"command returns once it is answered or the wait runs out")
+        say(f"asking whether {update.ref} {update.old[:12]}..{update.new[:12]}"
+            f"{' (forced)' if facts['force'] else ''} may be pushed; if it needs approval, "
+            f"this command returns once it is answered or the wait runs out")
         answer = self.ask(updates, default, facts)
         if isinstance(answer, str) or answer["decision"] != "allow":
             why = answer if isinstance(answer, str) else answer["reason"]
@@ -419,8 +419,8 @@ class _Hook:
             self.settle("push-result", status=status, why=reason, github=github,
                         approval_id=answer.get("id"), recorded=recorded)
         if status != "pushed":
-            raise Refused(f"approved, but {reason}: {told}")
-        say(f"approved, and {update.ref} is now {update.new[:12]} on GitHub")
+            raise Refused(f"allowed, but {reason}: {told}")
+        say(f"allowed, and {update.ref} is now {update.new[:12]} on GitHub")
 
     def push(self, update: Update) -> tuple[str, str, str, str]:
         """(status, the line's fixed reason, what the agent is told, GitHub's words)."""

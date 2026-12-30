@@ -100,12 +100,13 @@ Anything that **crosses a boundary the design claims to hold**:
   git path from a sandbox, and holds the read and write tokens so the sandbox
   never does. In scope: a request served upstream without an allow from the control
   plane, a repo fetched other than the one decided, a push that lands without an allowed
-  card or other than its card showed, one to `main`, to the branch that was the default
-  when the push was asked about, or to a tag, or a deletion, any request but a fetch or
-  a push reaching github.com, a refused request the control plane never hears of beyond
-  those `proxies/git/DESIGN.md` lists as not asked, a route from a sandbox to
-  `git-authorize-net` or `git-egress-net`, and any way a token reaches the
-  sandbox — through a response, an error message or the log.
+  card or a push rule that covers it (a new task branch, in the rule's repo, from its
+  client class), one that lands other than what was decided, card or rule, one to
+  `main`, to the branch that was the default when the push was asked about, or to a tag,
+  or a deletion, any request but a fetch or a push reaching github.com, a refused request
+  the control plane never hears of beyond those `proxies/git/DESIGN.md` lists as not
+  asked, a route from a sandbox to `git-authorize-net` or `git-egress-net`, and any way
+  a token reaches the sandbox — through a response, an error message or the log.
 - **Acting as the operator in the task registry from anywhere else.** Its operator
   listener takes no token and answers on `tasks-operator-net` alone, and its agent
   listener answers only the gateway's secret. In scope: a route to the operator
@@ -290,11 +291,14 @@ report.
   to the agent class every cloud tier shares, so an agy or Codex sandbox reaches
   Anthropic's API with no hold, as Claude's does. See "Policy is scoped to a client
   class" in `DESIGN.md`.
-- **A standing grant answering every cloud tier.** An allow rule, a lease, a tool
-  rule or a pin for good made while working with one tier answers another tier's
-  request too, and its result goes to that tier's provider. A single approval stays
+- **A standing grant answering every cloud tier.** An allow rule, a lease, a push
+  rule, a tool rule or a pin for good made while working with one tier answers another
+  tier's request too, and its result goes to that tier's provider. A single approval stays
   with the sandbox it answered, and a timed pin with the sandbox whose card it was
-  made from. See "Policy is scoped to a client class" in `DESIGN.md`.
+  made from. Under a push rule on a public repo, any sandbox of the class can publish
+  anything it can read, in a new task branch, with no question asked; read-only CI
+  credentials do nothing about that. See "Policy is scoped to a client class" and "Git
+  service — the governed git path" in `DESIGN.md`.
 - **What the agent reads going to the tier's provider.** The workspace, `/refs`, the
   operator's instructions and settings (`/operator`) and every gateway result enter
   the conversation, which goes to the vendor the operator logged the tier in with,

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-/* The standing repo rules and live repo leases for the git surface: what creating or
- * revoking a repo rule is about to do, said before the click, and the DOM wiring for
- * the Repo rules section on the Policy tab and the Live repo leases strip on the
- * Approvals view. The backend owns pattern normalization and validation
+/* The standing repo rules, push rules and live repo leases for the git surface: what
+ * creating or revoking a rule is about to do, said before the click, and the DOM wiring
+ * for the Repo rules and Push rules sections on the Policy tab and the Live repo leases
+ * strip on the Approvals view. The backend owns pattern normalization and validation
  * (policy._normalize_repo_pattern); this page sends what the operator typed and
  * reports the stored pattern or the refusal detail verbatim.
  *
@@ -17,7 +17,7 @@ import { addAnswerLost, allowDecidesNothing, markPolicyUnseen, maybeAddedNotice 
 import { leaseCountdown, leaseRemaining } from "./leases.js";
 import { answerOrder, renderListStatus } from "./list-status.js";
 import { shortActor } from "./provenance.js";
-import { repoLeasesStatus, repoRulesStatus } from "./status.js";
+import { pushRulesStatus, repoLeasesStatus, repoRulesStatus } from "./status.js";
 import { fmtStamp } from "./time.js";
 
 // What revoking a repo rule is about to do, for the confirm step — and whether it is
@@ -86,10 +86,60 @@ export function repoAddedNotice(body) {
   };
 }
 
+// What the operator weighs before adding a push rule, since dockade can check none of it.
+// One text, shown beside the form and again in the confirm.
+export const PUSH_RULE_CONDITIONS = [
+  "Check that every credential a workflow holds while it runs a branch's or a PR's "
+  + "code is read-only: that code can read it.",
+  "Check that the write token of the repo's owner lacks GitHub's Workflows permission, "
+  + "so a pushed branch cannot edit a workflow file to choose its triggers, permissions "
+  + "or secrets.",
+  "On a public repo a push publishes: anything a sandbox of the class can read may end "
+  + "up there with nobody asked.",
+];
+
+// What "add push rule" is about to send. As in `repoRulePreview`, the backend normalizes
+// the repo and refuses a bad one, an owner wildcard included, with its reason.
+export function pushRulePreview(repo, clientClass) {
+  const r = String(repo === null || repo === undefined ? "" : repo).trim();
+  const base = { ok: false, repo: r, clientClass, text: "" };
+  if (!r) return base;
+  if (!clientClass) {
+    return { ...base, text: "Pick the client class this rule decides for." };
+  }
+  return {
+    ...base,
+    ok: true,
+    text: `A push from ${clientClass} that creates a new task-… branch in ${r} will `
+      + `raise no push card. It still needs a repo rule for ${clientClass}, and an egress `
+      + `rule for github.com for class git, or it can wait on those cards. If PR creation is allowed at the gateway, you are next `
+      + `asked at the merge. An update of a branch, or a branch of another name, still `
+      + `waits on its card.`,
+  };
+}
+
+export function pushRuleConfirm(p) {
+  return [p.text, ...PUSH_RULE_CONDITIONS.map(c => `- ${c}`),
+          `Add the push rule for ${p.repo} from ${p.clientClass}?`].join("\n\n");
+}
+
+// For a revoke, what `maybeAddedNotice` (egress-rules.js) is for an add.
+const maybeRevokedText = rule =>
+  `No clear answer came back, so the ${rule} may have been revoked. Check the list of `
+  + `rules before relying on either.`;
+
+export function pushRevokePreview(rule) {
+  const { repo = "", client_class: clientClass = "" } = rule || {};
+  return `A push from ${clientClass} that creates a new task-… branch in ${repo} will `
+    + `wait on its card again. A push already allowed still lands.`;
+}
+
 // ── DOM state, wired by mountGit() ───────────────────────────────────────────
 let repoRulesEl, repoRulesEmptyEl, repoRulesCountEl,
     repoRuleFormEl, repoRulePatternEl, repoRuleActionEl, repoRuleClassEl,
     repoRuleAddEl, repoRulePreviewEl,
+    pushRulesEl, pushRulesEmptyEl, pushRulesCountEl,
+    pushRuleFormEl, pushRuleRepoEl, pushRuleClassEl, pushRuleAddEl, pushRulePreviewEl,
     repoLeasesEl, repoLeasesTableEl, repoLeasesEmptyEl, repoLeasesCountEl;
 
 let repoPolicySig = null;
@@ -101,6 +151,13 @@ let repoRuleNotice = null;
 let clientClasses = [];
 let configState = "pending";
 
+let pushPolicySig = null;
+let pushRulesLoaded = false;
+let pushRulesFailed = false;
+const askPushRules = answerOrder();
+let pushRulesById = new Map();
+let pushRuleNotice = null;
+
 let repoLeasesLoaded = false;
 let repoLeasesFailed = false;
 const askRepoLeases = answerOrder();
@@ -111,20 +168,30 @@ function renderRepoRulesStatus(rowCount) {
                    repoRulesStatus(rowCount, repoRulesFailed, repoRulesLoaded));
 }
 
+function renderPushRulesStatus(rowCount) {
+  renderListStatus(pushRulesEmptyEl,
+                   pushRulesStatus(rowCount, pushRulesFailed, pushRulesLoaded));
+}
+
 function renderRepoLeasesStatus(rowCount) {
   renderListStatus(repoLeasesEmptyEl,
                    repoLeasesStatus(rowCount, repoLeasesFailed, repoLeasesLoaded));
 }
 
+// A form with no client class to offer says why, in its preview line.
+function renderClassless(previewEl, rule) {
+  previewEl.hidden = configState === "pending";
+  previewEl.className = "empty";
+  previewEl.textContent = configState === "failed"
+    ? `Could not reach the control plane, so no ${rule} can be scoped to a client `
+      + `class yet.`
+    : `No client classes are configured (CONTROL_CLIENT_CLASSES), so a ${rule} `
+      + `written here could not decide for anyone.`;
+}
+
 function renderRepoRulePreview() {
   if (!clientClasses.length) {
-    repoRulePreviewEl.hidden = configState === "pending";
-    repoRulePreviewEl.className = "empty";
-    repoRulePreviewEl.textContent = configState === "failed"
-      ? "Could not reach the control plane, so no repo rule can be scoped to a "
-        + "client class yet."
-      : "No client classes are configured (CONTROL_CLIENT_CLASSES), so a repo rule "
-        + "written here could not decide for anyone.";
+    renderClassless(repoRulePreviewEl, "repo rule");
     return;
   }
   const p = repoRulePreview(repoRulePatternEl.value, repoRuleActionEl.value,
@@ -138,21 +205,30 @@ function renderRepoRulePreview() {
   repoRulePreviewEl.textContent = text;
 }
 
-function renderRepoClassOptions() {
-  const chosen = repoRuleClassEl.value;
-  repoRuleClassEl.replaceChildren(...clientClasses.map(c => {
+function renderPushRulePreview() {
+  if (!clientClasses.length) {
+    renderClassless(pushRulePreviewEl, "push rule");
+    return;
+  }
+  const p = pushRulePreview(pushRuleRepoEl.value, pushRuleClassEl.value);
+  pushRuleAddEl.disabled = !p.ok;
+  const text = pushRuleNotice ? pushRuleNotice.text : p.text;
+  pushRulePreviewEl.hidden = !text;
+  pushRulePreviewEl.className =
+    "empty" + ((pushRuleNotice ? pushRuleNotice.bad : p.ok) ? " wild" : "");
+  pushRulePreviewEl.textContent = text;
+}
+
+function renderClassOptions(selectEl, controls) {
+  const chosen = selectEl.value;
+  selectEl.replaceChildren(...clientClasses.map(c => {
     const option = document.createElement("option");
     option.value = c;
     option.textContent = c;
     return option;
   }));
-  if (chosen && clientClasses.includes(chosen)) repoRuleClassEl.value = chosen;
-  const usable = clientClasses.length > 0;
-  for (const el of [repoRulePatternEl, repoRuleActionEl, repoRuleClassEl,
-                    repoRuleAddEl]) {
-    el.disabled = !usable;
-  }
-  renderRepoRulePreview();
+  if (chosen && clientClasses.includes(chosen)) selectEl.value = chosen;
+  for (const el of [selectEl, ...controls]) el.disabled = !clientClasses.length;
 }
 
 export function receiveRepoClientClasses(answered, classes) {
@@ -163,7 +239,11 @@ export function receiveRepoClientClasses(answered, classes) {
   } else {
     configState = "failed";
   }
-  renderRepoClassOptions();
+  renderClassOptions(repoRuleClassEl,
+                     [repoRulePatternEl, repoRuleActionEl, repoRuleAddEl]);
+  renderRepoRulePreview();
+  renderClassOptions(pushRuleClassEl, [pushRuleRepoEl, pushRuleAddEl]);
+  renderPushRulePreview();
 }
 
 export async function refreshRepoRules() {
@@ -204,6 +284,37 @@ export async function refreshRepoRules() {
   repoRulesCountEl.textContent =
     rows.length ? `· ${rows.length} rule${rows.length === 1 ? "" : "s"}` : "· none";
   renderRepoRulesStatus(rows.length);
+}
+
+export async function refreshPushRules() {
+  let rows;
+  const overtaken = askPushRules();
+  try {
+    const res = await fetch("/api/git/push-rules");
+    if (!res.ok) throw new Error(String(res.status));
+    rows = await res.json();
+    if (overtaken()) return;
+    setHtml(pushRulesEl, html`${rows.map(r => html`<tr>
+          <td><code>${r.repo}</code></td>
+          <td class="ts">${r.client_class}</td>
+          <td class="ts">${r.created_at ? fmtStamp(r.created_at) : ""}</td>
+          <td><button type="button" class="revoke"
+                data-push-rule="${String(r.id)}">revoke</button></td></tr>`)}`);
+  } catch (e) {
+    if (overtaken()) return;
+    pushRulesFailed = true;
+    renderPushRulesStatus(pushRulesEl.rows.length);
+    return;
+  }
+  pushRulesFailed = false;
+  pushRulesLoaded = true;
+  pushRulesById = new Map(rows.map(r => [String(r.id), r]));
+  const sig = JSON.stringify(rows.map(r => [r.repo, r.client_class]));
+  if (pushPolicySig !== null && sig !== pushPolicySig) markPolicyUnseen();
+  pushPolicySig = sig;
+  pushRulesCountEl.textContent =
+    rows.length ? `· ${rows.length} rule${rows.length === 1 ? "" : "s"}` : "· none";
+  renderPushRulesStatus(rows.length);
 }
 
 export async function refreshRepoLeases() {
@@ -260,6 +371,16 @@ export function mountGit() {
   repoRuleClassEl = document.getElementById("repo-rule-class");
   repoRuleAddEl = document.getElementById("repo-rule-add");
   repoRulePreviewEl = document.getElementById("repo-rule-preview");
+  pushRulesEl = document.getElementById("push-rules");
+  pushRulesEmptyEl = document.getElementById("push-rules-empty");
+  pushRulesCountEl = document.getElementById("push-rulecount");
+  pushRuleFormEl = document.getElementById("push-rule-form");
+  pushRuleRepoEl = document.getElementById("push-rule-repo");
+  pushRuleClassEl = document.getElementById("push-rule-class");
+  pushRuleAddEl = document.getElementById("push-rule-add");
+  pushRulePreviewEl = document.getElementById("push-rule-preview");
+  setHtml(document.getElementById("push-rule-conditions"),
+          html`${PUSH_RULE_CONDITIONS.map(c => html`<li>${c}</li>`)}`);
   repoLeasesEl = document.getElementById("repo-leases");
   repoLeasesTableEl = document.getElementById("repo-leases-table");
   repoLeasesEmptyEl = document.getElementById("repo-leases-empty");
@@ -292,6 +413,33 @@ export function mountGit() {
       return;
     }
     refreshRepoRules();
+    refreshAudit();
+  });
+
+  pushRulesEl.addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button.revoke");
+    if (!btn) return;
+    const row = pushRulesById.get(btn.dataset.pushRule);
+    if (!row) return;
+    const rule = `push rule for ${row.repo} from ${row.client_class}`;
+    if (!window.confirm(`${pushRevokePreview(row)}\n\nRevoke the ${rule}?`)) return;
+    btn.disabled = true;
+    let failure = null;
+    try {
+      const res = await fetch(
+        `/api/git/push-rules/${encodeURIComponent(btn.dataset.pushRule)}/revoke`,
+        { method: "POST" });
+      const body = await res.json().catch(() => ({}));
+      if (addAnswerLost(res, body)) failure = maybeRevokedText(rule);
+      else if (!res.ok) failure = `Could not revoke: ${body.detail || res.status}`;
+    } catch (e) {
+      failure = maybeRevokedText(rule);
+    }
+    if (failure) {
+      window.alert(failure);
+      btn.disabled = false;
+    }
+    refreshPushRules();
     refreshAudit();
   });
 
@@ -375,6 +523,58 @@ export function mountGit() {
     repoRuleAddEl.disabled = false;
     renderRepoRulePreview();
     refreshRepoRules();
+    refreshAudit();
+  });
+
+  for (const el of [pushRuleRepoEl, pushRuleClassEl]) {
+    for (const change of ["input", "change"]) {
+      el.addEventListener(change, () => {
+        pushRuleNotice = null;
+        renderPushRulePreview();
+      });
+    }
+  }
+
+  pushRuleFormEl.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const p = pushRulePreview(pushRuleRepoEl.value, pushRuleClassEl.value);
+    if (!p.ok) return;
+    if (!window.confirm(pushRuleConfirm(p))) return;
+    pushRuleAddEl.disabled = true;
+    const sentRule = `push rule for ${p.repo} from ${p.clientClass}`;
+    try {
+      const res = await fetch("/api/git/push-rules", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo: p.repo, client_class: p.clientClass }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (addAnswerLost(res, body)) {
+        pushRuleNotice = maybeAddedNotice(sentRule);
+      } else if (!res.ok) {
+        pushRuleNotice = {
+          bad: true,
+          text: `Not added: ${body.detail || `the control plane answered ${res.status}`}`,
+        };
+      } else if (body.created === false) {
+        pushRuleNotice = {
+          bad: false,
+          text: `A push rule for ${body.repo} from ${body.client_class} already stood; `
+              + `nothing was written.`,
+        };
+      } else {
+        pushRuleNotice = {
+          bad: false,
+          text: `Added the push rule for ${body.repo} from ${body.client_class}.`,
+        };
+        pushRuleRepoEl.value = "";
+      }
+    } catch (e) {
+      pushRuleNotice = maybeAddedNotice(sentRule);
+    }
+    pushRuleAddEl.disabled = false;
+    renderPushRulePreview();
+    refreshPushRules();
     refreshAudit();
   });
 }

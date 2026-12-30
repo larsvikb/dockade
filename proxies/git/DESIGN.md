@@ -111,7 +111,11 @@ repo does not exist, or is private and no token is configured for its owner.
   mirror's own git maintenance is off, since it could remove what a clone borrows.
 - **The hook asks GitHub, not the mirror,** for the branch's value and the default
   branch, just before it asks the control plane; the lease on the old SHA covers the
-  wait after that. So a stale mirror can fail a push and never widen one. The lease does
+  wait after that. So a stale mirror can fail a push and never widen one. That is also what
+  "new" rests on for a push rule, which allows a new task branch with no card
+  (`control-plane/DESIGN.md`, "The push surface"): the hook refuses a branch GitHub
+  already has before it asks, and a lease on all zeros lets GitHub create the ref only
+  while it is absent. Of two creations at once one lands. The lease does
   not cover the default branch's name, which is not read again: a push already waiting
   when a repo admin makes its branch the default lands there if allowed. That is accepted.
 - **The refusals are the hook's own too.** `main`, the default branch, anything but a

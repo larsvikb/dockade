@@ -134,6 +134,16 @@ export function repoRulesStatus(rowCount, failed, loaded) {
   return pollStatus(REPO_RULES_STATUS_TEXT, rowCount, failed, loaded);
 }
 
+const PUSH_RULES_STATUS_TEXT = {
+  stale: "Could not refresh — these are the last push rules loaded successfully and " +
+         "may no longer be what is in force.",
+  cold: "Could not load the push rules — the control plane may be unreachable.",
+  empty: "No push rules, so no push lands without a card.",
+};
+export function pushRulesStatus(rowCount, failed, loaded) {
+  return pollStatus(PUSH_RULES_STATUS_TEXT, rowCount, failed, loaded);
+}
+
 const REPO_LEASES_STATUS_TEXT = {
   stale: "Could not refresh — these are the last live repo leases loaded " +
          "successfully, and one may have lapsed or been revoked since.",

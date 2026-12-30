@@ -352,7 +352,8 @@ const owner = {
                "eventRow", "resultFacts", "historyPager"],
   "egress-rules.js": ["revokePreview", "normalizePattern", "createPreview",
                       "editPreview", "markPolicyUnseen"],
-  "git.js": ["repoRevokePreview", "repoRulePreview", "repoAddedNotice"],
+  "git.js": ["repoRevokePreview", "repoRulePreview", "repoAddedNotice",
+             "pushRulePreview", "pushRuleConfirm", "pushRevokePreview"],
   "mcp.js": ["serverDescriptor", "serverEndpoint", "serverPreset", "serverPreview",
              "serverEditPreview", "serverEditBody", "serverSaveBody",
              "serverExpected",
@@ -365,7 +366,8 @@ const owner = {
                 "groupLeases"],
   "grants.js": ["liveGrants", "grantStateText", "grantsNote"],
   "status.js": ["auditStatus", "rulesStatus", "toolRulesStatus", "toolPinsStatus",
-                "leasesStatus", "repoRulesStatus", "repoLeasesStatus"],
+                "leasesStatus", "repoRulesStatus", "pushRulesStatus",
+                "repoLeasesStatus"],
   "list-status.js": ["pollStatus", "renderListStatus", "answerOrder"],
   "escape.js": ["escapeNonAscii", "isHidden"],
   "holds.js": ["renderableHolds", "diffPending", "shouldSweep", "grantedStep",
@@ -1270,8 +1272,8 @@ console.log(JSON.stringify({
                                                server: "s", tool: "t",
                                                stage: "tool-result",
                                                status: "ok" }).request,
-        // A push is always held, so its result with no approval is one the control
-        // plane could not credit.
+        // Every allowed push has an approval, a push rule's included, so a result with
+        // none is one the control plane could not credit.
         push_event: m.eventRow({ ts: 1e9, kind: "outcome", stage: "git-push-result",
                                  host: "github.com", repo: "github.com/acme/widgets",
                                  status: "pushed", approval_id: "b".repeat(32) }),
@@ -6177,6 +6179,8 @@ class FailedFlagRendererSourceTests(unittest.TestCase):
          "leasesStatus"),
         ("git.js", "repoRulesFailed", "renderRepoRulesStatus(rowCount)",
          "repoRulesStatus"),
+        ("git.js", "pushRulesFailed", "renderPushRulesStatus(rowCount)",
+         "pushRulesStatus"),
         ("git.js", "repoLeasesFailed", "renderRepoLeasesStatus(rowCount)",
          "repoLeasesStatus"),
         ("mcp.js", "toolRulesFailed", "renderToolRules()", "toolRulesStatus"),
@@ -9137,6 +9141,15 @@ console.log(JSON.stringify({
       [name, git.repoAddedNotice({
         action, pattern: "github.com/acme/widgets", client_class: "agent",
         landing: "…", landing_decisions: [decision] })])),
+  push_conditions: git.PUSH_RULE_CONDITIONS,
+  push_empty: git.pushRulePreview("", "sandbox"),
+  push_null: git.pushRulePreview(null, "sandbox"),
+  push_no_class: git.pushRulePreview("github.com/acme/widgets", ""),
+  push_padded: git.pushRulePreview("  github.com/acme/widgets  ", "sandbox"),
+  push_confirm: git.pushRuleConfirm(
+    git.pushRulePreview("github.com/acme/widgets", "sandbox")),
+  push_revoke: git.pushRevokePreview(
+    { repo: "github.com/acme/widgets", client_class: "sandbox" }),
   audit_repo: audit.auditRow({
     ts: 1e9, kind: "hold", stage: "git-advertise",
     host: "github.com", repo: "github.com/acme/widgets",
@@ -9148,6 +9161,13 @@ console.log(JSON.stringify({
     rows: status.repoRulesStatus(2, false, true),
     stale: status.repoRulesStatus(2, true, true),
     cold: status.repoRulesStatus(0, true, false),
+  },
+  push_rules_status: {
+    init: status.pushRulesStatus(0, false, false),
+    empty: status.pushRulesStatus(0, false, true),
+    rows: status.pushRulesStatus(2, false, true),
+    stale: status.pushRulesStatus(2, true, true),
+    cold: status.pushRulesStatus(0, true, false),
   },
   repo_leases_status: {
     init: status.repoLeasesStatus(0, false, false),
@@ -9265,6 +9285,43 @@ class GitSurfaceTests(unittest.TestCase):
         self.assertIs(self.probe["added_with_landing"]["bad"], False)
         self.assertIs(self.probe["added_bare"]["bad"], False)
 
+    def test_push_rule_preview_names_what_the_rule_allows_and_what_it_leaves(self):
+        self.assertEqual(self.probe["push_empty"],
+                         {"ok": False, "repo": "", "clientClass": "sandbox", "text": ""})
+        self.assertEqual(self.probe["push_null"], self.probe["push_empty"])
+        classless = self.probe["push_no_class"]
+        self.assertFalse(classless["ok"])
+        self.assertEqual(classless["text"], "Pick the client class this rule decides for.")
+        p = self.probe["push_padded"]
+        self.assertTrue(p["ok"])
+        self.assertEqual(p["repo"], "github.com/acme/widgets")
+        self.assertIn("from sandbox that creates a new task-… branch in "
+                      "github.com/acme/widgets will raise no push card", p["text"])
+        self.assertIn("still needs a repo rule for sandbox, and an egress rule for "
+                      "github.com for class git", p["text"])
+        self.assertIn("An update of a branch, or a branch of another name, still waits",
+                      p["text"])
+        self.assertIn("asked at the merge", p["text"])
+
+    def test_the_push_rule_confirm_states_every_condition(self):
+        conditions = self.probe["push_conditions"]
+        said = " ".join(conditions)
+        for needed in ("every credential a workflow holds", "read-only",
+                       "GitHub's Workflows permission", "On a public repo a push publishes"):
+            with self.subTest(needed=needed):
+                self.assertIn(needed, said)
+        parts = self.probe["push_confirm"].split("\n\n")
+        self.assertEqual(parts, [
+            self.probe["push_padded"]["text"], *(f"- {c}" for c in conditions),
+            "Add the push rule for github.com/acme/widgets from sandbox?"])
+
+    def test_push_rule_revoke_preview_says_the_card_comes_back(self):
+        self.assertEqual(
+            self.probe["push_revoke"],
+            "A push from sandbox that creates a new task-… branch in "
+            "github.com/acme/widgets will wait on its card again. A push already allowed "
+            "still lands.")
+
     def test_audit_row_prefers_repo_over_host(self):
         row = self.probe["audit_repo"]
         self.assertEqual(row["stagePrefix"], "git-advertise · ")
@@ -9272,11 +9329,14 @@ class GitSurfaceTests(unittest.TestCase):
 
     def test_repo_status_sentences_are_distinct(self):
         rr = self.probe["repo_rules_status"]
+        pr = self.probe["push_rules_status"]
         rl = self.probe["repo_leases_status"]
         er = self.probe["egress_rules_status"]
         el = self.probe["egress_leases_status"]
         self.assertFalse(rr["init"]["show"])
         self.assertFalse(rr["rows"]["show"])
+        self.assertFalse(pr["init"]["show"])
+        self.assertFalse(pr["rows"]["show"])
         self.assertFalse(rl["init"]["show"])
         self.assertFalse(rl["rows"]["show"])
         for state in ("empty", "stale", "cold"):
@@ -9286,12 +9346,17 @@ class GitSurfaceTests(unittest.TestCase):
                 self.assertNotEqual(rr[state]["text"], er[state]["text"])
                 self.assertNotEqual(rl[state]["text"], el[state]["text"])
                 self.assertNotEqual(rr[state]["text"], rl[state]["text"])
+                self.assertTrue(pr[state]["show"])
+                self.assertNotIn(pr[state]["text"],
+                                 [other[state]["text"] for other in (rr, rl, er, el)])
 
     def test_git_polls_report_status_on_failure_and_success(self):
         src = GIT_JS.read_text()
         for sig, helper, helper_sig, status_fn in (
             ("refreshRepoRules()", "renderRepoRulesStatus(",
              "renderRepoRulesStatus(rowCount)", "repoRulesStatus("),
+            ("refreshPushRules()", "renderPushRulesStatus(",
+             "renderPushRulesStatus(rowCount)", "pushRulesStatus("),
             ("refreshRepoLeases()", "renderRepoLeasesStatus(",
              "renderRepoLeasesStatus(rowCount)", "repoLeasesStatus("),
         ):
@@ -9306,7 +9371,7 @@ class GitSurfaceTests(unittest.TestCase):
                 self.assertIn("renderListStatus(", helper_body)
                 self.assertIn(status_fn, helper_body)
 
-    def test_repo_rules_and_leases_tables_agree_with_their_headers(self):
+    def test_the_git_tables_agree_with_their_headers(self):
         html = INDEX_HTML.read_text()
         git_src = GIT_JS.read_text()
 
@@ -9329,6 +9394,22 @@ class GitSurfaceTests(unittest.TestCase):
         self.assertIn("${r.source}", rule_cells[4])
         self.assertIn("fmtStamp(r.created_at)", rule_cells[5])
         self.assertIn('data-repo-rule="${String(r.id)}"', rule_cells[6])
+
+        push_section = re.search(
+            r'<h2 id="push-rules-heading">.*?<tbody id="push-rules">', html, re.S)
+        self.assertIsNotNone(push_section)
+        push_headers = re.findall(r"<th>(.*?)</th>", push_section.group(0), re.S)
+        self.assertEqual(push_headers, ["repo", "for", "added", ""])
+        push_body = re.search(
+            r"setHtml\(pushRulesEl,.*?html`<tr>(.*?)</tr>`", git_src, re.S)
+        self.assertIsNotNone(push_body, "the push rules row template was restructured")
+        push_cells = push_body.group(1).split("<td")[1:]
+        self.assertEqual(len(push_cells), len(push_headers),
+                         "the push rules table body and header disagree on cell count")
+        self.assertIn("<code>${r.repo}</code>", push_cells[0])
+        self.assertIn("${r.client_class}", push_cells[1])
+        self.assertIn("fmtStamp(r.created_at)", push_cells[2])
+        self.assertIn('data-push-rule="${String(r.id)}"', push_cells[3])
 
         leases_section = re.search(
             r'<h2 id="repo-leases-heading">.*?<tbody id="repo-leases">', html, re.S)
@@ -9434,8 +9515,7 @@ class PushCardTests(unittest.TestCase):
             "paths": {"lines": ["a.py · +2 -1"], "note": ""},
             "report": "As the git service reported it, unchecked by the control plane. "
                       "The default branch, by the same report: trunk.",
-            "grants": "No rule or lease can grant a push. The answer covers this push "
-                      "only.",
+            "grants": "The answer covers this push only and writes no rule.",
         }])
 
     def test_only_an_explicit_false_reads_as_not_forced(self):
@@ -9563,8 +9643,7 @@ class PushCardTests(unittest.TestCase):
             "paths": {"lines": [], "note": "could not be read"},
             "report": "As the git service reported it, unchecked by the control plane. "
                       "The default branch, by the same report: trunk.",
-            "grants": "No rule or lease can grant a push. The answer covers this push "
-                      "only.",
+            "grants": "The answer covers this push only and writes no rule.",
         }])
 
 

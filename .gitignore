@@ -42,3 +42,6 @@ tests/ui-harness/node_modules/
 # `make metrics`'s pinned tools (scc, and lizard's wheels), installed at run time, and
 # the fresh directory each install fills beside them before it moves into place.
 /.metrics-tools*
+# The services' pinned Python packages, which `make ui-test` installs to run them, in a
+# directory per interpreter and platform.
+/.test-deps/

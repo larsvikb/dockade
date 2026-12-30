@@ -16,6 +16,8 @@ tests
 # make metrics: its report and pins, and the tools it installs. No image runs either.
 metrics
 .metrics-tools*
+# The services' packages as the tests install them; an image installs its own.
+.test-deps
 models
 run-*-sandbox.sh
 sandbox-lib.sh

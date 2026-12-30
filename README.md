@@ -939,6 +939,7 @@ dockade/
     tools.lock              #   lizard and its closure, pinned with hashes; scc is pinned in the Makefile
   tests/                    # dependency-free unit tests for the governance logic (make check)
   .metrics-tools/           # make metrics's installed tools (gitignored)
+  .test-deps/               # the services' Python packages, installed by make ui-test (gitignored)
   models/                   # GGUF weights for the local LLM (gitignored)
 ```
 

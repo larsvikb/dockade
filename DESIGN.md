@@ -3319,7 +3319,8 @@ a CI failure reproduces locally with `make check-strict` on the same Python mino
 divergence bullet below). Two parallel jobs — lint + consistency + tests (about a minute)
 and the build verification of every image — so a shellcheck typo is not queued behind an
 image build. A third, beside them, runs the approval and tasks pages' browser tests
-(`make ui-test`), which `check` leaves out so that it stays browser-free
+(`make ui-test`), some of them on the real control plane and UI server, which `check`
+leaves out so that it stays browser-free and installs nothing
 (`control-plane-ui/DESIGN.md`). A fourth runs the egress addon's tests on the proxy's
 Python, a second interpreter and so a job of its own; its failure reproduces with
 `make test-egress-addon` on that minor.
@@ -3379,10 +3380,13 @@ rather than incidental:
   newer, so it catches first) and needs no pin. The interpreter is pinned for the same
   reason: the service images and CI's `checks` job run one Python minor, the images'
   base tag and that job's `PYTHON_VERSION`, moved together and held equal by
-  `tests/test_python_pin.py`, so CI tests on the services' Python. The workflow restates
-  the minor rather than deriving it from a Dockerfile as it does the linters' versions:
-  a restated value with its guard in `make test` fails before the push, while a derived
-  one is first read in CI. The egress proxy is outside that rule: its Python is the one
+  `tests/test_python_pin.py`, so CI tests on the services' Python. That job restates the
+  minor rather than deriving it from a Dockerfile as it does the linters' versions: a
+  restated value with its guard in `make test` fails before the push, while a derived
+  one is first read in CI. The browser job, which runs two of the services, does derive
+  it, from `control-plane/Dockerfile`: a second restated copy would be one more to move,
+  and what a broken derivation costs is accepted, a job that fails loudly but only after
+  the push. The egress proxy is outside that rule: its Python is the one
   mitmproxy's image ships, moved by the digest pin, so it may differ from
   `PYTHON_VERSION`, and holding the two equal would let mitmproxy's releases choose the
   services' Python. `proxies/egress/Dockerfile` records the minor, the image build fails
@@ -3390,7 +3394,7 @@ rather than incidental:
   job does derive its minor: the build already checks the value, a copy would be a third
   to keep equal, and `tests/test_egress_python_pin.py` holds the shape of the derivation
   before the push. The sandbox's Debian `python3` is the divergence left: a test that
-  depends on the minor can pass there and fail on CI, in either job. It is accepted
+  depends on the minor can pass there and fail on CI, in any of the three jobs. It is accepted
   because matching them costs further interpreters in the sandbox image.
 
 The services' Python dependencies follow the same reviewed-bump posture as the

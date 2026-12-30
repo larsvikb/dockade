@@ -305,11 +305,12 @@ each. The first asserts every `getElementById` in the page's modules matches an 
 `index.html`. The second asserts **every path the page `fetch`es is either served here
 or on the relay allowlist** — the deliberately narrow allowlist is what keeps `POST /authorize`
 unreachable from a browser, and the cost of that narrowness is that adding a call
-without adding its route yields a 403 visible only to an operator loading the real page
-against a real backend. That is precisely how `/api/config` would have failed; the
-guard was verified by removing the route and watching it fail. The guard earned its keep
-a second time on `POST /api/saturation/ack`: removing the route from the allowlist fails
-the suite rather than the browser.
+without adding its route yields a 403 visible only where the real page meets a real
+backend: to an operator, or in the few flows `real-backend.test.js` drives. That is
+precisely how `/api/config` would have failed; the guard was verified by removing the
+route and watching it fail. The guard earned its keep a second time on
+`POST /api/saturation/ack`: removing the route from the allowlist fails the suite rather
+than the browser.
 
 The **converse** is asserted too — every relayed route must be called by the page
 (`test_every_relayed_route_is_actually_called`) — and that direction is about a
@@ -357,6 +358,17 @@ constructor that throws latching it off; and the stream-down notice: raised at t
 dwell from the edge that took the stream down, after a drop, a fault or the watchdog's
 silence, or from the load, on any view and hidden or not, once per outage, and closed
 by the stream being heard.
+
+`tests/ui-harness/real-backend.test.js` runs the flows that write on the real control
+plane and UI server (`tests/ui-harness/real-stack.js`): approve with a wildcard persist,
+deny once, and allow with a pin, each read back from the card, the view that lists what
+was stored, and the answer the waiting request got. A fake answers whatever the page
+sends, so of the browser tests only these fail on a field the backend renamed, a status
+it changed, a route the relay does not carry or a script the served CSP refuses. Their
+clock is real, where the others' is frozen: a frozen page against a live backend would
+make every countdown wrong. So they wait for states and never for times, and the exact
+countdowns stay with the frozen clock.
+
 In `make test` `start()`'s DOM path has only the guards above and the free-name check
 below. Mutation testing is what showed the gap: every mutation in a pure helper was caught and every one inside `start()` survived.
 
@@ -388,12 +400,13 @@ tier-1 sandbox image**: either tier-1 image carries a headless browser
 (`claude-sandbox/Dockerfile` and `antigravity-sandbox/Dockerfile`), but
 a host without one would skip such a test, and CI's strict mode (`DOCKADE_REQUIRE_TOOLS`)
 would fail it, which is the "silently checks nothing" failure that mode exists to
-prevent. So `make ui-test` SKIPs without node or a browser, FAILs under strict mode, and
-CI runs it in a job of its own on the browser build the pinned `playwright-core` names.
-It runs the tasks page's tests too (`tasks-ui/DESIGN.md`, "Its tests"). This page's
-assert on DOM, text and requests, never pixels, so layout-level deception (a warning
-that renders invisible, a confirm button that lands under the pointer) is still theirs
-to miss.
+prevent. The real services would break it too, since they need packages `make test` does
+without. So `make ui-test` SKIPs without node or a browser, and SKIPs the real-backend
+file alone where it cannot install those packages; strict mode FAILs either. CI runs it
+in a job of its own, on the browser build the pinned `playwright-core` names. It runs
+the tasks page's tests too (`tasks-ui/DESIGN.md`, "Its tests"). This page's assert on
+DOM, text and requests, never pixels, so layout-level deception (a warning that renders
+invisible, a confirm button that lands under the pointer) is still theirs to miss.
 
 **Moving `start()`'s code is checked twice: by comparison, outside the suite, and by
 name, inside it.** The `app.js` split moves exactly that code, so it does get a

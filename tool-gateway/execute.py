@@ -1211,16 +1211,24 @@ def _closed_result(resume_token: str, client: str | None, answer: dict,
     by_policy = answer.get("by_policy") is True
     detail = ((by_policy and answer.get("detail")) or _closed_text(answer)
               or answer.get("detail") or "not claimable")
-    spent = answer.get("spent")
+    spent = answer.get("spent") is True and answer.get("status") == "allowed"
     lost = (" An earlier claim of it got no usable answer, so it may have been "
             "spent by that claim without its call running."
             if spent and (resume_token, client) in _UNSETTLED else "")
     _UNSETTLED.discard((resume_token, client))
-    if task and spent:
-        made = (MADE_OR_REFUSED if answer.get("run_first") is True
-                else "Its call may have run")
-        lost += (f" {made}. An earlier {surface.RESUME_TOOL} may have returned its "
-                 f"result; this task has none, so check before repeating the call.")
+    if spent:
+        # No `_discard` here: the claim that spent the approval may be on its way back.
+        if task:
+            made = (MADE_OR_REFUSED if answer.get("run_first") is True
+                    else "Its call may have run")
+            lost += (f" {made}. An earlier {surface.RESUME_TOOL} may have returned its "
+                     f"result; this task has none, so check before repeating the call.")
+        elif held.holds(resume_token, client):
+            lost += (" The call was made when it was raised; its held result is left to "
+                     "the claim that spent the approval, and none of it is returned "
+                     "here.")
+        elif answer.get("run_first") is True:
+            lost += f" {MADE_OR_REFUSED}; none of it is returned here."
     elif _discard(resume_token, client, f"the ask is closed ({detail})"):
         lost += (" The call was made when it was raised; its held result is "
                  "discarded, and none of it will reach you.")
@@ -1255,8 +1263,9 @@ def resume(arguments: object, client: str | None,
     A CALL RUN FIRST IS NOT RUN AGAIN. When the claim says the ask ran first, or this
     gateway holds a result for the token, the claim releases the held result if its
     hash is the one the card showed, and otherwise nothing: ``_run`` is never reached
-    for such an ask. Every closed answer discards what is held, but one that says a poll
-    of the ask's task claimed it: the result is that poll's to release.
+    for such an ask. Every closed answer discards what is held, but one that says the
+    approval is spent: the result is left to the claim that spent it, a resumption's or
+    a poll's of the ask's task, and to ``_drop_due`` if that claim never releases it.
 
     MAY WAIT, if the agent asks it to (``wait_seconds``). Re-asking is the whole
     mechanism — a claim answered as pending was free and changed nothing — so waiting

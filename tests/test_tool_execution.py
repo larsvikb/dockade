@@ -62,6 +62,10 @@ DECOY_ID = "d" * 32
 #: A call token, as the control plane mints one for a call a pin answered.
 CALL_TOKEN = "c" * 32
 
+#: What the control plane says of an approval another claim spent
+#: (``api_tool._not_claimable``).
+CLAIMED = "this approval has already been claimed, and a claim is single-use"
+
 
 def _recursing_on(marker: object, real):
     """A stand-in for a json call that raises RecursionError on ``marker`` alone and is
@@ -2817,10 +2821,14 @@ class RunFirstTests(HeldTestCase):
         self.assertEqual(released.wire, self.wire())
         self.assertEqual(len(self.called), 1)
 
-    def test_every_closed_answer_discards_it(self):
+    def test_every_unspent_closed_answer_discards_it(self):
+        # The last three: a refusal by policy, and `spent` answers the control plane
+        # never gives, which are not taken for a spent approval.
         for status, over in (("denied", {}), ("expired", {}), ("withdrawn", {}),
-                             ("allowed", {"spent": True})):
-            with self.subTest(status=status):
+                             ("allowed", {"by_policy": True, "spent": False,
+                                          "detail": "not releasable (revoked)"}),
+                             ("denied", {"spent": True}), ("allowed", {"spent": 1})):
+            with self.subTest(status=status, **over):
                 self.execute.held.clear()
                 self.rows.clear()
                 self.run_first()
@@ -2835,6 +2843,94 @@ class RunFirstTests(HeldTestCase):
                 self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
                 self.assertEqual(self.rows[-1]["disposition"], "discarded")
                 self.assertIsNone(self.rows[-1]["wire"])
+
+    #: The control plane's answer to a claim of an approval another claim spent.
+    SPENT: ClassVar[dict] = {"ok": False, "status": "allowed", "spent": True,
+                             "detail": CLAIMED,
+                             "lapsed": False, "terminal": True, "run_first": True}
+    SPENT_TAIL = (f" This is final — {TOKEN} will not become runnable, so do not retry "
+                  f"it. Call the tool again if the work is still needed; that raises a "
+                  f"new question for the human.")
+    SPENT_HELD = (f"{CLAIMED}. The call was made when it was raised; its held result is "
+                  f"left to the claim that spent the approval, and none of it is returned "
+                  f"here.{SPENT_TAIL}")
+
+    def test_a_resume_refused_as_spent_leaves_the_result_to_the_one_granted(self):
+        self.run_first()
+        self.granted()
+        granted = self.execute._ask_control
+        claimed, answered = threading.Event(), threading.Event()
+        self.addCleanup(answered.set)
+
+        def ask_control(path, payload):
+            if claimed.is_set():
+                return self.SPENT
+            # The control plane has granted this claim; its answer is on its way back.
+            answer = granted(path, payload)
+            claimed.set()
+            answered.wait(30)
+            return answer
+
+        self.execute._ask_control = ask_control
+        released: list = []
+        winner = threading.Thread(target=lambda: released.append(self.resume()),
+                                  daemon=True)
+        winner.start()
+        self.assertTrue(claimed.wait(30))
+        refused = self.resume()
+        self.assertTrue(refused["isError"])
+        self.assert_withheld(refused)
+        self.assertEqual(self.text(refused), self.SPENT_HELD)
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held"])
+
+        answered.set()
+        winner.join(30)
+        self.assertFalse(winner.is_alive())
+        self.assertIsInstance(released[0], self.execute.protocol.EncodedResult)
+        self.assertEqual(released[0].wire, self.wire())
+        self.assertEqual([r["disposition"] for r in self.rows], ["held", "released"])
+        self.assertEqual(len(self.called), 1)
+
+    def test_a_spent_refusal_says_what_the_gateway_knows_of_the_result(self):
+        # Held here, the call was made, whatever the control plane's marker says.
+        self.run_first()
+        self.replies["claim"] = {**self.SPENT, "run_first": False}
+        self.assertEqual(self.text(self.resume()), self.SPENT_HELD)
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        # Not held, an earlier claim may have had it: no word that it is lost.
+        self.execute.held.clear()
+        self.replies["claim"] = self.SPENT
+        self.assertEqual(self.text(self.resume()),
+                         f"{CLAIMED}. "
+                         f"{self.MADE_OR_REFUSED}; none of it is returned here."
+                         f"{self.SPENT_TAIL}")
+        # Nothing is said of a result on a marker that is not `true`, nor to a client the
+        # held one is not for.
+        bare = f"{CLAIMED}.{self.SPENT_TAIL}"
+        self.replies["claim"] = {**self.SPENT, "run_first": 1}
+        self.assertEqual(self.text(self.resume()), bare)
+        self.rows.clear()
+        self.run_first()
+        self.assertEqual(
+            self.text(self.execute.call(self.execute.surface.RESUME_TOOL,
+                                        {"resume_token": TOKEN}, OTHER_CLIENT)), bare)
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held"])
+
+    def test_a_result_left_by_a_spent_refusal_is_dropped_when_due(self):
+        # The claim that spent the approval never came back for it.
+        self.run_first()
+        self.replies["claim"] = self.SPENT
+        self.resume()
+        drop_at = DEADLINE + 900
+        with mock.patch.object(self.execute.time, "time", return_value=drop_at - 1):
+            self.execute._drop_due()
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        with mock.patch.object(self.execute.time, "time", return_value=drop_at):
+            self.execute._drop_due()
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual([r["disposition"] for r in self.rows], ["held", "discarded"])
 
     def test_a_still_pending_claim_says_the_call_was_made(self):
         self.run_first()
@@ -3141,7 +3237,7 @@ class TaskTests(HeldTestCase):
     def closed(self) -> dict:
         spent = self.ask == "spent"
         return {"ok": False, "status": "allowed" if spent else self.ask,
-                "detail": "this approval has already been claimed" if spent
+                "detail": CLAIMED if spent
                 else f"not claimable ({self.ask})", "lapsed": False, "spent": spent,
                 "terminal": self.ask != "pending", "run_first": self.ran_first}
 
@@ -3387,6 +3483,9 @@ class TaskTests(HeldTestCase):
         self.assertIn(f" Its call may have run.{self.SPENT}", self.said(task))
         self.assertNotIn("Nothing ran", self.said(task))
         self.assertEqual(len(self.called), 1)
+        # A marker that is not `true` does not make it a call run first.
+        self.ran_first = 1
+        self.assertEqual(self.said(self.poll()), self.said(task))
 
     def test_a_resume_beaten_by_another_during_a_poll_is_told_only_what_holds(self):
         # The gateway cannot tell which of the two took the approval, and the task's end
@@ -3418,7 +3517,7 @@ class TaskTests(HeldTestCase):
         self.ask = "spent"
         self.execute.call_tasks.clear()
         self.assertEqual(self.text(self.resume()),
-                         f"this approval has already been claimed. This is final — {TOKEN} "
+                         f"{CLAIMED}. This is final — {TOKEN} "
                          f"will not become runnable, so do not retry it. Call the tool "
                          f"again if the work is still needed; that raises a new question "
                          f"for the human.")

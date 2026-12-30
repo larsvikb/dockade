@@ -286,6 +286,31 @@ def _code_outside_literals(js: str) -> str:
     _scan_code(_IMPORT_RE.sub("", js), 0, out, False, code)
     return "".join(code)
 
+
+def _argument(js: str, i: int) -> str:
+    """The call argument that starts at `i`, up to the `,` or `)` that ends it: its
+    comments gone, its strings kept, each run of whitespace one space. It does not know
+    a regex or template literal: one holding a bracket or a quote needs it extended."""
+    out: list[str] = []
+    depth = 0
+    while i < len(js):
+        c = js[i]
+        if js.startswith("//", i):
+            end = js.find("\n", i)
+            i = len(js) if end < 0 else end
+            continue
+        if c in "\"'":
+            end = _skip_string(js, i)
+            out.append(js[i:end])
+            i = end
+            continue
+        if depth == 0 and c in ",)":
+            return re.sub(r"\s+", " ", "".join(out)).strip()
+        depth += (c in "([{") - (c in ")]}")
+        out.append(c)
+        i += 1
+    raise AssertionError("unclosed call: the JS scan lost its place")
+
 # `make test` runs discovery with `-t tests`, so sibling modules import by bare name;
 # this keeps the file runnable on its own too. Imported for the CSP and `_directives`:
 # the policy and its parser live with the guards, so this module does not restate them.
@@ -4983,22 +5008,122 @@ class PollGatingSourceTests(unittest.TestCase):
     """The poll wiring lives at the bottom of `start()` and cannot be unit-tested, so
     the properties that would fail silently are asserted against the source.
 
-    Silently is the operative word for all three: a poller that stops in a hidden tab
+    Silently is the operative word for all four: a poller that stops in a hidden tab
     and never resumes looks exactly like a quiet system; an ungated poller costs a
-    COUNT(*) every four seconds forever and shows no symptom at all; and a gated SSE
-    stream would drop approval arrivals while a hold burns its ~120s fuse, surfacing
-    only as a request the operator never saw and the agent was denied for."""
+    COUNT(*) every four seconds forever and shows no symptom at all; a poll that loses
+    its view gate does work no view reads, and one gated on too few views leaves the
+    others stale; and a gated SSE stream would drop approval arrivals while a hold burns
+    its ~120s fuse, surfacing only as a request the operator never saw and the agent was
+    denied for.
+
+    The polls are derived from every `setInterval` in every page module, so a new one is
+    checked without being listed here. Each poll has one form, which `_polls` reads."""
+
+    #: The intervals that poll nothing and run in a hidden tab on purpose: the module, a
+    #: function the interval calls, and why it is not gated.
+    UNGATED_TIMERS = (
+        ("app.js", "updateCountdowns",
+         "the one-second tick redraws from deadlines already on the page and sweeps "
+         "departed cards; it fetches no list"),
+        ("stream.js", "shouldRetire",
+         "the watchdog reconnects a silent approvals stream, which is not gated either"),
+    )
+
+    #: The polls that run only under some views, and those views: the ones that read what
+    #: the poll fetches. Declared, since which views those are is a design choice.
+    VIEW_GATED: ClassVar[dict[str, set[str]]] = {
+        "refreshInventory": {"tools", "approvals"}}
+
+    _VIEW = r'current === "[\w-]+"'
+    _VIEWS = rf"{_VIEW}(?: \|\| {_VIEW})*"
+    #: Several views need their parentheses: without them `&&` binds first, and the later
+    #: views would poll a hidden tab.
+    _POLL = (rf"\(\) => \{{ if \(visible\(\)(?: && (?:{_VIEW}|\({_VIEWS}\)))?\) "
+             r"refresh\w+\(\); \}")
+    _CATCH_UP = rf"(?:if \({_VIEWS}\) )?refresh\w+\(\);"
 
     def setUp(self):
         self.src = APP_JS.read_text()
 
-    def test_both_polls_are_gated_on_tab_visibility(self):
-        for poll in ("refreshAudit", "refreshRules"):
-            with self.subTest(poll=poll):
-                self.assertRegex(
-                    self.src,
-                    r"setInterval\(\(\) => \{ if \(visible\(\)\) " + poll + r"\(\); \}",
-                    f"{poll} must not poll a tab nobody is looking at")
+    def _refresh(self, js: str) -> tuple[str, set[str]]:
+        """What one gated refresh calls, and the views it is gated on."""
+        return (re.search(r"refresh\w+", js)[0],
+                set(re.findall(r'current === "([^"]+)"', js)))
+
+    def _intervals(self) -> list[tuple[str, str]]:
+        """Each `setInterval` of the page: its module and its first argument."""
+        out = []
+        for module, js in _module_texts().items():
+            code = _code(js)
+            calls = [m.end() for m in re.finditer(r"\bsetInterval\(", code)]
+            # Every mention in the live code must be one of those calls. `_code` keeps a
+            # comment that follows code on its line, and strings; an alias or another
+            # spelling of the call is one it does not find.
+            self.assertEqual(
+                len(calls), len(re.findall(r"\bsetInterval\b", _code_outside_literals(js))),
+                f"{module} has a `setInterval(` in a string or in a comment after code, "
+                f"which this guard would read as live, or a setInterval that is not called "
+                f"directly, which it would miss: reword the mention, give the comment its "
+                f"own line, or call `setInterval(…)` by that name")
+            out += [(module, _argument(code, i)) for i in calls]
+        return out
+
+    def _polls(self) -> dict[str, set[str]]:
+        """Each poll and the views it is gated on, empty for one that runs under every
+        view. Fails on an interval that is neither a gated poll nor in
+        `UNGATED_TIMERS`, and on an entry there that is not exactly one interval."""
+        polls: dict[str, set[str]] = {}
+        timers = []
+        for module, arg in self._intervals():
+            if re.search(r"\brefresh\w+", arg):
+                self.assertIsNotNone(
+                    re.fullmatch(self._POLL, arg),
+                    f"{module} polls without the one form this guard reads, `() => {{ if "
+                    f"(visible()) refreshX(); }}`, or with `&& (current === \"view\" || "
+                    f"…)` after `visible()`. Keep that form, so that nothing polls a tab "
+                    f"nobody is looking at, or extend this guard with a reason: {arg}")
+                name, views = self._refresh(arg)
+                self.assertNotIn(name, polls, f"two intervals poll {name}")
+                polls[name] = views
+                continue
+            timer = [(m, call) for m, call, _ in self.UNGATED_TIMERS
+                     if m == module and re.search(rf"\b{call}\(", arg)]
+            self.assertTrue(
+                timer, f"{module} has an interval that calls no refresh… function and is "
+                       f"not in UNGATED_TIMERS. Gate it as a poll, or list it there with "
+                       f"the reason it runs in a hidden tab: {arg}")
+            timers += timer
+        self.assertEqual(sorted(timers), sorted((m, c) for m, c, _ in self.UNGATED_TIMERS),
+                         "an entry of UNGATED_TIMERS is not exactly one interval")
+        return polls
+
+    def test_an_argument_is_read_to_the_end_of_its_own_brackets(self):
+        for js, argument in (
+                ('() => { f("a)", [1, 2]); }, 9)', '() => { f("a)", [1, 2]); }'),
+                ("() => { let a = 1, b; }, 9)", "() => { let a = 1, b; }"),
+                ("[1, 2], 9)", "[1, 2]"),
+                ("f )", "f"),
+                ("a // it's (\n  + b, 9)", "a + b")):
+            with self.subTest(js=js):
+                self.assertEqual(_argument(js, 0), argument)
+        for js in ("f(a)", "a // b)"):
+            with self.subTest(js=js), \
+                 self.assertRaisesRegex(AssertionError, "the JS scan lost its place"):
+                _argument(js, 0)
+
+    def test_every_poll_is_gated_on_tab_visibility(self):
+        """`_polls` fails on a poll that is not. The floor is today's count, so that a
+        reader which finds too little cannot pass."""
+        self.assertGreaterEqual(len(self._polls()), 6, "polls are missing")
+
+    def test_view_gated_polls_are_gated_on_their_views(self):
+        """Equality, so that a poll given a view gate fails as well: the rules poll must
+        run under every view, since it feeds the Policy tab's badge."""
+        self.assertEqual({name: views for name, views in self._polls().items() if views},
+                         self.VIEW_GATED,
+                         "the polls' view gates are not those VIEW_GATED declares: restore "
+                         "the gate, or update VIEW_GATED if the views that read the poll "
+                         "changed")
 
     def test_the_approvals_stream_is_not_gated(self):
         """Deliberately the exception. A hold blocks the agent and default-denies when
@@ -5014,34 +5139,27 @@ class PollGatingSourceTests(unittest.TestCase):
         the moment their attention returns — and unlabelled stale, because the
         staleness wording is for a FAILED poll, not a skipped one.
 
-        Asserted as "every gated poll appears in the handler" rather than as the
-        handler's exact text. The literal form was the previous shape and it made
-        adding a third polled list look like a regression in this test rather than the
-        omission it would actually be — which is backwards for a guard whose job is to
-        notice a poll that was left out."""
-        handler = re.search(r'addEventListener\("visibilitychange"[\s\S]*?\}\);',
-                            self.src)
-        self.assertIsNotNone(handler, "the visibilitychange handler is gone")
-        # The polls that are SKIPPED while hidden, so returning has to catch each of
-        # them up. Derived from the source rather than listed, so a fourth one cannot
-        # be added to the intervals and forgotten here.
-        #
-        # The condition is matched as `visible()` plus ANYTHING on the line, because a
-        # poll may be gated on more than visibility — the inventory is also gated on
-        # its view being Tools or Approvals. A pattern insisting on `visible()` alone
-        # (or stopping at the first `)`) would have stopped covering it silently.
-        gated = set(re.findall(r"if \(visible\(\)[^\n]*\) (\w+)\(\);\s*\}, \d+\);",
-                               self.src))
-        self.assertTrue(gated, "no visibility-gated polls found — did they change?")
-        self.assertIn("refreshInventory", gated)
-        for fn in sorted(gated):
-            self.assertIn(f"{fn}()", handler.group(0),
-                          f"{fn} is skipped while the tab is hidden but not caught up "
-                          f"when it comes back")
-        # Not gated on tools alone on tab return (Approvals shows expired warnings).
-        self.assertNotRegex(handler.group(0),
-                            r'if \(current === "tools"\) refreshInventory\(\);')
-        self.assertIn('"approvals"', handler.group(0))
+        The polls are derived from the intervals, so a new one cannot be added there and
+        forgotten here. Each is caught up under the views it polls under: fewer would
+        leave a view stale, and more would fetch what no view reads. The handler may hold
+        nothing but refreshes, so that nothing ahead of them can return early."""
+        code = _code(self.src)
+        handlers = [m.end() for m in
+                    re.finditer(r'addEventListener\("visibilitychange",', code)]
+        self.assertEqual(len(handlers), 1, "not one visibilitychange handler in app.js")
+        handler = _argument(code, handlers[0])
+        block = re.fullmatch(
+            rf"\(\) => \{{ if \(visible\(\)\) \{{ ((?:{self._CATCH_UP} )+)\}} \}}", handler)
+        self.assertIsNotNone(
+            block, f"the visibilitychange handler is not one `if (visible())` block of "
+                   f"`refreshX();` and `if (current === \"view\" || …) refreshX();`. Keep "
+                   f"that form, or extend this guard with a reason: {handler}")
+        caught_up = [self._refresh(s) for s in re.findall(self._CATCH_UP, block[1])]
+        for name, views in self._polls().items():
+            with self.subTest(poll=name):
+                self.assertEqual([v for n, v in caught_up if n == name], [views],
+                                 f"{name} is skipped while the tab is hidden but not caught "
+                                 f"up, once and under the same views, when it comes back")
 
     def test_an_unknown_visibility_state_keeps_polling(self):
         # Fail toward the OLD behaviour: a host without the API must not silently stop

@@ -326,14 +326,21 @@ export const PUSH_HOLD_UNREADABLE = {
   subjects: null, subjects_left: null, paths: null, paths_left: null,
 };
 
-// Fixtures for the repo rules and live repo leases views. Empty by default in GETS so
-// earlier harness steps and tests start with an empty git policy; tests and the last
-// scenario steps install these via setRepoRules / setRepoLeases.
+// Fixtures for the repo rules, push rules and live repo leases views. Empty by default in
+// GETS so earlier harness steps and tests start with an empty git policy; tests install
+// these via setRepoRules, setPushRules and setRepoLeases, and the last scenario steps the
+// repo rules and leases.
 export const REPO_RULES = [
   { id: 1, action: "allow", pattern: "github.com/acme/widgets", scope: "exact repo",
     client_class: "agent", source: "operator", created_at: NOW - 3600 },
   { id: 2, action: "block", pattern: "github.com/acme/*",
     scope: "every repo of the owner", client_class: "agent", source: "operator",
+    created_at: NOW - 1800 },
+];
+export const PUSH_RULES = [
+  { id: 1, repo: "github.com/acme/widgets", client_class: "agent",
+    created_at: NOW - 3600 },
+  { id: 2, repo: "github.com/acme/tools", client_class: "agent",
     created_at: NOW - 1800 },
 ];
 export const REPO_LEASES = [
@@ -372,6 +379,7 @@ const GETS = {
   "/api/egress/rules": RULES,
   "/api/egress/leases": LEASES,
   "/api/git/rules": [],
+  "/api/git/push-rules": [],
   "/api/git/leases": [],
   "/api/mcp/servers": SERVERS,
   "/api/mcp/rules": TOOL_RULES,
@@ -469,7 +477,7 @@ const RULE_WRITES = [
   }],
 ];
 
-// Repo rule create and revoke, answered as `control-plane/api_repos.py` does.
+// Repo and push rule create and revoke, answered as `control-plane/api_repos.py` does.
 const GIT_WRITES = [
   [/^\/api\/git\/rules$/, body => (body.pattern === "github.com/acme/refused"
     ? { status: 409, json: { ok: false, detail: "a standing repo rule for "
@@ -486,6 +494,18 @@ const GIT_WRITES = [
                                landing_decisions: [
                                  body.action === "allow" ? "allow" : "deny"] } })],
   [/^\/api\/git\/rules\/[^/]+\/revoke$/, () => ({ ok: true })],
+  [/^\/api\/git\/push-rules$/, body => {
+    if (body.repo.endsWith("/*")) {
+      return { status: 400, json: { ok: false, detail: "a push rule names one repo" } };
+    }
+    const already = body.repo === "github.com/acme/already";
+    return { status: already ? 200 : 201,
+             json: { ok: true, created: !already, already_present: already, id: 9,
+                     repo: body.repo, client_class: body.client_class } };
+  }],
+  [/^\/api\/git\/push-rules\/([^/]+)\/revoke$/, (_, [, id]) => (id === "2"
+    ? { status: 404, json: { ok: false, detail: "unknown push rule" } }
+    : { ok: true, repo: "github.com/acme/widgets", client_class: "agent" })],
   [/^\/api\/git\/leases\/([^/]+)\/revoke$/, (_, [, id]) => (id === "2"
     ? { status: 404, json: { ok: false, detail: "unknown repo lease" } }
     : { ok: true })],
@@ -500,6 +520,7 @@ let configAborted = false;
 let toolRulesLast = false;
 export function setRules(rows) { GETS["/api/egress/rules"] = rows; }
 export function setRepoRules(rows) { GETS["/api/git/rules"] = rows; }
+export function setPushRules(rows) { GETS["/api/git/push-rules"] = rows; }
 export function setRepoLeases(rows) { GETS["/api/git/leases"] = rows; }
 export function setInventory(inv) { GETS["/api/mcp/inventory"] = inv; }
 export function setConfig(change) { GETS["/api/config"] = { ...CONFIG, ...change }; }
@@ -548,6 +569,7 @@ export function reset() {
   GETS["/api/config"] = CONFIG;
   GETS["/api/egress/rules"] = RULES;
   GETS["/api/git/rules"] = [];
+  GETS["/api/git/push-rules"] = [];
   GETS["/api/git/leases"] = [];
   GETS["/api/mcp/inventory"] = INVENTORY;
   GETS["/api/mcp/servers"] = SERVERS;

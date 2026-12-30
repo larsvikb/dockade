@@ -12,9 +12,9 @@ surface that can grant egress".
 
 **Browser-facing guards on the frontend (and their honest limit).** The frontend
 publishes the API that GRANTS — `POST /approvals/{id}/resolve` is self-approval if
-reached, and so are the policy writes it relays (writing an egress, repo or MCP tool
-rule, revoking an egress or repo block, enabling an MCP server that has allow rules) —
-on host loopback, with no auth. Loopback binding is not a
+reached, and so are the policy writes it relays (writing an egress, repo, push or MCP
+tool rule, revoking an egress or repo block, enabling an MCP server that has allow
+rules) — on host loopback, with no auth. Loopback binding is not a
 defense against **DNS rebinding**: a page the operator visits can point its own name
 at `127.0.0.1`, at which point it is *same-origin* with the frontend, so there is no
 preflight and responses are readable — it can list the pending approvals (obtaining
@@ -26,8 +26,9 @@ declines to read that untyped body as JSON, so a route with a body model (`resol
 among them, and every route that grants) answers 422 to it. The guard does not rest on
 that: it is a framework default nothing here sets or tests, and some relayed
 state-changing routes take no body at all, so there is nothing to type. Those are
-`api_egress.revoke_lease`, `api_repos`'s `revoke_repo_rule` and `revoke_repo_lease`,
-and `api_mcp`'s `revoke_mcp_rule` and `revoke_mcp_pin`, keyed by a sequential id, and
+`api_egress.revoke_lease`, `api_repos`'s `revoke_repo_rule`, `revoke_push_rule` and
+`revoke_repo_lease`, and `api_mcp`'s `revoke_mcp_rule` and `revoke_mcp_pin`, keyed by
+a sequential id, and
 `revoke_mcp_server`, keyed by the server's name: none has a `uuid4` to guess, and a
 cross-site form POST reaches each without a preflight. Today they only revoke — though
 revoking a repo block rule loosens policy with no body, where revoking an egress rule
@@ -226,6 +227,12 @@ a shortened one. A list the control plane could not read back says "could not be
 never nothing, and the card can still be answered. What the card shows is the git
 service's word, and the card says so.
 
+**The push rule's conditions are one text, shown twice** (`PUSH_RULE_CONDITIONS` in
+`control-plane-ui/git.js`): beside the form, to be checked before one is written, and in
+the confirm. A push rule removes the card its pushes would have shown, so there is no
+later screen to say them on, and the control plane cannot check them (the root
+`DESIGN.md`, "Push invariants").
+
 **`[hidden]` wins globally, and the test guards the rule rather than a list.** The
 script hides things by setting `.hidden`, which relies on the user-agent rule
 `[hidden] { display: none }` — and that rule loses to *any* author rule setting
@@ -350,8 +357,9 @@ and the reconnect after each, the favicon lamp and conn text that follow it,
 the title and tab badges, the saturation banner: its levels, its decay by the
 clock, and what Dismiss sends and shows when the acknowledgement is recorded, recorded
 short or refused; and each list's stale vs failed views, for the decisions, policy,
-repo rules, live leases, live repo leases, tool rules and pins: a failed first read, a failed refresh that keeps its
-rows, and the good read that clears the warning; an answer a later read overtook,
+repo rules, push rules, live leases, live repo leases, tool rules and pins: a failed
+first read, a failed refresh that keeps its rows, and the good read that clears the
+warning; an answer a later read overtook,
 dropped, for those lists but the decisions and for the servers and the inventory;
 and the decisions' outage line and
 rows: the fail-closed denial's row marked in the folded view and in the record, and the
@@ -369,7 +377,8 @@ by the stream being heard.
 `tests/ui-harness/real-backend.test.js` runs the flows that write on the real control
 plane and UI server (`tests/ui-harness/real-stack.js`): approve with a wildcard persist,
 deny once, and allow with a pin, each read back from the card, the view that lists what
-was stored, and the answer the waiting request got. A fake answers whatever the page
+was stored, and the answer the waiting request got; and a push rule added and revoked,
+read back from the store. A fake answers whatever the page
 sends, so of the browser tests only these fail on a field the backend renamed, a status
 it changed, a route the relay does not carry or a script the served CSP refuses. Their
 clock is real, where the others' is frozen: a frozen page against a live backend would

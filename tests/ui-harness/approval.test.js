@@ -1807,6 +1807,215 @@ test("a repo rule change seen from Approvals marks the Policy badge unseen while
   assert.equal(await page.locator("#badge-policy.unseen").count(), 0);
 });
 
+test("the Policy tab lists, creates, confirms and revokes push rules, and dismiss "
+     + "sends nothing", TIMEOUT, async t => {
+  const { page, helpers, sent } = await gitPage(t, {
+    beforeLoad: () => backend.setPushRules(backend.PUSH_RULES),
+  });
+  await page.click("#tab-policy");
+  await helpers.settle();
+  assert.equal(await text(page.locator("#push-rulecount")), "· 2 rules");
+  assert.equal(await page.locator("#push-rules tr").count(), 2);
+  const conditions = await page.locator("#push-rule-conditions li").allTextContents();
+  assert.equal(conditions.length, 3);
+  assert.ok(conditions[0].includes("every credential a workflow holds"), conditions[0]);
+  assert.ok(conditions[1].includes("Workflows permission"), conditions[1]);
+  assert.ok(conditions[2].includes("On a public repo"), conditions[2]);
+  assert.equal(await page.locator("#push-rule-add").isDisabled(), true);
+
+  const asked = [];
+  page.on("dialog", d => asked.push(d.message()));
+  const line = page.locator("#push-rule-preview");
+
+  // A submit that needs no button, on an empty form, asks and sends nothing.
+  await page.locator("#push-rule-form").evaluate(form => form.requestSubmit());
+  await helpers.settle();
+  assert.deepEqual([asked, sent], [[], []]);
+
+  // Dismissed, neither a revoke nor an add sends anything.
+  await page.click('#push-rules button.revoke[data-push-rule="1"]');
+  await page.fill("#push-rule-repo", "github.com/acme/gadgets");
+  assert.equal(await line.getAttribute("class"), "empty wild");
+  await page.click("#push-rule-add");
+  await helpers.settle();
+  assert.equal(asked.length, 2);
+  assert.ok(asked[0].includes("will wait on its card again"), asked[0]);
+  assert.ok(asked[0].endsWith("Revoke the push rule for github.com/acme/widgets from "
+                              + "agent?"), asked[0]);
+  for (const c of conditions) assert.ok(asked[1].includes(c), asked[1]);
+  assert.deepEqual(sent, []);
+
+  helpers.accept();
+  await page.click("#push-rule-add");
+  await helpers.settle();
+  assert.deepEqual(sent, [{
+    path: "/api/git/push-rules",
+    body: { repo: "github.com/acme/gadgets", client_class: "agent" },
+  }]);
+  assert.equal(await text(line),
+               "Added the push rule for github.com/acme/gadgets from agent.");
+  assert.equal(await line.getAttribute("class"), "empty");
+  assert.equal(await page.locator("#push-rule-repo").inputValue(), "");
+
+  await page.fill("#push-rule-repo", "github.com/acme/already");
+  await page.click("#push-rule-add");
+  await helpers.settle();
+  assert.equal(await text(line), "A push rule for github.com/acme/already from agent "
+                                 + "already stood; nothing was written.");
+  assert.equal(await line.getAttribute("class"), "empty");
+  await page.fill("#push-rule-repo", "github.com/acme/*");
+  await page.click("#push-rule-add");
+  await helpers.settle();
+  assert.equal(await text(line), "Not added: a push rule names one repo");
+  assert.equal(await line.getAttribute("class"), "empty wild");
+  // Either field changed drops the notice for the preview.
+  await page.locator("#push-rule-class").dispatchEvent("change");
+  assert.ok((await text(line)).includes("will raise no push card"), await text(line));
+
+  sent.length = asked.length = 0;
+  await page.click('#push-rules button.revoke[data-push-rule="1"]');
+  await helpers.settle();
+  assert.deepEqual(sent, [{ path: "/api/git/push-rules/1/revoke", body: null }]);
+  assert.equal(asked.length, 1);
+  // Revoked elsewhere: said, and the button works again.
+  await page.click('#push-rules button.revoke[data-push-rule="2"]');
+  await helpers.settle();
+  assert.equal(asked.at(-1), "Could not revoke: unknown push rule");
+  assert.equal(await page.locator('#push-rules button[data-push-rule="2"]').isDisabled(),
+               false);
+});
+
+test("a push rule change seen from Approvals marks the Policy badge unseen", TIMEOUT,
+     async t => {
+  const { page, helpers } = await gitPage(t);
+  // A poll that finds nothing new marks nothing.
+  await helpers.clock(4000);
+  await helpers.settle();
+  assert.equal(await page.locator("#badge-policy.unseen").count(), 0);
+  backend.setPushRules(backend.PUSH_RULES);
+  await helpers.clock(4000);
+  await helpers.settle();
+  assert.equal(await text(page.locator("#badge-policy")), "2");
+  assert.equal(await page.locator("#badge-policy.unseen").count(), 1);
+});
+
+for (const [what, change] of [["repo", { repo: "github.com/acme/gadgets" }],
+                             ["class", { client_class: "mcp" }]]) {
+  test(`a push rule replaced between two polls by one of another ${what} marks the Policy `
+       + "badge unseen", TIMEOUT, async t => {
+    const [rule] = backend.PUSH_RULES;
+    const { page, helpers } = await gitPage(t, {
+      beforeLoad: () => backend.setPushRules([rule]),
+    });
+    assert.equal(await page.locator("#badge-policy.unseen").count(), 0);
+    backend.setPushRules([{ ...rule, id: 9, ...change }]);
+    await helpers.clock(4000);
+    await helpers.settle();
+    assert.equal(await page.locator("#badge-policy.unseen").count(), 1);
+  });
+}
+
+// What each request path was asked, counted, on the Policy tab with two push rules.
+async function pushRulesPage(t) {
+  backend.reset();
+  backend.setPushRules(backend.PUSH_RULES);
+  const asked = {};
+  const run = await openPage(browser, uiDir, {
+    respond: (method, path, body, query) => {
+      asked[path] = (asked[path] || 0) + 1;
+      return backend.respond(method, path, body, query);
+    },
+  }, { hash: "#policy" });
+  t.after(() => run.close());
+  await run.helpers.load();
+  await run.helpers.settle();
+  return { ...run, asked };
+}
+
+test("a push rule's add and revoke disable their button while in flight, and refresh the "
+     + "decisions", TIMEOUT, async t => {
+  const { page, helpers, asked } = await pushRulesPage(t);
+  helpers.accept();
+  await page.fill("#push-rule-repo", "github.com/acme/gadgets");
+  for (const button of ["#push-rule-add",
+                        '#push-rules button.revoke[data-push-rule="1"]']) {
+    const before = asked["/api/audit"];
+    // Read in the click's own task, so no answer can have come back.
+    assert.equal(await page.locator(button).evaluate(b => { b.click(); return b.disabled; }),
+                 true, button);
+    await helpers.settle();
+    assert.equal(asked["/api/audit"], before + 1, button);
+  }
+});
+
+test("the push rule form keeps the chosen class when the config is read again", TIMEOUT,
+     async t => {
+  const { page, helpers, asked } = await pushRulesPage(t);
+  await page.selectOption("#push-rule-class", "mcp");
+  const before = asked["/api/config"];
+  await helpers.drop();
+  await helpers.clock(5000);
+  await helpers.settle();
+  assert.ok(asked["/api/config"] > before, "the config was not read again");
+  assert.equal(await page.locator("#push-rule-class").inputValue(), "mcp");
+});
+
+for (const [how, answer] of [
+  ["a 504", { status: 504, json: { ok: false, detail: "it may have landed" } }],
+  ["a dropped request", { abort: true }],
+]) {
+  test(`${how} to a push rule's revoke says it may have been revoked, and refreshes the `
+       + "list", TIMEOUT, async t => {
+    backend.reset();
+    backend.setPushRules(backend.PUSH_RULES);
+    const run = await openPage(browser, uiDir, {
+      respond: (method, path, body, query) => {
+        if (path !== "/api/git/push-rules/1/revoke") {
+          return backend.respond(method, path, body, query);
+        }
+        backend.setPushRules(backend.PUSH_RULES.slice(1));
+        return answer;
+      },
+    }, { hash: "#policy" });
+    t.after(() => run.close());
+    const { page, helpers } = run;
+    await helpers.load();
+    await helpers.settle();
+    const asked = [];
+    page.on("dialog", d => asked.push(d.message()));
+    helpers.accept();
+    await page.click('#push-rules button.revoke[data-push-rule="1"]');
+    await helpers.settle();
+    assert.equal(asked.length, 2);
+    assert.equal(asked[1], "No clear answer came back, so the push rule for "
+                           + "github.com/acme/widgets from agent may have been revoked. "
+                           + "Check the list of rules before relying on either.");
+    assert.equal(await page.locator("#push-rules tr").count(), 1);
+  });
+}
+
+test("a push rule's revoke that fails with the list's read leaves its button working",
+     TIMEOUT, async t => {
+  backend.reset();
+  backend.setPushRules(backend.PUSH_RULES);
+  let down = false;
+  const run = await openPage(browser, uiDir, {
+    respond: (method, path, body, query) => (down && path.startsWith("/api/git/push-rules")
+      ? { abort: true } : backend.respond(method, path, body, query)),
+  }, { hash: "#policy" });
+  t.after(() => run.close());
+  const { page, helpers } = run;
+  await helpers.load();
+  await helpers.settle();
+  helpers.accept();
+  down = true;
+  const revoke = page.locator('#push-rules button.revoke[data-push-rule="1"]');
+  await revoke.click();
+  await helpers.settle();
+  assert.match(await text(page.locator("#push-rules-empty")), /^Could not refresh/);
+  assert.equal(await revoke.isDisabled(), false);
+});
+
 test("a live repo lease counts down, revokes with no confirm, and handles a 404",
      TIMEOUT, async t => {
   const { page, helpers, sent } = await gitPage(t, {
@@ -1832,7 +2041,7 @@ test("a live repo lease counts down, revokes with no confirm, and handles a 404"
                    ["That lease is already gone — it expired or was revoked elsewhere."]);
 });
 
-test("when /api/config fails the repo rule form disables and says why",
+test("when /api/config fails the repo and push rule forms disable and say why",
      TIMEOUT, async t => {
   const { page, helpers } = await gitPage(t, {
     beforeLoad: () => backend.abortConfig(),
@@ -1847,9 +2056,15 @@ test("when /api/config fails the repo rule form disables and says why",
   assert.equal(await text(page.locator("#repo-rule-preview")),
                "Could not reach the control plane, so no repo rule can be scoped to "
                + "a client class yet.");
+  for (const id of ["#push-rule-repo", "#push-rule-class", "#push-rule-add"]) {
+    assert.equal(await page.locator(id).isDisabled(), true, `${id} should be disabled`);
+  }
+  assert.equal(await text(page.locator("#push-rule-preview")),
+               "Could not reach the control plane, so no push rule can be scoped to "
+               + "a client class yet.");
 });
 
-test("at 390 px the repo card and repo rule form stay within the viewport width",
+test("at 390 px the repo card and the two rule forms stay within the viewport width",
      TIMEOUT, async t => {
   const { page, helpers, push } = await gitPage(t, {
     beforeLoad: () => backend.setRepoRules(backend.REPO_RULES),
@@ -1864,6 +2079,9 @@ test("at 390 px the repo card and repo rule form stay within the viewport width"
   const formRight = await page.locator("#repo-rule-form")
     .evaluate(el => el.getBoundingClientRect().right);
   assert.ok(formRight <= 390, `repo rule form right edge ${formRight} > 390`);
+  const pushRight = await page.locator("#push-rule-form")
+    .evaluate(el => el.getBoundingClientRect().right);
+  assert.ok(pushRight <= 390, `push rule form right edge ${pushRight} > 390`);
 });
 
 // ── push cards ──────────────────────────────────────────────────────────────
@@ -1907,7 +2125,7 @@ const PUSH_BUTTONS = [["allow_once", "Allow this push", false],
                       ["deny_once", "Deny this push", false]];
 const UNCHECKED = "As the git service reported it, unchecked by the control plane. The "
   + "default branch, by the same report: trunk.";
-const NO_GRANT = "No rule or lease can grant a push. The answer covers this push only.";
+const NO_GRANT = "The answer covers this push only and writes no rule.";
 // Every line of a push card above its countdown, and what each list shows.
 const pushFacts = async card => ({
   title: await text(card.locator(".host")),
@@ -2246,9 +2464,9 @@ for (const [pattern, landing, bad] of [
 
 const LANDED_AT = backend.NOW_MS / 1000;
 // Each add form: its page, the list its POST adds to, how to fill it in, what its button,
-// line and table are, the box its pattern is typed in (the tool form has none), the rule
-// as the notice names it, and the row it lands as. None allows, so only the notice can
-// mark the line `wild`.
+// line and table are, the box its pattern or repo is typed in (the tool form has
+// none), the rule as the notice names it, and the row it lands as. None but the push rule
+// allows, so elsewhere only the notice can mark the line `wild`.
 const ADD_FORMS = [
   { form: "egress", hash: "#policy", path: "/api/egress/rules", button: "#rule-add",
     line: "#rule-preview", table: "#rules", names: "lost.example",
@@ -2270,6 +2488,13 @@ const ADD_FORMS = [
     rule: "block repo rule github.com/acme/lost for agent",
     row: { id: 9, action: "block", pattern: "github.com/acme/lost", scope: "exact repo",
            client_class: "agent", source: "operator", created_at: LANDED_AT } },
+  { form: "push", hash: "#policy", path: "/api/git/push-rules", button: "#push-rule-add",
+    line: "#push-rule-preview", table: "#push-rules", names: "github.com/acme/lost",
+    box: "#push-rule-repo",
+    fill: page => page.fill("#push-rule-repo", "github.com/acme/lost"),
+    rule: "push rule for github.com/acme/lost from agent",
+    row: { id: 9, repo: "github.com/acme/lost", client_class: "agent",
+           created_at: LANDED_AT } },
   { form: "tool", hash: "#tools", path: "/api/mcp/rules", button: "#toolrule-add",
     line: "#toolrule-preview", table: "#toolrules", names: "list_commits",
     fill: async page => {

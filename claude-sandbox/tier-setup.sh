@@ -511,7 +511,7 @@ merge_operator_settings "/operator/settings.json" "$CONFIG_DIR/settings.json" "$
 # User-scope CLAUDE.md, on the same terms and for the same reasons as the
 # settings above: baked in the image, overwritten every boot, transient if the
 # agent edits it. The baked text is the container's CAPABILITY facts — no egress
-# but the proxy, no push without an approval, no docker, the checkout shared with
+# but the proxy, no push credential, no docker, the checkout shared with
 # the host — which the agent otherwise rediscovers one failed command at a time.
 # Enablement, not
 # enforcement: an agent that ignores the file is stopped by the firewall exactly as

@@ -171,7 +171,7 @@ _RELAY_ROUTES = (
     # the id-bounded shape is what keeps a path segment from becoming a traversal
     # primitive, and that reasoning does not depend on which direction the call moves.
     ("POST", re.compile(r"^/api/egress/leases/[0-9]{1,19}/revoke$")),
-    # ── Git surface: standing repo rules and timed repo leases ────────────────
+    # ── Git surface: standing repo and push rules, and timed repo leases ──────
     # Same class as the egress rules above, except there is no edit route: a change
     # is a revoke and a create.
     ("GET", re.compile(r"^/api/git/rules$")),
@@ -182,6 +182,11 @@ _RELAY_ROUTES = (
     # that could change what an id names), so only the Sec-Fetch-Site/Origin guard
     # stands in front of a cross-site form POST.
     ("POST", re.compile(r"^/api/git/rules/[0-9]{1,19}/revoke$")),
+    # Standing push rules, in the same class: one allows later pushes with no card.
+    # Revoking one only takes that away. No edit route, as for the repo rules.
+    ("GET", re.compile(r"^/api/git/push-rules$")),
+    ("POST", re.compile(r"^/api/git/push-rules$")),
+    ("POST", re.compile(r"^/api/git/push-rules/[0-9]{1,19}/revoke$")),
     # Timed repo grants: read, and taken back. No collection POST — a lease is only
     # created by resolving a repo card.
     ("GET", re.compile(r"^/api/git/leases$")),

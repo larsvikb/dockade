@@ -84,10 +84,14 @@ class RelayAllowlistTests(unittest.TestCase):
                              # the collection POST that is deliberately absent.
                              ("api/egress/leases", "GET"),
                              ("api/egress/leases/12/revoke", "POST"),
-                             # The git surface: repo rules (no edit) and repo leases.
+                             # The git surface: repo and push rules (no edit), and
+                             # repo leases.
                              ("api/git/rules", "GET"),
                              ("api/git/rules", "POST"),
                              ("api/git/rules/12/revoke", "POST"),
+                             ("api/git/push-rules", "GET"),
+                             ("api/git/push-rules", "POST"),
+                             ("api/git/push-rules/12/revoke", "POST"),
                              ("api/git/leases", "GET"),
                              ("api/git/leases/12/revoke", "POST"),
                              # MCP servers. None of these grants — a registration lands
@@ -178,6 +182,18 @@ class RelayAllowlistTests(unittest.TestCase):
                              ("api/git/rules/abc/revoke", "POST"),
                              ("api/git/rules//revoke", "POST"),
                              ("api/git/rules/12/revoke", "GET"),
+                             ("api/git/push-rules/", "POST"),
+                             ("api/git/push-rules/12", "POST"),
+                             ("api/git/push-rules/12/edit", "POST"),
+                             ("api/git/push-rules/../revoke", "POST"),
+                             ("api/git/push-rules/1.2/revoke", "POST"),
+                             ("api/git/push-rules/abc/revoke", "POST"),
+                             ("api/git/push-rules//revoke", "POST"),
+                             ("api/git/push-rules/12/revoke", "GET"),
+                             ("api/git/push-rules/12/revoke/x", "POST"),
+                             ("api/git/push-rules/12345678901234567890/revoke", "POST"),
+                             ("api/git/push-rulesx", "GET"),
+                             ("x/api/git/push-rules", "GET"),
                              ("api/git/leases", "POST"),
                              ("api/git/leases/", "POST"),
                              ("api/git/leases/12", "POST"),

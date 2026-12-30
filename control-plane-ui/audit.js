@@ -349,8 +349,8 @@ export function eventRow(r) {
     //
     // An outcome with no approval renders words rather than blank, because there the
     // absence is the information. For a tool call, `—`: policy allowed it outright. For
-    // a push, which is always held, that the control plane could not credit the result
-    // to an allowed push; the row's reason says why.
+    // a push, which has an approval even when a push rule allowed it, that the control
+    // plane could not credit the result to an allowed push; the row's reason says why.
     request: r && r.kind === AUDIT_OUTCOME
              ? [approvalId || (r.stage === AUDIT_PUSH_RESULT ? "not credited to a push"
                                                              : "—"),

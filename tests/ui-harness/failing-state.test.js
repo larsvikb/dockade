@@ -651,6 +651,15 @@ const REPO_RULES_LIST = {
        + "may no longer be what is in force.",
   cold: "Could not load the repo rules — the control plane may be unreachable.",
 };
+const PUSH_RULES_LIST = {
+  name: "push rules", read: "GET /api/git/push-rules", view: "policy",
+  status: "push-rules-empty", body: "push-rules",
+  rows: 2,
+  seed: () => backend.setPushRules(backend.PUSH_RULES),
+  stale: "Could not refresh — these are the last push rules loaded successfully and "
+       + "may no longer be what is in force.",
+  cold: "Could not load the push rules — the control plane may be unreachable.",
+};
 const REPO_LEASES_LIST = {
   name: "live repo leases", read: "GET /api/git/leases", view: "approvals",
   status: "repo-leases-empty", body: "repo-leases",
@@ -692,8 +701,8 @@ async function listState(page, list) {
   };
 }
 
-// The five lists start() polls every 4 s while the tab shows, whichever view is up.
-for (const list of [DECISIONS, POLICY, LIVE_LEASES, REPO_RULES_LIST,
+// The lists start() polls every 4 s while the tab shows, whichever view is up.
+for (const list of [DECISIONS, POLICY, LIVE_LEASES, REPO_RULES_LIST, PUSH_RULES_LIST,
                     REPO_LEASES_LIST]) {
   test(`the ${list.name} list whose first read fails reads as not loaded, with no rows, `
        + "until a poll succeeds", TIMEOUT, async t => {
@@ -825,6 +834,8 @@ const OVERTAKEN = [
     rows: 3 },
   { ...REPO_RULES_LIST, module: "git.js", fn: "refreshRepoRules",
     was: backend.REPO_RULES, now: backend.REPO_RULES.slice(1), rows: 1 },
+  { ...PUSH_RULES_LIST, module: "git.js", fn: "refreshPushRules",
+    was: backend.PUSH_RULES, now: backend.PUSH_RULES.slice(1), rows: 1 },
   { ...REPO_LEASES_LIST, module: "git.js", fn: "refreshRepoLeases",
     was: [...backend.REPO_LEASES,
           { ...backend.REPO_LEASES[0], id: 2, repo: "github.com/acme/gadgets" }],

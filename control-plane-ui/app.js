@@ -15,7 +15,8 @@
 import { mountAudit, refreshAudit } from "./audit.js";
 import { markRulesSeen, mountRules, receiveClientClasses, refreshRules }
   from "./egress-rules.js";
-import { mountGit, receiveRepoClientClasses, refreshRepoLeases, refreshRepoRules,
+import { mountGit, receiveRepoClientClasses, refreshPushRules,
+         refreshRepoLeases, refreshRepoRules,
          updateRepoLeaseCountdowns } from "./git.js";
 import { mountGrants, updateGrantCountdowns } from "./grants.js";
 import {
@@ -129,7 +130,7 @@ function start() {
   // ── the live leases: leases.js ────────────────────────────────────────────
   mountLeases();
 
-  // ── the git surface: repo rules and live repo leases: git.js ─────────────
+  // ── the git surface: repo rules, push rules, live repo leases: git.js ────
   mountGit();
 
   // ── the live tool grants: grants.js ───────────────────────────────────────
@@ -189,6 +190,7 @@ function start() {
   refreshRules();
   refreshLeases();
   refreshRepoRules();
+  refreshPushRules();
   refreshRepoLeases();
   // Also here, not only on stream open: the rule form needs the client classes, and it
   // has to work while the SSE feed is down — which is exactly when an operator is most
@@ -228,8 +230,9 @@ function start() {
   // just lapsed, stays listed.
   setInterval(() => { if (visible()) refreshLeases(); }, 4000);
   setInterval(() => { if (visible()) refreshRepoRules(); }, 4000);
+  setInterval(() => { if (visible()) refreshPushRules(); }, 4000);
   setInterval(() => { if (visible()) refreshRepoLeases(); }, 4000);
-  // Gated on the VIEW as well, which the three above deliberately are not. Of those,
+  // Gated on the VIEW as well, which the polls above deliberately are not. Of those,
   // the rules poll feeds a badge that has to report a hidden view's state; this feeds
   // the Tools view (picker, column, credential expiry) and the Approvals view (the
   // expired-credential warning on tool cards), so polling it on Audit or Policy would
@@ -248,6 +251,7 @@ function start() {
       refreshRules();
       refreshLeases();
       refreshRepoRules();
+      refreshPushRules();
       refreshRepoLeases();
       if (current === "tools" || current === "approvals") refreshInventory();
     }

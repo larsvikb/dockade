@@ -97,7 +97,7 @@ export function renderableHolds(list) {
 }
 
 // A push card's answers, the whole of `api_approvals.PUSH_ACTIONS`. Its own list and not
-// a ladder: nothing standing grants a push, so there is no lease, pattern or persist.
+// a ladder: an answer covers one push, so there is no lease, pattern or persist.
 export const PUSH_ACTIONS = [
   ["allow_once", "Allow this push", "allow"],
   ["deny_once", "Deny this push", "deny"],
@@ -167,7 +167,7 @@ export function pushWords(a) {
     report: "As the git service reported it, unchecked by the control plane. The "
       + `default branch, by the same report: ${escapeNonAscii(a.default_branch
                                                               || "unknown")}.`,
-    grants: "No rule or lease can grant a push. The answer covers this push only.",
+    grants: "The answer covers this push only and writes no rule.",
   };
 }
 

@@ -124,9 +124,17 @@ for any refusal raised elsewhere.
 
 Pushing is the maintainer's step, or theirs to ask of you: from a sandbox whose git
 service holds a write token for the repo's owner, `git push` of the branch waits on an
-approval card, and what the card shows is what lands. Push only when asked, after the
-triage and any host checks, and only the commit that was reviewed. An amend after that
-is pushed as a force, on a card of its own.
+approval card, and what the card shows is what lands. Where a push rule covers the repo,
+a new `task-…` branch can land with no card, so no one looks at it in between: push only
+when asked, after the triage and any host checks, and only the commit that was reviewed.
+An amend after that is pushed as a force, on a card of its own.
+
+Before pushing, `git fetch origin` and run `git diff --stat origin/main <branch> --
+.github/workflows`. If it lists a file the branch's own commits do not touch, the branch
+is behind a workflow change on `main`, and GitHub can refuse it where the write token
+lacks the Workflows permission. When that was seen, a rebase cleared it: rebase the
+branch onto `origin/main` first, and check that its commits' diff is unchanged. A branch
+whose own commits change a workflow is the maintainer's to push there.
 
 ## 7. Record it
 

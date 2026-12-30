@@ -3515,7 +3515,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot), and no GitHub host is allowed for the agent's class |
 | — | governed git path — push, phase 1: the control plane's side — `POST /git/push`, `push_approvals`, push cards, the result stream's ingest, and the push card on the approval page | **done** |
 | — | governed git path — push, phase 1: the git service's receive-then-push — `proxies/git/push.py`, write tokens in `GIT_SECRETS`, the `git-audit` and `git-mirror` volumes | **done** |
-| — | governed git path — push rules: a new task branch of a chosen repo pushed with no card — `push_rules`, `/api/git/push-rules`, the decision and the export | **partly** — no page yet, and the UI relays no such route, so only a call from inside the `control-plane` or `control-plane-ui` container can write a rule |
+| — | governed git path — push rules: a new task branch of a chosen repo pushed with no card — `push_rules`, `/api/git/push-rules`, the decision, the export and the Policy tab's form | **done** |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net` |
 | — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` and `POST /git/push` | **done** |

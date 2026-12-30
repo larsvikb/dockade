@@ -17,6 +17,7 @@ from unittest import mock
 
 from _env_reads import bare_reads, checked_reads
 from _loader import (
+    load_call_tasks,
     load_discovery,
     load_execute,
     load_gateway_settings,
@@ -181,6 +182,8 @@ SETTINGS = {
         load_held, "MAX_ENTRIES", 32, *HELD, "held for a human"),
     "GATEWAY_HELD_MAX_BYTES": Setting(
         load_held, "MAX_BYTES", 32 * 1024 * 1024, *HELD, "held for a human"),
+    "GATEWAY_TASK_MAX_BYTES": Setting(
+        load_call_tasks, "MAX_BYTES", 32 * 1024 * 1024, *FROM_ONE, "kept for tasks"),
 }
 
 

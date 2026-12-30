@@ -85,8 +85,9 @@ Anything that **crosses a boundary the design claims to hold**:
   `tools/call` that runs without a decision
   from the control plane, a tool the curated list does not offer, an approved call
   re-run or run with arguments other than the ones the human read, a
-  `resume_tool_call` that redeems another client's ask, a `withdraw_tool_call` that
-  releases anything rather than only retiring an ask, a held result (from a call run
+  `resume_tool_call` or a task's poll that redeems another client's ask, a poll that runs
+  an approved call twice or gives its result to another client, a `withdraw_tool_call` or a
+  task's cancel that releases anything rather than only retiring an ask, a held result (from a call run
   before its card) released without an approval, released, discarded or revealed to
   another client, or released under a hash other than the one its card showed, a call run first for a tool its server does not
   flag `readOnlyHint`, an ask's approval id (the

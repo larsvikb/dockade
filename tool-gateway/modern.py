@@ -44,6 +44,11 @@ PARAM_ANNOTATION = "x-mcp-header"
 COMPLETE = "complete"
 INPUT_REQUIRED = "input_required"
 
+#: The tasks extension, as both sides name it among their capabilities' `extensions`, and
+#: the `resultType` of a call answered with a task.
+TASKS = "io.modelcontextprotocol/tasks"
+TASK = "task"
+
 # The revision's own error codes; the others are JSON-RPC's (`protocol.py`).
 HEADER_MISMATCH = -32020
 MISSING_CAPABILITY = -32021

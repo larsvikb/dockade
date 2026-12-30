@@ -21,6 +21,17 @@ SUPPORTED = [VERSION, "2025-06-18", "2025-03-26", "2024-11-05"]
 SERVER = {"io.modelcontextprotocol/serverInfo": {"name": "gateway", "version": "0.1.0"}}
 
 
+#: The same with the tasks extension declared.
+TASKS_META = {**META, "io.modelcontextprotocol/clientCapabilities": {
+    "extensions": {"io.modelcontextprotocol/tasks": {}}}}
+TASK_ID = "a" * 32
+#: ``ModernTestCase.task`` on the wire, but for its `resultType`.
+ON_THE_WIRE = {"taskId": TASK_ID, "status": "working", "statusMessage": "Held.",
+               "createdAt": "1970-01-01T00:00:00Z",
+               "lastUpdatedAt": "1970-01-02T00:00:00Z", "ttlMs": None,
+               "pollIntervalMs": 2000}
+
+
 def encoded(text: str) -> str:
     return f"=?base64?{base64.b64encode(text.encode()).decode()}?="
 
@@ -30,10 +41,19 @@ class ModernTestCase(unittest.TestCase):
     def setUp(self):
         self.modern = load_agent_modern()
         self.ran: list = []
+        self.task = self.modern.protocol.Task(TASK_ID, "working", 0.0, 86400.5, "Held.")
+        self.tasks = self.modern.Tasks(lambda task_id: self.answer_for("get", task_id),
+                                       lambda task_id: self.answer_for("cancel", task_id))
 
     def execute(self, name, arguments):
         self.ran.append((name, arguments))
         return {"content": [], "isError": False}
+
+    def answer_for(self, *asked):
+        self.ran.append(asked)
+        if isinstance(self.task, Exception):
+            raise self.task
+        return self.task
 
     def request(self, method="tools/call", meta=META, headers=None, **params):
         """A conforming request, but for what the arguments change. A header given as
@@ -43,14 +63,16 @@ class ModernTestCase(unittest.TestCase):
         message = {"jsonrpc": "2.0", "id": 7, "method": method,
                    "params": {**params, "_meta": meta}}
         sent = {"mcp-protocol-version": VERSION, "mcp-method": method}
-        if isinstance(params.get("name"), str):
-            sent["mcp-name"] = params["name"]
+        name = params.get("taskId" if method.startswith("tasks/") else "name")
+        if isinstance(name, str):
+            sent["mcp-name"] = name
         sent.update(headers or {})
         return {k: v for k, v in sent.items() if v is not None}, message
 
     def ask(self, *args, listing=(), **kwargs):
         headers, message = self.request(*args, **kwargs)
-        return self.modern.handle(headers, message, list(listing), self.execute)
+        return self.modern.handle(headers, message, list(listing), self.execute,
+                                  self.tasks)
 
     def assert_refused(self, answered, status, code):
         """Refused so, under the request's id, sendable, and with nothing run."""
@@ -124,7 +146,7 @@ class RefusalTests(ModernTestCase):
         for params in (None, [], "x"):
             with self.subTest(params=params):
                 self.assert_refused(self.modern.handle(
-                    headers, {**message, "params": params}, [], self.execute),
+                    headers, {**message, "params": params}, [], self.execute, self.tasks),
                     400, -32602)
 
     def test_each_header_missing_or_wrong_is_a_mismatch(self):
@@ -207,7 +229,8 @@ class RefusalTests(ModernTestCase):
         self.assert_refused(self.ask(name=""), 200, -32602)
 
     def test_a_method_that_is_not_served_is_a_404(self):
-        for method in ("ping", "subscriptions/listen", "resources/list", "tasks/get"):
+        for method in ("ping", "subscriptions/listen", "resources/list", "tasks/update",
+                       "tasks/list"):
             with self.subTest(method=method):
                 self.assert_refused(self.ask(method), 404, -32601)
 
@@ -221,7 +244,8 @@ class RefusalTests(ModernTestCase):
         for bad in ([message], "x", None, {**message, "id": float("nan")},
                     {**message, "jsonrpc": "1.0"}, {**message, "method": 7}):
             with self.subTest(message=bad):
-                status, answer = self.modern.handle(headers, bad, [], self.execute)
+                status, answer = self.modern.handle(headers, bad, [], self.execute,
+                                                    self.tasks)
                 self.assertEqual(status, 200)
                 self.assertEqual(answer["error"]["code"], -32600)
                 self.assertEqual(answer, self.modern.protocol.handle(bad, []))
@@ -231,7 +255,8 @@ class RefusalTests(ModernTestCase):
         # Headers unchecked: the revision leaves them undefined for a notification.
         message = {"jsonrpc": "2.0", "method": "notifications/cancelled",
                    "params": {"_meta": META}}
-        self.assertEqual(self.modern.handle({}, message, [], self.execute), (202, None))
+        self.assertEqual(self.modern.handle({}, message, [], self.execute, self.tasks),
+                         (202, None))
 
 
 class ResultTests(ModernTestCase):
@@ -241,8 +266,9 @@ class ResultTests(ModernTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(answer, {"jsonrpc": "2.0", "id": 7, "result": {
             "resultType": "complete", "supportedVersions": SUPPORTED,
-            "capabilities": {"tools": {}}, "ttlMs": 0, "cacheScope": "private",
-            "_meta": SERVER}})
+            "capabilities": {"tools": {}, "extensions": {
+                "io.modelcontextprotocol/tasks": {}}},
+            "ttlMs": 0, "cacheScope": "private", "_meta": SERVER}})
 
     def test_the_list_carries_its_fields(self):
         tool = {"name": "acme__get", "description": "Get.",
@@ -282,6 +308,105 @@ class ResultTests(ModernTestCase):
                         encode(answer), b'{"jsonrpc":"2.0","id":7,"result":' + sent + b"}")
                     self.assertIs(answer["result"].wire, wire)
                     self.assertIs(answer["result"].result, result)
+
+
+class TaskTests(ModernTestCase):
+    """The tasks extension's envelope: who is offered a task, and what its two methods
+    require and answer. What a poll does is tests/test_tool_execution.py's."""
+
+    #: Capabilities that do not declare the extension.
+    UNDECLARED = ({}, {"extensions": {}}, {"extensions": None}, {"extensions": []},
+                  {"extensions": ["io.modelcontextprotocol/tasks"]},
+                  {"extensions": {"io.modelcontextprotocol/tasks": None}},
+                  {"extensions": {"io.modelcontextprotocol/other": {}}},
+                  {"io.modelcontextprotocol/tasks": {}})
+
+    def execute(self, name, arguments, **said):
+        self.ran.append((name, arguments, said))
+        return self.task if said.get("task") else {"content": [], "isError": False}
+
+    def undeclared(self):
+        for capabilities in self.UNDECLARED:
+            with self.subTest(capabilities=capabilities):
+                self.ran.clear()
+                yield {**META, "io.modelcontextprotocol/clientCapabilities": capabilities}
+
+    def poll(self, method="tasks/get", **params):
+        return self.ask(method, **{"meta": TASKS_META, "taskId": TASK_ID, **params})
+
+    def test_a_call_that_declares_it_can_be_answered_with_a_task(self):
+        self.assertEqual(self.ask(meta=TASKS_META), (200, {
+            "jsonrpc": "2.0", "id": 7, "result": {"resultType": "task", **ON_THE_WIRE}}))
+        self.assertEqual(self.ran, [("acme__get", {}, {"task": True})])
+
+    def test_a_call_that_does_not_is_run_as_ever(self):
+        for meta in self.undeclared():
+            _, answer = self.ask(meta=meta)
+            self.assertEqual(answer["result"]["resultType"], "complete")
+            self.assertEqual(self.ran, [("acme__get", {}, {})])
+
+    def test_with_no_executor_a_declared_call_is_refused_as_ever(self):
+        self.execute = None
+        self.assertEqual(self.ask(meta=TASKS_META), self.ask())
+
+    def test_a_declared_call_that_is_not_held_is_complete(self):
+        self.execute = lambda _name, _arguments, task: {"content": []}
+        self.assertEqual(self.ask(meta=TASKS_META)[1]["result"],
+                         {"resultType": "complete", "content": []})
+
+    def test_a_poll_answers_where_the_task_stands(self):
+        for status in ("working", "cancelled"):
+            with self.subTest(status=status):
+                self.task = self.task._replace(status=status)
+                self.assertEqual(self.poll(), (200, {
+                    "jsonrpc": "2.0", "id": 7,
+                    "result": {"resultType": "complete", **ON_THE_WIRE,
+                               "status": status}}))
+                self.assertEqual(self.ran.pop(), ("get", TASK_ID))
+
+    def test_a_finished_task_carries_the_recorded_bytes_verbatim(self):
+        wire = b'{"b": 2, "a": 1}'
+        for result, sent in ((self.modern.protocol.EncodedResult(None, wire), wire),
+                             ({"b": 2}, b'{"b":2}')):
+            with self.subTest(sent=sent):
+                self.task = self.task._replace(status="completed", result=result)
+                _, answer = self.poll()
+                body = self.modern.protocol.encode(answer)
+                self.assertTrue(body.endswith(b',"result":' + sent + b"}}"), body)
+                got = json.loads(body)["result"]
+                self.assertEqual(got.pop("result"), json.loads(sent))
+                self.assertEqual(got, {"resultType": "complete", **ON_THE_WIRE,
+                                       "status": "completed"})
+
+    def test_a_cancel_is_acknowledged_with_nothing(self):
+        self.assertEqual(self.poll("tasks/cancel"), (200, {
+            "jsonrpc": "2.0", "id": 7, "result": {"resultType": "complete"}}))
+        self.assertEqual(self.ran, [("cancel", TASK_ID)])
+
+    def test_a_refusal_is_an_error_with_its_code(self):
+        self.task = self.modern.protocol.Refusal(-32602, "no such task")
+        for method in ("tasks/get", "tasks/cancel"):
+            with self.subTest(method=method):
+                self.assertEqual(self.poll(method), (200, {
+                    "jsonrpc": "2.0", "id": 7,
+                    "error": {"code": -32602, "message": "no such task"}}))
+
+    def test_a_task_method_without_the_declaration_is_refused_naming_it(self):
+        for method in ("tasks/get", "tasks/cancel"):
+            for meta in self.undeclared():
+                error = self.assert_refused(self.poll(method, meta=meta), 400, -32021)
+                self.assertEqual(error["data"], {"requiredCapabilities": {
+                    "extensions": {"io.modelcontextprotocol/tasks": {}}}})
+
+    def test_the_name_header_repeats_the_task_id(self):
+        for method in ("tasks/get", "tasks/cancel"):
+            for sent in (None, "b" * 32):
+                with self.subTest(method=method, sent=sent):
+                    self.assert_refused(self.poll(method, headers={"mcp-name": sent}),
+                                        400, -32020)
+            with self.subTest(method=method, task_id=7):
+                self.assert_refused(self.poll(method, taskId=7,
+                                              headers={"mcp-name": "7"}), 400, -32020)
 
 
 class AnnotationTests(ModernTestCase):

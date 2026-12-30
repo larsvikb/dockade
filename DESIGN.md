@@ -2519,7 +2519,8 @@ once, rather than having its call held open and woken by a `threading.Event` —
 tool ask pins no threadpool worker and does not draw on `MAX_WAITERS`, whose whole
 purpose is that a slow decision must never starve the `/authorize` path the agent
 depends on to work at all. And the gateway answers the *agent* immediately too, with
-a **pending result** naming the approval, rather than holding the MCP call open.
+a **pending result** naming the approval, or an MCP task the client follows by itself if
+it can (see "The gateway executes on resumption"), rather than holding the MCP call open.
 Nothing is held open at either end, so there is nothing to withdraw: no stranded
 caller exists to cancel. A tool the operator set to run first answers the same way;
 what differs is behind the token, where its call has already been made and its result
@@ -2599,11 +2600,17 @@ the same way, which ingest maps to the pin's card and spends: the card's id join
 outcomes of the calls its pin let through, and still never leaves the control plane.
 
 **The gateway executes on resumption, not on approval.** Lazily, when the agent comes
-back for the result — never at the instant the human clicks. This makes the
-stranded-caller property structural rather than detected: an approved call nobody
-returns for simply never runs, so a side effect cannot happen with no one to receive
-it — except in the small windows around a waiting `resume_tool_call`. A waiting
-resume stops claiming when its client's connection closes; a client that leaves once
+back for the result — never at the instant the human clicks. Its client coming back counts:
+one that follows the held call as an MCP task polls for it, and the poll that finds the
+approval claims it, so the call runs within a poll interval while that client is connected
+and never once it is gone. The model does not choose again after the approval; it changes
+its mind by stopping the task, which withdraws the ask unless a poll has claimed it. What
+a poll may do, and what becomes of the result, is `tool-gateway/DESIGN.md` → "A held call
+as a task". Running only on resumption makes the stranded-caller property structural
+rather than detected: an approved call nobody returns for simply never runs, so a side
+effect cannot happen with no one to receive it — except in the small windows around a
+waiting `resume_tool_call` or a poll. Either stops claiming when its client's connection
+closes; a client that leaves once
 a claim is on its way can still miss a result, and so can one that gives up on a
 request while keeping its connection open. Eager execution is the obvious
 implementation and it quietly reintroduces the exact failure that answering
@@ -2702,10 +2709,12 @@ Whether the client implements it is therefore not worth establishing for this pu
 What MCP does supply is the brokering half: a curated `tools/list` is exactly the
 configuration-artifact roster above (the `list_changed` notification that would
 announce a change is not offered here — see "The gateway pulls").
-What it supplies nothing of is the deferred half — no accepted-come-back-later, no
-resumption primitive, no timeout extension (see NOTES.md). That absence argues *for*
-answering immediately rather than against it: fail-fast asks the protocol only for what
-it natively has, a result now and another tool call later.
+The deferred half it supplies only as an extension, tasks, to a client that declares it on
+the call; the gateway uses it there (`tool-gateway/DESIGN.md` → "A held call as a task").
+For any other client there is no accepted-come-back-later, no resumption primitive and no
+timeout extension (see NOTES.md), which argues *for* answering immediately rather than
+against it: fail-fast asks the protocol only for what it natively has, a result now and
+another tool call later.
 
 How a tool ask's payload is shown to the person deciding — raw and authoritative,
 escaped where an invisible character would let the browser reorder it, and why an opaque
@@ -2923,8 +2932,9 @@ the gateway-absent case cleanly: pass `--strict-mcp-config` **unconditionally** 
 add `--mcp-config` only when the gateway is up. Strict with nothing supplied yields
 zero MCP servers (measured), so "no gateway" means a provably empty tool surface
 rather than whatever the config volume happens to have accumulated. The baked
-`CLAUDE.md` must also say that a gateway tool call can come back as a pending id, and
-that resuming it may wait on a human, or an `ask` is indistinguishable from a failure.
+`CLAUDE.md` must also say that a gateway tool call can come back as a pending id or a
+background task, and that either may wait on a human, or an `ask` is indistinguishable
+from a failure.
 
 **agy has none of those flags, so its tier takes the weaker channel.** agy reads MCP
 servers from `~/.gemini/config/mcp_config.json` and from a workspace's

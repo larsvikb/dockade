@@ -582,6 +582,57 @@ no `initialize` or GET on `/mcp`. An allowed call and one held, approved and res
 came back to the agent. It also sends `notifications/roots/list_changed`, several times a
 session, which gets a 202: a 202 is no sign of the handshake.
 
+## What Claude Code does with an MCP task
+
+Measured on Claude Code 2.1.358 in a tier-1 container, one run per case. The extension is
+`io.modelcontextprotocol/tasks`, on revision `2026-07-28`.
+
+**Against a hand-written stand-in on loopback that answers every `tools/call` with a task**
+(2026-12-28 and 2026-12-29, haiku, interactive sessions on a pty, `pollIntervalMs` 1000):
+
+- *Who declares it.* An interactive session, on every request. `claude -p`, on none: there
+  a task was refused as `Unsupported result type 'task' for tools/call`.
+- *A finished task wakes an idle session.* It completed about 19 s after the turn had ended.
+  The notification with the result was queued 12 ms after the poll that saw it, and the
+  model started a new turn unprompted. `failed` did the same, with the error's message.
+- *What the model sees of a started task:* its server task id, a local task id, and that
+  `TaskStop` stops it. The `statusMessage` does not reach it.
+- *Polling* starts within about 10 ms of the call. `tasks/get` and `tasks/cancel` carry the
+  declaration and an `Mcp-Name` equal to the task id.
+- *`TaskStop`* sent one `tasks/cancel` and no poll after it.
+- *A subagent's call* waited, about 20 s, and returned the plain result.
+- *Two calls answered with the same task id* became two background tasks, each polled and
+  each given the result.
+- *`--resume`* with the same server settings polled again about 0.5 s after connecting. With
+  another `X-Dockade-Sandbox` value, as in a new container, it did not, and told the model
+  the outcome is not known.
+- *A server away* for 6 s was polled again by itself. One away for 20 s, and one for 90 s,
+  was sent nothing more in the 5 to 6 minutes watched. About 5 minutes after the last answer
+  the model was told that the client cannot follow the task, and that `/mcp` reconnects.
+
+**Against the gateway itself** (2026-12-30): `tool-gateway/app.py` and the control plane's
+own apps under the pinned uvicorn and Starlette on loopback (Python 3.13, where the images
+have 3.14), and a stand-in tool server. The client was the binary with a throwaway config
+directory and a dummy API key, its model a scripted stand-in for the Messages API, so this
+shows what the client does and nothing of what a model makes of it.
+
+- *Approved:* the call ran once, 2 s after the approval, and the result arrived as a task
+  notification with nothing typed.
+- *Denied:* the client shows a `completed` task whose result has `isError` as a failed one,
+  with the result's text.
+- *Stopped while waiting:* the card was withdrawn, and no request followed.
+- *Client killed while waiting, then approved:* nothing ran in the 12 s watched.
+
+Without the client, by hand: 12 polls and one `resume_tool_call` at once on each of 15
+approved calls ran each call once, whichever won. On a kept-alive connection the poll that
+claimed was answered in about 10 ms and the next poll served, with the call still running
+for 2 s. SIGTERM during a 3 s call: uvicorn logged `Waiting for background tasks to
+complete`, the call finished and was recorded, and after the restart the task ended saying
+that the call may have run.
+
+Not measured: agy's and opencode's tool calls against a server that offers tasks, and an
+idle period over a minute.
+
 ## An `http` MCP server's `headers` reach the server on every request
 
 Measured in a tier-1 container on 2026-11-20, Claude Code 2.1.329. A Python listener on

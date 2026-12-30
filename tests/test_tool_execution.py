@@ -2519,10 +2519,9 @@ class EnvelopedCallTests(ExecutionTestCase):
         self.assertEqual(len(self.requests), 1)
 
 
-class RunFirstTests(ExecutionTestCase):
-    """Run then ask in the gateway: a `run_first` answer makes the call now, holds the
-    result, reports it for the card, and gives the agent none of it; the approved
-    resumption releases exactly that result, and nothing else ever does."""
+class HeldTestCase(ExecutionTestCase):
+    """A held call, run first unless the test says otherwise: a scripted answer per
+    endpoint, the outcome lines in ``rows``, and the clock stopped at ``NOW``."""
 
     def setUp(self):
         super().setUp()
@@ -2586,6 +2585,12 @@ class RunFirstTests(ExecutionTestCase):
     def assert_withheld(self, result):
         for word in HELD_WORDS:
             self.assertNotIn(word, json.dumps(result))
+
+
+class RunFirstTests(HeldTestCase):
+    """Run then ask in the gateway: a `run_first` answer makes the call now, holds the
+    result, reports it for the card, and gives the agent none of it; the approved
+    resumption releases exactly that result, and nothing else ever does."""
 
     def test_the_call_runs_once_and_its_result_is_reported_not_returned(self):
         result = self.run_first()
@@ -3075,6 +3080,638 @@ class RunFirstTests(ExecutionTestCase):
                       "held; none of it was released.", text)
         self.assertNotIn("Nothing ran", text)
         self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+
+
+class TaskTests(HeldTestCase):
+    """A held call followed as an MCP task: what a poll and a cancel do, against a control
+    plane that behaves as the real one does (one claim per ask, its client's alone).
+
+    The bar is this file's: nothing runs without an approval, and an approved call runs
+    once, however many polls and resumptions come for it, and not for a client that has
+    gone."""
+
+    ARGS: ClassVar = {"id": "1a"}
+    OTHER = "172.30.0.6"
+    WAITING = "Held for human approval."
+    RUNNING = "Approved; its result is on its way."
+    FOLLOWED = (f"{TOKEN} is followed as a task, which has claimed its approval or is "
+                f"asking for it now. The task's result says what became of the call, so "
+                f"there is nothing to resume. Do not call the tool again before it "
+                f"arrives.")
+    #: A poll's words for an approval it did not spend itself, after how the call stands.
+    SPENT = (" An earlier resume_tool_call may have returned its result; this task has "
+             "none, so check before repeating the call. ")
+
+    def setUp(self):
+        super().setUp()
+        self.execute.call_tasks.clear()
+        self.addCleanup(self.execute.call_tasks.clear)
+        self.reply = sse({"content": [{"type": "text", "text": "opened"}]})
+        self.replies["authorize"] = {"decision": "ask", "resume_token": TOKEN,
+                                     "approval_id": DECOY_ID, "deadline": DEADLINE,
+                                     "grant_window": 900}
+        #: The ask: `pending`, `allowed`, `spent` or a closed status.
+        self.ask = "pending"
+        self.ran_first = False
+        #: What the next claims meet instead of an answer, in order.
+        self.failures: list = []
+        self.lock = threading.Lock()
+        scripted = self.execute._ask_control
+
+        def ask_control(path, payload):
+            end = path.rsplit("/", 1)[-1]
+            if end not in ("claim", "withdraw"):
+                return scripted(path, payload)
+            with self.lock:
+                self.asked.append((path, payload))
+                if self.failures:
+                    failure = self.failures.pop(0)
+                    if isinstance(failure, Exception):
+                        raise failure
+                    return failure
+                if (payload["client"], path) not in (
+                        (CLIENT, f"/tool/asks/{TOKEN}/claim"),
+                        (CLIENT, f"/tool/asks/{TOKEN}/withdraw")):
+                    return {"ok": False, "detail": "unknown approval", "status": None,
+                            "spent": False, "terminal": True}
+                return self.claim() if end == "claim" else self.take_back()
+
+        self.execute._ask_control = ask_control
+
+    def closed(self) -> dict:
+        spent = self.ask == "spent"
+        return {"ok": False, "status": "allowed" if spent else self.ask,
+                "detail": "this approval has already been claimed" if spent
+                else f"not claimable ({self.ask})", "lapsed": False, "spent": spent,
+                "terminal": self.ask != "pending", "run_first": self.ran_first}
+
+    def claim(self) -> dict:
+        if self.ask != "allowed":
+            return self.closed()
+        self.ask = "spent"
+        return {"ok": True, "status": "allowed", "server": "mcp-github",
+                "tool": "create_pr", "args_json": '{"id":"1a"}',
+                "run_first": self.ran_first,
+                "result_sha256": self.sha() if self.ran_first else None}
+
+    def take_back(self) -> dict:
+        if self.ask not in ("pending", "allowed"):
+            return self.closed()
+        was, self.ask = self.ask, "withdrawn"
+        return {"ok": True, "status": "withdrawn", "was": was, "spent": False,
+                "terminal": True, "run_first": self.ran_first}
+
+    def held_call(self):
+        return self.execute.call("mcp-github__create_pr", self.ARGS, CLIENT, task=True)
+
+    def poll(self, run: bool = True, client: str = CLIENT, disconnected=None):
+        """One poll, and unless told not to, the call it claimed, as the app makes it once
+        the reply is out."""
+        task, call = self.execute.poll_task(TOKEN, client, disconnected)
+        if call is not None and run:
+            call()
+        return task
+
+    def claims(self) -> int:
+        return sum(path.endswith("/claim") for path, _ in self.asked)
+
+    def assert_refused(self, code, call, *args):
+        with self.assertRaises(self.execute.protocol.Refusal) as caught:
+            call(*args)
+        self.assertEqual(caught.exception.code, code)
+        return str(caught.exception)
+
+    def said(self, task) -> str:
+        return self.text(task.result)
+
+    # -- what a held call answers
+
+    def test_a_held_call_is_a_task_whose_id_is_the_resume_token(self):
+        self.assertEqual(self.held_call(),
+                         (TOKEN, "working", NOW, NOW, self.WAITING, None))
+        self.assertEqual(self.called, [])
+
+    def test_without_the_declaration_the_text_is_the_same_as_ever(self):
+        self.assertIn(f"resume_token: {TOKEN}",
+                      self.text(self.execute.call("mcp-github__create_pr", self.ARGS,
+                                                  CLIENT)))
+        # Nor is a task kept: a poll a second later finds its creation then.
+        with mock.patch.object(self.execute.time, "time", return_value=NOW + 1):
+            self.assertEqual(self.poll().created, NOW + 1)
+
+    def test_only_a_held_call_becomes_a_task(self):
+        for decision in ("allow", "deny", "nonsense"):
+            with self.subTest(decision=decision):
+                self.replies["authorize"] = {"decision": decision, "reason": "r"}
+                self.assertNotIsInstance(self.held_call(), self.execute.protocol.Task)
+        self.replies["authorize"] = {"decision": "ask", "resume_token": "junk"}
+        self.assertIn("no usable resume token", self.text(self.held_call()))
+
+    # -- approve
+
+    def test_an_approved_call_runs_once_and_a_later_poll_has_its_result(self):
+        self.held_call()
+        for _ in range(3):
+            self.assertEqual(self.poll(), (TOKEN, "working", NOW, NOW, self.WAITING, None))
+        self.assertEqual((self.called, self.rows), ([], []))
+        self.ask = "allowed"
+        task, call = self.execute.poll_task(TOKEN, CLIENT)
+        # Answered before the call is made, so no poll is held open for it.
+        self.assertEqual((task.status, task.message), ("working", self.RUNNING))
+        self.assertEqual(self.called, [])
+        self.assertEqual(self.poll(), task)
+        call()
+        [made] = self.called
+        self.assertEqual(made["message"]["params"],
+                         {"name": "create_pr", "arguments": self.ARGS})
+        claims = self.claims()
+        for _ in range(3):
+            done = self.poll()
+            self.assertEqual(done.status, "completed")
+            self.assertEqual(self.said(done), "opened")
+        self.assertEqual((len(self.called), self.claims()), (1, claims))
+        self.assertEqual(done.result.wire, self.rows[0]["wire"])
+
+    def test_the_outcome_line_is_a_resumed_calls(self):
+        self.held_call()
+        self.ask = "allowed"
+        self.poll()
+        self.ask = "allowed"
+        self.execute.call_tasks.clear()
+        self.resume()
+        polled, resumed = self.rows
+        self.assertEqual(polled, resumed)
+        self.assertEqual((polled["status"], polled["resume_token"], polled["client"]),
+                         ("ok", TOKEN, CLIENT))
+
+    def test_a_call_that_breaks_the_gateway_still_ends_its_task(self):
+        self.held_call()
+        self.ask = "allowed"
+        with mock.patch.object(self.execute, "_redeem", side_effect=KeyError("server")), \
+                self.assertRaises(KeyError):
+            self.poll()
+        done = self.poll()
+        self.assertEqual(done.status, "completed")
+        self.assertIn("which may have run", self.said(done))
+        self.assertTrue(self.unwrap(done.result)["isError"])
+
+    def test_unreadable_approved_arguments_end_the_task_with_a_resumes_words(self):
+        self.held_call()
+        self.ask = "allowed"
+        self.failures = [{"ok": True, "server": "mcp-github", "tool": "create_pr",
+                          "args_json": "{"}]
+        self.poll()
+        self.assertIn("could not be read, so nothing ran", self.said(self.poll()))
+        self.assertEqual(self.called, [])
+
+    # -- refuse
+
+    def test_every_refusal_ends_the_task_saying_nothing_ran(self):
+        answer = {"ok": False, "terminal": True, "spent": False, "lapsed": False}
+        for label, reply, status, said in (
+                ("denied", {"status": "denied"}, "completed",
+                 "A human refused this request"),
+                ("expired", {"status": "expired"}, "completed",
+                 "This request expired before anyone answered it"),
+                ("lapsed", {"status": "expired", "lapsed": True}, "completed",
+                 "A human approved this request, but the approval lapsed before it was "
+                 "resumed"),
+                ("policy", {"status": "allowed", "by_policy": True,
+                            "detail": "not releasable (revoked)"}, "completed",
+                 "not releasable (revoked)"),
+                ("withdrawn", {"status": "withdrawn"}, "cancelled",
+                 "This request was withdrawn")):
+            with self.subTest(label):
+                self.execute.call_tasks.clear()
+                self.held_call()
+                self.failures = [{**answer, **reply}]
+                task = self.poll()
+                self.assertEqual((task.id, task.status, task.created),
+                                 (TOKEN, status, NOW))
+                self.assertTrue(task.message.startswith(
+                    f"{said}. Nothing ran. This is final"), task.message)
+                if status == "cancelled":
+                    self.assertIsNone(task.result)
+                else:
+                    self.assertEqual(task.result,
+                                     self.execute.text_result(task.message, True))
+        self.assertEqual((self.called, self.rows), ([], []))
+
+    def test_a_task_refused_by_policy_is_not_kept_as_finished(self):
+        # The approval stands until it lapses, so another task on the id asks afresh.
+        self.held_call()
+        self.failures = [{"ok": False, "terminal": True, "status": "allowed",
+                          "by_policy": True, "detail": "disabled"}]
+        self.assertEqual(self.poll().status, "completed")
+        with mock.patch.object(self.execute.time, "time", return_value=NOW + 5):
+            self.assertEqual(self.poll().created, NOW + 5)
+
+    # -- once
+
+    def test_polls_at_once_claim_once_and_none_says_already_used(self):
+        self.held_call()
+        self.ask = "allowed"
+        inside, release = threading.Event(), threading.Event()
+        control = self.execute._ask_control
+
+        def slow_claim(path, payload):
+            answer = control(path, payload)
+            inside.set()
+            self.assertTrue(release.wait(10))
+            return answer
+
+        self.execute._ask_control = slow_claim
+        first: list = []
+        winner = threading.Thread(target=lambda: first.append(self.poll()))
+        winner.start()
+        self.assertTrue(inside.wait(10))
+        # The claim is granted in the control plane, and its answer is still on its way.
+        others = [self.poll() for _ in range(5)]
+        release.set()
+        winner.join(10)
+        self.assertEqual({task.status for task in (*first, *others)}, {"working"})
+        self.assertEqual((self.claims(), len(self.called)), (1, 1))
+        self.assertEqual(self.said(self.poll()), "opened")
+
+    def test_many_polls_racing_run_the_call_once(self):
+        self.held_call()
+        self.ask = "allowed"
+        start, seen = threading.Barrier(8), []
+
+        def race():
+            start.wait(10)
+            for _ in range(5):
+                seen.append(self.poll())
+
+        threads = [threading.Thread(target=race) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertEqual(len(seen), 40)
+        self.assertEqual((self.claims(), len(self.called), len(self.rows)), (1, 1, 1))
+        for task in seen:
+            if task.result is not None:
+                self.assertEqual(self.said(task), "opened")
+
+    def test_a_poll_that_raises_lets_the_next_one_claim(self):
+        self.held_call()
+        self.failures = [RuntimeError("unforeseen")]
+        with self.assertRaises(RuntimeError):
+            self.poll()
+        self.ask = "allowed"
+        self.poll()
+        self.assertEqual(len(self.called), 1)
+
+    def test_a_resume_after_the_poll_claimed_is_sent_to_the_task(self):
+        self.held_call()
+        self.ask = "allowed"
+        _, call = self.execute.poll_task(TOKEN, CLIENT)
+        for label in ("running", "finished"):
+            with self.subTest(label):
+                result = self.resume()
+                self.assertFalse(result["isError"])
+                self.assertEqual(
+                    self.text(result),
+                    self.FOLLOWED)
+            if label == "running":
+                call()
+        self.assertEqual(len(self.called), 1)
+
+    def test_a_poll_after_a_resume_claimed_says_the_call_may_have_run(self):
+        self.held_call()
+        self.ask = "allowed"
+        self.assertEqual(self.text(self.resume()), "opened")
+        task = self.poll()
+        self.assertEqual(task.status, "completed")
+        self.assertIn(f" Its call may have run.{self.SPENT}", self.said(task))
+        self.assertNotIn("Nothing ran", self.said(task))
+        self.assertEqual(len(self.called), 1)
+
+    def test_a_resume_beaten_by_another_during_a_poll_is_told_only_what_holds(self):
+        # The gateway cannot tell which of the two took the approval, and the task's end
+        # says so in either case.
+        self.held_call()
+        self.ask = "allowed"
+        self.assertEqual(self.text(self.resume()), "opened")
+        self.assertIsNone(self.execute.call_tasks.begin(TOKEN, CLIENT))
+        self.assertEqual(self.text(self.resume()), self.FOLLOWED)
+        self.execute.call_tasks.end(TOKEN, CLIENT)
+        self.assertIn(self.SPENT, self.said(self.poll()))
+
+    def test_a_resume_hears_a_denial_though_a_poll_is_claiming(self):
+        self.held_call()
+        self.ask = "denied"
+        self.assertIsNone(self.execute.call_tasks.begin(TOKEN, CLIENT))
+        self.assertIn("A human refused this request.", self.text(self.resume()))
+
+    def test_a_resume_of_a_closed_or_waiting_task_answers_as_ever(self):
+        self.held_call()
+        self.assertIn("Still waiting on a human", self.text(self.resume()))
+        self.ask = "denied"
+        self.assertEqual(self.text(self.resume()),
+                         f"A human refused this request. This is final — {TOKEN} will "
+                         f"not become runnable, so do not retry it. Call the tool again "
+                         f"if the work is still needed; that raises a new question for "
+                         f"the human.")
+        # Spent, and by no poll this gateway knows of: a resumption's words, unchanged.
+        self.ask = "spent"
+        self.execute.call_tasks.clear()
+        self.assertEqual(self.text(self.resume()),
+                         f"this approval has already been claimed. This is final — {TOKEN} "
+                         f"will not become runnable, so do not retry it. Call the tool "
+                         f"again if the work is still needed; that raises a new question "
+                         f"for the human.")
+
+    # -- nobody there
+
+    def test_nothing_is_claimed_for_a_client_that_has_gone(self):
+        self.held_call()
+        self.ask = "allowed"
+        self.assertEqual(self.poll(disconnected=lambda: True).status, "working")
+        self.assertEqual((self.claims(), self.called), (0, []))
+        self.poll(disconnected=lambda: False)
+        self.assertEqual(len(self.called), 1)
+
+    def test_a_stopping_gateway_claims_nothing(self):
+        self.held_call()
+        self.ask = "allowed"
+        self.execute.stopping.set()
+        self.assertEqual(self.poll().status, "working")
+        self.assertEqual((self.claims(), self.called), (0, []))
+        self.execute.stopping.clear()
+        self.poll()
+        self.assertEqual(len(self.called), 1)
+
+    # -- cancel
+
+    def test_a_cancel_before_the_claim_takes_the_ask_back(self):
+        for ask in ("pending", "allowed"):
+            with self.subTest(ask=ask):
+                self.ask = ask
+                self.held_call()
+                self.assertIsNone(self.execute.cancel_task(TOKEN, CLIENT))
+                self.assertEqual(self.ask, "withdrawn")
+                task = self.poll()
+                self.assertEqual((task.status, task.result), ("cancelled", None))
+                # Acknowledged again: withdrawing twice is harmless.
+                self.execute.cancel_task(TOKEN, CLIENT)
+        self.assertEqual(self.called, [])
+
+    def test_a_cancel_after_the_claim_is_acknowledged_and_the_call_completes(self):
+        self.held_call()
+        self.ask = "allowed"
+        _, call = self.execute.poll_task(TOKEN, CLIENT)
+        self.assertIsNone(self.execute.cancel_task(TOKEN, CLIENT))
+        call()
+        self.assertEqual(self.said(self.poll()), "opened")
+        self.assertIsNone(self.execute.cancel_task(TOKEN, CLIENT))
+        self.assertEqual(self.poll().status, "completed")
+
+    def test_a_cancel_with_no_verdict_is_an_error_saying_the_question_may_stand(self):
+        self.held_call()
+        for failure in (self.execute.discovery.DiscoveryError("down"),
+                        self.execute.Unanswered("timed out"), {"detail": "a 500"}):
+            with self.subTest(failure=failure):
+                self.failures = [failure]
+                self.assertIn("the question may still stand", self.assert_refused(
+                    -32603, self.execute.cancel_task, TOKEN, CLIENT))
+        self.assertEqual(self.poll().status, "working")
+
+    # -- no usable answer
+
+    def test_a_lost_claim_is_recorded_once_and_the_task_goes_on(self):
+        lost = (self.execute.Unanswered("TimeoutError: timed out"), {"detail": "a 500"})
+        for failure in lost:
+            with self.subTest(failure=failure):
+                self.rows.clear()
+                self.ask = "pending"
+                self.execute.call_tasks.clear()
+                self.held_call()
+                self.failures = [failure] * 3
+                for _ in range(3):
+                    self.assertEqual(self.poll().status, "working")
+                [row] = self.rows
+                self.assertEqual((row["status"], row["resume_token"], row["client"]),
+                                 ("transport-error", TOKEN, CLIENT))
+                self.assertIn("the approval may be spent", row["reason"])
+                self.ask = "spent"
+                task = self.poll()
+                self.assertEqual(task.status, "completed")
+                self.assertIn("may have been spent by that claim without its call "
+                              "running", self.said(task))
+                self.assertEqual(len(self.rows), 1)
+        self.assertEqual(self.called, [])
+
+    def test_a_denial_after_a_lost_claim_blames_no_earlier_claim(self):
+        # The ask was refused, so the claim that got no answer cannot have spent it.
+        self.held_call()
+        self.failures = [self.execute.Unanswered("lost")]
+        self.poll()
+        self.ask = "denied"
+        said = self.said(self.poll())
+        self.assertIn("Nothing ran.", said)
+        self.assertNotIn("earlier claim", said)
+
+    def test_a_lost_claim_is_forgotten_once_a_later_one_is_granted(self):
+        self.held_call()
+        self.failures = [self.execute.Unanswered("lost")]
+        self.poll()
+        self.ask = "allowed"
+        self.poll()
+        self.execute.call_tasks.clear()
+        self.assertNotIn("earlier claim", self.said(self.poll()))
+
+    def test_a_claim_lost_again_after_a_pending_answer_is_recorded_again(self):
+        # The pending answer showed the first had spent nothing; this one may have.
+        self.held_call()
+        for _ in range(2):
+            self.failures = [self.execute.Unanswered("lost")]
+            self.poll()
+            self.poll()
+        self.assertEqual(len(self.rows), 2)
+
+    def test_another_clients_lost_claim_does_not_hide_the_owners(self):
+        self.held_call()
+        self.failures = [self.execute.Unanswered("lost")] * 2
+        self.poll(client=self.OTHER)
+        self.poll()
+        self.assertEqual([row["client"] for row in self.rows], [self.OTHER, CLIENT])
+
+    def test_a_claim_never_delivered_is_no_loss(self):
+        self.held_call()
+        self.ask = "allowed"
+        self.failures = [self.execute.discovery.DiscoveryError("refused")]
+        self.assertEqual(self.poll().status, "working")
+        self.assertEqual(self.rows, [])
+        self.poll()
+        self.assertEqual(self.said(self.poll()), "opened")
+
+    # -- whose
+
+    def test_another_clients_id_is_unknown_and_its_owners_task_untouched(self):
+        self.held_call()
+        for label in ("waiting", "approved", "running", "finished"):
+            with self.subTest(label):
+                if label == "approved":
+                    self.ask = "allowed"
+                elif label == "running":
+                    _, call = self.execute.poll_task(TOKEN, CLIENT)
+                elif label == "finished":
+                    call()
+                before = self.ask
+                for ask in (self.execute.poll_task, self.execute.cancel_task):
+                    self.assertEqual(
+                        self.assert_refused(-32602, ask, TOKEN, self.OTHER),
+                        "no task with this id is known here")
+                self.assertEqual(self.ask, before)
+        self.assertEqual(len(self.called), 1)
+        self.assertEqual(self.said(self.poll()), "opened")
+
+    def test_a_lost_claim_of_an_id_that_proves_unknown_is_forgotten(self):
+        for _ in range(2):
+            self.failures = [self.execute.Unanswered("lost")]
+            self.assertEqual(self.execute.poll_task(TOKEN, self.OTHER)[0].status,
+                             "working")
+            self.assert_refused(-32602, self.execute.poll_task, TOKEN, self.OTHER)
+        # Recorded afresh the second time, so the first was not remembered.
+        self.assertEqual(len(self.rows), 2)
+
+    def test_an_id_of_another_shape_never_reaches_the_bridge(self):
+        for bad in ("", "x", TOKEN[:-1], TOKEN + "0", TOKEN + "\n", " " + TOKEN,
+                    "../" + TOKEN, "A" * 32):
+            for ask in (self.execute.poll_task, self.execute.cancel_task):
+                with self.subTest(bad=bad, ask=ask.__name__):
+                    self.assert_refused(-32602, ask, bad, CLIENT)
+        self.assertEqual(self.asked, [])
+
+    # -- a restart
+
+    def test_a_waiting_task_completes_after_a_restart(self):
+        self.held_call()
+        self.execute.call_tasks.clear()
+        self.ask = "allowed"
+        self.poll()
+        self.assertEqual(self.said(self.poll()), "opened")
+
+    def test_a_waiting_task_seen_again_after_a_restart_is_kept_from_then_on(self):
+        self.held_call()
+        self.execute.call_tasks.clear()
+        self.poll()
+        self.execute.time.time.return_value = NOW + 5
+        self.assertEqual(self.poll(), (TOKEN, "working", NOW, NOW, self.WAITING, None))
+
+    def test_a_refused_task_was_last_updated_when_the_refusal_was_seen(self):
+        self.held_call()
+        self.execute.time.time.return_value = NOW + 5
+        self.ask = "denied"
+        task = self.poll()
+        self.assertEqual((task.created, task.updated), (NOW, NOW + 5))
+
+    def test_a_finished_task_says_after_a_restart_that_it_may_have_run(self):
+        self.held_call()
+        self.ask = "allowed"
+        self.poll()
+        self.execute.call_tasks.clear()
+        self.assertIn("Its call may have run", self.said(self.poll()))
+        self.assertEqual(len(self.called), 1)
+
+    def test_after_a_restart_with_governance_gone_a_poll_still_answers_whole(self):
+        for failure in (self.execute.discovery.DiscoveryError("down"),
+                        self.execute.Unanswered("lost")):
+            self.failures = [failure]
+            self.assertEqual(self.poll(),
+                             (TOKEN, "working", NOW, NOW, self.WAITING, None))
+
+    # -- run first
+
+    def hold_first(self, **over):
+        self.ran_first = True
+        self.reply = sse(HELD_RESULT)
+        self.replies["authorize"] = {**self.replies["authorize"],
+                                     "decision": "run_first", "run_first": True, **over}
+        return self.held_call()
+
+    def test_a_call_run_first_is_a_task_and_its_held_bytes_are_released(self):
+        self.assertEqual(self.hold_first().message, self.WAITING)
+        self.assertEqual(len(self.called), 1)
+        self.assertEqual(self.poll().status, "working")
+        self.ask = "allowed"
+        self.poll()
+        self.assertEqual(self.poll().result.wire, self.wire())
+        self.assertEqual(len(self.called), 1)
+        self.assertEqual([row["disposition"] for row in self.rows], ["held", "released"])
+
+    def test_a_joined_run_first_ask_is_a_task_too(self):
+        self.replies["authorize"] = {**self.replies["authorize"], "run_first": True,
+                                     "joined": True}
+        self.assertEqual(self.held_call().message, self.WAITING)
+        self.assertEqual(self.called, [])
+
+    def test_a_run_first_report_that_got_no_answer_is_a_task_and_a_refused_one_not(self):
+        self.replies["result"] = self.execute.Unanswered("lost")
+        self.assertEqual(self.hold_first().message, self.WAITING)
+        for reply in (self.execute.discovery.DiscoveryError("down"),
+                      {"ok": False, "detail": "retired"}):
+            with self.subTest(reply=reply):
+                self.execute.held.clear()
+                self.replies["result"] = reply
+                self.assertIn("will not reach you", self.text(self.hold_first()))
+
+    def test_a_run_first_result_not_held_is_never_a_task(self):
+        for reply in ({"ok": True}, self.execute.Unanswered("lost")):
+            with self.subTest(reply=reply), \
+                    mock.patch.object(self.execute.held, "MAX_BYTES", 1):
+                self.replies["result"] = reply
+                self.assertIn("will not reach you", self.text(self.hold_first()))
+
+    def test_a_refused_call_run_first_is_discarded_and_said_to_have_been_made(self):
+        self.hold_first()
+        self.ask = "denied"
+        text = self.said(self.poll())
+        self.assertIn("The call was made when it was raised; its held result is "
+                      "discarded", text)
+        self.assertNotIn("Nothing ran", text)
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+
+    def test_a_cancel_discards_what_was_held(self):
+        self.hold_first()
+        self.execute.cancel_task(TOKEN, CLIENT)
+        self.assertFalse(self.execute.held.holds(TOKEN, CLIENT))
+        self.assertEqual(self.rows[-1]["disposition"], "discarded")
+
+    def test_a_claim_lost_to_another_leaves_the_winner_its_held_result(self):
+        # The winner's release may not have taken it yet, whichever of the two won.
+        self.hold_first()
+        self.ask = "allowed"
+        _, call = self.execute.poll_task(TOKEN, CLIENT)
+        self.assertEqual(self.text(self.resume()), self.FOLLOWED)
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+        call()
+        self.assertEqual(self.poll().result.wire, self.wire())
+        self.execute.call_tasks.clear()
+        self.hold_first()
+        self.ask = "spent"
+        self.assertIn(self.execute.MADE_OR_REFUSED, self.said(self.poll()))
+        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+
+    def test_a_poll_after_a_resume_released_a_held_result_does_not_deny_it(self):
+        self.hold_first()
+        self.ask = "allowed"
+        self.assertEqual(self.resume().wire, self.wire())
+        said = self.said(self.poll())
+        self.assertIn(f" {self.execute.MADE_OR_REFUSED}.{self.SPENT}", said)
+        self.assertNotIn("will reach you", said)
+
+    def test_a_poll_and_a_cancel_drop_what_is_due(self):
+        for ask in (self.execute.poll_task, self.execute.cancel_task):
+            with self.subTest(ask=ask.__name__):
+                self.execute.held.clear()
+                self.ask = "pending"
+                self.execute.held.put("e" * 32, self.execute.held.Held(
+                    b"{}", "", "ok", None, "mcp-github", "create_pr", CLIENT, NOW - 1))
+                ask(TOKEN, CLIENT)
+                self.assertFalse(self.execute.held.holds("e" * 32, CLIENT))
 
 
 class HeldViewTests(unittest.TestCase):

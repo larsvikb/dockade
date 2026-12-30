@@ -37,6 +37,7 @@ COPY outcomes.py ./outcomes.py
 COPY discovery.py ./discovery.py
 COPY execute.py ./execute.py
 COPY held.py ./held.py
+COPY call_tasks.py ./call_tasks.py
 COPY protocol.py ./protocol.py
 COPY modern.py ./modern.py
 COPY agent_modern.py ./agent_modern.py

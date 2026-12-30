@@ -7,11 +7,12 @@ shape of the module is the shape of the rule: NOTHING RUNS BEFORE THE CONTROL PL
 HAS ANSWERED. There is exactly one function that runs a tool call against a server
 (`_run`), it is reached from exactly three places, and each of them has an answer in
 hand — an `allow` or a `run_first` from `/tool/authorize`, or a successful claim on an
-ask a human approved. When a server's recorded credential expiry has passed
+ask a human approved, by `resume_tool_call` or by a poll of the ask's task (below). When
+a server's recorded credential expiry has passed
 (`discovery.credential_expiry`), `allow` (including a pin) and `run_first` return a
 non-error "credential needed" result and record `credential-needed` without reaching
 `_run`, after governance answers; an `ask` that did not run first adds a note to its
-pending text; `resume` dials as today.
+pending text; a claimed call dials as today.
 
 NOTHING A CALL RUN FIRST RETURNS REACHES THE AGENT BEFORE A HUMAN APPROVES. A
 `run_first` answer, for a tool the operator set to run before asking, makes the call
@@ -34,6 +35,12 @@ control-plane worker is held open — a `resume_tool_call` with `wait_seconds` h
 only a gateway threadpool worker, bounded by `MAX_RESUME_WAIT` and cut short when the
 gateway stops or the client disconnects — so the human's window is free to be an hour
 and there is no caller to strand (DESIGN.md, "An `ask` answers immediately").
+
+A HELD CALL CAN BE A TASK, for a client that declared the MCP tasks extension: the ask is
+the same, its token is the task's id, and the client's own polls (``poll_task``) come back
+for it instead of the model. A poll claims exactly as a resumption does, and the claim,
+being single-use, decides between the two. Its call runs after the poll is answered, and
+a later poll brings the result (``call_tasks.py``).
 
 HOW IT ENDED IS RECORDED HERE, and only here. The control plane audits the decision,
 and structurally cannot audit the outcome: its claim row is written before the call, so
@@ -58,6 +65,7 @@ would have a client correct and send again included: an approval buys one call.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import http.client
 import json
@@ -69,6 +77,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 
+import call_tasks
 import discovery
 import gateway_settings
 import held
@@ -90,6 +99,9 @@ import surface
 #:
 #: The gateway is never given an ask's approval id, which is the operator's: so no
 #: result, outcome record or log line of its can carry one.
+#:
+#: A task's id is the token, and is matched whole (``fullmatch``): ``$`` lets a final
+#: newline by.
 _TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 
 #: Prose for the terminal states the control plane names but does not narrate. Keyed on
@@ -181,7 +193,8 @@ RESUME_POLL_INTERVAL = gateway_settings.seconds(
 #: Set by ``app.main`` when uvicorn begins its shutdown, before it waits on in-flight
 #: requests. ``resume`` waits on this instead of ``time.sleep`` so an idle agent's
 #: ``wait_seconds`` call returns early and uvicorn reaches lifespan shutdown
-#: (``sessions.end_all``) inside Docker's stop grace.
+#: (``sessions.end_all``) inside Docker's stop grace. A poll of a task claims nothing
+#: once it is set.
 stopping = threading.Event()
 
 #: The most of a held result's text the gateway reports for its card, in characters.
@@ -486,7 +499,7 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
     bytes recorded, and sent within the reply) and the status it was recorded under.
 
     Deliberately reachable from three places and no others, each of which holds a
-    decision — ``call`` on an `allow` or a `run_first`, and ``resume`` on a claim the
+    decision — ``call`` on an `allow` or a `run_first`, and ``_redeem`` on a claim the
     control plane granted. It takes no policy argument and performs no check of its
     own, which is the point: a function that decided as well as ran would have two
     reasons to be called, and one of them would eventually be wrong.
@@ -497,7 +510,7 @@ def _run(server: str, tool: str, arguments: object, client: str | None = None,
     RETURN below is audited, including those that never reach the wire (a server off the
     roster, a call refused before it was sent) — a spent grant that produced nothing is
     the gap this exists to close, so it cannot be the one case that goes unrecorded.
-    (``resume`` records one more such path, where the claim succeeded and the approved
+    (``_redeem`` records one more such path, where the claim succeeded and the approved
     arguments would not parse.)
 
     ``client``, ``resume_token``, ``call_token`` and ``disposition`` are carried only for
@@ -637,7 +650,8 @@ def _served_digest(server: str, tool: str) -> str | None:
 
 def call(name: str, arguments: object, client: str | None,
          sandbox: str | None = None,
-         disconnected: Callable[[], bool] | None = None) -> dict | protocol.EncodedResult:
+         disconnected: Callable[[], bool] | None = None,
+         task: bool = False) -> dict | protocol.EncodedResult | protocol.Task:
     """Decide and then run one tool call. The whole agent-facing path in one function.
 
     ``name`` is the flattened name the agent was shown. It is resolved back to a
@@ -661,7 +675,10 @@ def call(name: str, arguments: object, client: str | None,
     the resume token and the client address stay the ownership check there.
 
     ``disconnected``, when given, is passed to ``resume`` only; without it a client
-    counts as connected."""
+    counts as connected.
+
+    ``task`` says the client can follow a held call as a task, so wherever this would
+    answer with a pending text it answers with the task instead. Nothing else changes."""
     # Routed before the split, because a native tool has no server to decide against.
     # See NATIVE_TOOLS for why the category needs its own rule.
     if name == surface.RESUME_TOOL:
@@ -719,7 +736,9 @@ def call(name: str, arguments: object, client: str | None,
                 f"no usable resume token for it, so it cannot be finished from here. "
                 f"Nothing has run.", is_error=True)
         if decision == "run_first":
-            return _run_first(server, tool, arguments, client, resume_token, answer)
+            return _run_first(server, tool, arguments, client, resume_token, answer, task)
+        if task:
+            return call_tasks.confirm(resume_token, client)
         # A RESULT, not an error, and the instruction travels inside it — where it
         # cannot be forgotten mid-session and cannot drift from the gateway that
         # emitted it. A joined ask that ran first says its call was made.
@@ -800,10 +819,11 @@ def _pending_text(tool: str, server: str, resume_token: str, answer: dict,
 
 
 def _run_first(server: str, tool: str, arguments: object, client: str | None,
-               resume_token: str, answer: dict) -> dict | protocol.EncodedResult:
+               resume_token: str, answer: dict,
+               task: bool = False) -> dict | protocol.EncodedResult | protocol.Task:
     """Make a call the operator set to run before its card, hold its result, and tell
-    governance what is held, so the card can show it. The agent gets a pending answer
-    and NONE OF THE RESULT, whatever happens here.
+    governance what is held, so the card can show it. The agent gets a pending answer,
+    or with ``task`` the ask's task, and NONE OF THE RESULT, whatever happens here.
 
     Every result is held, a failure as much as a success: what the operator reads on
     the card is what the call returned, an unknown id included. What follows the call
@@ -866,6 +886,8 @@ def _run_first(server: str, tool: str, arguments: object, client: str | None,
     try:
         reply = _ask_control(f"/tool/asks/{resume_token}/result", report)
     except Unanswered as exc:
+        if kept and task:
+            return call_tasks.confirm(resume_token, client)
         if kept:
             return _pending_text(
                 tool, server, resume_token, answer,
@@ -879,6 +901,8 @@ def _run_first(server: str, tool: str, arguments: object, client: str | None,
     except discovery.DiscoveryError as exc:
         why = f"governance could not be told what it returned ({exc})"
     else:
+        if reply.get("ok") is True and kept and task:
+            return call_tasks.confirm(resume_token, client)
         if reply.get("ok") is True and kept:
             return _pending_text(
                 tool, server, resume_token, answer,
@@ -981,8 +1005,8 @@ def _discard(resume_token: str, client: str | None, why: str) -> bool:
 
 def _drop_due() -> None:
     """Discard every held result nobody collected in time. Run at each call that runs
-    first, each resumption and each withdrawal, the only times the gateway touches what
-    it holds."""
+    first, each resumption, each withdrawal and each poll or cancel of a task, the only
+    times the gateway touches what it holds."""
     for token, entry in held.due(time.time()):
         outcomes.record(entry.status, entry.server, entry.tool, resume_token=token,
                         client=entry.client, disposition="discarded",
@@ -1118,13 +1142,13 @@ def _resume_wait(arguments: object) -> float:
     return max(0.0, min(float(raw), MAX_RESUME_WAIT))
 
 
-#: Resume tokens whose claim was delivered and got no usable answer, in this process.
-#: Wording only: a later "already claimed" for one of these may be that lost claim, and
-#: the agent should hear so rather than assume its call ran. "May", because a
-#: concurrent resumption of the same token could have been the one that won. Each
-#: token leaves on its next settled answer; a restart forgets them and costs only the
-#: sentence.
-_UNSETTLED: set[str] = set()
+#: Resume tokens, each with its client, whose claim was delivered and got no usable
+#: answer, in this process. Wording, and whether a poll records the loss again: a later
+#: "already claimed" for one of these may be that lost claim, and the agent should hear
+#: so rather than assume its call ran. "May", because a concurrent resumption of the same
+#: token could have been the one that won. Each token leaves on its next settled claim;
+#: a restart forgets them and costs only the sentence and one more record.
+_UNSETTLED: set[tuple[str, str | None]] = set()
 
 
 def _pending(answer: dict) -> bool:
@@ -1135,14 +1159,14 @@ def _pending(answer: dict) -> bool:
             and answer.get("status") == "pending")
 
 
-def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
-    """A claim the control plane received and did not usably answer. It may have
+def _record_lost_claim(resume_token: str, client: str | None, why: str) -> bool:
+    """Record a claim the control plane received and did not usably answer. It may have
     landed — the claim is written before its answer is sent — so the grant may be
     spent with nothing run, and that is recorded as an outcome for the reason every
     spent grant is: an approval must not end in silence. Server and tool are the
     claim's to supply and it supplied nothing; the token is what joins the row to the
-    ask."""
-    _UNSETTLED.add(resume_token)
+    ask. True if the call ran first and its result is still held."""
+    _UNSETTLED.add((resume_token, client))
     ran = held.holds(resume_token, client)
     outcomes.record("transport-error", "(unknown)", "(unknown)",
                     reason=f"the claim reached the control plane but got no usable "
@@ -1151,6 +1175,12 @@ def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
                               if ran else "the call was never made")
                            + "; the approval may be spent",
                     resume_token=resume_token, client=client)
+    return ran
+
+
+def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
+    """What a resumption answers for a claim that got no usable answer."""
+    ran = _record_lost_claim(resume_token, client, why)
     return text_result(
         f"governance received the claim for {resume_token} but gave no usable answer "
         f"({why}). "
@@ -1158,6 +1188,54 @@ def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
            "of it was released. " if ran else "Nothing ran. ")
         + "The claim may have gone through anyway, so try again with the same token; "
           "if that says it was already claimed, the call needs a new approval.",
+        is_error=True)
+
+
+def _closed_result(resume_token: str, client: str | None, answer: dict,
+                   task: bool = False) -> dict:
+    """What the agent gets for a claim refused for good, and the end of what was held for
+    it. Said plainly and finally, because an agent that cannot tell a refusal from a delay
+    retries one forever.
+
+    The control plane's `detail` is machine-shaped for the states it has no prose for —
+    "not claimable (denied)" — and prose for the one it does. This surface is the one an
+    agent reads, so the machine spellings are rendered here and the rest is passed through;
+    a gateway that echoed every internal string would be making the control plane
+    responsible for wording it cannot see the reader of. A refusal BY POLICY carries its
+    reason in the detail, and the status the ask was left in: for a retired one `expired`,
+    whose text would say nobody answered rather than why.
+
+    ``task`` words it for a poll, whose agent was never given a pending text: it also says
+    whether the call ran. An approval another claim spent leaves that claim its held
+    result."""
+    by_policy = answer.get("by_policy") is True
+    detail = ((by_policy and answer.get("detail")) or _closed_text(answer)
+              or answer.get("detail") or "not claimable")
+    spent = answer.get("spent")
+    lost = (" An earlier claim of it got no usable answer, so it may have been "
+            "spent by that claim without its call running."
+            if spent and (resume_token, client) in _UNSETTLED else "")
+    _UNSETTLED.discard((resume_token, client))
+    if task and spent:
+        made = (MADE_OR_REFUSED if answer.get("run_first") is True
+                else "Its call may have run")
+        lost += (f" {made}. An earlier {surface.RESUME_TOOL} may have returned its "
+                 f"result; this task has none, so check before repeating the call.")
+    elif _discard(resume_token, client, f"the ask is closed ({detail})"):
+        lost += (" The call was made when it was raised; its held result is "
+                 "discarded, and none of it will reach you.")
+    elif answer.get("run_first") is True:
+        lost += f" {MADE_OR_REFUSED}; none of it will reach you."
+    elif task:
+        lost += " Nothing ran."
+    # A lapsed approval may have left a pin, which lets the same call through
+    # again with no question: the tail must not promise one.
+    again = ("policy decides it afresh, and it may need a new approval"
+             if _lapsed(answer) else "that raises a new question for the human")
+    return text_result(
+        f"{detail}.{lost} This is final — {resume_token} will not become "
+        f"runnable, so do not retry it. Call the tool again if the work is "
+        f"still needed; {again}.",
         is_error=True)
 
 
@@ -1177,7 +1255,8 @@ def resume(arguments: object, client: str | None,
     A CALL RUN FIRST IS NOT RUN AGAIN. When the claim says the ask ran first, or this
     gateway holds a result for the token, the claim releases the held result if its
     hash is the one the card showed, and otherwise nothing: ``_run`` is never reached
-    for such an ask. Every closed answer discards what is held.
+    for such an ask. Every closed answer discards what is held, but one that says a poll
+    of the ask's task claimed it: the result is that poll's to release.
 
     MAY WAIT, if the agent asks it to (``wait_seconds``). Re-asking is the whole
     mechanism — a claim answered as pending was free and changed nothing — so waiting
@@ -1230,38 +1309,14 @@ def resume(arguments: object, client: str | None,
             break
 
     if not answer.get("ok"):
-        # The control plane's `detail` is machine-shaped for the states it has no prose
-        # for — "not claimable (denied)" — and prose for the one it does. This surface
-        # is the one an agent reads, so the machine spellings are rendered here and the
-        # rest is passed through; a gateway that echoed every internal string would be
-        # making the control plane responsible for wording it cannot see the reader of.
-        # A refusal BY POLICY carries its reason in the detail, and the status the
-        # ask was left in: for a retired one `expired`, whose text would say nobody
-        # answered rather than why.
-        by_policy = answer.get("by_policy") is True
-        detail = ((by_policy and answer.get("detail")) or _closed_text(answer)
-                  or answer.get("detail") or "not claimable")
         if answer.get("terminal"):
-            # `denied`, `expired`, or already spent. Said plainly and finally, because
-            # an agent that cannot tell a refusal from a delay retries one forever.
-            lost = (" An earlier claim of it got no usable answer, so it may have been "
-                    "spent by that claim without its call running."
-                    if answer.get("spent") and resume_token in _UNSETTLED else "")
-            _UNSETTLED.discard(resume_token)
-            if _discard(resume_token, client, f"the ask is closed ({detail})"):
-                lost += (" The call was made when it was raised; its held result is "
-                         "discarded, and none of it will reach you.")
-            elif answer.get("run_first") is True:
-                lost += f" {MADE_OR_REFUSED}; none of it will reach you."
-            # A lapsed approval may have left a pin, which lets the same call through
-            # again with no question: the tail must not promise one.
-            again = ("policy decides it afresh, and it may need a new approval"
-                     if _lapsed(answer) else "that raises a new question for the human")
-            return text_result(
-                f"{detail}.{lost} This is final — {resume_token} will not become "
-                f"runnable, so do not retry it. Call the tool again if the work is "
-                f"still needed; {again}.",
-                is_error=True)
+            if answer.get("spent") and call_tasks.claimed(resume_token, client):
+                return text_result(
+                    f"{resume_token} is followed as a task, which has claimed its "
+                    f"approval or is asking for it now. The task's result says what "
+                    f"became of the call, so there is nothing to resume. Do not call the "
+                    f"tool again before it arrives.")
+            return _closed_result(resume_token, client, answer)
         if not _pending(answer):
             # Neither a verdict nor a delay. Reading it as pending would tell the agent
             # a human is still deciding; it is the same unknown as a lost answer.
@@ -1293,9 +1348,16 @@ def resume(arguments: object, client: str | None,
             f"no longer want the call, {surface.WITHDRAW_TOOL} takes the question "
             f"back.")
 
-    # Claimed. From here the call is authorised and the arguments are the approved
-    # ones, parsed from the canonical form the digest covers and the human was shown.
-    _UNSETTLED.discard(resume_token)
+    return _redeem(resume_token, answer, client)
+
+
+def _redeem(resume_token: str, answer: dict,
+            client: str | None) -> dict | protocol.EncodedResult:
+    """Run what a granted claim released, or release the result of a call run first. For
+    a resumption and a task alike, so what runs and what is recorded cannot differ."""
+    # The call is authorised and the arguments are the approved ones, parsed from the
+    # canonical form the digest covers and the human was shown.
+    _UNSETTLED.discard((resume_token, client))
     if answer.get("run_first") is True or held.holds(resume_token, client):
         return _release(resume_token, answer, client)
     try:
@@ -1355,6 +1417,16 @@ def _release(resume_token: str, answer: dict,
     return protocol.EncodedResult(None, entry.wire)
 
 
+def _withdraw_ask(resume_token: str, client: str | None) -> tuple[dict, bool]:
+    """The control plane's answer to taking an ask back, and whether a held result was
+    discarded for it. Only a withdrawal the control plane confirmed ends what is held; any
+    other answer leaves it to the claim's answer or the drop. Raises ``DiscoveryError``."""
+    _drop_due()
+    answer = _ask_control(f"/tool/asks/{resume_token}/withdraw", {"client": client})
+    return answer, (answer.get("ok") is True
+                    and _discard(resume_token, client, "the agent withdrew the ask"))
+
+
 def withdraw(arguments: object, client: str | None) -> dict:
     """Take back an ask the agent no longer wants: ``withdraw_tool_call``.
 
@@ -1367,9 +1439,8 @@ def withdraw(arguments: object, client: str | None) -> dict:
     resume_token = _resume_token(arguments)
     if resume_token is None:
         return _bad_token(surface.WITHDRAW_TOOL)
-    _drop_due()
     try:
-        answer = _ask_control(f"/tool/asks/{resume_token}/withdraw", {"client": client})
+        answer, discarded = _withdraw_ask(resume_token, client)
     except discovery.DiscoveryError as exc:
         return text_result(
             f"could not get an answer from governance to withdraw {resume_token} "
@@ -1378,11 +1449,7 @@ def withdraw(arguments: object, client: str | None) -> dict:
                if held.holds(resume_token, client) else "Nothing ran; ")
             + "try again — withdrawing twice is harmless.",
             is_error=True)
-    # Only a withdrawal the control plane confirmed ends what is held; any other
-    # answer leaves it to the claim's answer or the drop. An unknown token's answer
-    # carries no marker, so a foreign caller learns nothing here.
-    discarded = (answer.get("ok") is True
-                 and _discard(resume_token, client, "the agent withdrew the ask"))
+    # An unknown token's answer carries no marker, so a foreign caller learns nothing here.
     ran = discarded or answer.get("run_first") is True
     if answer.get("ok"):
         if discarded:
@@ -1417,3 +1484,117 @@ def withdraw(arguments: object, client: str | None) -> dict:
                f"Nothing will run under {resume_token}."))
     return text_result(
         f"{answer.get('detail') or 'not withdrawable'}: {resume_token}.", is_error=True)
+
+
+def _unknown_task(answer: dict) -> bool:
+    """Whether the control plane knows no such ask for this client. It says the same of
+    another client's, so a leaked id tells its finder nothing."""
+    return bool(answer.get("terminal")) and answer.get("status") is None
+
+
+_NO_SUCH_TASK = "no task with this id is known here"
+
+
+def poll_task(task_id: str, client: str | None,
+              disconnected: Callable[[], bool] | None = None
+              ) -> tuple[protocol.Task, Callable[[], None] | None]:
+    """Where a held call's task stands, for `tasks/get`; and, when this poll's claim was
+    granted, the call to make once the poll has been answered.
+
+    A POLL IS THE CLIENT COMING BACK (DESIGN.md, "The gateway executes on resumption, not
+    on approval"), so it claims, on ``resume``'s terms: right after asking whether the
+    client is still there, and not while the gateway stops. Pending, unreachable and
+    unanswered all read as `working`, because the next poll asks again; a claim that may
+    have been lost is recorded once, not at every poll. A closed ask ends the task with
+    ``_closed_result``'s words, as a result, since `failed` is for JSON-RPC errors; a
+    withdrawn one is `cancelled`.
+
+    Raises ``protocol.Refusal`` for an id this client has no ask under."""
+    if not _TOKEN_RE.fullmatch(task_id):
+        raise protocol.Refusal(protocol.INVALID_PARAMS, _NO_SUCH_TASK)
+    _drop_due()
+    known = call_tasks.begin(task_id, client)
+    if known is not None:
+        return known, None
+    try:
+        return _claim_for_task(task_id, client, disconnected)
+    finally:
+        call_tasks.end(task_id, client)
+
+
+def _claim_for_task(task_id: str, client: str | None,
+                    disconnected: Callable[[], bool] | None
+                    ) -> tuple[protocol.Task, Callable[[], None] | None]:
+    """The part of ``poll_task`` one poll of a task does at a time."""
+    if stopping.is_set() or (disconnected is not None and disconnected()):
+        return call_tasks.current(task_id, client), None
+    lost = None
+    try:
+        answer = _ask_control(f"/tool/asks/{task_id}/claim", {"client": client})
+    except Unanswered as exc:
+        lost = str(exc)
+    except discovery.DiscoveryError:
+        return call_tasks.current(task_id, client), None
+    else:
+        if answer.get("ok"):
+            return (call_tasks.start(task_id, client),
+                    functools.partial(_run_task, task_id, answer, client))
+        if _pending(answer):
+            # The ask still waits, so no claim lost before this one spent it.
+            _UNSETTLED.discard((task_id, client))
+            return call_tasks.confirm(task_id, client), None
+        if _unknown_task(answer):
+            _UNSETTLED.discard((task_id, client))
+            raise protocol.Refusal(protocol.INVALID_PARAMS, _NO_SUCH_TASK)
+        if not answer.get("terminal"):
+            lost = "a reply with no verdict in it"
+    if lost is not None:
+        if (task_id, client) not in _UNSETTLED:
+            _record_lost_claim(task_id, client, lost)
+        return call_tasks.current(task_id, client), None
+    ended = call_tasks.current(task_id, client)
+    call_tasks.forget(task_id, client)
+    result = _closed_result(task_id, client, answer, task=True)
+    ended = ended._replace(updated=time.time(), message=result["content"][0]["text"])
+    if answer.get("status") == "withdrawn":
+        return ended._replace(status="cancelled"), None
+    return ended._replace(status="completed", result=result), None
+
+
+def _run_task(task_id: str, answer: dict, client: str | None) -> None:
+    """Make the call a poll claimed, and keep its result for the next poll. Whatever
+    happens the task ends: one left running would be polled for as long as its client
+    lives."""
+    wire = protocol.encode(text_result(
+        "The gateway failed while making this call, which may have run: check whether it "
+        "did before repeating it.", is_error=True))
+    try:
+        result = _redeem(task_id, answer, client)
+        wire = (result.wire if isinstance(result, protocol.EncodedResult)
+                else protocol.encode(result))
+    finally:
+        call_tasks.finish(task_id, client, wire)
+
+
+def cancel_task(task_id: str, client: str | None) -> None:
+    """Take a task's question back, for `tasks/cancel`: ``withdraw``, answered as the
+    extension has it. The control plane decides a race with a claim. If the claim won, the
+    call runs and the cancel is acknowledged all the same: it asks, and stops nothing.
+
+    Raises ``protocol.Refusal`` for an id this client has no ask under, and when no usable
+    answer came, since then the question may still stand."""
+    if not _TOKEN_RE.fullmatch(task_id):
+        raise protocol.Refusal(protocol.INVALID_PARAMS, _NO_SUCH_TASK)
+    try:
+        answer, _ = _withdraw_ask(task_id, client)
+    except discovery.DiscoveryError as exc:
+        raise protocol.Refusal(
+            protocol.INTERNAL_ERROR,
+            f"governance gave no usable answer, so the question may still stand: cancel "
+            f"again ({exc})") from exc
+    if _unknown_task(answer):
+        raise protocol.Refusal(protocol.INVALID_PARAMS, _NO_SUCH_TASK)
+    if not answer.get("ok") and not answer.get("terminal"):
+        raise protocol.Refusal(
+            protocol.INTERNAL_ERROR,
+            "governance gave no verdict, so the question may still stand: cancel again")

@@ -153,6 +153,7 @@ CASES: dict[str, tuple[Case, ...]] = {
         Case("GATEWAY_RESUME_POLL_INTERVAL", "0", SECONDS),
         Case("GATEWAY_HELD_MAX_ENTRIES", "-1", COUNT),
         Case("GATEWAY_HELD_MAX_BYTES", "-1", COUNT),
+        Case("GATEWAY_TASK_MAX_BYTES", "0", COUNT),
         Case("GATEWAY_AUDIT_MAX_BYTES", "0", COUNT),
         Case("GATEWAY_AUDIT_BACKUPS", "0", COUNT),
         Case("GATEWAY_AUDIT_FIELD_MAX", "0", COUNT),

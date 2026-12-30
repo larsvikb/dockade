@@ -192,6 +192,14 @@ class CurationTests(unittest.TestCase):
         # knowing it is stuck and not how to get unstuck.
         self.assertIn(self.surface.RESUME_TOOL, self.surface.ASK_NOTICE)
 
+    def test_the_notice_is_true_for_a_client_that_follows_a_task_too(self):
+        # One list for both, and for a task the notice is where the model learns that a
+        # human is asked: its own status message does not reach it.
+        for said in ("a human decides", "resume token", "background task that delivers "
+                     "the result"):
+            with self.subTest(said=said):
+                self.assertIn(said, self.surface.ASK_NOTICE)
+
     def test_the_servers_annotations_do_not_reach_the_agent(self):
         # `readOnlyHint` is server-supplied and therefore untrusted. Forwarding it hands
         # a third party a lever on the client's own permission behaviour; its legitimate

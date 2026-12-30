@@ -306,8 +306,8 @@ def grouped(conn, limit: int, filt: Filter, scan: int) -> list:
     would turn one agent retrying one host into a line per window — the repetition
     this view exists to fold.
 
-    A push is on both sides. Its allow is a grant spent on one push, so the allow and
-    the result split by id though the row has a host. Its holds and denies fold, being
+    A push is on both sides. Its allow is a grant spent on one push, a card's or a push
+    rule's, so the allow and the result split by id though the row has a host. Its holds and denies fold, being
     what a retrying agent repeats.
 
     The cost is stated because it is real: two approved rows look identical on screen

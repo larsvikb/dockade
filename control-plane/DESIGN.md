@@ -3,8 +3,8 @@
 The control plane's decisions as an operator meets them: how a card grants, how holds
 behave under load, the audit views, the verbs over standing policy, why the tool
 surface gets tables of its own but shares the queue, and how the repo surface reuses
-the holds with no allow-once, and the push surface with nothing else. Each sits beside the code that decides it, in this
-directory, including where the approval page (`control-plane-ui/`) presents it. What
+the holds with no allow-once, and the push surface with one narrow rule and otherwise a
+card per push. Each sits beside the code that decides it, in this directory, including where the approval page (`control-plane-ui/`) presents it. What
 the control plane shares with the rest of the system stays in the root, and this file
 does not repeat it:
 
@@ -978,12 +978,33 @@ The git service asks once per push, on `POST /git/push`, when it holds every obj
 push carries. Root `DESIGN.md`, "Git service — the governed git path", has the push
 invariants and the phases; this is what the control plane adds to them.
 
-**No standing grant reaches a push.** `holds._authorize_push` reads no rule and no
-lease, so a repo a class may fetch is still held when it is pushed to, and a push card
-takes `allow_once` and `deny_once` alone (`api_approvals.PUSH_ACTIONS`). With no grant to
-scope, no class is needed, so an unclassified client gets a card where its fetch would
-be refused. The git service refuses that client's push before asking, all the same: a
-push starts with what a fetch shows, so it needs what a fetch needs.
+**One standing grant reaches a push, and it is not a fetch's.** `holds._authorize_push`
+reads no repo rule and no lease, so a repo a class may fetch is still held when it is
+pushed to. It reads `push_rules`, which no fetch decision reads. A push rule names one
+exact repo and one client class, and lets that class create a task branch there with no
+card. All of these must hold (`policy._is_new_task_branch`, `policy._push_rule`): the old
+SHA is zeros, the push is not forced, the branch is `task-` and then lowercase letters,
+digits and hyphens, and the rule is for this repo and this client's class. Every refusal
+below comes first, so a rule never reaches a default branch, whatever its name. Every
+other push is held: an update of a branch is always a card, so nobody can silently replace
+a commit the operator has looked at. The table is its own, not a kind of `repo_rules` row,
+because each reader of those would have to leave it out, and one that did not would read a
+push rule as a fetch allow. There is no pattern, no `owner/*`, no expiry and no edit:
+nothing asks for them, and a revoke and a create is a change.
+
+**A push rule's allow is recorded as an allowed card is, without the card.** Its
+`push_approvals` row is written already `allowed`, with a result token and no
+`resolved_by`, so ingest credits its result as it does a card's, and the audit's `allow`
+row names the rule and no actor where a person's names theirs. Rule read and row write are
+one transaction (`holds._allow_by_push_rule`): a revoke that commits first stops the push,
+and one that commits later stops the next. It draws on no hold cap, because nothing waits,
+so a cap of zero does not stop it; revoking the rule does.
+
+**A push card grants this one push.** It takes `allow_once` and `deny_once` alone
+(`api_approvals.PUSH_ACTIONS`) and writes no rule. So a card needs no class, and an
+unclassified client gets one where its fetch would be refused; no push rule can name it.
+The git service refuses that client's push before asking, all the same: a push starts with
+what a fetch shows, so it needs what a fetch needs.
 
 **The refusals come before the card, and are the control plane's own.** Refused from the
 ref and the SHAs, whatever the rest of the question says: anything but one update of one
@@ -1035,15 +1056,15 @@ disagrees (`ingest._settle_push_row`).
 and both the Policy and Tools tabs' buttons save those bytes unchanged. The file is the
 backend's rather than assembled in the page from the per-surface views
 (`/api/egress/rules`, `/api/mcp/servers`, `/api/mcp/rules`, `/api/mcp/pins`,
-`/api/git/rules`), whose views can be filtered or sorted for reading. Every caller
-gets one snapshot (`_policy_export`'s docstring says how). The route carries no
+`/api/git/rules`, `/api/git/push-rules`), whose views can be filtered or sorted for reading. Every
+caller gets one snapshot (`_policy_export`'s docstring says how). The route carries no
 surface prefix — the exception to `"URLs carry the surface"` below — because the
-document spans every surface (MCP, egress and repo) in one snapshot, and any later
+document spans every surface (MCP, egress, repo and push) in one snapshot, and any later
 surface adds its section inside this builder rather than writing a second format.
 
 The format is written to be read back by an import that does not exist yet. Import
-grants egress, repo and tools, so it is its own task with its own design. What the file
-commits to:
+grants egress, repos, pushes and tools, so it is its own task with its own design.
+What the file commits to:
 
 - **A name and a version.** `format: "dockade-policy"` and `format_version`; a
   change an older reader would misread raises the version.
@@ -1055,7 +1076,8 @@ commits to:
   holding a User-Agent no shape covers, and `schema_digest` exported so an import
   recreates the pin's exact binding rather than binding to a moved schema), and an
   egress or repo rule by `(pattern, client_class)` (`pattern`, `client_class`,
-  `action`, `source`, `created_at`, with no `id` and no derived `scope`). Seed rows in
+  `action`, `source`, `created_at`, with no `id` and no derived `scope`), and a push rule
+  by `(repo, client_class)`, with `created_at`. Seed rows in
   `rules` are included, with `source` (`"seed"` vs `"operator"`) telling them apart:
   omitting them would produce a partial section, which the format cannot express.
   Timed pins and leases (`leases` and `repo_leases`) are excluded: each is a
@@ -1065,7 +1087,8 @@ commits to:
   all".
 - **Natural-key order, no timestamp.** Servers by name, tool rules by `(server, tool)`,
   permanent pins by `(server, tool, pins_json)` with each pin's entries sorted by field
-  name, and egress and repo rules by `(client_class, pattern)` — grouped by class as
+  name, push rules by `(client_class, repo)`, and egress and repo rules by
+  `(client_class, pattern)` — grouped by class as
   the views group them, with allows and blocks interleaved so an action edit changes
   one line of a diff. One store gives byte-identical files, and the date is in the
   file name (`dockade-policy-YYYY-MM-DD.json`).
@@ -1139,7 +1162,8 @@ config surface either.
 `/api/mcp/servers` are the gateway surface's, and they precede the gateway rather
 than arriving with it — tool policy is configuration first, so the surface that
 states it is usable before anything consumes it. `/api/git/rules` and
-`/api/git/leases` are the repo surface's, and precede the git service the same way. A
+`/api/git/leases` are the repo surface's, and precede the git service the same way, and
+`/api/git/push-rules` is the push surface's. A
 bare `/api/rules` would be a generic name on a specific thing. The lifecycle endpoints
 keep unprefixed names (`/approvals`, `/approvals/stream`, `/approvals/{id}/resolve`), so
 the URL shape states the split itself: prefixed is per-surface policy, unprefixed is

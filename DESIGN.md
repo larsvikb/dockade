@@ -1153,10 +1153,10 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   egress proxy with a read-only key.
 - **Git path** — owned by the governed git service: clone/fetch *(built; a governed
   sandbox's github.com remotes are rewritten to it at boot)* and push *(built; each
-  held for one answer)*, so commits land with their own SHAs, messages and history
-  (see "Git service — the governed git path"). The MCP gateway owns PR objects
-  (create and update), and the GitHub API file-writing tools stay the operator's
-  per-tool policy, default-deny. The rewrite is mistake-prevention, not a boundary:
+  held for one answer, but a new task branch a push rule covers)*, so commits land with
+  their own SHAs, messages and history (see "Git service — the governed git path"). The
+  MCP gateway owns PR objects (create and update), and the GitHub API file-writing tools
+  stay the operator's per-tool policy, default-deny. The rewrite is mistake-prevention, not a boundary:
   a fetch that steps around it, and every fetch from a governed sandbox launched with
   no git service, meets the egress proxy, where no GitHub host is allowed for the
   agent's class: each is held like any unknown host, and so is a WebFetch of a GitHub
@@ -1608,8 +1608,8 @@ approval is the exposure and not which tier holds it. What sharing means, stated
 nobody has to derive it:
 
 - A standing grant made for one tier is made for every tier: an allow rule, a lease,
-  a tool rule or a pin for good. A single approval stays with the sandbox whose request
-  it answered, since holds group by client address (`_group_key` in
+  a push rule, a tool rule or a pin for good. A single approval stays with the sandbox
+  whose request it answered, since holds group by client address (`_group_key` in
   `control-plane/holds.py`), and a timed pin with the sandbox whose card it was made
   from. A held host does not say which tier asked.
 - Every tier reaches Anthropic's lifeline unheld, since the lifeline is scoped to the
@@ -2687,7 +2687,7 @@ where it meets it: its curated tool list, the ask marking, the ruling on a call 
 makes, and a host it may reach unasked, found by trying it, each try audited and an
 unknown host held where the operator sees it. The export would hand every tier, all
 sharing the gateway's `sandbox-net` listener, the names of denied tools, every
-permanent pin's values, every registration, and every class's egress and repo rules,
+permanent pin's values, every registration, and every class's egress, repo and push rules,
 in one read no one is asked about. Served from the tool listener, it would also cross
 the line `test_the_views_that_read_the_store_are_management_only` draws, which keeps
 the store's views off every enforcer bridge, and a compromised gateway would read all
@@ -3031,31 +3031,57 @@ force in phase 1, and not shown in phase 2.
   deletion. Force-push to a task branch is allowed (amend after review).
 - *Credential custody:* the write credential lives in the git service alone, never in
   the sandbox.
-- *No widening from fetch:* a fetch rule or lease never grants a push.
+- *No widening:* a fetch rule or lease never grants a push, nor a push rule a fetch.
 
-**Phase 1.** Every push holds on a blocking card showing the branch, old → new SHA,
-force or fast-forward, commit count, subjects and diffstat. The wait is bounded by the
-hold timeout, not by git, which sets none (`NOTES.md`, "How git reads the git service's
-refusals"). An allow given after the agent's git has gone still pushes, the operator's
-choice: the answer is not spent for nothing, and the lease still refuses a branch that
-moved. Its cost is that a commit amended meanwhile can land with nobody waiting for it.
-The hook's answer reaches git as
-`remote:` lines, and every decision and upstream result is audited. The card, its
-refusals and the result's record are the control plane's (`control-plane/DESIGN.md`,
-"The push surface").
+**Phase 1.** Every push but one a push rule covers holds on a blocking card showing the
+branch, old → new SHA, force or fast-forward, commit count, subjects and diffstat. The
+wait is bounded by the hold timeout, not by git, which sets none (`NOTES.md`, "How git
+reads the git service's refusals"). An allow given after the agent's git has gone
+still pushes, the operator's choice: the answer is not spent for nothing, and the lease
+still refuses a branch that moved. Its cost is that a commit amended meanwhile can land
+with nobody waiting for it. The hook's answer reaches git as `remote:` lines, and every
+decision and upstream result is audited. The card, its refusals and the result's record
+are the control plane's (`control-plane/DESIGN.md`, "The push surface").
+
+**A push rule takes the operator's check off one kind of push:** the operator names a
+repo and a client class, and a push of that class that creates a new `task-*` branch
+there lands with no card, audited under the rule. Their next check is the PR's creation,
+or the merge once the gateway's rule for creating PRs is open. A reviewed commit is
+normally pushed once, to a new branch, so this is expected to be most pushes, which was
+not measured. An update still holds, so a commit the operator has looked at is never
+replaced unseen. What it rests on, and what it costs:
+
+- *"New" rests on GitHub, not on the mirror.* The hook reads the branch from GitHub before
+  it asks, and the push upstream carries a lease on no such branch, so a stale mirror can
+  fail a push and never overwrite one (`proxies/git/DESIGN.md`, "The push half").
+- *CI credentials are the condition.* Agent-written code reaches GitHub unseen, and runs
+  in the repo's workflows once a PR opens, or at the push where a workflow runs on one.
+  That code can read any credential a workflow holds while it runs. So before a rule is
+  written each of those must be read-only, and the owner's write token must lack GitHub's
+  Workflows permission, or a pushed branch could choose what a workflow runs and with
+  which secrets. dockade cannot check either: both are the operator's, per repo.
+- *In a public repo it publishes.* A sandbox of the class can put anything it can read in a
+  new task branch, with no question asked, and the credential conditions do nothing about
+  that. It is the operator's to weigh when writing the rule.
+- *It is bounded by class, not by session or count.* Any sandbox of the class may create
+  any number of task branches there, and one deleted on GitHub, after a merge say, counts
+  as new again.
 
 **Phase 2 (owned here).** Task 119 keeps the general progressive auto-approval
-mechanism and its never-auto list; this is its first concrete case. A push to a
+mechanism and its never-auto list. A push rule is a first, narrower case, written by the
+operator and learning nothing; this is the next. A push to a
 `task-<id>-<slug>` branch by the live claim that named it, on an open task, passes
 with no card ("create, then own": a claim's first push creates the branch, and only
 while that claim is live may it update it), audited as an auto-approval. Any other
-push, or one the registry cannot answer, gets the phase-1 card. This makes the task
+push, or one the registry cannot answer, gets the phase-1 card unless a push rule covers
+it. This makes the task
 registry an input to policy: its link must keep the registry off `sandbox-net` and
 the control networks, and the registry must enforce the prefix wherever a claim names its branch
 (`claims.check_branch`: `claim_work` and `update`) for covered repos only, since the
-registry serves other repos too. PR creation stays under its own gateway rule (which
-the operator may pin on `{owner, repo}`); the operator's gate moves from push to
-merge only once that rule is open.
+registry serves other repos too. What it adds to a push rule is the update of a branch by
+the session that owns it, and it is weighed again once the rule has seen use. PR creation
+stays under its own gateway rule (which the operator may pin on `{owner, repo}`); the
+operator's gate moves from push to merge only once that rule is open.
 
 ### Task registry — an MCP server with an operator side
 
@@ -3489,6 +3515,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | governed git path — clone/fetch: `git-service` on `sandbox-net`, `git-egress-net`, class `git`, read tokens in `GIT_SECRETS` | **done** — governed sandboxes are pointed at it (`insteadOf` at boot), and no GitHub host is allowed for the agent's class |
 | — | governed git path — push, phase 1: the control plane's side — `POST /git/push`, `push_approvals`, push cards, the result stream's ingest, and the push card on the approval page | **done** |
 | — | governed git path — push, phase 1: the git service's receive-then-push — `proxies/git/push.py`, write tokens in `GIT_SECRETS`, the `git-audit` and `git-mirror` volumes | **done** |
+| — | governed git path — push rules: a new task branch of a chosen repo pushed with no card — `push_rules`, `/api/git/push-rules`, the decision and the export | **partly** — no page yet, and the UI relays no such route, so only a call from inside the `control-plane` or `control-plane-ui` container can write a rule |
 | — | governed git path — push, phase 2 (claim-scoped auto-allow, create-then-own) | planned |
 | — | the git path's control-plane surface — `repo_rules`, `repo_leases`, repo cards with no allow-once, the repo hold, `/api/git/rules` and `/api/git/leases` | **done** — `POST /git/authorize` served on `git-authorize-net` |
 | — | the git service's bridge — `git-authorize-net`, fourth listener serving `POST /git/authorize` and `POST /git/push` | **done** |

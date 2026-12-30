@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Standing repo policy — the git surface's rules, and the leases a repo card granted.
+"""Standing repo policy — the git surface's rules, the leases a repo card granted, and
+the push rules.
 
 Rules are created and revoked here, with no fetch behind them; there is no edit,
 since a rule's id then always names the rule it was created as, and a change is a
 revoke and a create until something needs it as one operation. The pattern is
 caller-supplied, so it is validated (``policy._normalize_repo_pattern``) where a
 card's persist picks from ``policy._repo_candidates``. A lease can only be revoked
-here, for the reason ``api_egress`` gives.
+here, for the reason ``api_egress`` gives. A push rule is created and revoked as a repo
+rule is, over one exact repo: it lets a class create task branches there with no card
+(``holds._allow_by_push_rule``), and says nothing of fetches.
 
 Every write is audited with its actor, its ``repo`` the pattern or repo it names, and
 its ``host`` ``policy.REPO_HOST``.
@@ -32,6 +35,23 @@ class RepoRuleCreateRequest(BaseModel):
     action: str                    # allow | block
     # No default, for the reason ``api_egress.RuleCreateRequest`` gives.
     client_class: str
+
+
+class PushRuleCreateRequest(BaseModel):
+    repo: str                      # `github.com/owner/repo`; ``create_push_rule`` checks
+    client_class: str              # no default, as above
+
+
+def _class_refusal(client_class: str, what: str) -> JSONResponse | None:
+    """The 400 for a class ``policy._class_names`` does not know, or None."""
+    classes = policy._class_names()
+    if client_class in classes:
+        return None
+    return JSONResponse(
+        {"ok": False,
+         "detail": f"client class {client_class!r} is not configured; {what} rules can "
+                   f"be scoped to: {', '.join(classes) or '(none configured)'}",
+         "client_classes": list(classes)}, status_code=400)
 
 
 def _landing_words(conn, pattern: str, client_class: str) -> tuple[str, list[str]]:
@@ -76,13 +96,9 @@ def create_repo_rule(req: RepoRuleCreateRequest, request: Request) -> JSONRespon
     error = error or policy._repo_rule_error(action)
     if error is not None:
         return JSONResponse({"ok": False, "detail": error}, status_code=400)
-    classes = policy._class_names()
-    if client_class not in classes:
-        return JSONResponse(
-            {"ok": False,
-             "detail": f"client class {client_class!r} is not configured; repo rules "
-                       f"can be scoped to: {', '.join(classes) or '(none configured)'}",
-             "client_classes": list(classes)}, status_code=400)
+    refusal = _class_refusal(client_class, "repo")
+    if refusal is not None:
+        return refusal
 
     with store._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -204,3 +220,71 @@ def revoke_repo_lease(lease_id: int, request: Request) -> JSONResponse:
                 f"of {row['repo']} for client class {row['client_class']}"))
     return JSONResponse({"ok": True, "repo": row["repo"],
                          "client_class": row["client_class"], "was_live": was_live})
+
+
+@router.get("/api/git/push-rules")
+def api_push_rules() -> list[dict]:
+    """Every push rule, unpaginated, by class and then repo."""
+    with store._connect() as conn:
+        rows = conn.execute("SELECT id, repo, client_class, created_at FROM push_rules "
+                            "ORDER BY client_class, repo").fetchall()
+    return [dict(r) for r in rows]
+
+
+@router.post("/api/git/push-rules")
+def create_push_rule(req: PushRuleCreateRequest, request: Request) -> JSONResponse:
+    """Write a push rule for one repo and class. ``owner/*`` is refused with every other
+    input that names no one repo. One already there is left as it is, and nothing can
+    conflict: a push rule only allows."""
+    actor = provenance._actor(request)
+    raw = getattr(req, "repo", "")
+    # Trimmed, as ``policy._normalize_repo_pattern`` trims what the operator types.
+    repo, error = policy._normalize_repo(raw.strip() if isinstance(raw, str) else raw)
+    client_class = (getattr(req, "client_class", "") or "").strip().lower()
+    if error is not None:
+        return JSONResponse({"ok": False, "detail": error}, status_code=400)
+    refusal = _class_refusal(client_class, "push")
+    if refusal is not None:
+        return refusal
+    with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rule_id = policy._push_rule(conn, repo, client_class)
+        created = rule_id is None
+        if created:
+            rule_id = conn.execute(
+                "INSERT INTO push_rules(repo, client_class, created_at) VALUES (?,?,?)",
+                (repo, client_class, time.time())).lastrowid
+        conn.commit()
+    if created:
+        store._audit("create", stage="git-policy", host=policy.REPO_HOST, repo=repo,
+                     actor=actor,
+                     reason=f"push rule {rule_id} created; for client class "
+                            f"{client_class}, a push that creates a task branch of {repo} "
+                            f"needs no card")
+    return JSONResponse({"ok": True, "created": created, "already_present": not created,
+                         "id": rule_id, "repo": repo, "client_class": client_class},
+                        status_code=201 if created else 200)
+
+
+@router.post("/api/git/push-rules/{rule_id}/revoke")
+def revoke_push_rule(rule_id: int, request: Request) -> JSONResponse:
+    """Remove one push rule, as ``revoke_repo_rule`` removes a repo rule. A push it
+    already allowed still lands."""
+    actor = provenance._actor(request)
+    gone = []
+    if store._bindable(rule_id):
+        with store._connect() as conn:
+            gone = conn.execute("DELETE FROM push_rules WHERE id=? "
+                                "RETURNING repo, client_class", (rule_id,)).fetchall()
+            conn.commit()
+    if not gone:
+        return JSONResponse({"ok": False, "detail": "unknown push rule"},
+                            status_code=404)
+    [row] = gone
+    store._audit("revoke", stage="git-policy", host=policy.REPO_HOST, repo=row["repo"],
+                 actor=actor,
+                 reason=f"push rule {rule_id} revoked; for client class "
+                        f"{row['client_class']}, a push that creates a task branch of "
+                        f"{row['repo']} is held for approval")
+    return JSONResponse({"ok": True, "repo": row["repo"],
+                         "client_class": row["client_class"]})

@@ -204,9 +204,10 @@ class AllowedPushTests(_PushCase):
                 {"path": "a", "insertions": 2, "deletions": 0},
                 {"path": "b", "insertions": 1, "deletions": 0}]}})
         self.assertResult("pushed", "the branch is updated on GitHub")
-        self.assertIn(f"refs/heads/topic {ZERO[:12]}..{sha[:12]} is waiting for approval",
-                      run.stderr)
-        self.assertIn(f"approved, and refs/heads/topic is now {sha[:12]}", run.stderr)
+        self.assertIn(f"asking whether refs/heads/topic {ZERO[:12]}..{sha[:12]} may be "
+                      f"pushed; if it needs approval, this command returns once",
+                      re.sub(r"\s*\nremote: ", " ", run.stderr))
+        self.assertIn(f"allowed, and refs/heads/topic is now {sha[:12]}", run.stderr)
         # Its two requests, asked as a fetch's, and nothing asked as a refused push.
         self.assertEqual(self.asked(), [("git-upload-pack", "advertise"),
                                         ("git-upload-pack", "upload")])
@@ -242,7 +243,7 @@ class AllowedPushTests(_PushCase):
                          (True, 1, ["better"]))
         # Old tip to new, not the whole branch.
         self.assertEqual(question["diffstat"]["insertions"], 1)
-        self.assertIn("(forced) is waiting", run.stderr)
+        self.assertIn("(forced) may be pushed", run.stderr)
 
     def test_a_rebase_onto_newer_upstream_commits_counts_only_its_own(self):
         self.commit("mine", a="1\n")
@@ -564,6 +565,8 @@ class UnaskedRefusalTests(_PushCase):
             run = self.push()
         self.assertPushRefused(run, "refs/heads/topic has moved on GitHub since this push "
                                     "began; fetch, then push again")
+        # GitHub's branch is as it was, and nothing was asked that could have allowed it.
+        self.assertEqual(self.upstream_ref(), self.upstream_ref("refs/heads/trunk"))
         self.assertEqual(self.questions(), [])
         self.assertEqual(self.asked()[-1], ("git-receive-pack", "upload"))
 
@@ -877,7 +880,7 @@ class HeldPushTests(_PushCase):
             self.ok("-C", str(self.github), "update-ref", "refs/heads/topic", theirs)
             return allow(ask)
         self.answer = moved
-        self.assertPushRefused(self.push(), "approved, but the branch moved on GitHub while "
+        self.assertPushRefused(self.push(), "allowed, but the branch moved on GitHub while "
                                             "the push waited: fetch, then push again")
         self.assertEqual(self.upstream_ref(), theirs)
         self.assertResult("rejected", "the branch moved on GitHub while the push waited")

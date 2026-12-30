@@ -99,7 +99,7 @@ const PINS = [
 // would save other bytes.
 export const POLICY_EXPORT = `{
   "format": "dockade-policy",
-  "format_version": 5,
+  "format_version": 6,
   "mcp_servers": [
     {
       "server": "mcp-github",
@@ -142,7 +142,8 @@ export const POLICY_EXPORT = `{
       "fields_withheld": []
     }
   ],
-  "repo_rules": []
+  "repo_rules": [],
+  "push_rules": []
 }
 `;
 

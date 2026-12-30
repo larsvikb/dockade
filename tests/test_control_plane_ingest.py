@@ -1491,6 +1491,39 @@ class GitPushResultTests(IngestTestCase):
                               f"approval_id=push-1 :: {self.WORDS}", self.out.getvalue())
                 self.assertNotIn(self.TOKEN, self.out.getvalue())
 
+    def test_a_push_rules_allow_is_credited_as_a_cards_is(self):
+        # The row the decision itself writes, so its shape and ingest's read agree.
+        zero, repo = "0" * 40, "github.com/acme/widgets"
+        with cp.store._connect() as conn:
+            conn.execute("INSERT INTO push_rules(repo, client_class, created_at) "
+                         "VALUES (?, 'agent', 0)", (repo,))
+            conn.commit()
+        self.addCleanup(self._no_push_rules)
+        with mock.patch.object(cp.policy, "_client_class", return_value="agent"):
+            answer = cp.holds._authorize_push(
+                "172.30.0.7", repo,
+                [{"ref": "refs/heads/task-2-x", "old": zero, "new": self.NEW}], "trunk",
+                False, 1, [], {"files": 0, "insertions": 0, "deletions": 0, "paths": []})
+        line = self.line(result_token=answer.result_token)
+        self.drain(line, line)
+        allow, outcome = self.outcomes()
+        self.assertEqual((allow["kind"], allow["approval_id"]), ("allow", answer.approval_id))
+        self.assertEqual({k: outcome[k] for k in ("kind", "stage", "repo", "client",
+                                                  "client_class", "approval_id", "status",
+                                                  "reason")},
+                         {"kind": "outcome", "stage": "git-push-result", "repo": repo,
+                          "client": "172.30.0.7", "client_class": "agent",
+                          "approval_id": answer.approval_id, "status": "pushed",
+                          "reason": f"refs/heads/task-2-x {zero}..{self.NEW} (new branch): "
+                                    f"the ref moved"})
+        self.assertEqual(self.recorded(answer.approval_id), ("pushed", "the ref moved"))
+
+    @staticmethod
+    def _no_push_rules():
+        with cp.store._connect() as conn:
+            conn.execute("DELETE FROM push_rules")
+            conn.commit()
+
     def test_a_result_with_no_reason_is_the_update_alone(self):
         self.drain(self.line(reason=None), self.line(reason=None))
         self.assertEqual([r["reason"] for r in self.outcomes()], [self.WORDS])
@@ -1511,7 +1544,7 @@ class GitPushResultTests(IngestTestCase):
                 first, second = self.outcomes()
                 self.assertEqual(first["approval_id"], "push-1")
                 self.assert_uncredited(
-                    second, "a second, different result for the push on card push-1",
+                    second, "a second, different result for push push-1",
                     over.get("reason", "the ref moved"))
                 self.assertEqual(self.recorded(), ("pushed", "the ref moved"))
 

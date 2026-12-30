@@ -15,7 +15,7 @@ and nowhere else:
   - ``api_git``       — ``/git/authorize`` and ``/git/push``, the git service's bridge.
   - ``api_approvals`` — the queue and ``resolve``: the endpoint that grants.
   - ``api_egress``    — standing egress rules, and the leases a card granted.
-  - ``api_repos``     — standing repo rules for the git surface, and its leases.
+  - ``api_repos``     — standing repo rules for the git surface, its leases and push rules.
   - ``api_mcp``       — MCP servers, tool rules, and the pins that answer asks.
   - ``api_export``    — whole-policy JSON export across every surface.
   - ``api_views``     — the audit record, the UI's settings, /status. Grants nothing.

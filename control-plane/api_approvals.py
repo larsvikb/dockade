@@ -86,8 +86,8 @@ def approvals() -> dict:
 #: does not fit it, and the shortest allow is a repo lease. `deny_once` stays, since
 #: refusing one fetch fits it whole (control-plane/DESIGN.md, "The repo surface").
 #:
-#: The push set is this push or not: nothing standing grants one, so no lease and no
-#: rule (control-plane/DESIGN.md, "The push surface").
+#: The push set is this push or not: a card writes no push rule, and there is no push
+#: lease (control-plane/DESIGN.md, "The push surface").
 EGRESS_ACTIONS = ("allow_once", "allow_lease", "allow_persist",
                   "deny_once", "deny_persist")
 REPO_ACTIONS = ("allow_lease", "allow_persist", "deny_once", "deny_persist")
@@ -477,7 +477,8 @@ def _resolve_push_request(approval_id: str, req: ResolveRequest,
         return JSONResponse(
             {"ok": False,
              "detail": f"action must be one of {', '.join(PUSH_ACTIONS)} for a push "
-                       f"card, not {action!r}; nothing standing grants a push",
+                       f"card, not {action!r}; the answer covers this push only "
+                       f"and writes no rule",
              "actions": list(PUSH_ACTIONS)}, status_code=400)
     if (getattr(req, "pattern", None) or "").strip() or getattr(req, "pins", None):
         # Refused, not ignored: it means a caller that thinks it is writing policy.

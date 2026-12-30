@@ -110,6 +110,7 @@ def _clear_all():
         conn.execute("DELETE FROM repo_leases")
         conn.execute("DELETE FROM repo_approvals")
         conn.execute("DELETE FROM push_approvals")
+        conn.execute("DELETE FROM push_rules")
         conn.execute("DELETE FROM audit")
         conn.commit()
     cp.holds._PENDING_EVENTS.clear()
@@ -6380,11 +6381,16 @@ class PolicyExportTests(_CPTestCase):
         ("github.com/acme/widgets", "allow", "operator", 1767225652.0, "agent"),
         ("github.com/acme/alpha", "allow", "operator", 1767225654.0, "agent"),
     ]
+    PUSH_RULES: ClassVar[list] = [
+        ("github.com/zeta/gadgets", "agent", 1767225660.0),
+        ("github.com/acme/widgets", "agent", 1767225661.0),
+        ("github.com/acme/widgets", "mcp-server", 1767225662.0),
+    ]
 
     EXPECTED = f"""\
 {{
   "format": "dockade-policy",
-  "format_version": 5,
+  "format_version": 6,
   "mcp_servers": [
     {{
       "server": "mcp-azure",
@@ -6694,6 +6700,26 @@ class PolicyExportTests(_CPTestCase):
       "created_at": 1767225651.0,
       "fields_withheld": []
     }}
+  ],
+  "push_rules": [
+    {{
+      "repo": "github.com/acme/widgets",
+      "client_class": "agent",
+      "created_at": 1767225661.0,
+      "fields_withheld": []
+    }},
+    {{
+      "repo": "github.com/zeta/gadgets",
+      "client_class": "agent",
+      "created_at": 1767225660.0,
+      "fields_withheld": []
+    }},
+    {{
+      "repo": "github.com/acme/widgets",
+      "client_class": "mcp-server",
+      "created_at": 1767225662.0,
+      "fields_withheld": []
+    }}
   ]
 }}
 """
@@ -6703,7 +6729,7 @@ class PolicyExportTests(_CPTestCase):
     #: to where one is kept, cannot reach the file unreviewed.
     KEYS: ClassVar[dict] = {
         "top": {"format", "format_version", "mcp_servers", "tool_rules", "tool_pins",
-                "egress_rules", "repo_rules"},
+                "egress_rules", "repo_rules", "push_rules"},
         "server": {"server", "enabled", "auth", "endpoint", "created_at",
                    "fields_withheld"},
         "auth": {"type", "header", "header_withheld", "template", "template_withheld"},
@@ -6715,6 +6741,7 @@ class PolicyExportTests(_CPTestCase):
         "pin_entry": {"field", "value", "withheld"},
         "class_rule": {"pattern", "client_class", "action", "source", "created_at",
                        "fields_withheld"},
+        "push_rule": {"repo", "client_class", "created_at", "fields_withheld"},
     }
 
     def _store(self):
@@ -6736,6 +6763,9 @@ class PolicyExportTests(_CPTestCase):
             conn.executemany(
                 "INSERT INTO repo_rules(pattern, action, source, created_at, "
                 "client_class) VALUES (?,?,?,?,?)", self.REPO_RULES)
+            conn.executemany(
+                "INSERT INTO push_rules(repo, client_class, created_at) VALUES (?,?,?)",
+                self.PUSH_RULES)
             conn.commit()
 
     def _export(self) -> bytes:
@@ -6785,6 +6815,8 @@ class PolicyExportTests(_CPTestCase):
             self.assertEqual(set(rule), self.KEYS["class_rule"], rule["pattern"])
         for rule in doc["repo_rules"]:
             self.assertEqual(set(rule), self.KEYS["class_rule"], rule["pattern"])
+        for rule in doc["push_rules"]:
+            self.assertEqual(set(rule), self.KEYS["push_rule"], rule["repo"])
 
     def test_leases_and_repo_leases_are_not_exported(self):
         self._store()
@@ -6864,10 +6896,10 @@ class PolicyExportTests(_CPTestCase):
 
     def test_an_empty_store_exports_every_section_empty(self):
         self.assertEqual(self._export(),
-                         b'{\n  "format": "dockade-policy",\n  "format_version": 5,\n'
+                         b'{\n  "format": "dockade-policy",\n  "format_version": 6,\n'
                          b'  "mcp_servers": [],\n  "tool_rules": [],\n'
                          b'  "tool_pins": [],\n  "egress_rules": [],\n'
-                         b'  "repo_rules": []\n}\n')
+                         b'  "repo_rules": [],\n  "push_rules": []\n}\n')
 
     def test_the_same_store_gives_the_same_bytes(self):
         self._store()
@@ -6963,6 +6995,19 @@ class PolicyExportTests(_CPTestCase):
                          [r["pattern"] for r in doc["repo_rules"]])
         self.assertIn("github.com/acme/late",
                       [r["pattern"] for r in json.loads(self._export())["repo_rules"]])
+
+    def test_a_push_rule_written_after_the_first_read_is_not_in_the_file(self):
+        self._store()
+        late = ("INSERT INTO push_rules(repo, client_class, created_at) "
+                "VALUES ('github.com/acme/late', 'agent', 1767225806.0)")
+        with (_write_after_the_read("SELECT server, enabled", late) as landed,
+              cp.store._connect() as conn):
+            doc = cp.api_export._policy_export(conn)
+        self.assertEqual(landed, [True], "the write was locked out, or the hook never "
+                                         "saw the servers read")
+        self.assertNotIn("github.com/acme/late", [r["repo"] for r in doc["push_rules"]])
+        self.assertIn("github.com/acme/late",
+                      [r["repo"] for r in json.loads(self._export())["push_rules"]])
 
     def test_a_tool_rule_written_after_the_egress_read_is_not_in_the_file(self):
         self._store()
@@ -7254,6 +7299,22 @@ class PolicyExportTests(_CPTestCase):
             "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
             "VALUES ('p7','allow',CAST(x'fe' AS TEXT),7.0,'c7')",
             "repo_rules")
+
+    def test_push_rule_copied_fields_withhold_non_json_values(self):
+        sql = "INSERT INTO push_rules(repo, client_class, created_at) VALUES "
+        with cp.store._connect() as conn:
+            conn.execute(f"{sql} (?, 'c1', 1.0)", (b"r",))
+            conn.execute(f"{sql} ('r2', CAST(x'ff' AS TEXT), 2.0)")
+            conn.execute(f"{sql} ('r3', 'c3', ?)", (b"t",))
+            conn.commit()
+        rows = json.loads(self._export())["push_rules"]
+        self.assertCountEqual(rows, [
+            {"repo": None, "client_class": "c1", "created_at": 1.0,
+             "fields_withheld": ["repo"]},
+            {"repo": "r2", "client_class": None, "created_at": 2.0,
+             "fields_withheld": ["client_class"]},
+            {"repo": "r3", "client_class": "c3", "created_at": None,
+             "fields_withheld": ["created_at"]}])
 
     def test_blob_in_enabled_and_run_first_follows_policy_reading(self):
         with cp.store._connect() as conn:
@@ -13679,6 +13740,7 @@ class SqliteIntegerRangeTests(unittest.TestCase):
             ("api_mcp", "revoke_mcp_pin", "pin_id"): "guarded",
             ("api_repos", "revoke_repo_rule", "rule_id"): "guarded",
             ("api_repos", "revoke_repo_lease", "lease_id"): "guarded",
+            ("api_repos", "revoke_push_rule", "rule_id"): "guarded",
             # audit.clamp bounds it before any bind.
             ("api_views", "api_audit", "limit"): "clamped",
             ("api_views", "api_audit_events", "limit"): "clamped",
@@ -13813,7 +13875,9 @@ class ApiSurfaceSplitTests(unittest.TestCase):
                   if r[0] == "POST" and "/api/git/" in r[1]}
         self.assertEqual(writes, {("POST", "/api/git/rules"),
                                   ("POST", "/api/git/rules/{rule_id}/revoke"),
-                                  ("POST", "/api/git/leases/{lease_id}/revoke")})
+                                  ("POST", "/api/git/leases/{lease_id}/revoke"),
+                                  ("POST", "/api/git/push-rules"),
+                                  ("POST", "/api/git/push-rules/{rule_id}/revoke")})
         self.assertEqual(writes & _routes(cp.authorize_app), set())
         self.assertEqual(writes & _routes(cp.tool_app), set())
         self.assertEqual(writes & _routes(cp.git_app), set())
@@ -13843,8 +13907,8 @@ class ApiSurfaceSplitTests(unittest.TestCase):
         for path in ("/approvals", "/approvals/stream", "/api/audit",
                      "/api/audit/events", "/api/egress/rules", "/api/mcp/servers",
                      "/api/mcp/rules", "/api/mcp/pins", "/api/policy/export",
-                     "/api/git/rules", "/api/git/leases", "/api/config",
-                     "/status"):
+                     "/api/git/rules", "/api/git/leases", "/api/git/push-rules",
+                     "/api/config", "/status"):
             self.assertIn(("GET", path), _routes(cp.app), path)
             self.assertNotIn(("GET", path), _routes(cp.authorize_app), path)
             # Nor on the gateway's or git service's bridge.
@@ -16574,6 +16638,15 @@ def _push_rows():
         return [dict(r) for r in conn.execute("SELECT * FROM push_approvals ORDER BY ts")]
 
 
+def _set_push_rule(repo=REPO, client_class=CLASS):
+    with cp.store._connect() as conn:
+        rule_id = conn.execute(
+            "INSERT INTO push_rules(repo, client_class, created_at) VALUES (?,?,0)",
+            (repo, client_class)).lastrowid
+        conn.commit()
+    return rule_id
+
+
 def _push_cards():
     return [c for c in cp.holds._pending_payload()["holds"] if c["kind"] == "push"]
 
@@ -16652,7 +16725,8 @@ class _PushCase(_CPTestCase):
 
 
 class PushHoldTests(_PushCase):
-    """``POST /git/push``: every push held, for one answer that covers it alone."""
+    """``POST /git/push`` with no push rule: every push held, for one answer that covers
+    it alone."""
 
     WORDS = f"{BRANCH} {OLD}..{NEW} (fast-forward)"
 
@@ -16897,7 +16971,25 @@ class PushHoldTests(_PushCase):
 
 
 class PushNoWideningTests(_PushCase):
-    """No grant to fetch is one to push, and a push card grants nothing standing."""
+    """No grant to fetch is one to push, nor a push rule one to fetch, and a push card
+    grants nothing standing."""
+
+    def test_a_fetch_allow_and_a_lease_leave_a_new_task_branch_held(self):
+        # The one push a rule of its own could allow.
+        _set_repo_rules([(REPO, "allow"), ("github.com/acme/*", "allow")])
+        _set_repo_lease()
+        with self._held(old=ZERO):
+            pass
+
+    def test_a_push_rule_leaves_a_fetch_held_and_an_upload_denied(self):
+        _set_push_rule()
+        upload = cp.holds._authorize_repo(CLASS_IP, REPO, "git-upload-pack", "upload")
+        self.assertEqual((upload.decision, upload.refusal), ("deny", "policy"))
+        cp.holds.HOLD_TIMEOUT = 0.05
+        advertise = cp.holds._authorize_repo(CLASS_IP, REPO, "git-upload-pack",
+                                             "advertise")
+        self.assertEqual((advertise.decision, advertise.refusal), ("deny", "unanswered"))
+        self.assertEqual([r["repo"] for r in _repo_rows("repo_approvals")], [REPO])
 
     def test_an_allow_rule_and_a_live_lease_leave_a_push_held(self):
         _set_repo_rules([(REPO, "allow"), ("github.com/acme/*", "allow")])
@@ -16921,12 +17013,15 @@ class PushNoWideningTests(_PushCase):
                     if not fields:
                         self.assertEqual(resp.body["actions"],
                                          ["allow_once", "deny_once"])
+                        self.assertTrue(resp.body["detail"].endswith(
+                            "; the answer covers this push only and writes no rule"))
                     self.assertEqual(_push_rows()[0]["status"], "pending")
         self.assertEqual((_repo_rows("repo_rules"), _repo_rows("repo_leases")), ([], []))
 
     def test_an_answer_writes_no_rule_and_no_lease(self):
-        with self._held() as (card, _):
+        with self._held(old=ZERO) as (card, _):
             self.assertTrue(_resolve(card["id"], " Allow_Once ").body["ok"])
+        self.assertEqual(_repo_rows("push_rules"), [])
         self.assertEqual((_repo_rows("repo_rules"), _repo_rows("repo_leases")), ([], []))
         self.assertEqual(cp.holds._authorize_repo(
             CLASS_IP, REPO, "git-upload-pack", "upload").decision, "deny")
@@ -16950,6 +17045,335 @@ class PushNoWideningTests(_PushCase):
             [row] = _push_rows()
             self.assertEqual((row["status"], row["result_token"]), ("expired", None))
             cp.holds._PENDING_EVENTS[card["id"]].set()
+
+
+def _write_at(test, moment, statement):
+    """Until ``test`` ends, the first execution of a statement starting with ``moment``,
+    on any connection the store opens, is preceded by ``statement`` on a connection of its
+    own. Returns the list its outcome is put on: "landed", or "locked out"."""
+    real, outcomes = cp.store._connect, []
+
+    class Hooked:
+        def __init__(self):
+            self.conn = real()
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def __enter__(self):
+            self.conn.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.conn.__exit__(*exc)
+
+        def execute(self, sql, *args):
+            if sql.startswith(moment) and not outcomes:
+                other = real()
+                other.execute("PRAGMA busy_timeout = 50")
+                try:
+                    other.execute(statement)
+                    other.commit()
+                    outcomes.append("landed")
+                except sqlite3.OperationalError:
+                    outcomes.append("locked out")
+                finally:
+                    other.close()
+            return self.conn.execute(sql, *args)
+
+    patch = mock.patch.object(cp.store, "_connect", Hooked)
+    patch.start()
+    test.addCleanup(patch.stop)
+    return outcomes
+
+
+class PushRuleTests(_PushCase):
+    """A push rule: a new task branch of its repo and class is allowed with no card, and
+    every other push is answered as it is without the rule."""
+
+    WORDS = f"{BRANCH} {ZERO}..{NEW} (new branch)"
+
+    def setUp(self):
+        super().setUp()
+        self.rule = _set_push_rule()
+
+    def _allowed(self, **over):
+        """Ask, and hold the answer to an allow at once with no card."""
+        before = len(self._audit())
+        with mock.patch.object(cp.holds, "_reserve_hold",
+                               side_effect=AssertionError("a hold slot was drawn")):
+            answer = self._ask(**{"old": ZERO, **over})
+        self.assertEqual((answer.decision, answer.refusal), ("allow", None))
+        self.assertEqual(_push_cards(), [])
+        self.assertEqual([r["kind"] for r in self._audit()[before:]], ["allow"])
+        return answer
+
+    def test_a_new_task_branch_is_allowed_with_no_card_and_names_the_rule(self):
+        answer = self._allowed()
+        reason = (f"{self.WORDS}: allowed by push rule {self.rule} (new task branch of "
+                  f"{REPO} for {CLASS})")
+        self.assertEqual(answer.reason, reason)
+        self.assertEqual(self._audit(), [
+            {"kind": "allow", "stage": "git-push", "host": "github.com", "repo": REPO,
+             "client": CLASS_IP, "client_class": CLASS, "actor": None,
+             "approval_id": answer.id, "reason": reason}])
+        self.assertEqual(self._owed(), 1)
+        [row] = _push_rows()
+        body = _push()
+        self.assertRegex(row["result_token"], r"^[0-9a-f]{32}$")
+        self.assertEqual(row["resolved_at"], row["ts"])
+        self.assertAlmostEqual(row.pop("ts"), time.time(), delta=30)
+        row.pop("resolved_at")
+        self.assertEqual(row, {
+            "id": answer.id, "repo": REPO, "client": CLASS_IP, "client_class": CLASS,
+            "ref": BRANCH, "old_sha": ZERO, "new_sha": NEW, "force": 0,
+            "default_branch": "trunk", "commits": 3,
+            "subjects": json.dumps(body["subjects"]), "files": 4, "insertions": 10,
+            "deletions": 2, "paths": json.dumps(body["diffstat"]["paths"]),
+            "status": "allowed", "resolved_by": None,
+            "result_token": answer.result_token, "result_status": None,
+            "result_reason": None})
+
+    def test_what_counts_as_a_new_task_branch(self):
+        for over in ({}, {"old": "0" * 64, "new": "b" * 64},
+                     {"ref": "refs/heads/task-779-push-rule"}, {"ref": "refs/heads/task-x"},
+                     {"ref": "refs/heads/task-7"}, {"ref": "refs/heads/task--"},
+                     {"repo": "GitHub.com/Acme/Widgets.git"}):
+            with self.subTest(over):
+                self._allowed(**over)
+
+    def test_any_other_push_still_gets_a_card(self):
+        # Every one is a new task branch the rule covers, but for the one thing named.
+        cp.holds.MAX_PENDING_PER_CLIENT = 0
+        mcp = "172.28.0.9"
+        self.assertEqual(cp.policy._client_class(mcp), "mcp")
+        for name, over in (
+                ("a fast-forward", {"old": OLD}),
+                ("a force", {"old": OLD, "force": True}),
+                ("a forced new branch", {"force": True}),
+                ("another name", {"ref": "refs/heads/topic"}),
+                ("an upper-case letter", {"ref": "refs/heads/Task-1-x"}),
+                ("an upper-case letter in the slug", {"ref": "refs/heads/task-1-X"}),
+                ("nothing after the prefix", {"ref": "refs/heads/task-"}),
+                ("no hyphen", {"ref": "refs/heads/task1"}),
+                ("a slash", {"ref": "refs/heads/task-1/x"}),
+                ("a slash before", {"ref": "refs/heads/x/task-1-x"}),
+                ("a dot", {"ref": "refs/heads/task-1.x"}),
+                ("an underscore", {"ref": "refs/heads/task-1_x"}),
+                ("a non-ASCII digit", {"ref": "refs/heads/task-\u0661"}),
+                ("another repo", {"repo": f"{REPO}-2"}),
+                ("another repo of the owner", {"repo": "github.com/acme/gadgets"}),
+                ("another class", {"client": mcp}),
+                ("an unclassified client", {"client": "10.9.9.9"}),
+                ("a client that is no address", {"client": "not-an-address"})):
+            with self.subTest(name), self._held(**{"old": ZERO, **over}):
+                pass
+
+    def test_what_is_refused_is_refused_under_a_rule_too(self):
+        for name, why, over in (
+                ("main", "main and the default branch", {"ref": "refs/heads/main"}),
+                ("a default branch with a task's name", "main and the default branch",
+                 {"default_branch": "task-1-widgets"}),
+                ("a tag", "only a branch", {"ref": "refs/tags/task-1-x"}),
+                ("a deletion", "may not delete a branch", {"new": ZERO}),
+                ("an unreadable card", "the commit count is not", {"commits": None})):
+            with self.subTest(name):
+                self._refused(why, **{"old": ZERO, **over})
+        self.assertEqual(_push_rows(), [])
+
+    def test_a_rule_for_another_class_or_repo_answers_neither(self):
+        cp.api_repos.revoke_push_rule(self.rule, _FakeRequest())
+        _set_push_rule(client_class="mcp")
+        _set_push_rule(repo=f"{REPO}-2")
+        with self._held(old=ZERO):
+            pass
+
+    def test_a_revoked_rule_stops_the_next_push(self):
+        self._allowed()
+        self.assertEqual(cp.api_repos.revoke_push_rule(
+            self.rule, _FakeRequest()).status_code, 200)
+        with self._held(old=ZERO, new=NEWER):
+            pass
+
+    def test_a_revoke_before_the_decisions_transaction_stops_the_push(self):
+        # The question has arrived; the rule goes before the decision reads it.
+        outcomes = _write_at(self, "BEGIN IMMEDIATE", "DELETE FROM push_rules")
+        with self._held(old=ZERO):
+            self.assertEqual(outcomes, ["landed"])
+
+    def test_no_revoke_lands_between_the_rules_read_and_the_allow(self):
+        outcomes = _write_at(self, "INSERT INTO push_approvals", "DELETE FROM push_rules")
+        self.assertEqual(self._ask(old=ZERO).decision, "allow")
+        self.assertEqual(outcomes, ["locked out"])
+
+    def test_a_push_the_rule_does_not_cover_leaves_no_transaction_open(self):
+        with self._held(old=ZERO, repo=f"{REPO}-2"):
+            _set_push_rule(repo=f"{REPO}-3")
+
+    def test_two_identical_pushes_are_two_grants(self):
+        first, second = self._allowed(), self._allowed()
+        self.assertNotEqual(first.id, second.id)
+        self.assertNotEqual(first.result_token, second.result_token)
+        self.assertEqual({r["id"]: r["result_token"] for r in _push_rows()},
+                         {first.id: first.result_token, second.id: second.result_token})
+        with cp.store._connect() as conn:
+            rows = cp.audit.grouped(conn, 50, cp.audit.parse(), 500)
+        self.assertEqual([(r["kind"], r["n"]) for r in rows], [("allow", 1), ("allow", 1)])
+
+    def test_a_cap_that_refuses_every_hold_does_not_stop_a_push_nothing_holds(self):
+        cp.holds.MAX_PENDING = cp.holds.MAX_WAITERS = 0
+        self._allowed()
+
+    def test_a_card_already_waiting_is_left_to_its_answer(self):
+        cp.api_repos.revoke_push_rule(self.rule, _FakeRequest())
+        with self._held(old=ZERO) as (card, answers):
+            self.assertEqual(_create_push_rule(REPO).status_code, 201)
+            self.assertEqual([c["id"] for c in _push_cards()], [card["id"]])
+            self.assertEqual(answers, [])
+
+
+def _create_push_rule(repo, client_class=CLASS):
+    return cp.api_repos.create_push_rule(
+        cp.api_repos.PushRuleCreateRequest(repo=repo, client_class=client_class),
+        _FakeRequest())
+
+
+class PushRulesApiTests(_CPTestCase):
+    """``/api/git/push-rules``: created, listed and revoked, each write audited."""
+
+    audits = True
+
+    @staticmethod
+    def _audit():
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT kind, stage, host, repo, actor, reason FROM audit ORDER BY id")]
+
+    def test_create_writes_the_normalised_rule_and_audits_its_actor(self):
+        resp = _create_push_rule(" GitHub.com/ACME/Widgets.git ", f" {CLASS.upper()} ")
+        [rule] = _repo_rows("push_rules")
+        self.assertEqual((resp.status_code, resp.body), (201, {
+            "ok": True, "created": True, "already_present": False, "id": rule["id"],
+            "repo": REPO, "client_class": CLASS}))
+        self.assertAlmostEqual(rule.pop("created_at"), time.time(), delta=30)
+        self.assertEqual(rule, {"id": rule["id"], "repo": REPO, "client_class": CLASS})
+        self.assertEqual(self._audit(), [
+            {"kind": "create", "stage": "git-policy", "host": "github.com", "repo": REPO,
+             "actor": cp.provenance._actor(_FakeRequest()),
+             "reason": f"push rule {rule['id']} created; for client class {CLASS}, a push "
+                       f"that creates a task branch of {REPO} needs no card"}])
+
+    def test_the_same_rule_twice_writes_once(self):
+        first = _create_push_rule(REPO)
+        [rule] = _repo_rows("push_rules")
+        again = _create_push_rule(REPO)
+        self.assertEqual((again.status_code, again.body), (200, {
+            "ok": True, "created": False, "already_present": True,
+            "id": first.body["id"], "repo": REPO, "client_class": CLASS}))
+        self.assertEqual(_repo_rows("push_rules"), [rule])
+        self.assertEqual(len(self._audit()), 1)
+        # Another class, or another repo, is another rule.
+        self.assertEqual(_create_push_rule(REPO, "mcp").status_code, 201)
+        self.assertEqual(_create_push_rule(f"{REPO}-2").status_code, 201)
+
+    def test_a_second_create_cannot_land_between_the_look_and_the_write(self):
+        # It would take the UNIQUE key, and this create would answer a 500.
+        outcomes = _write_at(
+            self, "INSERT INTO push_rules",
+            f"INSERT INTO push_rules(repo, client_class, created_at) "  # noqa: S608
+            f"VALUES ('{REPO}', '{CLASS}', 0)")
+        self.assertEqual(_create_push_rule(REPO).status_code, 201)
+        self.assertEqual(outcomes, ["locked out"])
+        self.assertEqual(len(_repo_rows("push_rules")), 1)
+
+    def test_create_refuses_what_names_no_one_repo_or_no_class(self):
+        for repo in ("github.com/acme/*", "github.com/*/*", "github.com/acme",
+                     "gitlab.com/acme/widgets", "", None, 5, "github.com/acme/w\ud800"):
+            with self.subTest(repo=repo):
+                resp = _create_push_rule(repo)
+                self.assertEqual(resp.status_code, 400)
+                self.assertFalse(resp.body["ok"])
+        for client_class in ("sandox", "", None, cp.policy.UNCLASSIFIED):
+            with self.subTest(client_class=client_class):
+                resp = _create_push_rule(REPO, client_class)
+                self.assertEqual(resp.status_code, 400)
+                self.assertEqual(resp.body["client_classes"],
+                                 list(cp.policy._class_names()))
+                self.assertIn("push rules can be scoped to", resp.body["detail"])
+        self.assertEqual((_repo_rows("push_rules"), self._audit()), ([], []))
+
+    def test_the_rules_are_listed_by_class_then_repo(self):
+        for repo, client_class in ((f"{REPO}-2", CLASS), (REPO, CLASS), (REPO, "mcp")):
+            _set_push_rule(repo, client_class)
+        rows = cp.api_repos.api_push_rules()
+        self.assertEqual([(r["client_class"], r["repo"]) for r in rows],
+                         [("mcp", REPO), (CLASS, REPO), (CLASS, f"{REPO}-2")])
+        self.assertEqual({frozenset(r) for r in rows},
+                         {frozenset(("id", "repo", "client_class", "created_at"))})
+
+    def test_revoke_deletes_that_rule_and_audits_its_actor(self):
+        rule_id = _create_push_rule(REPO).body["id"]
+        _create_push_rule(f"{REPO}-2")
+        resp = cp.api_repos.revoke_push_rule(rule_id, _FakeRequest(peer="172.31.0.9"))
+        self.assertEqual((resp.status_code, resp.body),
+                         (200, {"ok": True, "repo": REPO, "client_class": CLASS}))
+        self.assertEqual([r["repo"] for r in _repo_rows("push_rules")], [f"{REPO}-2"])
+        self.assertEqual(self._audit()[-1], {
+            "kind": "revoke", "stage": "git-policy", "host": "github.com", "repo": REPO,
+            "actor": cp.provenance._actor(_FakeRequest(peer="172.31.0.9")),
+            "reason": f"push rule {rule_id} revoked; for client class {CLASS}, a push "
+                      f"that creates a task branch of {REPO} is held for approval"})
+
+    def test_revoking_an_unknown_rule_is_a_404(self):
+        _set_push_rule()
+        for rule_id in (999, 2**63, -2**63 - 1):
+            with self.subTest(rule_id=rule_id):
+                resp = cp.api_repos.revoke_push_rule(rule_id, _FakeRequest())
+                self.assertEqual(resp.status_code, 404)
+        self.assertEqual((len(_repo_rows("push_rules")), self._audit()), (1, []))
+
+    def test_a_revoked_id_is_never_given_to_a_later_rule(self):
+        # A stale page's revoke, or an old audit row, would then name the wrong rule.
+        first = _create_push_rule(REPO).body["id"]
+        cp.api_repos.revoke_push_rule(first, _FakeRequest())
+        second = _create_push_rule(f"{REPO}-2").body["id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(cp.api_repos.revoke_push_rule(
+            first, _FakeRequest()).status_code, 404)
+
+
+class PushRulesTableTests(_FreshStoreTestCase):
+    """``push_rules`` is a new table, so ``_init_db`` creates it on a store from before it
+    and no step does: the version stays, and an older image can still open the store."""
+
+    def test_a_current_store_without_it_gains_it_empty_and_keeps_its_version(self):
+        self._use_store("push-rules.db")
+        cp.store._init_db()
+        with cp.store._connect() as conn:
+            fresh = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='push_rules'").fetchone()[0]
+            conn.execute("DROP TABLE push_rules")
+            conn.commit()
+        cp.store._init_db()
+        with cp.store._connect() as conn:
+            ddl = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='push_rules'").fetchone()
+            count = conn.execute("SELECT COUNT(*) FROM push_rules").fetchone()[0]
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        self.assertEqual((ddl[0] if ddl else None, count, version),
+                         (fresh, 0, cp.store.SCHEMA_VERSION))
+        self.assertEqual(cp.store._STEPS[-1][0], cp.store.SCHEMA_VERSION)
+        self.assertFalse(any("push_rules" in label for _, label, _ in cp.store._STEPS))
+
+    def test_a_class_has_one_rule_per_repo(self):
+        self._use_store("push-rules-unique.db")
+        cp.store._init_db()
+        sql = "INSERT INTO push_rules(repo, client_class, created_at) VALUES (?,?,0)"
+        with cp.store._connect() as conn:
+            conn.execute(sql, (REPO, "a"))
+            conn.execute(sql, (REPO, "b"))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(sql, (REPO, "a"))
 
 
 class PushRefusalTests(_PushCase):

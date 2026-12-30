@@ -10,8 +10,8 @@ which are in the ``api_*`` modules.
 
 A held git fetch blocks the same way, through ``_authorize_repo``: the REPO HOLDS
 reuse this registry whole, with their own tables and a group key of their own kind.
-A held git push does too, through ``_authorize_push``: the PUSH HOLDS, which no rule or
-lease answers and nothing joins.
+A held git push does too, through ``_authorize_push``: the PUSH HOLDS, which nothing
+joins. A push rule can answer one push before it is held, a new task branch.
 
 SINGLE PROCESS ONLY. Every dict below is in-memory, so a held ``/authorize`` and
 the ``api_approvals.resolve`` that releases it must share memory (see the ``app.py``
@@ -79,6 +79,8 @@ HOLD_TIMEOUT = env_numbers.seconds(
 # not `busy`. On a PER-CLIENT cap it DISABLES the cap, because the fail-closed reading
 # would make every client's first hold impossible, which cannot be what anyone meant by
 # setting it. A negative is refused at startup rather than read as either.
+#
+# No cap stops a push a push rule allows, which is never held: revoking the rule does.
 #
 # Over any of the four, /authorize fails CLOSED immediately (deny) instead of
 # registering another blocking hold.
@@ -686,8 +688,8 @@ def _list_repo_holds() -> list[dict]:
 # The governed git service asks once per push, with every object in hand
 # (control-plane/DESIGN.md, "The push surface"). The hold BLOCKS and draws on the
 # registry above, as a repo hold does. NOTHING here reads the repo rules or leases: a
-# grant to fetch is not one to push, and phase 1 has no grant to push but a card's
-# allow-once. Called by ``api_git.git_push``.
+# grant to fetch is not one to push. What grants a push is a card's allow-once, or a
+# push rule for a new task branch. Called by ``api_git.git_push``.
 
 #: What a push question may carry, in characters. The sender cuts its lists and strings
 #: to these and sends the whole counts beside them, so anything over is a malformed
@@ -711,9 +713,9 @@ _BAD_BRANCH_RE = re.compile(r"[ ~^:?*\[\\]|\.\.|@\{|//|^[-/]|/$|\.$|(^|/)\.|\.lo
 
 
 class PushAnswer(NamedTuple):
-    """What the git service is told about a push: ``RepoAnswer``'s three, the card's id
-    when there is one (a refused duplicate names the pending card's), and on an allow
-    the token its one result line must carry."""
+    """What the git service is told about a push: ``RepoAnswer``'s three, the id of the
+    push's row when there is one (a refused duplicate names the pending card's), and on
+    an allow the token its one result line must carry."""
     decision: str
     reason: str
     refusal: str | None
@@ -853,6 +855,39 @@ def _sent_words(updates: object, force: object) -> str:
     return words + (f" and {more} more" if more else "")
 
 
+#: One row of ``push_approvals``, a waiting card or an allow a push rule gave.
+_PUSH_INSERT = (
+    "INSERT INTO push_approvals(id, ts, repo, client, client_class, ref, old_sha, "
+    "new_sha, force, default_branch, commits, subjects, files, insertions, deletions, "
+    "paths, status, resolved_at, result_token) VALUES (:id, :ts, :repo, :client, "
+    ":client_class, :ref, :old_sha, :new_sha, :force, :default_branch, :commits, "
+    ":subjects, :files, :insertions, :deletions, :paths, :status, :resolved_at, "
+    ":result_token)")
+
+
+def _allow_by_push_rule(push: dict) -> tuple[int, str, str] | None:
+    """Allow ``push``, its row's columns, if it creates a task branch and a push rule
+    covers it: (the rule's id, the row's id, its result token). None when it does not.
+
+    The rule is read and the allow recorded in one write transaction, so a revoke that
+    commits first stops this push, and one that commits later stops the next. No hold
+    slot is drawn: nothing waits."""
+    if not policy._is_new_task_branch(push["ref"], push["old_sha"], push["force"]):
+        return None
+    with store._connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rule_id = policy._push_rule(conn, push["repo"], push["client_class"])
+        if rule_id is None:
+            conn.rollback()
+            return None
+        push_id, token, now = uuid.uuid4().hex, store._new_resume_token(), time.time()
+        conn.execute(_PUSH_INSERT, {**push, "id": push_id, "ts": now,
+                                    "status": "allowed", "resolved_at": now,
+                                    "result_token": token})
+        conn.commit()
+    return rule_id, push_id, token
+
+
 def _authorize_push(client: object, repo: object, updates: object,
                     default_branch: object, force: object, commits: object,
                     subjects: object, diffstat: object) -> PushAnswer:
@@ -867,9 +902,11 @@ def _authorize_push(client: object, repo: object, updates: object,
     read. The fields are typed ``object`` so that a wrongly typed one is that audited
     deny, not a 422 with no row.
 
-    Everything else is HELD: no rule, lease or class answers a push. So an address in
-    no class gets a card, unlike a fetch's: allow-once needs no class. The same push asked
-    again while its card is pending is refused, naming it (``_reserve_hold``)."""
+    A new task branch that a push rule covers is allowed with no card
+    (``_allow_by_push_rule``). Everything else is HELD: no fetch rule or lease answers a
+    push. So an address in no class gets a card, unlike a fetch's: allow-once needs no
+    class. The same push asked again while its card is pending is refused, naming it
+    (``_reserve_hold``)."""
     peer = client if isinstance(client, str) else None
     client_class = policy._client_class(peer)
     bad_text = _any_unencodable(client, repo, updates, default_branch, force, commits,
@@ -899,6 +936,20 @@ def _authorize_push(client: object, repo: object, updates: object,
         return refused(error)
     [update] = updates
     ref, old, new = update["ref"], update["old"], update["new"]
+    push = {"repo": normal, "client": peer, "client_class": client_class, "ref": ref,
+            "old_sha": old, "new_sha": new, "force": force,
+            "default_branch": default_branch, "commits": commits,
+            "subjects": json.dumps(subjects), "files": diffstat["files"],
+            "insertions": diffstat["insertions"], "deletions": diffstat["deletions"],
+            "paths": json.dumps(diffstat["paths"])}
+
+    ruled = _allow_by_push_rule(push)
+    if ruled is not None:
+        rule_id, push_id, token = ruled
+        reason = (f"{words}: allowed by push rule {rule_id} (new task branch of {normal} "
+                  f"for {client_class})")
+        store._audit("allow", **where, approval_id=push_id, reason=reason)
+        return PushAnswer("allow", reason, None, push_id, token)
 
     slot = _reserve_hold(uuid.uuid4().hex, threading.Event(), peer, normal,
                          kind="push", update=f"{ref} {old} {new}")
@@ -911,15 +962,9 @@ def _authorize_push(client: object, repo: object, updates: object,
     settled = False
     try:
         with store._connect() as conn:
-            conn.execute(
-                "INSERT INTO push_approvals(id, ts, repo, client, client_class, ref, "
-                "old_sha, new_sha, force, default_branch, commits, subjects, files, "
-                "insertions, deletions, paths, status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending')",
-                (approval_id, time.time(), normal, peer, client_class, ref, old, new,
-                 int(force), default_branch, commits, json.dumps(subjects),
-                 diffstat["files"], diffstat["insertions"], diffstat["deletions"],
-                 json.dumps(diffstat["paths"])))
+            conn.execute(_PUSH_INSERT, {**push, "id": approval_id, "ts": time.time(),
+                                        "status": "pending", "resolved_at": None,
+                                        "result_token": None})
             conn.commit()
         store._audit("hold", **where, approval_id=approval_id,
                      reason=f"{words}: held for approval")

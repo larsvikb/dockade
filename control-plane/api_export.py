@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Whole-policy JSON export across every governed surface: MCP servers, tool rules,
-permanent tool pins, standing egress rules, and standing repo rules. On the management
-listener only, like the store's other views: no enforcer bridge serves it, and the agent
+permanent tool pins, standing egress rules, standing repo rules, and push rules. On the
+management listener only, like the store's other views: no enforcer bridge serves it, and the agent
 gets no read on it (`DESIGN.md` → "The agent gets no read on the policy export").
 
 Moved out of ``api_mcp`` once the file spanned egress and repo policy too; reads tables
@@ -22,10 +22,10 @@ from fastapi.responses import Response
 router = APIRouter()
 
 # ── Policy export ────────────────────────────────────────────────────────────
-# The server registrations, tool rules, permanent pins, and standing egress and repo
-# rules as one file (control-plane/DESIGN.md, "The policy export"). Each pattern below
-# is the shape a stored value must have whole to be exported; the reasons for
-# withholding at all (and why egress and repo patterns are exported as stored) are
+# The server registrations, tool rules, permanent pins, standing egress and repo rules,
+# and push rules as one file (control-plane/DESIGN.md, "The policy export"). Each
+# pattern below is the shape a stored value must have whole to be exported; the reasons
+# for withholding at all (and why egress and repo patterns are exported as stored) are
 # there.
 
 _EXPORT_FORMAT = "dockade-policy"
@@ -33,7 +33,8 @@ _EXPORT_FORMAT = "dockade-policy"
 # 3: `tool_pins`, the permanent pinned allows.
 # 4: `egress_rules` and `repo_rules`, the standing egress and repo policy.
 # 5: each row carries `fields_withheld`; non-JSON stored values export as null.
-_EXPORT_VERSION = 5
+# 6: `push_rules`, the push policy.
+_EXPORT_VERSION = 6
 
 # A word of a header name or a path: ASCII letters only, at most 16. Long enough for
 # `Authorization` (13) and `Subscription` (12); a run of 17 letters, or any digit, is
@@ -207,6 +208,15 @@ def _export_class_rule(row) -> dict:
             "fields_withheld": sorted(withheld)}
 
 
+def _export_push_rule(row) -> dict:
+    """One push rule without its local id, with ``fields_withheld`` naming any copied
+    field JSON cannot carry."""
+    withheld: list[str] = []
+    return {**{field: _take_stored(row[field], field, withheld)
+               for field in ("repo", "client_class", "created_at")},
+            "fields_withheld": sorted(withheld)}
+
+
 def _policy_export(conn) -> dict:
     """The export document, read from ``conn``, which must have no transaction open.
 
@@ -214,8 +224,8 @@ def _policy_export(conn) -> dict:
     cannot land in a file whose servers were read before its server was registered.
     Here rather than in the route, so every caller gets the one snapshot. No row
     carries an `id`: ids are local to a store, and each section is keyed and ordered
-    by its natural key (`server`, `(server, tool)`, `(server, tool, pins_json)`, or
-    `(client_class, pattern)`)."""
+    by its natural key (`server`, `(server, tool)`, `(server, tool, pins_json)`,
+    `(client_class, pattern)`, or `(client_class, repo)`)."""
     conn.execute("BEGIN")
     saved_factory = conn.text_factory
     try:
@@ -236,6 +246,9 @@ def _policy_export(conn) -> dict:
         repos = conn.execute(
             "SELECT pattern, client_class, action, source, created_at "
             "FROM repo_rules ORDER BY client_class, pattern").fetchall()
+        pushes = conn.execute(
+            "SELECT repo, client_class, created_at FROM push_rules "
+            "ORDER BY client_class, repo").fetchall()
     finally:
         conn.text_factory = saved_factory
         conn.rollback()
@@ -244,7 +257,8 @@ def _policy_export(conn) -> dict:
             "tool_rules": [_export_tool_rule(r) for r in rules],
             "tool_pins": [_export_pin(r) for r in pins],
             "egress_rules": [_export_class_rule(r) for r in egress],
-            "repo_rules": [_export_class_rule(r) for r in repos]}
+            "repo_rules": [_export_class_rule(r) for r in repos],
+            "push_rules": [_export_push_rule(r) for r in pushes]}
 
 
 def _export_bytes(doc: dict) -> bytes:
@@ -256,8 +270,8 @@ def _export_bytes(doc: dict) -> bytes:
 
 @router.get("/api/policy/export")
 def api_policy_export() -> Response:
-    """Every server registration, tool rule, permanent pin, and standing egress and
-    repo rule, as the file the page downloads.
+    """Every server registration, tool rule, permanent pin, standing egress and repo
+    rule, and push rule, as the file the page downloads.
 
     Served as bytes rather than a dict, so the file is exactly what ``_export_bytes``
     wrote and the page saves it unchanged."""

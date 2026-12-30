@@ -409,7 +409,8 @@ def _git_push_row(line: bytes) -> dict | None:
 
 
 def _settle_push_row(conn, row: dict) -> bool:
-    """Credit a push result to its card, or answer False to drop the row.
+    """Credit a push result to its card, or answer False to drop the row. A push rule's
+    allow has a row of the same shape, and no card, and is credited the same way.
 
     The token must name an ALLOWED card, and that card supplies the row's id, repo,
     client, class and update. Its FIRST result is recorded on it, so a card has one. A
@@ -431,7 +432,7 @@ def _settle_push_row(conn, row: dict) -> bool:
         if (card["result_status"], card["result_reason"]) == (row["status"], reason):
             return False
         row["reason"] = _joined(
-            f"a second, different result for the push on card {card['id']}", reason)
+            f"a second, different result for push {card['id']}", reason)
         return True
     conn.execute("UPDATE push_approvals SET result_status=?, result_reason=? WHERE id=?",
                  (row["status"], reason, card["id"]))

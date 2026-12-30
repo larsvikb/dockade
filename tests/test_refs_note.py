@@ -132,7 +132,9 @@ class RefsReadAllowTests(unittest.TestCase):
 
     def test_each_tier_allows_reads_under_refs_and_nothing_more(self):
         user = json.loads((ROOT / "claude-sandbox" / "user-settings.json").read_text())
-        self.assertEqual(user["permissions"], {"additionalDirectories": ["/refs"]})
+        # Exact deny list is held by ClaudeMergeTests in tests/test_operator_settings.py.
+        self.assertEqual(set(user["permissions"]), {"additionalDirectories", "deny"})
+        self.assertEqual(user["permissions"]["additionalDirectories"], ["/refs"])
         text = (ROOT / "opencode-sandbox" / "opencode.json").read_text()
         self.assertEqual(json.loads(text)["permission"],
                          {"external_directory": {"/refs/**": "allow"}})

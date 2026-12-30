@@ -851,6 +851,7 @@ dockade/
     surface.py              #   which tools the agent is shown, and under what name
     execute.py              #   authorize, then run tool calls
     held.py                 #   results of calls run before their card, held until a human answers
+    call_tasks.py           #   held calls a client follows as MCP tasks, and their results
     discovery.py            #   dials each server, reconciles against policy, pushes the inventory
     sessions.py             #   which servers need an MCP session, discovery's session with each,
                             #   and which speak revision 2026-07-28

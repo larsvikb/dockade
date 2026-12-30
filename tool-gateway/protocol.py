@@ -17,7 +17,9 @@ STATELESS, and that is a choice with consequences worth stating. No `Mcp-Session
 is issued, so there is no session table to grow, nothing to expire and nothing an
 agent can hold across a restart — the transport permits this, and every question this
 gateway answers is already answered from the control plane or from the last reconcile
-rather than from what a particular client said earlier. The one thing it costs is the
+rather than from what a particular client said earlier. A held call followed as a task does
+not change that: its id is the control plane's, and good after a restart, though a finished
+result is this process's to lose (`call_tasks.py`). The one thing it costs is the
 server→client stream: `notifications/tools/list_changed` needs a channel this shape
 does not have. In 2026-07-28 it would travel on the reply to a `subscriptions/listen`
 request, which is not served. So the `listChanged` capability is advertised in NEITHER.
@@ -33,6 +35,7 @@ anyway learns the same thing from the error.
 from __future__ import annotations
 
 import json
+from typing import NamedTuple
 
 #: The handshake revisions this gateway will speak, newest first. Negotiation is: echo
 #: what the client asked for if it is one of these, otherwise answer with the newest and
@@ -92,10 +95,38 @@ class EncodedResult:
         return [lead, b",", memoryview(self.wire)[1:]]
 
 
-def _splice_result(message: dict, carried: EncodedResult) -> bytes:
-    """Serialize response dict ``message`` with its ``"result"`` value replaced by
-    ``carried``'s bytes, preserving ``message``'s key order and compact separators."""
-    parts = [b"{"]
+class Task(NamedTuple):
+    """A held call as the task a client follows, from the executor to `agent_modern.py`,
+    which words it on the wire. ``created`` and ``updated`` are wall-clock seconds, and
+    ``result`` is the call's own once ``status`` is `completed`."""
+    id: str
+    status: str
+    created: float
+    updated: float
+    message: str
+    result: dict | EncodedResult | None = None
+
+
+class Refusal(Exception):
+    """A request about a task that gets a JSON-RPC error, with its code."""
+
+    def __init__(self, code: int, text: str):
+        super().__init__(text)
+        self.code = code
+
+
+def _spliced(message: dict) -> list[bytes | memoryview] | None:
+    """The pieces of ``message`` when its ``"result"`` is an ``EncodedResult``, or an
+    object whose own ``"result"`` is one (a finished task), with key order and compact
+    separators kept; None when there is nothing to splice."""
+    result = message.get("result")
+    if isinstance(result, EncodedResult):
+        inner = result.parts()
+    else:
+        inner = _spliced(result) if isinstance(result, dict) else None
+    if inner is None:
+        return None
+    parts: list[bytes | memoryview] = [b"{"]
     first = True
     for key, value in message.items():
         if not first:
@@ -103,9 +134,9 @@ def _splice_result(message: dict, carried: EncodedResult) -> bytes:
         first = False
         parts.append(encode(key))
         parts.append(b":")
-        parts.extend(carried.parts() if key == "result" else [encode(value)])
+        parts.extend(inner if key == "result" else [encode(value)])
     parts.append(b"}")
-    return b"".join(parts)
+    return parts
 
 
 def encode(message: object) -> bytes:
@@ -114,15 +145,15 @@ def encode(message: object) -> bytes:
     The one serializer for the reply. ``execute._run`` encodes a result in it once
     (returning an ``EncodedResult`` whose bytes also feed ``outcomes.record`` and
     ``held.Held``), and ``app.py`` sends every response through it; when ``message``
-    is a response dict whose ``result`` is an ``EncodedResult``, those bytes are
-    spliced verbatim into the envelope, after any ``lead``, so the recorded hash is of
-    bytes the agent received by construction. Raises ``ValueError`` on NaN or infinity,
-    which JSON cannot carry, and ``UnicodeEncodeError`` on a lone surrogate, which UTF-8
-    cannot."""
+    is a response dict whose ``result`` is an ``EncodedResult``, or a finished task
+    holding one, those bytes are spliced verbatim, after any ``lead``, so the recorded
+    hash is of bytes the agent received by construction. Raises ``ValueError`` on NaN or
+    infinity, which JSON cannot carry, and ``UnicodeEncodeError`` on a lone surrogate,
+    which UTF-8 cannot."""
     if isinstance(message, dict):
-        result = message.get("result")
-        if isinstance(result, EncodedResult):
-            return _splice_result(message, result)
+        parts = _spliced(message)
+        if parts is not None:
+            return b"".join(parts)
     return json.dumps(message, ensure_ascii=False, allow_nan=False,
                       separators=(",", ":")).encode("utf-8")
 
@@ -190,11 +221,11 @@ def handle(message: object, listing: list[dict], execute=None) -> dict | None:
     """One message in, one message out — or None when there is nothing to say.
 
     ``execute`` is what runs a tool call — ``(name, arguments) -> CallToolResult |
-    EncodedResult`` — and it is INJECTED rather than imported so this module keeps no
-    I/O in it: every branch below is reachable from a test with no control plane, no
-    server and no socket. It also carries the caller's identity, bound by whoever
-    supplies it, so nothing here has to be trusted to pass a client address along
-    correctly.
+    EncodedResult``, or a ``Task`` when `agent_modern.py` asked for one — and it is
+    INJECTED rather than imported so this module keeps no I/O in it: every branch below is
+    reachable from a test with no control plane, no server and no socket. It also carries
+    the caller's identity, bound by whoever supplies it, so nothing here has to be trusted
+    to pass a client address along correctly.
 
     Absent, `tools/call` is refused. That is the honest answer for a gateway whose
     executing half is not wired up, and it is the same answer an unruled tool gets.

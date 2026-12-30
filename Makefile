@@ -241,6 +241,7 @@ REFFILES := $(SCRIPTS) \
             tool-gateway/discovery.py \
             tool-gateway/execute.py \
             tool-gateway/held.py \
+            tool-gateway/call_tasks.py \
             tool-gateway/protocol.py \
             tool-gateway/modern.py \
             tool-gateway/agent_modern.py \

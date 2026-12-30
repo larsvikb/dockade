@@ -239,6 +239,29 @@ class VocabularyTests(unittest.TestCase):
                                      "placeholder each tier's source fills")
 
 
+class HeldCallTests(unittest.TestCase):
+    """The held-calls text is one for every cloud tier, and which way a held call comes
+    back depends on the client and the mode it runs in, so it covers both."""
+
+    def test_both_ways_a_held_call_comes_back_are_told(self):
+        text = " ".join((FRAGMENTS / "cloud-tier" / "held-calls.md").read_text().split())
+        task, token = text.split("**As a background task:**")[1].split(
+            "**As a *result* saying so, carrying an id:**")
+        for said in ("a human is being asked", "do not call the tool again",
+                     "delivered to you after they have answered",
+                     "stop the task: that takes the question back. It does not undo a "
+                     "call: one already approved may have started, and one set to run "
+                     "first was made before the question. You are not told which, so "
+                     "check before repeating it.",
+                     "its server task id is the id to pass to `resume_tool_call`"):
+            with self.subTest(said=said):
+                self.assertIn(said, task)
+        for said in ("finish it with `resume_tool_call`", "`wait_seconds`",
+                     "`withdraw_tool_call`"):
+            with self.subTest(said=said):
+                self.assertIn(said, token)
+
+
 class RepoNeutralTests(unittest.TestCase):
     """A sandbox works on any repo, so its baked instructions name no repo's commands: a
     `make` target there reads as the command of whichever repo the agent is in, and one

@@ -48,7 +48,8 @@ registered with the control plane and answered immediately (see DESIGN.md,
 only when the agent asks it to wait (``wait_seconds``, up to
 ``execute.MAX_RESUME_WAIT``); a stopping gateway ends that wait via
 ``execute.stopping`` so shutdown does not stall behind it, and a disconnected
-client ends it before the next claim.
+client ends it before the next claim. A poll of a task (`tasks/get`) never waits: the call
+it claims runs in the threadpool after the poll's reply is sent.
 """
 from __future__ import annotations
 
@@ -61,6 +62,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 
 import agent_modern
 import discovery
@@ -72,6 +74,7 @@ import surface
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
+from starlette.background import BackgroundTask
 
 #: The agent-facing MCP listener. Bound to ONE address — see the module docstring
 #: for why a wildcard here is a lateral edge rather than a convenience.
@@ -362,8 +365,21 @@ async def mcp(request: Request) -> Response:
             request.is_disconnected(), loop).result()
 
     # The one executor for both revisions.
-    def run(name: str, arguments: object) -> dict | protocol.EncodedResult:
-        return execute.call(name, arguments, client, sandbox, disconnected)
+    def run(name: str, arguments: object, task: bool = False
+            ) -> dict | protocol.EncodedResult | protocol.Task:
+        return execute.call(name, arguments, client, sandbox, disconnected, task)
+
+    # The call a poll of a task claimed, if it did: run below, after the reply.
+    claimed: list[Callable[[], None]] = []
+
+    def poll(task_id: str) -> protocol.Task:
+        task, call = execute.poll_task(task_id, client, disconnected)
+        if call is not None:
+            claimed.append(call)
+        return task
+
+    tasks = agent_modern.Tasks(
+        poll, lambda task_id: execute.cancel_task(task_id, client))
 
     # OFF THE EVENT LOOP. A tool call is blocking stdlib HTTP to the control plane and
     # then to a server, and a server call crosses the internet through the egress proxy
@@ -372,7 +388,8 @@ async def mcp(request: Request) -> Response:
     # symptom would be an unhealthy gateway rather than a slow tool.
     if agent_modern.selected(request.headers, message):
         status, answer = await run_in_threadpool(
-            agent_modern.handle, request.headers, message, surface.listing(), run)
+            agent_modern.handle, request.headers, message, surface.listing(), run,
+            tasks)
     else:
         status, answer = 200, await run_in_threadpool(
             protocol.handle, message, surface.listing(), run)
@@ -382,8 +399,13 @@ async def mcp(request: Request) -> Response:
         return Response(status_code=202)
     # Serialized by `protocol.encode`, which splices an `EncodedResult`'s pre-encoded
     # bytes verbatim so the outcome record's hash is over bytes that go out.
+    #
+    # A claimed call runs as the response's background task: sent after the reply, so no
+    # poll is held open for it, and still part of the request, so uvicorn's shutdown
+    # waits for it as for any call.
     return Response(protocol.encode(answer), status_code=status,
-                    media_type="application/json")
+                    media_type="application/json",
+                    background=BackgroundTask(claimed[0]) if claimed else None)
 
 
 #: The BACKSTOP, not the cadence. A report is normally triggered by the roster

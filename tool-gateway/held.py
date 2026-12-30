@@ -6,9 +6,9 @@ Run then ask (DESIGN.md, "Run then ask"): for a tool the operator set to run fir
 control plane answers `run_first`, the gateway makes the call at once and keeps its
 result HERE, and the agent gets a pending answer instead of it. The card shows a cut
 view of the result; Allow releases this entry, byte for byte, to the agent that
-resumes with the token, and anything else discards it. Nothing here decides: what is
-released is decided by a claim the control plane granted, checked against the hash the
-card showed (``execute.resume``).
+resumes with the token or whose client polls the ask's task, and anything else discards
+it. Nothing here decides: what is released is decided by a claim the control plane
+granted, checked against the hash the card showed (``execute._release``).
 
 IN MEMORY, AND BOUNDED, and both are deliberate. The result is a third party's text,
 often more than the card shows, and it stays in the process that already holds every
@@ -18,7 +18,8 @@ large results cannot grow the gateway without limit: a result that does not fit 
 held, and its call is refused as one that was made with nothing to show for it.
 
 A LOCK, unlike the snapshot in ``surface.py``, because there are several writers: every
-call and resumption runs on its own worker thread, and a take must remove an entry once.
+call, resumption and poll runs on its own worker thread, and a take must remove an entry
+once.
 
 ONE CLIENT'S ENTRY. A token reaches the gateway from the agent, and every tier shares
 `sandbox-net`, so a token leaked to another sandbox must not let it discard, or learn
@@ -28,7 +29,8 @@ foreign token as unknown.
 
 DROPPED LAZILY. Nothing here runs on a timer: an entry whose ``drop_at`` has passed is
 dropped by ``due``, which the gateway calls at the next call that runs first, the next
-resumption and the next withdrawal (``execute._drop_due``).
+resumption, the next withdrawal and the next poll or cancel of a task
+(``execute._drop_due``).
 """
 from __future__ import annotations
 

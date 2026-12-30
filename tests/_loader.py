@@ -36,6 +36,7 @@ import os
 import sys
 import types
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -212,6 +213,20 @@ def _install_fastapi_stub() -> None:
             setattr(responses, name, _Resp)
     fa.responses = responses
     sys.modules["fastapi.responses"] = responses
+
+    if "starlette.background" not in sys.modules:
+        background = types.ModuleType("starlette.background")
+
+        class BackgroundTask:
+            """What a response is given to run once it has been sent. Nothing here sends
+            one, so a test calls ``func`` itself, when it means the reply to be out."""
+
+            def __init__(self, func, *args, **kwargs):
+                self.func, self.args, self.kwargs = func, args, kwargs
+
+        background.BackgroundTask = BackgroundTask
+        sys.modules.setdefault("starlette", types.ModuleType("starlette"))
+        sys.modules["starlette.background"] = background
 
     # The gateway hands its blocking handler to starlette's threadpool so one slow tool
     # call cannot stall the event loop. Only the import needs satisfying here: the
@@ -467,6 +482,16 @@ def load_held(env: dict[str, str] | None = None) -> types.ModuleType:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = was
+
+
+def load_call_tasks(env: dict[str, str] | None = None) -> types.ModuleType:
+    """The gateway's held calls followed as tasks, for ``load_held``'s reasons."""
+    pkg_dir = str(ROOT / "tool-gateway")
+    if pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
+    with mock.patch.dict(os.environ, env or {}):
+        return _load(f"dockade_call_tasks_{len(sys.modules)}",
+                     "tool-gateway/call_tasks.py")
 
 
 def load_protocol() -> types.ModuleType:

@@ -25,11 +25,20 @@ is caught and can be skipped, and the item says how.
   the proxy variables asks the proxy for it, and is refused.
 - **MCP tools are governed per tool, and one may be held for a human.** The tools
   under `mcp__gateway__` are brokered by a gateway that asks policy before every
-  call. Three answers: it runs, it is refused, or it is **held for approval** — and
-  a held call comes back immediately as a *result* saying so, carrying an id. That
-  is not a failure and not a hang: finish it with `resume_tool_call` and the same id.
+  call. Three answers: it runs, it is refused, or it is **held for approval**. A held
+  call comes back in one of two ways, as your client supports, and neither is a failure
+  or a hang.
+  **As a background task:** a human is being asked, and the result is delivered to you
+  after they have answered. Do other work, and do not call the tool again. If you no
+  longer want the call, stop the task: that takes the question back. It does not undo a
+  call: one already approved may have started, and one set to run first was made before
+  the question. You are not told which, so check before repeating it. For an agent you
+  launch, the call may instead simply wait for the human. If you are told the client
+  cannot follow the task, its server task id is the id to pass to `resume_tool_call`.
+  **As a *result* saying so, carrying an id:** finish it with `resume_tool_call` and the
+  same id.
   **Re-calling it while the answer is still pending is free** — nothing runs, the id
-  stays good. Nothing can push the answer to you, so you choose how to collect it:
+  stays good. Nothing pushes this answer to you, so you choose how to collect it:
   pass `wait_seconds` and the call blocks until the human answers (capped, and well
   inside any timeout), or do other work and come back with a zero wait. Prefer the
   wait when you have nothing else to do and the zero wait when you have. Either way

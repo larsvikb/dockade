@@ -716,7 +716,7 @@ class ResponseBodyTests(unittest.TestCase):
                   "isError": False}
         hashed = gateway.protocol.encode(result)
 
-        def call(name, arguments, client, sandbox=None, disconnected=None):
+        def call(name, arguments, client, sandbox=None, disconnected=None, task=False):
             gateway.outcomes.record("ok", "mcp-github", "get_pr", client=client,
                                     wire=hashed)
             return gateway.protocol.EncodedResult(result, hashed)
@@ -1100,6 +1100,84 @@ class RevisionTests(unittest.TestCase):
                     self.assertEqual(self.recorded_sha(), sha)
                     self.assertEqual(len(self.dialled), 1)
 
+    def rpc_task(self, method: str, **params):
+        """One request that declares the tasks extension."""
+        body, headers = rpc(method, params, True)
+        message = json.loads(body)
+        message["params"]["_meta"] = {**MODERN_META, (
+            "io.modelcontextprotocol/clientCapabilities"): {
+                "extensions": {"io.modelcontextprotocol/tasks": {}}}}
+        headers["mcp-name"] = params.get("taskId") or params["name"]
+        return self.post(json.dumps(message).encode(), headers)
+
+    def test_a_held_call_followed_as_a_task_end_to_end(self):
+        self.addCleanup(self.gateway.execute.call_tasks.clear)
+        self.answers = {"authorize": {"decision": "ask", "resume_token": self.TOKEN},
+                        "claim": {"ok": False, "status": "pending"}}
+        created = json.loads(self.rpc_task("tools/call", name="mcp-github__get_pr",
+                                           arguments={}).body)["result"]
+        self.assertEqual((created["resultType"], created["taskId"], created["status"]),
+                         ("task", self.TOKEN, "working"))
+        waiting = self.rpc_task("tasks/get", taskId=self.TOKEN)
+        self.assertEqual(json.loads(waiting.body)["result"]["status"], "working")
+        self.assertIsNone(waiting.kwargs["background"])
+        self.answers = {"claim": {"ok": True, "server": "mcp-github", "tool": "get_pr",
+                                  "args_json": "{}"}}
+        # The reply is made before the call is: the call is the reply's background task,
+        # which Starlette runs once the reply is sent.
+        claimed = self.rpc_task("tasks/get", taskId=self.TOKEN)
+        self.assertEqual(json.loads(claimed.body)["result"]["status"], "working")
+        self.assertEqual(self.dialled, [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            claimed.kwargs["background"].func()
+        self.assertEqual(len(self.dialled), 1)
+        sha = re.search(r"sha256=([0-9a-f]{64})", out.getvalue()).group(1)
+        asked = len(self.asked)
+        done = self.rpc_task("tasks/get", taskId=self.TOKEN)
+        self.assertIsNone(done.kwargs["background"])
+        self.assertEqual((len(self.dialled), len(self.asked)), (1, asked))
+        # The recorded hash is of the bytes in the task's `result`, to the end of it.
+        result = done.body[done.body.rindex(b',"result":') + 10:-2]
+        self.assertEqual(json.loads(result), self.RESULT)
+        self.assertEqual(hashlib.sha256(result).hexdigest(), sha)
+        # The client is the peer, never what a request says.
+        self.assertEqual({payload["client"] for _, payload in self.asked}, {"172.30.0.5"})
+
+    def test_a_cancel_reaches_the_control_plane_for_the_calling_client(self):
+        self.answers = {"withdraw": {"ok": True, "was": "pending"}}
+        reply = self.rpc_task("tasks/cancel", taskId=self.TOKEN)
+        self.assertEqual(json.loads(reply.body)["result"], {"resultType": "complete"})
+        self.assertEqual(self.asked, [(f"/tool/asks/{self.TOKEN}/withdraw",
+                                       {"client": "172.30.0.5"})])
+
+    def test_a_poll_whose_client_has_left_claims_nothing(self):
+        self.answers = {}
+        with mock.patch.object(self._Request, "is_disconnected",
+                               mock.AsyncMock(return_value=True)):
+            reply = self.rpc_task("tasks/get", taskId=self.TOKEN)
+        self.assertEqual(json.loads(reply.body)["result"]["status"], "working")
+        self.assertEqual(self.asked, [])
+
+    def test_a_held_call_with_no_declaration_is_the_same_bytes_in_either(self):
+        self.answers = {"authorize": {"decision": "ask", "resume_token": self.TOKEN,
+                                      "grant_window": 900}}
+        text = (f"Held for human approval: get_pr on mcp-github. Nothing has run.\n"
+                f"resume_token: {self.TOKEN}\nCall resume_tool_call with that token to "
+                f"finish this call. It is waiting on a person, so do other work and come "
+                f"back rather than retrying immediately; calling this tool again cannot "
+                f"finish it, and with any change in the arguments it opens a second "
+                f"question for the same human. If you no longer want the call, "
+                f"withdraw_tool_call with the same token takes the question back.\nOnce a "
+                f"human approves, resume within 15 minutes; an approval not resumed by "
+                f"then lapses, and nothing runs under it.")
+        for modern in (False, True):
+            with self.subTest(modern=modern):
+                self.assertEqual(
+                    self.bare(self.call(modern).body, modern),
+                    self.gateway.protocol.encode(
+                        {"content": [{"type": "text", "text": text}], "isError": False}))
+
     def test_the_handshakes_replies_are_unchanged(self):
         # Whole bytes, headers a handshake client sends included.
         tool = (b'{"name":"mcp-github__get_pr","description":"Get.","inputSchema":'
@@ -1227,7 +1305,7 @@ class SandboxHeaderTests(unittest.TestCase):
         gateway = load_tool_gateway(GOOD)
         seen = []
 
-        def call(name, arguments, client, sandbox=None, disconnected=None):
+        def call(name, arguments, client, sandbox=None, disconnected=None, task=False):
             seen.append((client, sandbox))
             return {"content": [], "isError": False}
 
@@ -1262,8 +1340,8 @@ class DeepBodyTests(unittest.TestCase):
         pass
 
     def _post(self, gateway, body):
-        def call(name, arguments, client, sandbox=None, disconnected=None):  # pragma: no cover - must not run
-            raise AssertionError("the executor was reached")
+        def call(name, arguments, client, sandbox=None, disconnected=None, task=False):
+            raise AssertionError("the executor was reached")  # pragma: no cover
 
         with mock.patch.object(gateway.execute, "call", call):
             return asyncio.run(gateway.mcp(self._Request(body)))

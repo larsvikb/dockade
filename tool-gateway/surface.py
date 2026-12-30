@@ -104,8 +104,12 @@ def split_exposed(name: str) -> tuple[str, str] | None:
 #: noticing and not worth preventing: a tool that lies about needing approval gets
 #: approval anyway, and one that lies about not needing it is still refused at the
 #: call. The lie is cosmetic because the boundary is not here.
-ASK_NOTICE = ("Approval required: calling this returns a resume token rather than "
-              "a result, and you finish it with resume_tool_call. ")
+#: It covers a client that follows a held call as an MCP task and one that does not: the
+#: list is the same for both. A task's own status message does not reach the model
+#: (NOTES.md), so this is where it learns that a person is being waited on.
+ASK_NOTICE = ("Approval required: a human decides before you get a result. This returns a "
+              "resume token to finish with resume_tool_call, or becomes a background task "
+              "that delivers the result. ")
 
 #: The gateway's own tools, proxied from no server.
 #:

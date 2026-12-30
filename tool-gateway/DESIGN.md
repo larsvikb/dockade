@@ -15,6 +15,7 @@ in the root, and this file does not repeat it:
   pulls";
 - how a held call comes back — the pending result, resumption by token, and executing on
   resumption rather than on approval — `DESIGN.md` → "An `ask` answers immediately";
+  as a task, "A held call as a task" below;
   and the exception, a call made before its card, `DESIGN.md` → "Run then ask";
 - how the sandbox is told it exists, `DESIGN.md` → "Telling the sandbox it exists".
 - why a call's outcome and what it returned are recorded here, and where each goes,
@@ -38,8 +39,8 @@ cut view for the card (the text of its text blocks and of its embedded resources
 bytes (`GATEWAY_HELD_MAX_ENTRIES`, `GATEWAY_HELD_MAX_BYTES`), and a result that does not
 fit is not held: its call has been made, so the agent is told that and that nothing
 will come of it; a map already full refuses before the call is made. An entry nobody
-collects is dropped lazily, at the next call that runs first, resumption or withdrawal
-after its grant could no longer be claimed, since nothing in the gateway runs on a
+collects is dropped lazily, at the next call that runs first, resumption, withdrawal or
+poll of a task after its grant could no longer be claimed, since nothing in the gateway runs on a
 timer for it. An entry is taken only for the client it was held for, so a leaked token
 can neither discard it nor learn that it exists. A restart loses every entry, and the agent hears that nothing is released
 rather than a call made twice.
@@ -132,7 +133,8 @@ once it closes the socket.
 **Every decision reaches the agent as a RESULT, not a protocol error**, generalising what
 `DESIGN.md` already required of the pending answer. Only a request refused before
 anything decided it gets a JSON-RPC error: a malformed one (no tool name, or arguments
-that are not an object), or one that revision 2026-07-28 turns away (below). An agent
+that are not an object), one that revision 2026-07-28 turns away, or one about a task that
+is not the client's or cannot be cancelled now (below). An agent
 can act on a result — read the reason, do something else, come back — where an error is
 something it records as a failed call, carrying nothing it can use.
 The corollary is that the text has to carry
@@ -155,7 +157,8 @@ names no status for that, and one answer for both is the gateway's choice.
 
 **`resultType` is the gateway's own word, outside the recorded bytes.** Every result in
 the newer revision says `complete`, a deny and a pending ask included, since a held call
-is finished here and resumed by a call of its own. `execute._run` drops the one a server
+is finished here and resumed by a call of its own; only a held call answered with a task
+says `task`. `execute._run` drops the one a server
 sent before it records the result, and the reply writes the gateway's ahead of the
 recorded bytes. So a reply never holds two, and the hash of a result does not depend on
 the revision: one held under one can be released under the other. This is the one way a
@@ -178,6 +181,55 @@ a pin's digest is taken from, keeps what the server published.
 It follows policy, which an operator can change at any moment, so no lifetime can be
 promised for it. That a client lists again on 0 is not a given (`NOTES.md` → "Which MCP
 revision each agent CLI speaks, and what it does with 2026-07-28").
+
+## A held call as a task
+
+**The client's declaration on the call is the only switch.** A `tools/call` that declares
+the tasks extension (`io.modelcontextprotocol/tasks`, on 2026-07-28 alone) gets a task
+wherever another gets the pending text, run first included. The same client may declare it
+in one mode and not in another (`NOTES.md` → "What Claude Code does with an MCP task"), so
+nothing about the client is remembered. The tool list is the same for both, so the notice on
+an `ask` tool (`surface.ASK_NOTICE`) covers both; for a task it is the one place the model
+learns that a human is asked, since no status message reaches it.
+
+**The task's id is the resume token.** The control plane minted it, keeps the ask it names,
+and answers it only for the client that raised it, so an id outlives a gateway restart and
+the gateway keeps no table of ids to own. The single-use claim then decides between a poll
+and a `resume_tool_call` of the same ask, as it does between two resumptions, and both go
+through `execute._redeem`: the policy re-read, the arguments, the outcome line and the
+held result of a call run first are one path. Two identical calls share an ask, so they
+share a task, and stopping one withdraws both, unless a poll has claimed it.
+
+**A poll claims, and never waits.** It asks whether its client is still connected right
+before the claim, as a resume does, and claims nothing while the gateway stops. One poll of
+a task claims at a time and the others hear `working` (`call_tasks.begin`): a poll that
+lost to another would otherwise end the task with "already claimed" while its call runs.
+The call runs as the response's background task, after the reply is sent, so uvicorn's
+shutdown waits for it as for any call. That reply can be lost to a client that leaves just
+then, and the call still runs: the grant is spent, as with a resume. Both rest on how the
+pinned uvicorn and Starlette order a reply and its background task, so repeat the loopback
+check when a pin moves.
+
+**Whatever is not a verdict reads as `working`.** Governance unreachable, or a claim that
+got no usable answer: the next poll asks again, and finds out. Only a verdict ends a task,
+and as a result in the words a resume gets, plus whether anything ran, since the agent
+never saw a pending text; `failed` is the extension's word for a JSON-RPC error alone. A
+withdrawn ask is `cancelled`. A cancel is a withdrawal, acknowledged also when the claim
+got there first, since a cancel asks and does not promise; with no verdict from governance
+it is an error, because the question may still stand.
+
+**A result is kept in memory for an hour, and that is not what `ttlMs` says.** The field is
+null, which reads as unlimited, because the id stays good for as long as the control plane
+keeps the ask; the result goes an hour after it finished, or earlier, oldest first, when
+results pass `GATEWAY_TASK_MAX_BYTES`, or at a restart. A number would have clients give up
+on the id, which outlives the result. After such a loss a poll says the approval was used
+and the call may have run, never that it did not. The results are apart from `held.py`'s,
+which nobody has approved. Keeping them across a restart would put a third party's text in
+the control plane's store, or make the content file release what it only keeps.
+
+**What a task gives up.** The model no longer hears the answer deadline or the note on an
+expired credential. A Claude Code subagent's call waits for the human instead of returning.
+A task refused by policy ends while its unclaimed approval stands until it lapses, as today.
 
 ## Two revisions upstream, and the server says which
 

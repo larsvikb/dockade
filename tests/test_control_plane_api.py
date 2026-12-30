@@ -3778,6 +3778,69 @@ class RulesViewTests(_CPTestCase):
         self.assertEqual(cp.api_egress.api_rules(), [])
 
 
+class UndecodableBlockRuleTests(_CPTestCase):
+    """An undecodable TEXT block alongside a wider allow fails closed rather than
+    letting the wider allow answer (control-plane/DESIGN.md, "The store, and the
+    URLs")."""
+
+    def test_undecodable_egress_block_raises_rather_than_allows(self):
+        _set_rules([(".example.com", "allow", CLASS)])
+        for col, sql, params in (
+            ("pattern",
+             "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+             "VALUES (CAST(x'ff' AS TEXT), 'block', 'test', 0, ?)",
+             (CLASS,)),
+            ("action",
+             "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+             "VALUES ('sub.example.com', CAST(x'ff' AS TEXT), 'test', 0, ?)",
+             (CLASS,)),
+            ("client_class",
+             "INSERT INTO rules(pattern, action, source, created_at, client_class) "
+             "VALUES ('sub.example.com', 'block', 'test', 0, CAST(x'ff' AS TEXT))",
+             ()),
+        ):
+            with self.subTest(column=col):
+                with cp.store._connect() as conn:
+                    rid = conn.execute(sql, params).lastrowid
+                    conn.commit()
+                try:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        cp.policy._decide("sub.example.com", CLASS)
+                finally:
+                    with cp.store._connect() as conn:
+                        conn.execute("DELETE FROM rules WHERE id=?", (rid,))
+                        conn.commit()
+
+    def test_undecodable_repo_block_raises_rather_than_allows(self):
+        _create_repo_rule("github.com/acme/*", "allow", CLASS)
+        for col, sql, params in (
+            ("pattern",
+             "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
+             "VALUES (CAST(x'ff' AS TEXT), 'block', 'test', 0, ?)",
+             (CLASS,)),
+            ("action",
+             "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
+             "VALUES ('github.com/acme/widgets', CAST(x'ff' AS TEXT), 'test', 0, ?)",
+             (CLASS,)),
+            ("client_class",
+             "INSERT INTO repo_rules(pattern, action, source, created_at, client_class) "
+             "VALUES ('github.com/acme/widgets', 'block', 'test', 0, "
+             "CAST(x'ff' AS TEXT))",
+             ()),
+        ):
+            with self.subTest(column=col):
+                with cp.store._connect() as conn:
+                    rid = conn.execute(sql, params).lastrowid
+                    conn.commit()
+                try:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        cp.policy._repo_ruling("github.com/acme/widgets", CLASS)
+                finally:
+                    with cp.store._connect() as conn:
+                        conn.execute("DELETE FROM repo_rules WHERE id=?", (rid,))
+                        conn.commit()
+
+
 class LeaseGrantTests(_CPTestCase):
     """``allow_lease`` — the middle rung of the resolve ladder, from the click side.
 
@@ -6235,8 +6298,7 @@ class PolicyExportShapeTests(unittest.TestCase):
                       1.5, 0.0):
             with self.subTest(kept=value):
                 self.assertEqual(cp.api_export._as_stored(value), (value, False))
-        for value in (b"bytes", b"", cp.api_export._Undecodable(b"\xff"),
-                      float("inf"), float("-inf")):
+        for value in (b"bytes", b"", float("inf"), float("-inf")):
             with self.subTest(withheld=value):
                 self.assertEqual(cp.api_export._as_stored(value), (None, True))
 
@@ -6740,7 +6802,7 @@ class PolicyExportTests(_CPTestCase):
             conn.commit()
         self.assertEqual(self._export().decode("ascii"), self.EXPECTED)
 
-    def test_a_blob_in_pins_json_is_exported_if_valid_and_withheld_otherwise(self):
+    def test_a_blob_in_pins_json_is_withheld(self):
         with cp.store._connect() as conn:
             conn.executemany(
                 "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
@@ -6748,18 +6810,18 @@ class PolicyExportTests(_CPTestCase):
                 "VALUES (?,?,?,?,?,?,?,?,?)",
                 [("mcp-github", "blob_valid", b'{"repo":"acme/widgets"}',
                   _PIN_APPROVAL, 1767225720.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
-                 ("mcp-github", "blob_bad", b"not-json",
+                 ("mcp-github", "blob_utf16", '{"repo":"acme/widgets"}'.encode("utf-16"),
                   _PIN_APPROVAL, 1767225721.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
+                 ("mcp-github", "blob_bad", b"not-json",
+                  _PIN_APPROVAL, 1767225722.0, _PIN_GRANTER, None, _PIN_DIGEST, ""),
                  ("mcp-github", "blob_empty", b"{}",
-                  _PIN_APPROVAL, 1767225722.0, _PIN_GRANTER, None, _PIN_DIGEST, "")])
+                  _PIN_APPROVAL, 1767225723.0, _PIN_GRANTER, None, _PIN_DIGEST, "")])
             conn.commit()
         by_tool = {p["tool"]: p for p in json.loads(self._export())["tool_pins"]}
-        self.assertFalse(by_tool["blob_valid"]["pins_withheld"])
-        self.assertEqual(by_tool["blob_valid"]["pins"],
-                         [{"field": "repo", "value": "acme/widgets", "withheld": False}])
-        for bad in ("blob_bad", "blob_empty"):
-            self.assertTrue(by_tool[bad]["pins_withheld"])
-            self.assertIsNone(by_tool[bad]["pins"])
+        for tool in ("blob_valid", "blob_utf16", "blob_bad", "blob_empty"):
+            with self.subTest(tool=tool):
+                self.assertTrue(by_tool[tool]["pins_withheld"])
+                self.assertIsNone(by_tool[tool]["pins"])
 
     def test_a_deeply_nested_pins_json_row_is_withheld_by_export(self):
         with cp.store._connect() as conn:
@@ -7957,6 +8019,46 @@ class McpPinTests(_CPTestCase):
                                    _FakeRequest())
         self.assertEqual(self._decides(), {self.pin_id: False})
 
+    def test_a_blob_pins_json_serves_the_placeholder_and_revokes_by_id(self):
+        utf8_pin = cp.policy._canonical_pins(
+            {"owner": "acme", "repo": "widgets"}).encode("utf-8")
+        utf16_pin = cp.policy._canonical_pins(
+            {"owner": "acme", "repo": "other"}).encode("utf-16")
+        cases = [("non_utf8", b"\x80\xff"), ("utf8_json", utf8_pin),
+                 ("utf16_json", utf16_pin)]
+        inserted = []
+        with cp.store._connect() as conn:
+            for name, raw in cases:
+                pid = conn.execute(
+                    "INSERT INTO tool_pins(server, tool, pins_json, approval_id, "
+                    "created_at, granted_by, expires_at, schema_digest, sandbox) "
+                    "VALUES ('mcp-github', 'create_pull_request', ?, ?, 0, "
+                    "'test', NULL, ?, '')",
+                    (raw, f"blob-{name}", _SCHEMA)).lastrowid
+                inserted.append((name, pid))
+            conn.commit()
+        served = cp.api_mcp.api_mcp_pins()
+        # Whole reply must serialize cleanly to JSON even with a non-UTF-8 BLOB row.
+        json.dumps(served)
+        by_id = {p["id"]: p for p in served}
+        sound = by_id[self.pin_id]
+        self.assertEqual(sound["pins"], _PINNED)
+        self.assertEqual(sound["pins_json"], cp.policy._canonical_pins(_PINNED))
+        self.assertTrue(sound["decides"])
+        for name, pid in inserted:
+            with self.subTest(case=name):
+                row = by_id[pid]
+                self.assertEqual(row["id"], pid)
+                self.assertEqual(row["pins_json"], cp.api_mcp._PIN_NOT_TEXT)
+                self.assertIsNone(row["pins"])
+                self.assertFalse(row["decides"])
+                resp = cp.api_mcp.revoke_mcp_pin(pid, _FakeRequest())
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("an unreadable pin set", self._revoke_reason())
+                remaining = {p["id"] for p in cp.api_mcp.api_mcp_pins()}
+                self.assertNotIn(pid, remaining)
+        self.assertEqual([p["id"] for p in cp.api_mcp.api_mcp_pins()], [self.pin_id])
+
     def test_an_unreadable_row_is_listed_as_deciding_nothing(self):
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_pins SET pins_json='{}' WHERE id=?",
@@ -7964,6 +8066,7 @@ class McpPinTests(_CPTestCase):
             conn.commit()
         [served] = cp.api_mcp.api_mcp_pins()
         self.assertIsNone(served["pins"])
+        self.assertEqual(served["pins_json"], "{}")
         self.assertFalse(served["decides"])
 
     def test_a_deeply_nested_row_is_unreadable_in_view_and_revoke(self):
@@ -7980,6 +8083,9 @@ class McpPinTests(_CPTestCase):
                 [served] = [p for p in cp.api_mcp.api_mcp_pins()
                             if p["id"] == pin_id]
                 self.assertIsNone(served["pins"])
+                self.assertEqual(served["pins_json"],
+                                 raw if isinstance(raw, str)
+                                 else cp.api_mcp._PIN_NOT_TEXT)
                 self.assertFalse(served["decides"])
                 resp = cp.api_mcp.revoke_mcp_pin(pin_id, _FakeRequest())
                 self.assertEqual(resp.status_code, 200)

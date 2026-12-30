@@ -73,7 +73,8 @@ def _bindable(value: int) -> bool:
 def _connect() -> sqlite3.Connection:
     # Spelled out: the default is announced to become False, under which `_init_db`'s
     # switch to WAL and every explicit BEGIN IMMEDIATE here fail. NOTES.md, "Python's
-    # `sqlite3` leaves DDL outside its implicit transaction".
+    # `sqlite3` leaves DDL outside its implicit transaction". Why the wait is 5 s:
+    # control-plane/DESIGN.md, "The store, and the URLs".
     conn = sqlite3.connect(DB_PATH, timeout=5.0, autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL)
     conn.row_factory = sqlite3.Row
     return conn
@@ -1208,9 +1209,42 @@ def _migrate() -> None:
             raise
 
 
+#: ``PRAGMA auto_vacuum``'s value for a store whose freed pages go back to the disk a
+#: few at a time, on request.
+INCREMENTAL = 2
+
+
+def _make_reclaimable(conn: sqlite3.Connection) -> None:
+    """Put the store in incremental auto-vacuum, so ``audit_prune`` can return space
+    without a ``VACUUM`` under live decisions. A store with no pages yet needs only the
+    setting; any other takes it from one ``VACUUM``, run here because no listener is
+    bound yet. Not a schema step: ``VACUUM`` cannot run in ``_migrate``'s transaction,
+    and code that does not know the mode still reads the store.
+
+    A failure only costs the prune its reclaim, so boot goes on and the next one tries
+    again."""
+    if conn.execute("PRAGMA auto_vacuum").fetchone()[0] == INCREMENTAL:
+        return
+    # Read first: the setting itself writes an empty store's first page.
+    empty = conn.execute("PRAGMA page_count").fetchone()[0] == 0
+    conn.execute(f"PRAGMA auto_vacuum = {INCREMENTAL}")
+    if empty:
+        return
+    print("control-plane: rebuilding the store once, so make audit-prune can return "
+          "space while it is live; a large store takes a while", flush=True)
+    try:
+        conn.execute("VACUUM")
+    except sqlite3.Error as exc:
+        print(f"control-plane: the rebuild failed ({exc}); going on without it, and "
+              f"the next start tries again", flush=True)
+
+
 def _init_db() -> None:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     with _connect() as conn:
+        # Before WAL, whose switch writes a new store's first page: after that the
+        # setting alone no longer takes.
+        _make_reclaimable(conn)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.commit()
     # BEFORE the DDL below, so a half-applied rebuild can never meet a

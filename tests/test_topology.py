@@ -6808,10 +6808,8 @@ if [ -n "$text" ]; then printf '%s\\n' "$text" > "$3"; fi
         self.interrupted(signal.SIGTERM, group=False)
 
 
-class DefaultSandboxBuildEnvTests(_MakeRun):
-    """``make verify-build`` and ``make rebuild`` clear ``SANDBOX_JDK`` and every
-    tier's image variable, so exported values never build a JDK variant or
-    overwrite a derived tag."""
+class _DockerCalls(_MakeRun):
+    """Runs a target with a stand-in ``docker`` that records each call and exits 0."""
 
     def setUp(self):
         super().setUp()
@@ -6827,9 +6825,19 @@ class DefaultSandboxBuildEnvTests(_MakeRun):
         (stub / "docker").chmod(0o755)
         self.path = f"{stub}{os.pathsep}{os.environ['PATH']}"
 
+    def docker_calls(self) -> list[list[str]]:
+        return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+
+class DefaultSandboxBuildEnvTests(_DockerCalls):
+    """``make verify-build`` and ``make rebuild`` clear ``SANDBOX_JDK`` and every
+    tier's image variable, so exported values never build a JDK variant or
+    overwrite a derived tag."""
+
     def test_verify_build_and_rebuild_ignore_exported_jdk_and_image_vars(self):
         tags = _launcher_image_tags()
-        env = {"SANDBOX_JDK": "21"}
+        # Its cases need images that refuse, and this docker exits 0 on everything.
+        env = {"SANDBOX_JDK": "21", "CHECK_REFUSALS": "true"}
         for var, default in tags.values():
             env[var] = f"acme-{default}"
         expected_tags = [default for _, default in tags.values()]
@@ -6839,8 +6847,7 @@ class DefaultSandboxBuildEnvTests(_MakeRun):
                 run = self.make(target, path=self.path, env=env)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertNotIn("command not found", run.stderr)
-                calls = [json.loads(line)
-                         for line in self.calls.read_text().splitlines()]
+                calls = self.docker_calls()
                 self.assertTrue(
                     any(args and args[0] == "compose" and "build" in args for args in calls),
                     calls)
@@ -6863,6 +6870,51 @@ class DefaultSandboxBuildEnvTests(_MakeRun):
                         self.assertNotIn("--no-cache", args, args)
                 self.assertCountEqual(built_tags, expected_tags)
 
+
+class CheckRefusalsTargetTests(_DockerCalls):
+    """``make verify-build`` and ``make check-refusals`` run the refusal cases on images
+    they have just built, and neither passes for having run none."""
+
+    TARGETS = ("verify-build", "check-refusals")
+
+    def test_the_cases_run_after_every_service_image_is_built(self):
+        profiles = {profile for svc in _service_names() if "build" in _service(svc)
+                    for profile in _profiles_of(svc)}
+        self.assertTrue(profiles)
+        for target in self.TARGETS:
+            with self.subTest(target=target):
+                self.calls.unlink(missing_ok=True)
+                run = self.make(target, path=self.path,
+                                env={"CHECK_REFUSALS": "docker the-cases"})
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                calls = self.docker_calls()
+                self.assertEqual(calls[-1], ["the-cases"])
+                self.assertEqual(calls.count(["the-cases"]), 1)
+                [build] = [call for call in calls if call[0] == "compose"]
+                self.assertEqual(build[-1], "build")
+                named = {build[i + 1] for i, arg in enumerate(build) if arg == "--profile"}
+                self.assertEqual(named, profiles)
+
+    def test_a_failed_case_fails_the_target(self):
+        for target in self.TARGETS:
+            with self.subTest(target=target):
+                run = self.make(target, path=self.path, env={"CHECK_REFUSALS": "false"})
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_the_default_is_the_table_of_cases(self):
+        run = self.make("-n", "check-refusals", path=self.path, unset=("CHECK_REFUSALS",))
+        self.assertEqual(run.stdout.splitlines()[-1], "python3 tests/_refusal_cases.py")
+
+    def test_no_docker_skips_and_strict_mode_fails(self):
+        (self.tmp / "bin" / "docker").write_text("#!/bin/sh\nexit 1\n")
+        for strict, code, said in (("", 0, "SKIP"), ("1", 2, "FAIL")):
+            with self.subTest(strict=strict):
+                run = self.make("check-refusals", path=self.path,
+                                env={"DOCKADE_REQUIRE_TOOLS": strict,
+                                     "CHECK_REFUSALS": "echo the-cases"})
+                self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+                self.assertIn(said, run.stdout)
+                self.assertNotIn("the-cases", run.stdout)
 
 
 class BoundaryRecipeTests(_MakeRun):

@@ -43,7 +43,7 @@ while the tests that look one up skip like the tools above.
 ```bash
 # These need GNU make 3.82 or later except `make claude` (see above).
 make help          # every target, with a one-line description
-make check         # the gate: linters + consistency guards + unit tests + image builds
+make check         # the gate: linters + consistency guards + unit tests + image builds and refusals
 make up            # bring up the shared infra (every compose service without a profile)
 make claude        # launch a tier-1 sandbox in the current directory
 ```
@@ -79,8 +79,13 @@ not about your code being wrong:
   executable *in the git index* (not just on disk — a bind mount with
   `core.fileMode=false` hides that, and it has shipped a broken clone before), and the
   sandbox must have no path to the control plane.
-- **`verify-build`** — builds every image. Skipped automatically when Docker is
-  unavailable, so a green local run does not always mean CI will agree.
+- **`verify-build`** — builds every image, then starts each service image on every bad
+  setting in `tests/_refusal_cases.py` and expects it to exit with its guard's message
+  (`make check-refusals` does that alone). Skipped automatically when Docker is
+  unavailable, so a green local run does not always mean CI will agree. A new setting
+  read through a checked reader fails `tests/test_refusal_cases.py` until it has a case.
+  The test asks for one case per setting: a setting's further refusals, and any raised
+  outside those readers, need their cases added by hand.
 
 ## Tests
 

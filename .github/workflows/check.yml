@@ -264,10 +264,10 @@ jobs:
   build:
     name: every image builds + the boundary holds
     runs-on: ubuntu-latest
-    # The default job timeout is SIX HOURS. Builds fail fast, but the boundary
-    # step stands a stack up and waits on healthchecks and network probes, which
-    # is the kind of work that hangs rather than fails. A cold build measures
-    # around three minutes, so this is a runaway guard with room to spare.
+    # The default job timeout is SIX HOURS. Builds fail fast, but verify-build also
+    # starts a container per refusal case, and the boundary step stands a stack up and
+    # waits on healthchecks and network probes, which is the kind of work that hangs
+    # rather than fails. So this is a runaway guard, with room to spare.
     timeout-minutes: 30
     env:
       DOCKADE_REQUIRE_TOOLS: 1
@@ -304,6 +304,8 @@ jobs:
       # Covers every Dockerfile: the compose services, plus EVERY sandbox
       # tier via its launcher's --build-only (which builds and exits — no workspace
       # mount, no network, no credentials, so it needs nothing from the runner).
+      # Then starts each service image on settings it must refuse, with no network
+      # (tests/_refusal_cases.py).
       # No layer cache: see the note in the pull request that added this file.
       - name: make verify-build
         run: make verify-build

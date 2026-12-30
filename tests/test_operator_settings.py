@@ -132,8 +132,8 @@ class SpecTests(unittest.TestCase):
 
 @unittest.skipUnless((_BASH and _JQ) or _STRICT, "bash or jq is not installed")
 class ClaudeMergeTests(_Merge):
-    """Claude's template, with a baked deny and a hook added so each list has a
-    baked side to keep."""
+    """Claude's template, with its deny list replaced by one entry and a hook added, so
+    a list these tests grow has a known baked side to keep."""
 
     def setUp(self):
         super().setUp()
@@ -169,6 +169,14 @@ class ClaudeMergeTests(_Merge):
         self.assertEqual(doc["permissions"], {
             "additionalDirectories": ["/refs"], "allow": ["Bash(ls)"],
             "deny": ["Bash(rm -rf /)", "WebSearch"], "ask": ["Bash(git push)"]})
+
+    def test_the_templates_own_deny_rules_stay_ahead_of_the_operators(self):
+        # Exact: a bare `Agent` would take local subagents away too.
+        self.dest.write_bytes((ROOT / self.TIER / _TEMPLATES[self.TIER]).read_bytes())
+        doc, _ = self.merged({"permissions": {"deny": ["WebSearch"]}})
+        self.assertEqual(doc["permissions"]["deny"], [
+            "RemoteTrigger", "Agent(isolation:remote)", "Skill(skill:schedule)",
+            "WebSearch"])
 
     def test_a_hook_events_list_grows_and_a_new_event_is_added(self):
         baked = self.before["hooks"]["Stop"][0]

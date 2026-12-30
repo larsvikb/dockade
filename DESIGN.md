@@ -732,8 +732,9 @@ alternative it replaces is editing the repo, which ships the change to everyone.
     route. Plain JSON on every tier, opencode's included though its CLI reads
     comments: one merge, and no parser per image. A file it cannot use, or one
     that would replace a list with something else, is refused with a warning, and
-    the baked settings stay. An operator value can undo a paved-road default; that
-    is the operator's to choose, and none of it is containment.
+    the baked settings stay. An operator value can undo a paved-road default, except
+    an entry in a baked list, which the merge keeps; that is the operator's to
+    choose, and none of it is containment.
 - **Fixed, whatever the operator's config says**: the firewall, the entrypoint, the
   non-root user, the mounts, and egress policy, which has its own surface in the
   control plane. The operator is trusted; the point is that a *mistake* in local
@@ -883,8 +884,12 @@ even where it ignores managed settings". What follows:
   `permissions.deny` there stops *accidents* and steers the agent onto the paved
   road, but the yolo agent can edit it or relaunch around it, so it never counts
   against *malicious* intent. Use it freely for ergonomics; never for containment.
-  (No deny ships in the baked template today — it carries only the status line,
-  the disclaimer flag and the read allow for `/refs`.)
+  The baked template denies the tools that say they run work in the vendor's cloud:
+  `RemoteTrigger`, the Agent tool's `isolation: "remote"` and the `schedule` skill. That
+  steers an agent away from picking one by accident and closes no row under "Server-side
+  execution: accepted governance blind spots". The rules match those tool calls only, not
+  a remote run started another way, such as `claude --cloud` from Bash or a raw request
+  with the login.
 - **A settings opt-out is not a containment control.** Hardening env flags
   (`DISABLE_TELEMETRY`, `DO_NOT_TRACK`,
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
@@ -982,8 +987,8 @@ Consequences:
   (below). Either may stop only the CLI's tool: web search is also a tool of the
   Messages API, which a request the agent writes can name, and whether managed settings
   or anything but the Claude Console's own switch reaches that is unmeasured. A
-  user-scope deny stays available as *accident* prevention — none ships in the baked
-  template today — never as containment.
+  user-scope deny stays available as *accident* prevention — the baked template ships
+  none for WebSearch — never as containment.
 - **Disabling it is a threat-model choice, not automatic.** WebSearch is
   read-only: the agent cannot POST/upload through it. Realistic risks are narrow
   — low-bandwidth exfil via crafted query strings (to Anthropic's search, not an

@@ -4,7 +4,8 @@
     "command": "/etc/claude-code/statusline.sh"
   },
   "permissions": {
-    "additionalDirectories": ["/refs"]
+    "additionalDirectories": ["/refs"],
+    "deny": ["RemoteTrigger", "Agent(isolation:remote)", "Skill(skill:schedule)"]
   },
   "skipDangerousModePermissionPrompt": true
 }

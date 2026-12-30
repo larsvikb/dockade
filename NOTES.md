@@ -284,6 +284,22 @@ disclaimer writes `skipDangerousModePermissionPrompt: true` into user settings
 startup, so it no longer persists the acceptance — a template that set only the old
 flag would re-prompt on every launch.
 
+## Which `permissions.deny` rules reach Claude Code's remote-run tools
+
+Measured on 2026-12-30 with Claude Code 2.1.358 under `--dangerously-skip-permissions`,
+against a local stub in place of the API, with a dummy token and a dead proxy; no remote
+run was started. With the deny list in `claude-sandbox/user-settings.json`,
+`RemoteTrigger` was gone from the session, its subagents and ToolSearch, where without
+the list it was offered, and plain and worktree subagents still ran.
+`Agent(isolation:worktree)`, the same rule form, refused a worktree call and let a plain
+one run. A `Skill(skill:<name>)` deny leaves the skill listed and refuses the call, seen
+on `loop` in place of `schedule`. Not tried: a refusal of `isolation: "remote"` or of
+`schedule` itself, and the Workflow tool's `agent({isolation: 'remote'})`, which the CLI's
+text calls unavailable in this build, or a remote mode of that tool, which the binary's
+strings suggest. A vendor rename makes a rule stop matching: per the docs an unknown tool
+name in a deny rule warns at startup, but a renamed skill or parameter value would
+probably pass unnoticed, so re-check these after a CLI bump that touches them.
+
 ## Claude Code puts its session id in every Bash call's environment
 
 Measured on Claude Code 2.1.296: `CLAUDE_CODE_SESSION_ID` holds the session's UUID, and

@@ -164,7 +164,8 @@ def target_modules(text: str, label: str) -> list[str]:
         raise AssertionError(f"{label}: no test-egress-addon target")
     run = re.search(r"\tcd tests\n"
                     r"\tDOCKADE_REQUIRE_TOOLS=\$\(REQUIRE_TOOLS\) \\\n"
-                    r"\t  python3 -W ignore::ResourceWarning -m unittest -v((?: test_\w+)+)\n\Z",
+                    r"\t  python3 -W ignore::ResourceWarning -W default::DeprecationWarning "
+                    r"-m unittest -v((?: test_\w+)+)\n\Z",
                     recipe.group(1))
     if run is None:
         raise AssertionError(f"{label}: test-egress-addon does not end in the one form "
@@ -454,7 +455,7 @@ test-egress-addon: ## Run them
 	@echo "== tests =="
 	cd tests
 	DOCKADE_REQUIRE_TOOLS=$(REQUIRE_TOOLS) \\
-	  python3 -W ignore::ResourceWarning -m unittest -v test_acme test_widgets
+	  python3 -W ignore::ResourceWarning -W default::DeprecationWarning -m unittest -v test_acme test_widgets
 
 last:
 	true
@@ -503,6 +504,11 @@ class TargetFixtureTests(unittest.TestCase):
     def test_no_target(self):
         self.fails(_replace(_GOOD_MAKEFILE, "test-egress-addon:", "test-addon:"),
                    "no test-egress-addon target")
+
+    def test_a_recipe_without_either_warning_flag(self):
+        for flag in (" -W ignore::ResourceWarning", " -W default::DeprecationWarning"):
+            with self.subTest(flag):
+                self.fails(_replace(_GOOD_MAKEFILE, flag, ""), "in the one form")
 
     def test_a_recipe_that_runs_less_or_hides_a_failure(self):
         for old, new in (("test_widgets\n", "test_widgets || true\n"),

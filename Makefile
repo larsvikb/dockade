@@ -691,24 +691,30 @@ test: ## Run the governance unit tests (dependency-free; python -m unittest)
 	# -W ignore::ResourceWarning: the app opens a short-lived sqlite connection
 	# per call (`with _connect() as conn:`) and relies on prompt finalization to
 	# close it — fine in production (ResourceWarning is ignored by default), but
-	# unittest un-ignores warnings, so the finalizer's "unclosed database" notice
-	# would spam the gate. Not a leak; filtered here, not worked around in the app.
+	# unittest, given no -W, and PYTHONWARNINGS=default or -X dev un-ignore it, and
+	# the finalizer's "unclosed database" notice would spam the gate. Not a leak;
+	# filtered here, not worked around in the app.
+	#
+	# -W default::DeprecationWarning: given any -W, unittest leaves Python's own
+	# filters in place, and those hide a deprecation until the release that removes
+	# the API. Printed, not an error: a deprecation does not fail the run.
 	#
 	# DOCKADE_REQUIRE_TOOLS is passed through EXPLICITLY rather than exported: the
 	# app.js tests need `node` and skip without it, which strict mode must turn into
 	# a failure (see tests/test_control_plane_ui_js.py). An empty value is falsy on
 	# the Python side, so the default stays "skip".
 	DOCKADE_REQUIRE_TOOLS=$(REQUIRE_TOOLS) \
-	  python3 -W ignore::ResourceWarning -m unittest discover -s tests -t tests -v
+	  python3 -W ignore::ResourceWarning -W default::DeprecationWarning -m unittest discover -s tests -t tests -v
 
 # Only the modules that execute addon.py: in production it runs on the Python in
 # mitmproxy's image, which may be another minor than the services', so CI runs these on
-# that one as well. tests/test_egress_python_pin.py holds the list complete.
+# that one as well. tests/test_egress_python_pin.py holds the list complete. The -W
+# flags are `test`'s, for the reasons given there.
 test-egress-addon: ## Run only the egress addon's tests, on `python3` (CI: on the proxy's Python minor, MITMPROXY_PYTHON in proxies/egress/Dockerfile)
 	@echo "== egress addon tests on $$(python3 --version) =="
 	cd tests
 	DOCKADE_REQUIRE_TOOLS=$(REQUIRE_TOOLS) \
-	  python3 -W ignore::ResourceWarning -m unittest -v test_egress_addon test_egress_hooks
+	  python3 -W ignore::ResourceWarning -W default::DeprecationWarning -m unittest -v test_egress_addon test_egress_hooks
 
 # The agent instructions each sandbox image ships are rendered, and the renders are
 # committed: tests/test_instructions.py fails when one is not a fresh render.

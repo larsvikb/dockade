@@ -204,6 +204,23 @@ class IngestTestCase(unittest.TestCase):
             return conn.execute("SELECT inode, offset FROM audit_cursor "
                                 "WHERE path=?", (self.path,)).fetchone()
 
+    def ingest_rows(self):
+        with cp.store._connect() as conn:
+            return [(r["stage"], r["reason"]) for r in conn.execute(
+                "SELECT stage, reason FROM audit WHERE kind='ingest' ORDER BY id")]
+
+    def lose_file(self, stream):
+        """Point the stream's cursor at an inode no current file has, and return it.
+        Deleting and recreating the file cannot do this reliably — the filesystem may
+        hand the just-freed inode straight back (the allocator luck replace_file()
+        exists to sidestep), and then the cursor would 'find' it."""
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE audit_cursor SET inode = inode + ? WHERE path = ?",
+                         (10 ** 9, stream.path))
+            conn.commit()
+            return conn.execute("SELECT inode FROM audit_cursor WHERE path = ?",
+                                (stream.path,)).fetchone()["inode"]
+
 
 class RowMappingTests(IngestTestCase):
     """``_egress_row``: what becomes a row, and what is dropped."""
@@ -489,26 +506,216 @@ class DrainTests(IngestTestCase):
         self.assertEqual([r["host"] for r in self.rows()],
                          ["gen1.example", "gen2.example", "gen3.example"])
 
+    def hosts(self):
+        """The hosts ingested, without the `ingest` rows, which have none."""
+        return [r["host"] for r in self.rows() if r["kind"] != "ingest"]
+
+    def _lost(self, inode):
+        """The one row a lost file leaves, whole."""
+        return ("ingest-egress",
+                f"egress audit ingest cursor lost its file ({self.path}, inode {inode} "
+                "gone — a backup rotated out before it drained); resuming at the oldest "
+                "file present, some egress records may be un-ingested and missing from "
+                "/api/audit")
+
+    def _ingest_then_lose(self):
+        """A drained stream whose cursor's file is then gone; returns its inode."""
+        self.write(_line(host="ingested.example"), mode="w")
+        cp.ingest._drain(self.stream)
+        return self.lose_file(self.stream)
+
     def test_cursor_whose_file_aged_out_warns_and_resumes(self):
         """If a backup is deleted (rotated past the backup count) before the reader
-        finishes it, that is a genuine unread gap. It must be reported — not passed
-        over in silence — and the reader must resume on the next file, not wedge.
-
-        The aged-out file is simulated by pointing the cursor at an inode no current
-        file has. Deleting and recreating the file cannot do this reliably — the
-        filesystem may hand the just-freed inode straight back (the allocator luck
-        replace_file() exists to sidestep), and then the cursor would 'find' it."""
-        self.write(_line(host="ingested.example"))
-        cp.ingest._drain(self.stream)
-        self.assertEqual([r["host"] for r in self.rows()], ["ingested.example"])
-        with cp.store._connect() as conn:
-            conn.execute("UPDATE audit_cursor SET inode = inode + ? WHERE path = ?",
-                         (10 ** 9, self.path))             # an inode nothing owns
-            conn.commit()
+        finishes it, that is a genuine unread gap. It must leave one row in the trail —
+        not be passed over in silence — and the reader must resume on the next file,
+        not wedge."""
+        gone = self._ingest_then_lose()
         self.replace_file(_line(host="afterward.example"))  # the file that took over
+        self.assertEqual(cp.ingest._drain(self.stream), os.path.getsize(self.path))
+        self.assertEqual(cp.ingest._drain(self.stream), 0)
+        self.assertEqual(self.ingest_rows(), [self._lost(gone)])
+        self.assertEqual(self.hosts(), ["ingested.example", "afterward.example"])
+        # The row's mirror is the stdout line, not a second print beside it.
+        self.assertEqual(self.out.getvalue().count("cursor lost its file"), 1)
+        self.assertIn("AUDIT ingest stage=ingest-egress :: ", self.out.getvalue())
+        self.assertNotIn("control-plane:", self.out.getvalue())
+
+    def test_a_lost_file_is_one_row_while_its_replacement_is_empty(self):
+        """Nothing is there to read, so only the cursor moving stops a row per pass."""
+        for backup in (False, True):
+            with self.subTest(backup=backup):
+                self._forget()
+                gone = self._ingest_then_lose()
+                self.replace_file("")
+                if backup:
+                    self.rotate()
+                    self.write("")
+                self.assertEqual([cp.ingest._drain(self.stream) for _ in range(3)],
+                                 [0, 0, 0])
+                self.assertEqual(self.ingest_rows(), [self._lost(gone)])
+                self.assertEqual(tuple(self.cursor()), (os.stat(self.path).st_ino, 0))
+                self.write(_line(host="later.example"))
+                cp.ingest._drain(self.stream)
+                self.assertEqual(self.hosts(), ["ingested.example", "later.example"])
+                self.assertEqual(len(self.ingest_rows()), 1)
+
+    def test_a_lost_file_is_one_row_while_its_replacement_is_mid_append(self):
+        gone = self._ingest_then_lose()
+        line = _line(host="later.example")
+        self.replace_file(line[:20])
+        self.assertEqual([cp.ingest._drain(self.stream) for _ in range(2)], [0, 0])
+        self.assertEqual(self.ingest_rows(), [self._lost(gone)])
+        self.assertEqual(tuple(self.cursor()), (os.stat(self.path).st_ino, 0))
+        self.write(line[20:])
         cp.ingest._drain(self.stream)
-        self.assertIn("cursor lost its file", self.out.getvalue())
-        self.assertIn("afterward.example", [r["host"] for r in self.rows()])
+        self.assertEqual(self.hosts(), ["ingested.example", "later.example"])
+        self.assertEqual(len(self.ingest_rows()), 1)
+
+    def test_a_lost_file_resumes_at_the_oldest_file_present(self):
+        gone = self._ingest_then_lose()
+        self.replace_file(_line(host="older.example"))
+        self.rotate()
+        self.write(_line(host="newer.example"))
+        for _ in range(3):
+            cp.ingest._drain(self.stream)
+        self.assertEqual(self.hosts(),
+                         ["ingested.example", "older.example", "newer.example"])
+        self.assertEqual(self.ingest_rows(), [self._lost(gone)])
+
+    def test_a_file_renamed_during_the_scan_is_not_a_lost_one(self):
+        """The first rotation of a stream, between the scan's listing of the backups,
+        which finds none, and its stat of the active file, by then a new one. The
+        file the cursor is in is on neither side, with a line still to read."""
+        real_stat = os.stat
+        line = _line(host="new.example")
+        for name, new in (("empty", ""), ("half-written", line[:20]), ("whole", line)):
+            with self.subTest(name):
+                self._forget()
+                self.write(_line(host="ingested.example"), mode="w")
+                cp.ingest._drain(self.stream)
+                self.write(_line(host="tail.example"))
+                rotated = False
+
+                def stat(path, *args, **kw):
+                    nonlocal rotated
+                    if path == self.path and not rotated:
+                        rotated = True
+                        self.rotate()
+                        self.write(new)
+                    return real_stat(path, *args, **kw)
+
+                with mock.patch.object(cp.ingest.os, "stat", stat):
+                    cp.ingest._drain(self.stream)
+                self.assertTrue(rotated)
+                for _ in range(3):
+                    cp.ingest._drain(self.stream)
+                self.write(line[len(new):])
+                cp.ingest._drain(self.stream)
+                self.assertEqual(self.hosts(),
+                                 ["ingested.example", "tail.example", "new.example"])
+                self.assertEqual(self.ingest_rows(), [])
+                os.remove(f"{self.path}.1")
+
+    def test_a_first_run_reports_no_lost_file(self):
+        """No cursor yet is not a lost one, and nothing consumed leaves none."""
+        for text, moved in (("", False), (_line()[:20], False), (_line(), True)):
+            with self.subTest(text=text):
+                self._forget()
+                self.write(text, mode="w")
+                cp.ingest._drain(self.stream)
+                self.assertEqual(self.ingest_rows(), [])
+                self.assertEqual(self.cursor() is not None, moved)
+
+    def test_a_lost_file_is_reported_only_once_the_cursor_has_moved(self):
+        """A pass that leaves the cursor where it was finds the loss again, so a row
+        from that pass would be the first of two."""
+        real_connect, real_fstat = cp.store._connect, os.fstat
+
+        def moved_aside(fd):
+            st = real_fstat(fd)
+            return mock.Mock(st_ino=st.st_ino + 1)
+
+        def refused():
+            return mock.patch.object(
+                cp.store, "_connect",
+                lambda: _FailsOn(real_connect(), "INSERT INTO audit_cursor"))
+
+        for name, broken, raises in (
+                ("rotated under the open",
+                 lambda: mock.patch.object(cp.ingest.os, "fstat", moved_aside), False),
+                ("cursor write refused", refused, True)):
+            with self.subTest(name):
+                self._forget()
+                gone = self._ingest_then_lose()
+                before = tuple(self.cursor())
+                self.replace_file(_line(host="afterward.example"))
+                with broken():
+                    if raises:
+                        with self.assertRaises(OSError):
+                            cp.ingest._drain(self.stream)
+                    else:
+                        self.assertEqual(cp.ingest._drain(self.stream), 0)
+                self.assertEqual(self.ingest_rows(), [])
+                self.assertEqual(tuple(self.cursor()), before)
+                cp.ingest._drain(self.stream)
+                self.assertEqual(self.ingest_rows(), [self._lost(gone)])
+                self.assertEqual(self.cursor()["inode"], os.stat(self.path).st_ino)
+
+    def test_a_lost_file_the_store_will_not_record_is_printed_and_not_repeated(self):
+        self._ingest_then_lose()
+        self.replace_file(_line(host="afterward.example"))
+        with mock.patch.object(cp.store, "_audit",
+                               side_effect=sqlite3.OperationalError("locked")):
+            self.assertGreater(cp.ingest._drain(self.stream), 0)
+        self.assertIn("control-plane: egress audit ingest cursor lost its file",
+                      self.out.getvalue())
+        self.assertEqual(self.cursor()["inode"], os.stat(self.path).st_ino)
+        cp.ingest._drain(self.stream)
+        self.assertEqual(self.ingest_rows(), [])
+
+    def test_a_rotated_files_unterminated_tail_is_a_torn_record(self):
+        """A rotated file never grows, so the tail is skipped rather than waited for,
+        and it is short, so calling it oversized would misname what was lost."""
+        torn = _line(host="torn.example")[:30]
+        for before in ("", _line(host="whole.example")):
+            with self.subTest(before=before):
+                self._forget()
+                self.write(before + torn, mode="w")
+                self.rotate()
+                self.write(_line(host="after.example"))
+                self.out.seek(0)
+                self.out.truncate()
+                for _ in range(10):
+                    if cp.ingest._drain(self.stream) == 0:
+                        break
+                self.assertEqual(self.hosts(),
+                                 ["whole.example"] * bool(before) + ["after.example"])
+                self.assertEqual(tuple(self.cursor()), (os.stat(self.path).st_ino,
+                                                        os.path.getsize(self.path)))
+                self.assertEqual(
+                    [ln for ln in self.out.getvalue().splitlines() if "skipping" in ln],
+                    [f"control-plane: audit ingest skipping a torn record at offset "
+                     f"{len(before)} in {self.path}.1 (30 bytes, no newline)"])
+                os.remove(f"{self.path}.1")
+
+    def test_a_full_block_with_no_newline_is_an_oversized_line_in_any_file(self):
+        with mock.patch.object(cp.ingest, "DRAIN_BLOCK", 512):
+            for rotated in (False, True):
+                with self.subTest(rotated=rotated):
+                    self._forget()
+                    self.write("x" * 512, mode="w")
+                    path = self.path
+                    if rotated:
+                        self.rotate()
+                        self.write("")
+                        path += ".1"
+                    self.out.seek(0)
+                    self.out.truncate()
+                    self.assertEqual(cp.ingest._drain(self.stream), 512)
+                    self.assertEqual(
+                        self.out.getvalue(),
+                        "control-plane: audit ingest skipping an oversized line at "
+                        f"offset 0 in {path} (>512 bytes)\n")
 
     def test_malformed_line_does_not_wedge_the_cursor(self):
         self.write("{not json\n" + _line(host="after.example"))
@@ -892,6 +1099,18 @@ class ToolOutcomeDrainTests(IngestTestCase):
             {"kind": "outcome", "stage": "tool-result", "server": "mcp-github",
              "tool": "get_me", "approval_id": None, "status": "tool-error",
              "reason": "Resource not accessible by personal access token"}])
+
+    def test_a_lost_file_is_reported_as_this_streams(self):
+        self.write({})
+        cp.ingest._drain(self.tool)
+        gone = self.lose_file(self.tool)
+        cp.ingest._drain(self.tool)
+        self.assertEqual(self.ingest_rows(), [
+            ("ingest-tool",
+             f"tool outcomes audit ingest cursor lost its file ({self.tool_path}, inode "
+             f"{gone} gone — a backup rotated out before it drained); resuming at the "
+             "oldest file present, some tool outcomes records may be un-ingested and "
+             "missing from /api/audit")])
 
     def test_an_over_cap_line_the_gateway_writes_reaches_the_store_and_its_card(self):
         # The gateway's own writer, so the over-cap line is the one the gateway writes,
@@ -1661,11 +1880,6 @@ class _LoopTestCase(IngestTestCase):
 
     def lines(self, word):
         return [ln for ln in self.out.getvalue().splitlines() if word in ln]
-
-    def ingest_rows(self):
-        with cp.store._connect() as conn:
-            return [(r["stage"], r["reason"]) for r in conn.execute(
-                "SELECT stage, reason FROM audit WHERE kind='ingest' ORDER BY id")]
 
 
 def _raising_first(n, real, error=RuntimeError):

@@ -1804,6 +1804,17 @@ def push_inventory(results: list[dict]) -> str:
     try:
         with CONTROL_OPENER.open(request, timeout=TIMEOUT) as response:
             answer = json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        # The status alone does not say what was wrong with the push; the body's
+        # `detail` does. Asked for without `ok: false`, since the control plane's
+        # body cap answers with `detail` alone.
+        try:
+            refusal = json.loads(exc.read())
+        except _CONTROL_FAILURES:
+            refusal = None
+        if isinstance(refusal, dict) and refusal.get("detail"):
+            return f"tool-gateway: inventory refused — {refusal['detail']}"
+        return f"tool-gateway: inventory not accepted by {CONTROL_URL} — {exc}"
     except _CONTROL_FAILURES as exc:
         return f"tool-gateway: inventory not accepted by {CONTROL_URL} — {exc}"
     if not isinstance(answer, dict):

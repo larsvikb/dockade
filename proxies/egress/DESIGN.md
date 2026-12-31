@@ -176,9 +176,13 @@ the question as asked, and the same question again gets the same answer. That ta
 a deployment fault that answers 4xx, such as a wrong `EGRESS_CONTROL_PLANE_URL`'s 404
 or the 403 a proxy outside the admitted network gets: every governed request is then
 refused, its row is not marked as an outage, and the status in the row's reason is what
-tells the two apart. A long URL is not a way to a 4xx, since `_authorize` cuts the URL it
-sends and says so in it; the limit, and why it fits the control plane's body cap, is at
-`REQUEST_URL_MAX` in `proxies/egress/addon.py`. A deny with no
+tells the two apart. A long URL or method is not a way to a 4xx, since `_authorize` cuts
+both in what it sends and says so in them; the limits, and why they fit the control
+plane's body cap, are at `REQUEST_URL_MAX` and `REQUEST_METHOD_MAX` in
+`proxies/egress/addon.py`. The proxy's own audit line is cut too, further out: `_audit`
+cuts and marks each long string field (`AUDIT_FIELD_MAX`, same file), so a request's
+length cannot make the line one the control plane's ingest skips, at the price that the
+local stream does not keep a very long URL whole. A deny with no
 `refusal`, or one the proxy does not know, is read as `policy`, so a control plane that
 names none refuses as it always did and nothing is told to retry on a guess; the price
 is that a missing kind hides a wait as an answer, which is why the tests in

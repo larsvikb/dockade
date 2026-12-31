@@ -71,11 +71,13 @@ server-side**, then by `policy._rule_error` (the set bounds breadth, not grammar
 refused with a `400` *before* the conditional UPDATE — so a rejected pattern neither
 resolves the hold nor consumes it, and the operator can choose again rather than losing
 the approval to a race they didn't cause. The candidate list, filtered by the same
-`_rule_error`, travels with each pending approval, so the UI offers exactly what the
-backend will accept instead of reimplementing the derivation in JavaScript and drifting
-into offering a pattern that then 400s. The exception is a host too malformed for any
-candidate to pass: the list is empty, and the page falls back to the exact host, which
-is a 400.
+`_rule_error` as for an `allow`, travels with each pending approval, so the UI offers
+what the backend will accept instead of reimplementing the derivation in JavaScript and
+drifting into offering a pattern that then 400s. One list serves both persist buttons,
+so a wildcard ending in an all-digit label, refused for an `allow` only, is left off the
+card even though a `deny_persist` naming it is accepted. The exception is a host too
+malformed for any candidate to pass: the list is empty, and the page falls back to the
+exact host, which is a 400.
 
 On the card, both `*_persist` buttons now open a confirm panel — justified by **the
 question it asks rather than by risk**: which pattern to write, a choice one click
@@ -673,7 +675,9 @@ files is what does *not* carry over from the persist path:
   a TLD in one call and nothing afterwards raises a hold to notice it by; as a block it
   only tightens, announces itself the first time anything is denied, and is revocable.
   Refusing both would make the broadest blocks — the ones most worth writing — the ones
-  this endpoint cannot express.
+  this endpoint cannot express. The refusal of a wildcard whose last label is all digits
+  is `allow`-only for the same reasons: `_match` compares a suffix, so `.3.4` would also
+  allow the address `8.8.3.4`.
 - **`source` is server-set to `operator` and is not a field on the request model.**
   `seed` is the value `revoke_rule` refuses to delete, so a caller that could set it
   could write an *unrevocable* rule — and one that would also stop every later
@@ -695,13 +699,13 @@ files is what does *not* carry over from the persist path:
   same act with nothing in the record saying so.
 - **The page mirrors three refusals and no more.** `createPreview` in
   `control-plane-ui/egress-rules.js` checks the wildcard floor, a conflicting rule and
-  an identical one — the floor because it is the refusal that would otherwise arrive
-  only *after* clicking a button labelled with a grant the operator wanted, the other
-  two because the rule in the way is on screen already.
-  Everything else a pattern can be wrong about is left to the backend and rendered from
-  its `detail`. That keeps the duplicated policy down to one constant instead of a
-  second copy of the grammar, and the constant plus the normalizer are held equal across
-  the two languages by tests rather than by intent.
+  an identical one — the floor because a pattern like `.com` is the likely mistake, and
+  its refusal would otherwise arrive only *after* clicking a button labelled with the
+  grant, the other two because the rule in the way is on screen already.
+  Everything else a pattern can be wrong about, the rarer all-digit ending included, is
+  left to the backend and rendered from its `detail`. That keeps the duplicated policy
+  down to one constant instead of a second copy of the grammar, and the constant plus
+  the normalizer are held equal across the two languages by tests rather than by intent.
 
 This is also a **third way to grant egress**, and the first that does not begin with a
 request. It sits on the management listener with `resolve` for that reason, and the

@@ -99,17 +99,17 @@ const UNLESS_BLOCKED = ", unless a block covering them denies them first (a bloc
 // The backend validates; this EXPLAINS. Only three refusals are mirrored here, and the
 // choice of which is deliberate rather than laziness:
 //
-//   - the wildcard floor, because it is the one refusal that would otherwise arrive
-//     only after clicking a button labelled with a grant the operator wanted;
+//   - the wildcard floor, because a pattern like `.com` is the likely mistake, and its
+//     refusal would otherwise arrive only after clicking a button labelled with the grant;
 //   - a conflicting rule, because the rule in the way is on the screen already, and how
 //     it changes depends on whether the seed wrote it;
 //   - an identical rule, because the call would change nothing and the backend says so
 //     with a 200 that is easy to misread as a write.
 //
 // Everything else a pattern can be wrong about — charset, length, a wildcard over an
-// IP — is left to the backend and rendered from its `detail`. That keeps the duplicated
-// policy down to one constant instead of a second copy of the grammar, which is the
-// copy that would drift.
+// IP, the rarer one ending in an all-digit label — is left to the backend and rendered
+// from its `detail`. That keeps the duplicated policy down to one constant instead of a
+// second copy of the grammar, which is the copy that would drift.
 //
 // `rules` is the standing policy already on screen, so the conflict check reads the
 // same rows the operator is looking at.

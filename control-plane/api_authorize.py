@@ -172,7 +172,7 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
         # row 'allowed', and a rule written, while the agent is told 'deny'.
         # The card's remaining window, not a fresh one (``holds._PENDING_DEADLINE``),
         # so every waiter on a card wakes at once and races harmlessly for the expiry.
-        event.wait(max(0.0, slot.deadline - time.time()))
+        event.wait(max(0.0, slot.deadline - time.monotonic()))
         with store._connect() as conn:
             expired = conn.execute(
                 "UPDATE approvals SET status='expired', resolved_at=? "

@@ -2082,10 +2082,10 @@ meanwhile, which would have left an audit row.
 
 The seconds are good to a few only. The sandbox's wall clock was being set back during the
 run: a `sleep 57` spanned 55.2 s of it, a `sleep 38` 37.1 s. That is also why a 120 s hold
-reads as 116 to 119, and why the two expiry rows of one card differ: each request works out
-its remaining wait from the wall clock when it starts waiting, then waits it on a steady
-one (`control-plane/api_authorize.py`), so a clock set back before the retry joined makes
-the retry wake later.
+reads as 116 to 119, and why the two expiry rows of one card differ: at the time, each
+request worked out its remaining wait from the wall clock when it started waiting, then
+waited it on a steady one, so a clock set back before the retry joined made the retry wake
+later. Both now use a steady clock (`holds._PENDING_DEADLINE`).
 
 The limit is documented (code.claude.com/docs/en/env-vars, read 2026-12-21 and
 2026-12-23): `CLAUDE_CODE_WEBFETCH_SILENCE_MS`, default `30000` on v2.1.336 or later; with

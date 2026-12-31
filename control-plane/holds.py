@@ -113,10 +113,11 @@ _PENDING_WAITERS: dict[str, int] = {}
 # and expiry remove it, so a request arriving after a decision opens a fresh card
 # rather than inheriting an outcome it was never shown alongside.
 _GROUPS: dict[tuple, str] = {}
-# approval_id -> the wall-clock instant this card default-denies. Set ONCE, when the
-# card is created: a joiner waits out the REMAINDER, or an agent retrying on a short
-# loop would push the deadline out forever and the countdown would be a lie. Its next
-# retry after the card closes opens a new card with a full window.
+# approval_id -> the ``time.monotonic()`` instant this card default-denies, so a step of
+# the wall clock moves no waiter's remainder. Set ONCE, when the card is created: a
+# joiner waits out the REMAINDER, or an agent retrying on a short loop would push the
+# deadline out forever and the countdown would be a lie. Its next retry after the card
+# closes opens a new card with a full window.
 _PENDING_DEADLINE: dict[str, float] = {}
 
 # Over-cap rejections, for the UI's saturation banner. In memory is enough: each deny
@@ -267,7 +268,7 @@ def _reserve_hold(approval_id: str, event: threading.Event,
                 >= MAX_PENDING_PER_CLIENT):
             return refuse(f"client {client} cards", MAX_PENDING_PER_CLIENT)
 
-        deadline = time.time() + HOLD_TIMEOUT
+        deadline = time.monotonic() + HOLD_TIMEOUT
         _PENDING_EVENTS[approval_id] = event
         _PENDING_CLIENT[approval_id] = client
         _PENDING_WAITERS[approval_id] = 1
@@ -629,7 +630,7 @@ def _authorize_repo(client: str | None, repo: str, service: str,
         # The card's remaining window. The durable row is the outcome: this expiry and
         # ``resolve`` each flip it out of 'pending' conditionally, so exactly one of
         # them decides (``api_authorize._answer``).
-        event.wait(max(0.0, slot.deadline - time.time()))
+        event.wait(max(0.0, slot.deadline - time.monotonic()))
         with store._connect() as conn:
             expired = conn.execute(
                 "UPDATE repo_approvals SET status='expired', resolved_at=? "
@@ -972,7 +973,7 @@ def _authorize_push(client: object, repo: object, updates: object,
                      reason=f"{words}: held for approval")
         # As ``_authorize_repo`` waits: exactly one of this expiry and ``resolve``
         # flips the row out of 'pending', and the row is the outcome.
-        event.wait(max(0.0, slot.deadline - time.time()))
+        event.wait(max(0.0, slot.deadline - time.monotonic()))
         with store._connect() as conn:
             expired = conn.execute(
                 "UPDATE push_approvals SET status='expired', resolved_at=? "

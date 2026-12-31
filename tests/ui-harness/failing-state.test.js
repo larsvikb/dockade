@@ -28,8 +28,10 @@
 // The clock is paused at NOW from before the page loads (page.js), so the page's
 // one-second intervals, the fake stream's heartbeat first and the watchdog after it,
 // tick on NOW plus whole seconds, and every time below is counted from the load. The
-// last two tests are of the harness itself: that the pause outlives a reload, and which
-// reads a reload leaves unanswered. The first is here because it takes the heartbeats.
+// last four tests are of the harness itself: that the pause outlives a reload, which
+// reads a reload leaves unanswered, and that the queue's bound counts from the last
+// answer and fails a request it cannot place. The first is here because it takes the
+// heartbeats.
 
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
@@ -83,12 +85,13 @@ function litLamps(href) {
 // "<method> <path>", was answered with. A request in `failingReads` is answered 503 for
 // as long as it is listed; a list's write shares its read's path, so the method is part
 // of what is listed.
+// `boundMs` is the queue's bound (page.js), its default unless given.
 // `overtaking` makes the next read of its `request` answer last (`overtake`, below).
 const failingReads = new Set();
 let overtaking = null;
 const UNAVAILABLE = { status: 503, json: { detail: "upstream unavailable" } };
 async function approvalPage(t, { silent = false, hash = "", notify = null,
-                                 beforeLoad = () => {} } = {}) {
+                                 beforeLoad = () => {}, boundMs } = {}) {
   backend.reset();
   failingReads.clear();
   overtaking = null;
@@ -113,7 +116,7 @@ async function approvalPage(t, { silent = false, hash = "", notify = null,
       }
       return backend.answeredLast(method, p);
     },
-  }, { hash });
+  }, { hash, boundMs });
   t.after(() => run.close());
   const { page, helpers } = run;
   await page.addInitScript(heartbeats);
@@ -1422,7 +1425,7 @@ test("a constructor that throws at 45 s is tried once, and the button then reads
   assert.deepEqual(await notices(page), { ...QUIET, raised: [STREAM_DOWN] });
 });
 
-// ── the harness itself, across a reload ─────────────────────────────────────
+// ── the harness itself ──────────────────────────────────────────────────────
 
 // Nothing pauses the clock again after a navigation: Playwright carries the pause into
 // the new document. playwright-core 1.63.0 did not, once an init script read the clock
@@ -1451,4 +1454,45 @@ test("a read asked for before a reload is answered, and one asked for inside it 
   await helpers.load(() => page.click("#tab-tools"));
   await helpers.settle();
   assert.deepEqual(answers(PINS.read), [200, 200, 200, 200]);
+});
+
+const BOUND_MS = 3000;
+
+// The queue spends two 25 ms looks or more on each answer, so eighty take 4 s or more.
+test("requests that take longer than the bound to answer in turn do not fail the wait",
+     TIMEOUT, async t => {
+  const { page, helpers, answers } = await approvalPage(t, { boundMs: BOUND_MS });
+  const before = answers("GET /api/config").length;
+  const start = performance.now();
+  await page.evaluate(() => {
+    for (let i = 0; i < 80; i++) fetch(`/api/config?burst=${i}`);
+  });
+  await helpers.settle();
+  const took = performance.now() - start;
+  assert.equal(answers("GET /api/config").length - before, 80);
+  assert.ok(took > BOUND_MS, `settled in ${took} ms, inside the bound: it proves nothing`);
+});
+
+// An XMLHttpRequest carries no stamp. The second is asked partway through the bound, and
+// would put the failure off to `PARTWAY_MS + BOUND_MS` or later if it restarted it.
+test("a request the queue cannot place fails the wait at the bound, by name, and a later "
+     + "one does not put that off", TIMEOUT, async t => {
+  const PARTWAY_MS = 1500;
+  const { page, helpers } = await approvalPage(t, { boundMs: BOUND_MS });
+  const ask = p => page.evaluate(url => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url);
+    xhr.send();
+  }, p);
+  await ask("/api/unplaced-1");
+  const start = performance.now();
+  const failed = assert.rejects(helpers.settle(), {
+    message: `the page did not go quiet, and ${BOUND_MS} ms passed without an answer; `
+      + "held: GET /api/unplaced-1, GET /api/unplaced-2; "
+      + "pending in the page: fetches [], body reads 0",
+  }).then(() => performance.now() - start);
+  await new Promise(r => setTimeout(r, PARTWAY_MS));
+  await ask("/api/unplaced-2");
+  const took = await failed;
+  assert.ok(took < PARTWAY_MS + BOUND_MS, `failed only after ${took} ms`);
 });

@@ -461,12 +461,14 @@ def _list_pending() -> list[dict]:
         waiters = dict(_PENDING_WAITERS)
     # What each card carries beyond its row:
     #
-    #   ``persist_options``  exactly the patterns ``api_approvals.resolve`` accepts: the
-    #       candidate set beside the matcher, filtered by the ``policy._rule_error`` it
-    #       runs, so the page offers none the backend rejects. ``allow`` stands for both
-    #       buttons: the verdict differs by action only on a one-label wildcard, which
-    #       is never a candidate. Empty for a host too malformed for any rule; the page
-    #       then falls back to the exact host, which resolve refuses.
+    #   ``persist_options``  the patterns ``api_approvals.resolve`` accepts for an
+    #       allow: the candidate set beside the matcher, filtered by the
+    #       ``policy._rule_error`` it runs, so the page offers none the backend rejects.
+    #       ``allow`` stands for both buttons. The verdict differs by action on a
+    #       one-label wildcard, which is never a candidate, and on a wildcard whose last
+    #       label is all digits, which the card leaves out though resolve still accepts
+    #       it for ``deny_persist``. Empty for a host too malformed for any rule; the
+    #       page then falls back to the exact host, which resolve refuses.
     #   ``requests``  how many blocked requests one click decides: with duplicates
     #       grouped, "allow once" can grant several. At least 1 — a pending row always
     #       has a waiter in this process (``_expire_orphaned_holds`` retires any left

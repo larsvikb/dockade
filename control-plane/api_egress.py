@@ -161,8 +161,8 @@ def create_rule(req: RuleCreateRequest, request: Request) -> JSONResponse:
     safe there:
 
       - The pattern is not picked from ``policy._persist_candidates``, so its breadth
-        is bounded only by the wildcard floor in ``policy._rule_error``, which a
-        persist passes too.
+        is bounded only by the allow-only wildcard refusals in
+        ``policy._rule_error``, which a persist passes too.
       - The class is not read off an approvals row, so it is checked against
         ``policy._class_names``. An unlisted class writes a rule that matches nothing
         while reading as policy in force.

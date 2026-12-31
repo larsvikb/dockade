@@ -266,7 +266,11 @@ def _rule_error(pattern: str, action: str) -> str | None:
     one call, silently — nothing afterwards raises a hold to notice it by. As a block
     it only ever tightens, it announces itself the first time anything is denied, and
     it is revocable. Refusing both would mean the broadest blocks — the ones most worth
-    writing — are the ones this endpoint cannot express."""
+    writing — are the ones this endpoint cannot express.
+
+    A wildcard whose last label is all digits is refused for an allow only, for the same
+    reasons. ``_match`` compares it as a text suffix, so ``.3.4`` also matches the
+    address ``8.8.3.4``, and it is the agent that picks the host a card is raised for."""
     if action not in ("allow", "block"):
         return f"action must be 'allow' or 'block', not {action!r}"
     if not pattern:
@@ -315,6 +319,10 @@ def _rule_error(pattern: str, action: str) -> str | None:
         return (f"{pattern!r} is a wildcard over a single label, which as an allow "
                 f"grants everything under it — that needs at least "
                 f"{_WILDCARD_MIN_LABELS} labels (a block may be this broad)")
+    if wildcard and action == "allow" and labels[-1].isdigit():
+        return (f"{pattern!r} is a wildcard whose last label is all digits; an allow "
+                f"cannot be one, because such a wildcard can match IP addresses by their "
+                f"ending, as '.3.4' matches 8.8.3.4 (a block may be this broad)")
     return None
 
 

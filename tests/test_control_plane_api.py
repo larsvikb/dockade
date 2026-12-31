@@ -1539,7 +1539,9 @@ class PatternValidationTests(unittest.TestCase):
     def test_a_persist_candidate_that_validates_is_already_normalized(self):
         """What a persist relies on when it runs ``_rule_error`` on a candidate without
         normalizing it first, and what the card relies on when it filters by one action
-        for both buttons."""
+        for both buttons. The actions agree on every host here; the candidates they
+        differ on are the wildcards of a host whose last label is all digits
+        (``test_a_wildcard_ending_in_an_all_digit_label_is_refused_as_an_allow``)."""
         well_formed = ("example.com", "api.example.com", "a.b.c.example.com",
                        "localhost", "10.0.0.7", "2001:db8::1")
         malformed = ("a b.example.com", "a. .com", "a\n.b.com",
@@ -1573,6 +1575,44 @@ class PatternValidationTests(unittest.TestCase):
         for action in ("allow", "block"):
             with self.subTest(action=action):
                 self.assertIsNone(cp.policy._rule_error(".example.com", action))
+
+    def test_a_wildcard_ending_in_an_all_digit_label_is_refused_as_an_allow(self):
+        for pattern in (".3.4", ".foo.3.4", ".0.0", ".3.04", ".123.456"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(
+                    cp.policy._rule_error(pattern, "allow"),
+                    f"{pattern!r} is a wildcard whose last label is all digits; an "
+                    f"allow cannot be one, because such a wildcard can match IP "
+                    f"addresses by their ending, as '.3.4' matches 8.8.3.4 (a block may "
+                    f"be this broad)")
+                self.assertIsNone(cp.policy._rule_error(pattern, "block"))
+
+    def test_the_suffix_match_is_why_an_all_digit_ending_is_refused(self):
+        for address in ("8.8.3.4", "::ffff:8.8.3.4"):
+            with self.subTest(address=address):
+                self.assertTrue(cp.policy._match(address, ".3.4"))
+                self.assertFalse(cp.policy._match(address, "foo.3.4"))
+
+    def test_digits_elsewhere_in_a_pattern_are_permitted_as_an_allow(self):
+        for pattern in ("foo.3.4", "3.4", ".v2.example.com", ".4.example", ".foo.4a",
+                        ".foo.a4", ".foo.3.4com", ".foo.4-", ".foo.4_"):
+            with self.subTest(pattern=pattern):
+                self.assertIsNone(cp.policy._rule_error(pattern, "allow"))
+
+    def test_an_all_digit_ending_keeps_the_more_specific_refusals(self):
+        """Each of these ends in digits too, and has a fault of its own to name."""
+        for pattern, reason, actions in (
+                (".4", "is a wildcard over a single label", ("allow",)),
+                (".10.0.0.7", "an IP address has no subdomains", ("allow", "block")),
+                (".example." + "0" * 64, "a label is 64 characters",
+                 ("allow", "block")),
+                ("." + "a." * 126 + "4", "pattern is 254 characters",
+                 ("allow", "block")),
+                (".foo.3\n.4", "is not a hostname pattern", ("allow", "block"))):
+            for action in actions:
+                with self.subTest(pattern=pattern, action=action):
+                    self.assertIn(reason, cp.policy._rule_error(pattern, action))
+        self.assertIsNone(cp.policy._rule_error(".4", "block"))
 
     def test_a_malformed_pattern_is_refused(self):
         for pattern in ("", "a..b", "exa mple.com", "http://example.com",
@@ -1861,6 +1901,13 @@ class CreateRuleTests(_CPTestCase):
         resp = _create(".com", "allow")
         self.assertEqual(resp.status_code, 400)
         self.assertIsNone(self._row(".com"))
+
+    def test_a_wildcard_that_would_match_addresses_is_refused_as_an_allow_only(self):
+        self.assertEqual(_create(".3.4", "allow").status_code, 400)
+        self.assertEqual(_rules(), set())
+        self.assertEqual(cp.policy._decide("8.8.3.4", CLASS)[0], "hold")
+        self.assertEqual(_create(".3.4", "block").status_code, 201)
+        self.assertEqual(_rules(), {(".3.4", "block")})
 
     def test_a_malformed_pattern_is_refused_rather_than_stored_inert(self):
         resp = _create("http://example.com", "allow")
@@ -2197,6 +2244,13 @@ class EditRuleTests(_CPTestCase):
         self.assertEqual(self._edit(rid, ".com", "allow").status_code, 400)
         # Still permitted as a BLOCK, which is the asymmetry that floor encodes.
         self.assertEqual(self._edit(rid, ".com", "block").status_code, 200)
+
+    def test_an_edit_to_a_wildcard_that_would_match_addresses_is_refused(self):
+        rid = self._rule("foo.3.4", "allow")
+        self.assertEqual(self._edit(rid, ".3.4", "allow").status_code, 400)
+        self.assertEqual(_rules(), {("foo.3.4", "allow")})
+        self.assertEqual(self._edit(rid, ".3.4", "block").status_code, 200)
+        self.assertEqual(_rules(), {(".3.4", "block")})
 
     def test_colliding_with_another_rule_is_a_conflict_not_a_merge(self):
         """``UNIQUE(pattern, client_class)`` would otherwise surface as an opaque 500,
@@ -3219,6 +3273,8 @@ class PersistCandidateTests(unittest.TestCase):
                 ("a.b.c.example.com",
                  ["a.b.c.example.com", ".a.b.c.example.com", ".example.com"]),
                 ("localhost", ["localhost"]),
+                ("foo.3.4", ["foo.3.4"]),
+                ("3.4", ["3.4"]),
                 ("10.0.0.7", ["10.0.0.7"])):
             with self.subTest(host=host):
                 _clear_all()
@@ -3336,6 +3392,32 @@ class PersistPatternTests(_CPTestCase):
                             [r["id"] for r in cp.holds._list_pending()], [approval])
                     self.assertTrue(_resolve(approval, "allow_once").args[0]["ok"])
                     self.assertEqual(cp.holds._list_pending(), [])
+
+    def test_a_wildcard_that_would_match_addresses_is_refused_as_an_allow(self):
+        approval = _hold("foo.3.4")
+        for pattern in (".3.4", ".foo.3.4"):
+            with self.subTest(pattern=pattern):
+                resp = _resolve(approval, "allow_persist", pattern=pattern)
+                self.assertEqual(resp.kwargs.get("status_code"), 400)
+                self.assertEqual(
+                    resp.args[0],
+                    {"ok": False,
+                     "detail": f"pattern {pattern!r} cannot be a standing rule: "
+                               f"{cp.policy._rule_error(pattern, 'allow')}"})
+                self.assertEqual(_rules(), set())
+                self.assertEqual(
+                    [r["id"] for r in cp.holds._list_pending()], [approval])
+
+    def test_a_host_ending_in_digits_persists_what_each_action_accepts(self):
+        for action, chosen, rule in (
+                ("allow_persist", None, ("foo.3.4", "allow")),
+                ("allow_persist", "foo.3.4", ("foo.3.4", "allow")),
+                ("deny_persist", ".3.4", (".3.4", "block"))):
+            with self.subTest(action=action, chosen=chosen):
+                _clear_all()
+                resp = _resolve(_hold("foo.3.4"), action, pattern=chosen)
+                self.assertTrue(resp.args[0]["persisted"])
+                self.assertEqual(_rules(), {rule})
 
     def test_a_held_host_with_a_scope_id_is_refused_and_stays_pending(self):
         # The first host's candidate also keeps a trailing space; the second is
@@ -13614,6 +13696,14 @@ class SeedTests(_FreshStoreTestCase):
                          self._refusal(self._rejected(3, ".com")))
         self.assertIn("a wildcard over a single label", str(refused.exception))
         self.assertFalse(os.path.exists(self.db))
+
+    def test_a_line_that_would_match_addresses_refuses_the_boot(self):
+        self._write("foo.3.4\n.3.4\n")
+        with self.assertRaises(SystemExit) as refused:
+            cp.policy._seed_patterns(self.seed)
+        self.assertEqual(str(refused.exception),
+                         self._refusal(self._rejected(2, ".3.4")))
+        self.assertIn("last label is all digits", str(refused.exception))
 
     def test_every_bad_line_is_named_in_one_refusal(self):
         self._write(".com\nexample.com\nfoo$.com\n")

@@ -2421,7 +2421,9 @@ test("tool ask card warns once the clock passes expiry, clears after renewal, "
   await helpers.settle();
   assert.ok(inventoryFetches > beforeReturn,
             "arriving on Approvals should fetch inventory");
-  // Renew on the backend and advance 10 s: poll clears the warning.
+  // Renew on the backend and advance 10 s for the poll. The settle delivers its answer
+  // after the run's last tick, so 1 s more gives the tick that clears the warning, if
+  // no other answer has redrawn the card by then (the config's does).
   backend.setInventory({
     "mcp-github": {
       enumerated: true, status: "ok", seen_at: base + 10,
@@ -2431,6 +2433,8 @@ test("tool ask card warns once the clock passes expiry, clears after renewal, "
     },
   });
   await helpers.clock(10000);
+  await helpers.settle();
+  await helpers.clock(1000);
   await helpers.settle();
   assert.equal(await card.locator(".dup").isVisible(), false);
 });

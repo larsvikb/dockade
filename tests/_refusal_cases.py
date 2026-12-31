@@ -56,7 +56,9 @@ OVERLAPS = "{setting} entry {value} overlaps "
 EGRESS_NOT_CIDR = "{setting}: {value!r} is not a CIDR"
 EGRESS_NOT_PORT = "{setting}: {value!r} is not a port number from 1 to 65535"
 # proxies/git
-NOT_POSITIVE = "{setting}={value!r} is not a number above 0"
+GIT_NOT_PORT = "{setting}={value!r} is not a whole number from 1 to 65535"
+GIT_NOT_COUNT = "{setting}={value!r} is not a whole number from 1 up"
+GIT_NOT_TIMEOUT = "{setting}={value!r} is not a number above 0 and at most 2147483"
 # task-registry and ui-common
 NOT_PORT = "{setting}={value!r} is not a port from 1 to 65535"
 NOT_NETWORK = "{setting}={value!r} is not a network"
@@ -170,14 +172,14 @@ CASES: dict[str, tuple[Case, ...]] = {
              "{setting} {value} contains GATEWAY_AGENT_BIND=", GATEWAY_BIND),
     ),
     "dockade-git-service": (
-        Case("GIT_PORT", "0", NOT_POSITIVE),
-        Case("GIT_CONTROL_TIMEOUT", "nan", NOT_POSITIVE),
-        Case("GIT_UPSTREAM_TIMEOUT", "nan", NOT_POSITIVE),
-        Case("GIT_BODY_MAX", "0", NOT_POSITIVE),
-        Case("GIT_CONCURRENCY_MAX", "0", NOT_POSITIVE),
-        Case("GIT_PUSH_BODY_MAX", "0", NOT_POSITIVE),
-        Case("GIT_PUSH_CONCURRENCY_MAX", "0", NOT_POSITIVE),
-        Case("GIT_REFRESH_TIMEOUT", "nan", NOT_POSITIVE),
+        Case("GIT_PORT", "65536", GIT_NOT_PORT),
+        Case("GIT_CONTROL_TIMEOUT", "inf", GIT_NOT_TIMEOUT),
+        Case("GIT_UPSTREAM_TIMEOUT", "inf", GIT_NOT_TIMEOUT),
+        Case("GIT_BODY_MAX", "0", GIT_NOT_COUNT),
+        Case("GIT_CONCURRENCY_MAX", "0", GIT_NOT_COUNT),
+        Case("GIT_PUSH_BODY_MAX", "0", GIT_NOT_COUNT),
+        Case("GIT_PUSH_CONCURRENCY_MAX", "0", GIT_NOT_COUNT),
+        Case("GIT_REFRESH_TIMEOUT", "inf", GIT_NOT_TIMEOUT),
         Case("GIT_BIND", "0.0.0.0", WILDCARD),  # noqa: S104 (refused)
         Case("GIT_BIND", "172.23.0.3", "{setting}={value!r} is outside sandbox-net"),
         Case("GIT_SANDBOX_NET", "172.30.0.0/2", "{setting}={value!r} does not parse",

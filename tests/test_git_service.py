@@ -806,7 +806,7 @@ class TlsTests(unittest.TestCase):
 
 
 class StartupTests(unittest.TestCase):
-    """Refusing to start: a wildcard or out-of-subnet bind, a setting not a number."""
+    """Refusing to start: a wildcard or out-of-subnet bind, a setting outside its range."""
 
     def test_a_wildcard_or_an_address_outside_sandbox_net_will_not_start(self):
         for bind in ("", "0.0.0.0", "::", "*", "172.23.0.3", "172.22.0.2", "172.30.1.12",  # noqa: S104
@@ -833,14 +833,51 @@ class StartupTests(unittest.TestCase):
                 self.assertRaises(SystemExit):
             gs.check_bind()
 
-    def test_a_setting_that_is_not_a_positive_number_will_not_start(self):
-        for value in ("0", "-1", "abc", ""):
-            with self.subTest(value=value), self.assertRaises(SystemExit):
-                load_git_service({"GIT_CONTROL_TIMEOUT": value})
-        with self.assertRaises(SystemExit):
-            load_git_service({"GIT_BODY_MAX": "1.5"})
-        self.assertEqual(load_git_service({"GIT_CONTROL_TIMEOUT": "7.5"}).CONTROL_TIMEOUT,
-                         7.5)
+    def assertRange(self, defaults: dict, accepted: tuple, refused: tuple, said: str) -> None:
+        """Each setting loads as its default and as each ``accepted`` value, with its type,
+        and at each ``refused`` one names itself and its range, ``said``."""
+        for name, default in defaults.items():
+            attribute, kind = name.removeprefix("GIT_"), type(default)
+            for raw, want in ((None, default), *((raw, kind(raw)) for raw in accepted)):
+                with self.subTest(setting=name, accepted=raw):
+                    value = getattr(load_git_service({} if raw is None else {name: raw}),
+                                    attribute)
+                    self.assertEqual((type(value), value), (kind, want))
+            for raw in refused:
+                with self.subTest(setting=name, refused=raw), \
+                        self.assertRaises(SystemExit) as caught:
+                    load_git_service({name: raw})
+                self.assertEqual(str(caught.exception),
+                                 f"git-service: {name}={raw!r} is not {said}. "
+                                 f"Refusing to start (fail closed).")
+
+    def test_a_port_outside_the_tcp_range_will_not_start(self):
+        self.assertRange({"GIT_PORT": 8120}, ("1", "65535"),
+                         ("0", "-1", "65536", "1.5", "abc", "", "inf", "nan"),
+                         "a whole number from 1 to 65535")
+
+    def test_a_timeout_no_wait_can_take_will_not_start(self):
+        self.assertRange(
+            {"GIT_CONTROL_TIMEOUT": 130.0, "GIT_UPSTREAM_TIMEOUT": 150.0,
+             "GIT_REFRESH_TIMEOUT": 600.0},
+            ("0.5", "7.5", str(gs._TIMEOUT_MAX)),
+            ("0", "-0.0", "-1", "nan", "inf", "-inf", "1e308", "1e309",
+             str(threading.TIMEOUT_MAX), str(gs._TIMEOUT_MAX + 1), "abc", ""),
+            f"a number above 0 and at most {gs._TIMEOUT_MAX}")
+
+    def test_a_cap_has_no_ceiling_and_starts_at_one(self):
+        self.assertRange(
+            {"GIT_BODY_MAX": 16 * 1024 * 1024, "GIT_PUSH_BODY_MAX": 100 * 1024 * 1024,
+             "GIT_CONCURRENCY_MAX": 8, "GIT_PUSH_CONCURRENCY_MAX": 4},
+            ("1", str(2**70)), ("0", "-1", "1.5", "abc", ""),
+            "a whole number from 1 up")
+
+    def test_a_subprocess_can_wait_the_longest_timeout(self):
+        # Pipes on both outputs, as push._git has them: without, no poll(2) is reached.
+        proc = subprocess.Popen([sys.executable, "-c", "pass"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        self.assertEqual(proc.communicate(timeout=gs._TIMEOUT_MAX), (b"", b""))
 
     def test_the_timeouts_outlast_the_holds_they_wait_on(self):
         # The control plane holds an advertisement up to CONTROL_HOLD_TIMEOUT (120 s);

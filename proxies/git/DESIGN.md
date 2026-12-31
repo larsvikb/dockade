@@ -108,7 +108,9 @@ repo does not exist, or is private and no token is configured for its owner.
   the dropped capabilities and the token's own choice of repos.
 - **A throwaway clone per push, over a mirror.** The clone borrows the mirror's objects,
   so a refused push leaves nothing behind and no refresh collides with a held push. The
-  mirror's own git maintenance is off, since it could remove what a clone borrows.
+  mirror's own git maintenance is off, since it could remove what a clone borrows. It
+  holds SHA-1 objects, so a push to a SHA-256 repo is not supported: the refresh refuses
+  it, before any question on `POST /git/push`. Fetches pass through and are not affected.
 - **The hook asks GitHub, not the mirror,** for the branch's value and the default
   branch, just before it asks the control plane; the lease on the old SHA covers the
   wait after that. So a stale mirror can fail a push and never widen one. That is also what

@@ -141,6 +141,9 @@ def _upstream_why(cfg: Config, owner: str, ran: Ran, timeout: float) -> str:
     elif "could not read Username" in said:
         said = (f"the repo does not exist, or it is private and {owner}.read, in the git "
                 f"secrets directory, is missing or does not reach it")
+    elif "mismatched algorithms: client sha1; server sha256" in said:
+        return ("a push to a SHA-256 repo is not supported, as the service's push mirror "
+                "holds SHA-1 objects only; fetches from it work")
     return f"{host} could not be read: {said}"
 
 

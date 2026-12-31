@@ -723,12 +723,13 @@ until the sandbox is relaunched.
 - **Each push waits on its own card,** showing the branch, the old and new SHA, whether
   it is a force, the commits and the diffstat, and answered for that push alone, unless
   a push rule covers it. No repo rule and no lease allows one. `main`, the default
-  branch, tags and deletions are refused with no card. An allowed push lands even if the
-  agent's command has ended meanwhile, and how it ended is in the record under the
-  card's id. A push needs the repo's fetch allowed too, so a first one can wait on three
-  cards, the two above and then its own: write the repo rule and the `github.com` rule
-  ahead. An allow-once for `github.com` can raise another card after you allowed the
-  push, and unanswered, the push fails.
+  branch, tags and deletions are refused with no card. So is any push to a SHA-256 repo,
+  which is not supported (the push mirror is SHA-1), though fetches from one work. An
+  allowed push lands even if the agent's command has ended meanwhile, and how it ended
+  is in the record under the card's id. A push needs the repo's fetch allowed too, so a
+  first one can wait on three cards, the two above and then its own: write the repo rule
+  and the `github.com` rule ahead. An allow-once for `github.com` can raise another card
+  after you allowed the push, and unanswered, the push fails.
 - **A push rule lets new task branches through with no push card.** Add one on the
   approval page's Policy tab, for one exact repo and one client class. It covers a push
   from that class that creates a new `task-…` branch there, whichever sandbox of the

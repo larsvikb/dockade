@@ -1160,7 +1160,10 @@ host-bind-mounted workspace. Dependencies: pull-through cache.
   a fetch that steps around it, and every fetch from a governed sandbox launched with
   no git service, meets the egress proxy, where no GitHub host is allowed for the
   agent's class: each is held like any unknown host, and so is a WebFetch of a GitHub
-  page, a raw file, a release download or a `github:` npm dependency. GitHub's hosts
+  page, a raw file, a release download or a `github:` npm dependency (except in
+  `antigravity-sandbox`, where `--no-proxy github.com` causes direct `github.com` — and,
+  in suffix-matching clients, `*.github.com` — requests to fail locally at DNS/iptables
+  unless overridden, still failing closed). GitHub's hosts
   serve any repo's contents without naming the repo to a rule, so allowing one would be
   a way past the per-repo card. A standalone sandbox reaches no GitHub at all: it has no
   service, no hold and no audit, so its human fetches on the host. A push token is a
@@ -2996,7 +2999,9 @@ which refuses a private address. A push follows the same rewrite, with no
 it has no route to the service. The rewrite is mistake-prevention, not a boundary:
 `GitHub.com`, `git -c`, `GIT_CONFIG_NOSYSTEM` or a repo's own config steps around it
 and leaves the fetch to the egress proxy's rules for the agent's class, where no
-GitHub host is allowed, so it is held and fails closed. Two consequences follow for
+GitHub host is allowed, so it is held and fails closed (except in `antigravity-sandbox`,
+where `--no-proxy github.com` causes a rewrite-skipped or service-less fetch to fail
+locally at DNS/iptables unless overridden, still failing closed). Two consequences follow for
 every governed sandbox. A fetch into `/workspace` moves the
 host checkout's `refs/remotes` at once. And Claude Code's own fetch of the default
 branch when it creates a worktree now reaches the service: on a repo not yet allowed

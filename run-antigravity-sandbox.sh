@@ -103,7 +103,14 @@ sc_refuse_dual_homed "$SANDBOX_NET"
 # Governed egress and the tool gateway: see sandbox-lib.sh. The model host is where
 # agy's inference goes (NOTES.md, "agy behind dockade's proxy, measured before its
 # tier"); boundary-check.sh asserts it answers through the proxy.
-sc_governed_egress "$SANDBOX_NET" daily-cloudcode-pa.googleapis.com
+#
+# --no-proxy github.com keeps agy's own startup CONNECT github.com:443 off the egress
+# proxy (same NOTES.md section), silencing recurring cards without a class-`sandbox`
+# block rule that would affect Claude sandboxes too. This is noise reduction, not
+# containment (sandbox-net is internal and iptables still drops direct outbound
+# traffic); git-service rewrites via /etc/gitconfig are unaffected, and *.github.com
+# matches too in suffix-matching clients (curl, git, wget, urllib, Go, Node 24 fetch).
+sc_governed_egress "$SANDBOX_NET" --no-proxy github.com daily-cloudcode-pa.googleapis.com
 
 sc_alloc_container_name "${SANDBOX_NAME:-antigravity-sandbox}"
 sc_git_identity

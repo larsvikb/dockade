@@ -120,18 +120,35 @@ agy-yolo              # agy --dangerously-skip-permissions — a conscious opt-i
 
   `github.com` is a separate case. In a repo with a github.com remote, agy itself
   connects to it when a conversation or a subagent starts, a card nobody asked for. It
-  does not go through git, so the git service's rewrite misses it and it is held as
-  class `sandbox`. Refusing it did no harm in short runs on agy 1.6.4; longer
-  sessions and other features were not tested (NOTES.md, "agy behind dockade's proxy,
-  measured before its tier"). To stop the cards, you can add a `block` rule for
-  `github.com`, with no leading dot, for class `sandbox` in the approval page's rules
-  view. It refuses without a card and wins over any allow rule or lease of that class.
-  - *Unaffected:* fetches and pushes through the git service, whose upstream is class
-    `git`, and subdomains such as `api.github.com`, which `.github.com` would block too.
-  - *The cost:* Claude and agy sandboxes share class `sandbox`, so in both it also
-    refuses github.com pages, release downloads and any git fetch or clone that does not
-    go through the git service, as in a sandbox launched while it was down. Without the
-    rule these are held for your approval.
+  does not go through git, so the git service's rewrite misses it. By default,
+  `run-antigravity-sandbox.sh` passes `--no-proxy github.com` to `sc_governed_egress`,
+  adding `github.com` to `NO_PROXY` / `no_proxy` for the Antigravity tier alone, so
+  agy's startup `CONNECT github.com:443` fails locally at DNS/iptables without raising a
+  card. Refusing it did no harm in short runs on agy 1.6.4; longer sessions and other
+  features were not tested (NOTES.md, "agy behind dockade's proxy, measured before its
+  tier"). This is noise reduction, not containment: `sandbox-net` and the firewall still
+  drop direct outbound traffic.
+  - *Unaffected:* fetches and pushes through the git service (whose `/etc/gitconfig`
+    rewrite hits the service directly and whose upstream is class `git`),
+    `raw.githubusercontent.com` / `objects.githubusercontent.com`, and Claude
+    sandboxes (whose `NO_PROXY` / `no_proxy` are unchanged).
+  - *The cost:* Go's `httpproxy` requires a bare `github.com` entry (a leading dot
+    excludes the apex in Go), so suffix-matching clients (`curl`, `git`, `wget`,
+    Python's `urllib`, Go, Node 24's `fetch`) also bypass the proxy for `*.github.com`
+    (such as `api.github.com`), failing at DNS with no card or audit row; Node 24's
+    `http`/`https` modules still proxy `*.github.com`. For an intentional proxied request
+    from the Antigravity tier, pass `curl --noproxy ''`, or run one external command
+    with `env -u NO_PROXY -u no_proxy` (which drops local and service exemptions too, so
+    never use it for `localhost` or the git service).
+  - *Optional `block` rule:* if you also want the proxy to refuse bypassed or
+    overridden direct `github.com` requests without a card, you can add a `block` rule
+    for `github.com`, with no leading dot, for class `sandbox` in the approval page's
+    rules view. It refuses without a card and wins over any allow rule or lease of that
+    class, without touching class `git` or subdomains such as `api.github.com` (which
+    `.github.com` would block too). Because Claude and agy share class `sandbox`, it
+    also refuses github.com pages, release downloads, and any git fetch or clone that
+    does not go through the git service in Claude sandboxes; without the rule those are
+    held for your approval there.
 - **Which account.** Everything agy sends, the workspace, `/refs` and gateway results
   included, goes to Google under the terms of the account you sign in with, and a
   personal account's terms may let Google use and review it. dockade checks nothing
@@ -669,7 +686,9 @@ is pointed at it: its boot rewrites every `https://github.com/`, `git@github.com
 `ssh://git@github.com/` remote to the service in `/etc/gitconfig`, so `git fetch` on an
 SSH-remote checkout works there. The rewrite is a convenience, not the boundary: a
 fetch that steps around it is held by the proxy like any unknown host, unless a rule or
-lease for class `sandbox` decides it. A service started after the sandbox goes unused
+lease for class `sandbox` decides it (in `antigravity-sandbox`, `NO_PROXY` bypasses
+`github.com` by default, so a rewrite-skipped or service-less fetch fails locally at
+DNS instead unless overridden — still failing closed). A service started after the sandbox goes unused
 until the sandbox is relaunched.
 
 - **Allow your own repos ahead** with a repo rule. Claude Code fetches the default

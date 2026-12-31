@@ -25,16 +25,24 @@ gitignored directories such as ``models/`` and ``.claude/worktrees/``, whole cop
 of the repo inside the checkout. Its untracked-module check takes its directories
 from ``PYFILES`` itself, each listed module's own, so a directory added there is
 covered with no second list to edit; a file named there rather than globbed fails it.
+
+``WarningFlagsTests`` runs the ``-W`` flags of ``make test`` and ``make
+test-egress-addon`` on a module that warns: a DeprecationWarning is printed and does not
+fail the run, and a ResourceWarning stays hidden.
 """
 from __future__ import annotations
 
 import ast
 import os
+import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
@@ -248,6 +256,96 @@ class TrackedModulesTests(unittest.TestCase):
             self._repo(tmp, git, ["comp/kept.py", "comp/gone.py", "tests/test_x.py"])
             (Path(tmp) / "comp/gone.py").unlink()
             self.assertEqual(tracked_modules(git, Path(tmp)), {"comp/kept.py"})
+
+
+def unittest_flags(makefile: str, target: str) -> list[str]:
+    """The interpreter flags of the one ``python3 ... -m unittest`` line in ``target``."""
+    recipe = re.search(rf"^{re.escape(target)}:.*\n((?:\t.*\n)+)", makefile, re.MULTILINE)
+    if recipe is None:
+        raise AssertionError(f"Makefile: no {target} target with a recipe")
+    runs = re.findall(r"^\t *python3 (.*)-m unittest ", recipe.group(1), re.MULTILINE)
+    if len(runs) != 1:
+        raise AssertionError(f"Makefile: expected one line of {target} to start with "
+                             f"python3 and run -m unittest, found {len(runs)}")
+    return shlex.split(runs[0])
+
+
+class WarningFlagsTests(unittest.TestCase):
+    """What the test targets' ``-W`` flags print, run rather than read."""
+
+    TARGETS = ("test", "test-egress-addon")
+    # Imported by name: Python's own filters already print a deprecation in __main__.
+    MODULE = """\
+import unittest
+import warnings
+
+class T(unittest.TestCase):
+    def test_warns(self):
+        warnings.warn("old api", DeprecationWarning)
+        warnings.warn("left open", ResourceWarning)
+"""
+    DEPRECATION = "DeprecationWarning: old api"
+    RESOURCE = "ResourceWarning: left open"
+
+    def stderr(self, flags: list[str], **extra: str) -> str:
+        """What a passing run of ``MODULE`` under ``flags`` prints, with no inherited
+        variable that adds a warning filter of its own."""
+        env = {k: v for k, v in _env().items()
+               if k not in ("PYTHONWARNINGS", "PYTHONDEVMODE")} | extra
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "test_warns.py").write_text(self.MODULE, encoding="utf-8")
+            run = subprocess.run(  # noqa: S603 (this interpreter, flags from the repo's Makefile)
+                [sys.executable, "-B", *flags, "-m", "unittest", "test_warns"],
+                cwd=tmp, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=60, check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stderr
+
+    def test_a_deprecation_is_printed_and_an_unclosed_resource_is_not(self):
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        for target in self.TARGETS:
+            flags = unittest_flags(makefile, target)
+            with self.subTest(target, PYTHONWARNINGS=None):
+                printed = self.stderr(flags)
+                self.assertIn(self.DEPRECATION, printed)
+                self.assertNotIn(self.RESOURCE, printed)
+            # Python's own filters hide a ResourceWarning too, so only here does the
+            # ignore flag do the hiding.
+            with self.subTest(target, PYTHONWARNINGS="default"):
+                self.assertNotIn(self.RESOURCE, self.stderr(flags, PYTHONWARNINGS="default"))
+
+    def test_the_check_above_can_fail(self):
+        printed = self.stderr([])
+        self.assertIn(self.DEPRECATION, printed)
+        self.assertIn(self.RESOURCE, printed)
+        # Any -W stops unittest's own filter, so here the variable is what prints it.
+        deprecations = ["-W", "default::DeprecationWarning"]
+        self.assertIn(self.RESOURCE, self.stderr(deprecations, PYTHONWARNINGS="default"))
+        with self.assertRaises(self.failureException):
+            self.stderr(["-W", "error::DeprecationWarning"])
+
+    def test_the_caller_s_warning_settings_do_not_reach_the_run(self):
+        for name, value in (("PYTHONWARNINGS", "default"), ("PYTHONDEVMODE", "1")):
+            with self.subTest(name), mock.patch.dict(os.environ, {name: value}):
+                printed = self.stderr(["-W", "ignore::ResourceWarning"])
+                self.assertNotIn(self.DEPRECATION, printed)
+
+    def test_flags_are_read_from_the_named_target_alone(self):
+        makefile = ("pre-test:\n\tpython3 -W b -m unittest x\n\n"
+                    "test-more:\n\tpython3 -m unittest -v x\n\n"
+                    "test: ## Run\n\t# python3 -W no -m unittest x\n\tA=1 \\\n"
+                    "\t  python3 -W a -m unittest discover\n")
+        self.assertEqual(unittest_flags(makefile, "test"), ["-W", "a"])
+        self.assertEqual(unittest_flags(makefile, "test-more"), [])
+
+    def test_a_missing_target_or_not_one_run_fails(self):
+        run = "\tpython3 -W a -m unittest x\n"
+        for makefile, why in (("other:\n" + run, "no test target"),
+                              ("test:\n\nother:\n" + run, "no test target"),
+                              ("test:\n\ttrue\n\nother:\n" + run, "found 0"),
+                              ("test:\n" + run + run, "found 2")):
+            with self.subTest(makefile), self.assertRaisesRegex(AssertionError, why):
+                unittest_flags(makefile, "test")
 
 
 GUARD = 'if __name__ == "__main__":\n    unittest.main()\n'

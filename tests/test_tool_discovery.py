@@ -3095,6 +3095,44 @@ class PushInventoryReplyTests(unittest.TestCase):
             self.assertEqual(discovery.push_inventory(RESULTS),
                              "tool-gateway: inventory refused — x")
 
+    def _pushed_to(self, code: int, phrase: str, body) -> tuple[str, str]:
+        """What a push answered with an error status returns, and the control plane's
+        URL. ``body`` is the reply's bytes, or what reading them raises."""
+        discovery = load_discovery()
+        fp = io.BytesIO(body if isinstance(body, bytes) else b"")
+        if not isinstance(body, bytes):
+            fp = mock.Mock(wraps=fp, read=mock.Mock(side_effect=body))
+        error = urllib.error.HTTPError(
+            f"{discovery.CONTROL_URL}/tool/inventory", code, phrase, {}, fp)
+        self.addCleanup(error.close)
+        with control_plane_answering(discovery, on_open=error):
+            return discovery.push_inventory(RESULTS), discovery.CONTROL_URL
+
+    def test_an_error_status_with_a_detail_is_the_refusal(self):
+        # The second is the body cap's shape, which carries no `ok`.
+        for code, phrase, body in (
+                (400, "Bad Request", b'{"ok": false, "detail": "x"}'),
+                (413, "Content Too Large", b'{"detail": "x"}')):
+            with self.subTest(code):
+                failure, _ = self._pushed_to(code, phrase, body)
+                self.assertEqual(failure, "tool-gateway: inventory refused — x")
+
+    def test_an_error_status_without_a_readable_detail_names_the_status(self):
+        for name, body in {
+                "empty": b"",
+                "plain text": b"Internal Server Error",
+                "array": b'["detail"]',
+                "no detail": b'{"ok": false}',
+                "empty detail": b'{"ok": false, "detail": ""}',
+                "claims ok": b'{"ok": true}',
+                "too deep": TOO_DEEP,
+                "reset while reading": ConnectionResetError("reset"),
+                "cut short": http.client.IncompleteRead(b"par", 10)}.items():
+            with self.subTest(name):
+                failure, url = self._pushed_to(500, "Internal Server Error", body)
+                self.assertEqual(failure, f"tool-gateway: inventory not accepted by {url} "
+                                          f"— HTTP Error 500: Internal Server Error")
+
     def test_an_empty_reply_is_a_refusal_with_no_reason(self):
         # An empty body reads as `{}`, not as a body that will not parse.
         discovery = load_discovery()

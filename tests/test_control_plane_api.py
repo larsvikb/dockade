@@ -1269,7 +1269,7 @@ class HealthProbeTests(unittest.TestCase):
     on two numbers in different files agreeing."""
 
     def test_healthz_is_answered_on_the_event_loop(self):
-        self.assertTrue(asyncio.iscoroutinefunction(cp.healthz))
+        self.assertTrue(inspect.iscoroutinefunction(cp.healthz))
 
     def test_every_listener_serves_the_same_probe(self):
         # One function, every app: the split is about which ROUTES each listener
@@ -13924,7 +13924,7 @@ class GitAuthorizeRouteTests(_CPTestCase):
     audits = True
 
     def test_route_is_sync(self):
-        self.assertFalse(asyncio.iscoroutinefunction(cp.api_git.git_authorize))
+        self.assertFalse(inspect.iscoroutinefunction(cp.api_git.git_authorize))
 
     def test_passes_fields_and_returns_answer_unchanged(self):
         cases = (
@@ -17592,7 +17592,7 @@ class PushRouteTests(_PushCase):
 
     def test_the_handler_is_sync(self):
         # A held push blocks its worker; an async handler would block every listener.
-        self.assertFalse(asyncio.iscoroutinefunction(cp.api_git.git_push))
+        self.assertFalse(inspect.iscoroutinefunction(cp.api_git.git_push))
 
     def test_every_request_field_is_typed_object_and_may_be_absent(self):
         # The pydantic stub validates nothing, so a stricter model would pass every

@@ -104,6 +104,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import inspect
 import ipaddress
 import json
 import logging
@@ -1050,7 +1051,7 @@ def _fail_closed(stage: str, refuse):
                        reason=f"addon error, fail-closed "
                               f"({type(exc).__name__}: {exc})")
 
-        if asyncio.iscoroutinefunction(hook):
+        if inspect.iscoroutinefunction(hook):
             async def guarded(obj):
                 try:
                     await hook(obj)

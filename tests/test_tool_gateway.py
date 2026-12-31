@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import gc
 import hashlib
+import inspect
 import io
 import ipaddress
 import itertools
@@ -634,7 +635,7 @@ class HealthProbeTests(unittest.TestCase):
 
     def test_healthz_is_answered_on_the_event_loop(self):
         gateway = load_tool_gateway(GOOD)
-        self.assertTrue(asyncio.iscoroutinefunction(gateway.healthz))
+        self.assertTrue(inspect.iscoroutinefunction(gateway.healthz))
 
     def test_healthz_still_answers_ok(self):
         gateway = load_tool_gateway(GOOD)

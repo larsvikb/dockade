@@ -1282,6 +1282,28 @@ class ResolveAfterAllowTests(unittest.TestCase):
         self.assertEqual(addon._conn_authority["ok"], "ok.example")
         resolved.assert_called_once()
 
+    def test_the_lookup_runs_off_the_event_loop(self):
+        # Inline, one slow lookup would stall every connection the proxy carries.
+        def resolve(*_args):
+            resolved_on.append(threading.get_ident())
+            return self.PUBLIC
+
+        async def on_loop(hook, flow):
+            await hook(flow)
+            return threading.get_ident()
+
+        for hook, flow in (
+                (addon.http_connect, _connect_flow("ok.example")),
+                (addon.request, _http_flow("ok.example", "ok.example",
+                                           scheme="http", port=80))):
+            with self.subTest(hook=hook.__name__):
+                resolved_on = []
+                with self._resolver(side_effect=resolve), self._policy("allow"):
+                    loop_thread = run(on_loop(hook, flow))
+                self.assertIsNone(flow.response)
+                self.assertEqual(len(resolved_on), 1)
+                self.assertNotEqual(resolved_on[0], loop_thread)
+
     def test_an_allowed_name_that_resolves_into_control_net_is_still_refused(self):
         flow = _connect_flow("rebind.example.com", cid="rb")
         with self._resolver(return_value=self.REBOUND), self._policy("allow"), \
@@ -1361,15 +1383,20 @@ def inherited_proxy(port: int):
 
 
 def answering_on_loopback(test: unittest.TestCase, reply: bytes,
-                          status: int = 200) -> tuple[int, list]:
+                          status: int = 200,
+                          hold: threading.Event | None = None) -> tuple[int, list]:
     """An HTTP server on loopback answering every request ``status`` with ``reply``, and
-    the list it records each request line in."""
+    the list it records each request line in. Given ``hold``, it records the request and
+    stays silent until the event is set, then closes the connection unanswered."""
     seen: list[str] = []
 
     class Answer(http.server.BaseHTTPRequestHandler):
         def _answer(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             seen.append(self.requestline)
+            if hold is not None:
+                hold.wait(30)
+                return
             self.send_response(status)
             self.send_header("Content-Length", str(len(reply)))
             self.end_headers()
@@ -1384,6 +1411,9 @@ def answering_on_loopback(test: unittest.TestCase, reply: bytes,
     test.addCleanup(server.server_close)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     test.addCleanup(server.shutdown)
+    if hold is not None:
+        # Last, so it runs first: ``shutdown`` waits for the handler.
+        test.addCleanup(hold.set)
     return server.server_address[1], seen
 
 
@@ -1400,6 +1430,22 @@ class PostAuthorizeTests(unittest.TestCase):
         self.assertEqual(proxy_seen, [])
         self.assertEqual(control_seen, ["POST /authorize HTTP/1.1"])
         self.assertEqual(answer, reply)
+
+    def test_a_silent_control_plane_is_a_refusal_once_the_timeout_passes(self):
+        port, seen = answering_on_loopback(self, b"", hold=threading.Event())
+
+        async def scenario():
+            return await asyncio.wait_for(
+                addon._authorize("example.com", stage="connect"), 2)
+
+        with mock.patch.object(addon, "AUTHORIZE_URL",
+                               f"http://127.0.0.1:{port}/authorize"), \
+             mock.patch.object(addon, "CONTROL_TIMEOUT", 0.2):
+            verdict = run(scenario())
+        self.assertEqual(seen, ["POST /authorize HTTP/1.1"])
+        self.assertEqual((verdict.allowed, verdict.central, verdict.refusal),
+                         (False, False, "unavailable"))
+        self.assertIn("timed out", verdict.reason.lower())
 
 
 class ControlPlaneStatusTests(unittest.TestCase):

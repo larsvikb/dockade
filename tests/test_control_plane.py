@@ -2513,7 +2513,7 @@ class DuplicateGroupingTests(_HoldRegistryTestCase):
         self._caps()
         first = self._reserve("a")
         self.assertEqual(self._reserve("b").deadline, first.deadline)
-        self.assertAlmostEqual(first.deadline - time.time(), cp.holds.HOLD_TIMEOUT, delta=5)
+        self.assertAlmostEqual(first.deadline - time.monotonic(), cp.holds.HOLD_TIMEOUT, delta=5)
 
     def test_a_refusal_reserves_nothing(self):
         self._caps(cards=1)

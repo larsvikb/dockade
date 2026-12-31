@@ -312,6 +312,56 @@ def _without_comments(ddl):
     return re.sub(r"(?m)^[ \t]*--.*\n", "", ddl)
 
 
+class _SteppedClock:
+    """Stands in for ``time`` in the modules that hold requests: a wall clock a test
+    can step, and a steady one that only ``pass_time`` moves."""
+
+    def __init__(self):
+        self.wall, self.steady = 1_800_000_000.0, 5_000.0
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.steady
+
+    def pass_time(self, seconds, wall_step):
+        """``seconds`` go by, and the wall clock is set off by ``wall_step`` besides."""
+        self.steady += seconds
+        self.wall += seconds + wall_step
+
+
+@contextlib.contextmanager
+def _clocked_holds(on_first_wait=lambda: None):
+    """Holds of 120 s on a ``_SteppedClock``, whose waits return at once, unanswered:
+    yields the clock and the timeouts waited, in the order the waits began.
+    ``on_first_wait`` runs inside the first, where a joiner can be sent in while the
+    card is still open. Only the holding modules' names are replaced, so a poll or a
+    thread elsewhere keeps the real clock and events."""
+    clock, waits = _SteppedClock(), []
+
+    class Event(threading.Event):
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) == 1:
+                on_first_wait()
+            return False
+
+    with contextlib.ExitStack() as patches:
+        for module in (cp.holds, cp.api_authorize):
+            patches.enter_context(mock.patch.object(module, "time", clock))
+            patches.enter_context(mock.patch.object(
+                module, "threading", types.SimpleNamespace(Event=Event)))
+        patches.enter_context(mock.patch.object(cp.holds, "HOLD_TIMEOUT", 120.0))
+        yield clock, waits
+
+
+#: What happens to the clocks under a waiting card of ``_clocked_holds``: the seconds
+#: that go by, the wall clock's step besides, and what is then left to wait. The last
+#: is a card past its deadline that no waiter has expired yet.
+CLOCK_CASES = ((5.0, -60.0, 115.0), (5.0, 60.0, 115.0), (125.0, 0.0, 0.0))
+
+
 class _CPTestCase(unittest.TestCase):
     """Fresh schema + empty tables per test, and ``_audit`` muted by default — it
     prints the ``make logs-cp`` live feed to stdout, which is noise for a test about
@@ -578,6 +628,26 @@ class DuplicateHoldTests(_CPTestCase):
             statuses = [r[0] for r in conn.execute(
                 "SELECT status FROM approvals").fetchall()]
         self.assertEqual(statuses, ["expired"])
+
+    def test_a_wait_runs_to_the_cards_deadline_whatever_the_wall_clock_does(self):
+        for passed, step, left in CLOCK_CASES:
+            with self.subTest(passed=passed, step=step):
+                _clear_all()
+
+                def join(passed=passed, step=step):
+                    clock.pass_time(passed, step)
+                    cp.api_authorize.authorize(_auth_req("step.example"))
+
+                with _clocked_holds(join) as (clock, waits):
+                    opened = clock.wall
+                    cp.api_authorize.authorize(_auth_req("step.example"))
+                self.assertEqual(waits, [120.0, left])
+                with cp.store._connect() as conn:
+                    rows = conn.execute(
+                        "SELECT status, ts, resolved_at FROM approvals").fetchall()
+                # The row's own times are the operator's, so they follow the wall clock.
+                self.assertEqual([tuple(r) for r in rows],
+                                 [("expired", opened, opened + passed + step)])
 
     def test_every_joined_request_is_audited_on_its_own_terms(self):
         # Grouping is a concept of the screen and the worker pool, never of the
@@ -15958,6 +16028,23 @@ class RepoHoldTests(_RepoHoldCase):
         self.assertEqual([r["kind"] for r in self._audit()], ["hold", "deny"])
         self.assertEqual(cp.holds._PENDING_EVENTS, {})
 
+    def test_a_wait_runs_to_the_cards_deadline_whatever_the_wall_clock_does(self):
+        for passed, step, left in CLOCK_CASES:
+            with self.subTest(passed=passed, step=step):
+                _clear_all()
+
+                def join(passed=passed, step=step):
+                    clock.pass_time(passed, step)
+                    self._fetch()
+
+                with _clocked_holds(join) as (clock, waits):
+                    opened = clock.wall
+                    self._fetch()
+                self.assertEqual(waits, [120.0, left])
+                [row] = _repo_rows_by_ts()
+                self.assertEqual((row["status"], row["ts"], row["resolved_at"]),
+                                 ("expired", opened, opened + passed + step))
+
     def _assert_retired(self):
         [row] = _repo_rows_by_ts()
         self.assertEqual(row["status"], "expired")
@@ -16884,6 +16971,27 @@ class PushHoldTests(_PushCase):
         with mock.patch.object(cp.holds, "_release_hold"):
             self._ask()
         self.assertEqual(cp.holds._GROUPS, {})
+
+    def test_a_wait_runs_to_the_cards_deadline_whatever_the_wall_clock_does(self):
+        # Nothing joins a push, so the step comes between its own reservation and wait.
+        reserve = cp.holds._reserve_hold
+        for passed, step, left in CLOCK_CASES:
+            with self.subTest(passed=passed, step=step):
+                _clear_all()
+
+                def reserve_then_step(*args, passed=passed, step=step, **kw):
+                    slot = reserve(*args, **kw)
+                    clock.pass_time(passed, step)
+                    return slot
+
+                with _clocked_holds() as (clock, waits), \
+                        mock.patch.object(cp.holds, "_reserve_hold", reserve_then_step):
+                    self._ask()
+                    now = clock.wall
+                self.assertEqual(waits, [left])
+                [row] = _push_rows()
+                self.assertEqual((row["status"], row["ts"], row["resolved_at"]),
+                                 ("expired", now, now))
 
     def _assert_retired(self):
         [row] = _push_rows()

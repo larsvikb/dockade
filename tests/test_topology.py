@@ -3316,16 +3316,25 @@ class AuthorizePoolCoversHoldCapsTests(unittest.TestCase):
             f"authorize pool — raise AUTHORIZE_WORKERS or lower CONTROL_MAX_WAITERS")
 
 
-class LongUrlFitsTheAuthorizeBodyCapTests(unittest.TestCase):
-    """The longest URL the egress proxy sends must fit the control plane's body cap.
+def _addon_limit(name: str) -> int:
+    """A limit the egress addon sets as a plain number, read as text."""
+    m = re.search(rf"^{name} = (\d+)$", ADDON, re.MULTILINE)
+    if not m:
+        raise AssertionError(f"no {name} in proxies/egress/addon.py that this can read")
+    return int(m[1])
 
-    ``REQUEST_URL_MAX`` is in the proxy's image and the cap in the control plane's, so
-    neither can check the other. Past the cap the answer is a 413, and a request policy
-    would have decided is refused for the length of its URL."""
+
+class LongUrlFitsTheAuthorizeBodyCapTests(unittest.TestCase):
+    """The longest URL and method the egress proxy sends must fit the control plane's
+    body cap together.
+
+    ``REQUEST_URL_MAX`` and ``REQUEST_METHOD_MAX`` are in the proxy's image and the cap in
+    the control plane's, so neither can check the other. Past the cap the answer is a 413,
+    and a request policy would have decided is refused for the length of its fields."""
 
     #: The most bytes one character takes in the JSON body: an escaped surrogate pair.
     BYTES_PER_CHARACTER = 12
-    #: Room for every other field, the cut's marker and the JSON around them.
+    #: Room for every other field, the cuts' markers and the JSON around them.
     OTHER_FIELDS = 8 * 1024
 
     def _cap(self) -> int:
@@ -3339,11 +3348,51 @@ class LongUrlFitsTheAuthorizeBodyCapTests(unittest.TestCase):
         self.assertIsNotNone(m, "no default for the cap in control-plane/app.py")
         return int(m[1])
 
-    def test_the_longest_url_sent_fits_the_cap(self):
-        m = re.search(r"^REQUEST_URL_MAX = (\d+)$", ADDON, re.MULTILINE)
-        self.assertIsNotNone(m, "no REQUEST_URL_MAX in proxies/egress/addon.py")
-        self.assertLessEqual(int(m[1]) * self.BYTES_PER_CHARACTER + self.OTHER_FIELDS,
+    def test_the_longest_url_and_method_sent_fit_the_cap(self):
+        characters = _addon_limit("REQUEST_URL_MAX") + _addon_limit("REQUEST_METHOD_MAX")
+        self.assertLessEqual(characters * self.BYTES_PER_CHARACTER + self.OTHER_FIELDS,
                              self._cap())
+
+
+class AuditLineFitsTheDrainBlockTests(unittest.TestCase):
+    """The longest decision line the egress proxy writes must fit the block the control
+    plane's ingest reads.
+
+    ``AUDIT_FIELD_MAX`` is in the proxy's image and the block in the control plane's, so
+    neither can check the other. A line longer than the block is skipped, and a decision
+    the proxy made alone is then missing from the central audit."""
+
+    #: The string fields of the widest decision line, ``request``'s: decision, stage,
+    #: proto, host, client, method, url and reason.
+    STRING_FIELDS = 8
+    #: Room for the cuts' markers, the keys, the other fields and the newline.
+    REST_OF_THE_LINE = 4 * 1024
+
+    def _block(self) -> int:
+        override = _environment_of("control-plane").get("CONTROL_AUDIT_DRAIN_BLOCK")
+        if override is not None:
+            self.assertRegex(override, r"^[0-9]+$", "compose sets the block in a form this "
+                             "cannot compare: inline the value or teach this the form")
+            return int(override)
+        source = (ROOT / "control-plane" / "ingest.py").read_text()
+        m = re.search(r'"CONTROL_AUDIT_DRAIN_BLOCK",\s*"(\d+)"', source)
+        self.assertIsNotNone(m, "no default for the block in control-plane/ingest.py")
+        return int(m[1])
+
+    def test_the_longest_decision_line_fits_the_block(self):
+        fields = (self.STRING_FIELDS * _addon_limit("AUDIT_FIELD_MAX")
+                  * LongUrlFitsTheAuthorizeBodyCapTests.BYTES_PER_CHARACTER)
+        self.assertLessEqual(fields + self.REST_OF_THE_LINE, self._block())
+
+    def test_a_block_compose_sets_is_the_one_compared(self):
+        name = "CONTROL_AUDIT_DRAIN_BLOCK"
+        with mock.patch(f"{__name__}._environment_of", return_value={name: "65536"}):
+            self.assertEqual(self._block(), 65536)
+        for value in ("${X:-65536}", "-65536", "65536 "):
+            with self.subTest(value=value), \
+                 mock.patch(f"{__name__}._environment_of", return_value={name: value}), \
+                 self.assertRaisesRegex(AssertionError, "in a form this cannot compare"):
+                self._block()
 
 
 REGISTRY = ROOT / "task-registry"

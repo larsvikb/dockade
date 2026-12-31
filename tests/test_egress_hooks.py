@@ -869,34 +869,123 @@ class RequestTests(unittest.TestCase):
         posted.assert_not_called()
 
 
-class LongUrlTests(unittest.TestCase):
-    """The ``url`` ``request`` asks about is cut to ``REQUEST_URL_MAX`` and marked; the
-    local audit line keeps the whole."""
+def _marked(value, limit):
+    return f"{value[:limit]}… [cut by the egress proxy, {len(value)} characters in all]"
 
-    def _asked_and_audited(self, url):
-        flow = _http_flow("allowed.com", "allowed.com", scheme="http", port=80)
-        flow.request.pretty_url = url
+
+class LongFieldTests(unittest.TestCase):
+    """A request's long fields are cut and marked in what the proxy sends and in the
+    line it writes: the URL and method in the ``/authorize`` payload, and every string
+    field in the audit line, whose length the control plane's ingest bounds."""
+
+    #: ``ingest.DRAIN_BLOCK``'s default: a longer line is skipped.
+    #: ``AuditLineFitsTheDrainBlockTests`` holds the limits themselves to it.
+    DRAIN_BLOCK = 1024 * 1024
+    ASTRAL = "\U0001f600"               # 12 bytes as JSON escapes it
+
+    def _written(self):
+        """Capture the audit lines written meanwhile, for ``_row``."""
+        return self.assertLogs(addon.audit_logger, logging.INFO)
+
+    def _row(self, written):
+        """The one line written, parsed, once it is known to fit the ingest's block."""
+        self.assertEqual(len(written.records), 1)
+        line = written.records[0].getMessage()
+        self.assertLess(len(line.encode()) + 1, self.DRAIN_BLOCK)
+        return json.loads(line)
+
+    def _request(self, host="allowed.com", **request):
+        """Run ``request`` over a plain-HTTP flow with these request attributes, and
+        return the flow, the payloads sent and the audit row."""
+        flow = _http_flow(host, host, scheme="http", port=80)
+        for name, value in request.items():
+            setattr(flow.request, name, value)
         with mock.patch.object(addon.socket, "getaddrinfo",
                                return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]), \
              mock.patch.object(addon, "_post_authorize",
                                return_value={"decision": "allow", "reason": "ok"}) as posted, \
-             mock.patch.object(addon, "_audit") as audited:
+             self._written() as written:
             run(addon.request(flow))
-        posted.assert_called_once()
-        return posted.call_args.args[0]["url"], audited.call_args.kwargs["url"]
+        return flow, [c.args[0] for c in posted.call_args_list], self._row(written)
 
-    def test_a_long_url_is_cut_and_marked_with_its_length(self):
-        url = "http://allowed.com/".ljust(100_000, "x")
-        asked, audited = self._asked_and_audited(url)
-        self.assertEqual(
-            asked, url[:4096] + "… [cut by the egress proxy, 100000 characters in all]")
-        self.assertEqual(audited, url)
+    def test_a_url_is_cut_at_one_limit_in_the_question_and_another_in_the_line(self):
+        for length, asked_whole, audited_whole in (
+                (4096, True, True), (4097, False, True),
+                (8192, False, True), (8193, False, False), (100_000, False, False)):
+            with self.subTest(length=length):
+                url = "http://allowed.com/".ljust(length, "x")
+                _flow, (asked,), row = self._request(pretty_url=url)
+                self.assertEqual(asked["url"], url if asked_whole else _marked(url, 4096))
+                self.assertEqual(row["url"], url if audited_whole else _marked(url, 8192))
 
-    def test_a_url_at_the_limit_is_sent_as_it_is_and_one_past_it_is_cut(self):
-        url = "http://allowed.com/".ljust(4096, "x")
-        self.assertEqual(self._asked_and_audited(url)[0], url)
-        self.assertEqual(self._asked_and_audited(url + "y")[0],
-                         url + "… [cut by the egress proxy, 4097 characters in all]")
+    def test_a_long_method_is_cut_in_the_question(self):
+        for length, whole in ((128, True), (129, False), (8_000_000, False)):
+            with self.subTest(length=length):
+                method = "M" * length
+                _flow, (asked,), _row = self._request(method=method)
+                self.assertEqual(asked["method"], method if whole else _marked(method, 128))
+
+    def test_a_method_or_url_that_is_none_or_absent_is_sent_so(self):
+        _flow, (asked,), _row = self._request(method=None, pretty_url=None)
+        self.assertIsNone(asked["method"])
+        self.assertIsNone(asked["url"])
+        with mock.patch.object(addon, "_post_authorize",
+                               return_value={"decision": "allow", "reason": "ok"}) as posted:
+            run(addon._authorize("allowed.com", stage="connect", client=SANDBOX_PEER))
+        self.assertEqual(posted.call_args.args[0], {
+            "host": "allowed.com", "stage": "connect", "client": SANDBOX_PEER})
+
+    def test_every_string_field_of_a_line_is_cut_and_nothing_else_is(self):
+        whole, long = "w" * 8192, "l" * 8193
+        for name in ("host", "client", "method", "url", "reason", "sni", "authority"):
+            for value, kept in ((whole, whole), (long, _marked(long, 8192))):
+                with self.subTest(field=name, length=len(value)):
+                    with self._written() as written:
+                        addon._audit("deny", **{name: value})
+                    self.assertEqual(self._row(written)[name], kept)
+        others = {"port": 443, "central": False, "method": None,
+                  "http_ports": list(range(9000))}
+        with self._written() as written, \
+             mock.patch.object(addon.time, "time", return_value=1700000000.1234):
+            addon._audit("startup", **others)
+        self.assertEqual(self._row(written),
+                         {"ts": 1700000000.123, "decision": "startup", **others})
+
+    def test_a_line_of_the_widest_characters_fits_the_block(self):
+        # Four such fields whole are over 1 MiB: the block check in ``_row`` can fail.
+        value = self.ASTRAL * 25_000
+        names = ("host", "method", "url", "reason")
+        self.assertGreater(len(json.dumps(dict.fromkeys(names, value))), self.DRAIN_BLOCK)
+        with self._written() as written:
+            addon._audit("deny", stage="http", proto="http", port=80, client=SANDBOX_PEER,
+                         central=False, **dict.fromkeys(names, value))
+        row = self._row(written)
+        for name in names:
+            self.assertEqual(row[name], _marked(value, 8192))
+
+    def test_a_lifeline_allow_with_a_huge_url_leaves_a_line_the_ingest_reads(self):
+        # Allowed locally, so this line is the central audit's only source.
+        url = "http://api.anthropic.com/".ljust(1_100_000, "x")
+        flow, asked, row = self._request("api.anthropic.com", pretty_url=url)
+        self.assertIsNone(flow.response)
+        self.assertEqual(asked, [])
+        self.assertEqual(row["decision"], "allow")
+        self.assertIs(row["central"], False)
+        self.assertEqual(row["url"], _marked(url, 8192))
+
+    def test_a_refused_huge_host_leaves_a_line_the_ingest_reads(self):
+        # Over-long label, so the refusal quotes the name: it is in three fields.
+        host = "a" * 400_000 + ".example.com"
+        url = f"http://{host}/"
+        flow, asked, row = self._request(pretty_host=host, pretty_url=url)
+        self.assertIsNotNone(flow.response)
+        self.assertEqual(asked, [])
+        self.assertEqual(row["decision"], "deny")
+        self.assertIs(row["central"], False)
+        self.assertEqual(row["host"], _marked(host, 8192))
+        self.assertEqual(row["url"], _marked(url, 8192))
+        self.assertIn("a" * 1000, row["reason"])
+        self.assertRegex(row["reason"], r"… \[cut by the egress proxy, 4\d{5} characters in all\]$")
 
 
 class RefusedClientHookTests(unittest.TestCase):

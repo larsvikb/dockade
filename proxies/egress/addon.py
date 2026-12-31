@@ -211,6 +211,16 @@ CONTROL_TIMEOUT = _number("EGRESS_CONTROL_TIMEOUT", "130", _seconds,
 # grants nothing.
 REQUEST_URL_MAX = 4096
 
+# The same for a request's method, which shares the URL's body and the client chooses
+# as freely.
+REQUEST_METHOD_MAX = 128
+
+# How many characters of each string field ``_audit`` writes. The control plane's ingest
+# skips a line longer than its ``DRAIN_BLOCK`` (1 MiB) whole, and the widest decision
+# line has eight string fields, so at 12 bytes a character this many are 768 KiB. Not an
+# env var, as ``REQUEST_URL_MAX`` is not.
+AUDIT_FIELD_MAX = 8192
+
 # Permanent lifeline — allowed locally, BEFORE the control plane is consulted,
 # so an outage of the control plane can never sever Anthropic's API/auth lifeline.
 # Mirrors the PERMANENT block of policies/egress-allowlist.txt. Same match
@@ -853,6 +863,14 @@ class Verdict(NamedTuple):
     refusal: str | None = None
 
 
+def _cut(value, limit: int):
+    """``value`` as it is, unless it is a string over ``limit`` characters: then its
+    first ``limit`` and a marker with its length, so a cut never passes for the whole."""
+    if not isinstance(value, str) or len(value) <= limit:
+        return value
+    return f"{value[:limit]}… [cut by the egress proxy, {len(value)} characters in all]"
+
+
 async def _authorize(host: str, *, stage: str, client: str | None = None,
                      **fields) -> Verdict:
     """Permanent lifeline hosts are allowed locally, FOR SANDBOX CLIENTS, without
@@ -865,14 +883,14 @@ async def _authorize(host: str, *, stage: str, client: str | None = None,
     now read here and not merely forwarded. It still travels to the control plane
     in the payload below, which both hooks depend on for audit attribution.
 
-    A ``url`` in ``fields`` is sent cut to ``REQUEST_URL_MAX``, marked as cut: it is what
-    a person deciding the card reads, and a cut must not pass for the whole URL."""
+    A ``url`` in ``fields`` is sent cut to ``REQUEST_URL_MAX`` and a ``method`` to
+    ``REQUEST_METHOD_MAX``, each marked as cut (``_cut``): whole, either could take the
+    body past the control plane's cap, and policy would never see the question."""
     if _is_lifeline(host, client):
         return Verdict(True, "permanent lifeline (local)", False)
-    url = fields.get("url")
-    if url is not None and len(url) > REQUEST_URL_MAX:
-        fields["url"] = (f"{url[:REQUEST_URL_MAX]}… [cut by the egress proxy, "
-                         f"{len(url)} characters in all]")
+    for key, limit in (("url", REQUEST_URL_MAX), ("method", REQUEST_METHOD_MAX)):
+        if key in fields:
+            fields[key] = _cut(fields[key], limit)
     payload = {"host": host, "stage": stage, "client": client, **fields}
     try:
         resp = await asyncio.get_running_loop().run_in_executor(
@@ -916,9 +934,13 @@ def _audit(decision: str, **fields) -> None:
 
     Field names on decision lines mirror the /authorize payload (stage/host/port/
     proto/client/method/url/reason) so the ingest is a straight column mapping with
-    no per-decision translation; extra fields are for the local stream only."""
+    no per-decision translation; extra fields are for the local stream only.
+
+    Each string field is cut to ``AUDIT_FIELD_MAX`` and marked (``_cut``), a long URL
+    included, so no request can make its line one the ingest skips."""
+    cut = {key: _cut(value, AUDIT_FIELD_MAX) for key, value in fields.items()}
     audit_logger.info(json.dumps({"ts": round(time.time(), 3),
-                                  "decision": decision, **fields}))
+                                  "decision": decision, **cut}))
 
 
 # ── Cloud sanity check (this project targets dev machines; cloud is defense-in-depth) ──

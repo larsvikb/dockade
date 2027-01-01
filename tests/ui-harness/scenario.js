@@ -611,7 +611,8 @@ export const STEPS = [
 
   // The answers that reach a card already on screen: the config's windows, read again
   // on a reconnect, and the inventory's credential expiry. Each is answered after the
-  // step's last tick, so only what the answer itself redraws shows.
+  // step's last tick, so a step shows only what the answer itself redraws: the config's
+  // windows, but not the credential warning, which waits for the next tick.
   ["the config changes under an egress card", async run => {
     await arrive(run, [EGRESS("egress-config"), TOOL("tool-config")]);
     setConfig({ hold_timeout: 300, lease_seconds: 7200, pin_lease_seconds: 10800 });

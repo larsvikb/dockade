@@ -15,7 +15,7 @@ import { escapeNonAscii, isHidden } from "./escape.js";
 import { refreshRepoLeases, refreshRepoRules } from "./git.js";
 import { renderGrants } from "./grants.js";
 import { leaseLabel, refreshLeases } from "./leases.js";
-import { onInventory, pinText, refreshToolPins, serverCredentialState } from "./mcp.js";
+import { pinText, refreshToolPins, serverCredentialState } from "./mcp.js";
 import { payloadDisclosure, payloadHazards, payloadTokens, renderPayload,
          resultDisclosure, resultLayout, urlDisclosure }
   from "./payload.js";
@@ -1346,7 +1346,8 @@ function buildLadderCard(a) {
   // is empty. Disabling it would take telling an empty list from an absent one (the
   // `options` fallback above merges them) and a tooltip of its own, since the one
   // below is about an unclassified client; no payload field is missing. Left, because
-  // no real service has such a host and nothing is written.
+  // no exact rule can name such a host, a real IPv6 address with a scope id among
+  // them (`policy._rule_error` refuses it), and nothing is written.
   const persistable = a.persistable !== false;
   // Whether a LEASE can be granted for this request, which fails in exactly the same
   // case and for the same reason (`holds._classified`): a grant outliving the request
@@ -1904,13 +1905,6 @@ function updateToolCredential(entry, now) {
     : "";
 }
 
-function updateCredentialNotes() {
-  const now = Date.now();
-  for (const entry of cards.values()) {
-    updateToolCredential(entry, now);
-  }
-}
-
 // Redrawn once a second for every live card. Cheap, and the only thing that makes a
 // deadline legible: the text for a reading, the bar for a glance.
 export function updateCountdowns() {
@@ -1970,5 +1964,4 @@ export function mountHolds() {
   // as soon as removing it is safe rather than on the next tick.
   pendingEl.addEventListener("mouseleave", sweep);
   pendingEl.addEventListener("focusout", () => setTimeout(sweep, 0));
-  onInventory(updateCredentialNotes);
 }

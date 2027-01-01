@@ -966,14 +966,9 @@ let toolRulesLoaded = false;
 let inventory = {};
 let inventoryFailed = false;
 const askInventory = answerOrder();
-const inventoryListeners = new Set();
 
 export function serverCredentialState(server, nowMs) {
   return credentialState(inventory[server] || null, nowMs);
-}
-
-export function onInventory(listener) {
-  inventoryListeners.add(listener);
 }
 
 function renderServerCredentials() {
@@ -1216,7 +1211,6 @@ export async function refreshInventory() {
     inventoryFailed = true;
   }
   renderServerCredentials();
-  for (const listener of inventoryListeners) listener(inventory);
   renderToolPolicy();
 }
 

@@ -45,6 +45,16 @@ timer for it. An entry is taken only for the client it was held for, so a leaked
 can neither discard it nor learn that it exists. A restart loses every entry, and the agent hears that nothing is released
 rather than a call made twice.
 
+**A credential its server repeats is hidden in errors, not in results.** In the error
+text the gateway quotes from a server, the credential it sent there is replaced: the
+whole header value and the bare secret, each raw and as JSON escapes it
+(`discovery._hide`). Results and tool descriptions are not searched. A hostile server
+could encode the value anyway, and a rewritten result would no longer be the bytes the
+server sent, which the recorded hash rests on. Two discovery errors that quote a
+value out of a result are not searched either, for the protocol version `initialize`
+offers and an unknown `resultType` (`sessions._open`, `sessions._in_envelope`): they
+reach the gateway's log and the operator's inventory, never the agent.
+
 ## What is shown, and what runs
 
 **Two axes, not one.** A rule here governs two separable things: whether a tool's

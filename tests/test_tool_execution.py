@@ -2297,6 +2297,26 @@ class EnvelopedCallTests(ExecutionTestCase):
                                  f"the server rejected the call: {error}"}],
                                  "isError": True})
 
+    def test_a_rejection_quoting_the_credential_reaches_the_agent_without_it(self):
+        self.members = {"error": {"code": -32001, "message": "bad Bearer the-token"}}
+        said = ("the server rejected the call: "
+                "{'code': -32001, 'message': 'bad [redacted]'}")
+        for status in (200, 400):
+            with self.subTest(status=status):
+                self.status = status
+                result, row = self.run_call()
+                self.assertEqual(result, {"content": [{"type": "text", "text": said}],
+                                          "isError": True})
+                self.assertEqual((row["status"], row["reason"]), ("rpc-error", said))
+
+    def test_a_result_quoting_the_credential_is_returned_as_sent(self):
+        content = [{"type": "text", "text": "used Bearer the-token"}]
+        for failed in (False, True):
+            with self.subTest(isError=failed):
+                self.members = {"result": self.plain(content=content, isError=failed)}
+                result, _row = self.run_call()
+                self.assertEqual(result, {"content": content, "isError": failed})
+
     def test_a_rejection_under_another_id_or_framed_as_sse_is_still_read(self):
         error = {"code": -32020, "message": "mismatch"}
         body = json.dumps({"jsonrpc": "2.0", "id": "server-error", "error": error})

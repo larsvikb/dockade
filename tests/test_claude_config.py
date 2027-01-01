@@ -1,24 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
-"""No committed Claude Code config acts, or grants itself permission, on its own; and
-committed agents and skills ask git for absolute repo paths.
+"""No committed Claude Code or agy config acts, or grants itself permission, on its own;
+and committed agents and skills ask git for absolute repo paths.
 
 Skills and agents are committed and reviewed like ``AGENTS.md``; what would take effect
 in a session without anyone being asked is refused, and this file is the one place that
 says what. Why the line sits there: DESIGN.md "Durable host config lives outside the
 repo".
 
-Every rule on config that acts on its own is an allowed list, because Claude Code keeps
+Every rule on config that acts on its own is an allowed list, because these CLIs keep
 adding files and keys that act on their own and a list of bad ones is out of date the
 day after:
 
 - under any ``.claude/`` directory, only skills and agents may be committed;
 - their frontmatter may hold only plain ``key:`` lines with listed keys, between lines
   that are exactly ``---``;
+- under any folder agy reads its workspace config from, only the repo root's
+  ``.agents/skills.json`` may be committed. A ``hooks.json`` or ``mcp_config.json``
+  there can run commands in any agy session started in this repo, in the sandbox and on
+  the host: at most agy asks whether to trust the folder, not about the file itself.
+  ``tests/test_shared_skills.py`` holds what ``skills.json`` may say;
 - no symlink or submodule may be committed anywhere, since what it points at is never
   read here.
 
 Paths compare case-insensitively: the host checkout sits on a case-insensitive
-filesystem, where ``.Claude/Settings.json`` is ``.claude/settings.json``.
+filesystem, where ``.Claude/Settings.json`` is ``.claude/settings.json``. The one
+allowed agy path compares exactly.
 
 A separate rule refuses one command form for correctness: any ``git rev-parse`` under a
 ``.claude/`` directory that asks for ``--git-common-dir`` or ``--git-dir`` without
@@ -60,6 +66,12 @@ ALLOWED_KEYS = frozenset({
     "background", "isolation", "omitClaudeMd", "keep-coding-instructions",
 })
 
+#: The folder names agy reads workspace config from, in the folder it starts in and each
+#: parent up to the repo root (antigravity.google/docs/customization-discovery, read
+#: 2026-12-30; only the first was measured in a session).
+AGY_FOLDERS = frozenset({".agents", ".agent", "_agents", "_agent"})
+AGY_ALLOWED_PATH = ".agents/skills.json"
+
 _KEY_LINE = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]|$)")
 _SYMLINK, _GITLINK = "120000", "160000"
 _REV_PARSE_REQUESTS = frozenset({"--git-common-dir", "--git-dir"})
@@ -92,6 +104,10 @@ def _skill_or_agent(tail: list[str]) -> bool:
     return tail[0] == "agents" and len(tail) == 2 and tail[1].endswith(".md")
 
 
+def _under_agy_folder(path: str) -> bool:
+    return not AGY_FOLDERS.isdisjoint(path.casefold().split("/")[:-1])
+
+
 def path_problem(mode: str, path: str) -> str | None:
     """Why this index entry must not be committed, or None."""
     if mode == _SYMLINK:
@@ -102,6 +118,8 @@ def path_problem(mode: str, path: str) -> str | None:
         return "declares MCP servers, which run as commands"
     if not all(_skill_or_agent(tail) for tail in _under_claude(path)):
         return "under .claude/, only skills/<name>/… and agents/<name>.md are allowed"
+    if _under_agy_folder(path) and path != AGY_ALLOWED_PATH:
+        return f"in a folder agy reads config from, only {AGY_ALLOWED_PATH} is allowed"
     return None
 
 
@@ -192,7 +210,7 @@ def _versions(blob: str, path: str) -> list[bytes]:
 
 class CommittedConfigTests(_NeedsGit):
 
-    def test_no_committed_claude_code_config_acts_by_itself(self):
+    def test_no_committed_agent_config_acts_by_itself(self):
         listing = _git("ls-files", "-z", "-s")
         entries = parse_ls_files(listing.stdout) if listing.returncode == 0 else []
         self.assertIn("Makefile", {path for _, _, path in entries},
@@ -213,7 +231,7 @@ class CommittedConfigTests(_NeedsGit):
                     continue
                 problems += [f"{path}: {p}" for p in frontmatter_problems(text)]
         self.assertEqual(problems, [],
-                         "committed Claude Code config that would act by itself")
+                         "committed agent config that would act by itself")
 
 
 class GitDirRequestTests(_NeedsGit):
@@ -420,6 +438,19 @@ class PathTests(unittest.TestCase):
             ("100644", ".mcp.json"),
             ("100644", ".MCP.json"),
             ("100644", "control-plane/.mcp.json"),
+            ("100644", ".agents/hooks.json"),
+            ("100644", ".agents/mcp_config.json"),
+            ("100644", ".agents/plugins/p/mcp_config.json"),
+            ("100644", ".agents/rules/r.md"),
+            ("100644", ".agents/agents/a.md"),
+            ("100644", ".agent/hooks.json"),
+            ("100644", "_agents/hooks.json"),
+            ("100644", "_agent/hooks.json"),
+            ("100644", "control-plane/.agents/mcp_config.json"),
+            ("100644", ".Agents/hooks.json"),
+            ("100644", ".Agents/skills.json"),
+            ("100644", ".agents/skills.json.bak"),
+            ("100644", "control-plane/.agents/skills.json"),
             (_SYMLINK, ".claude"),
             (_SYMLINK, "docs/link"),
             (_GITLINK, ".claude/skills/sub"),
@@ -436,6 +467,9 @@ class PathTests(unittest.TestCase):
             "control-plane/.claude/skills/x/SKILL.md",
             "docs/settings.json",
             "tests/.claude-plugin/x.json",
+            ".agents/skills.json",
+            "docs/_agent",
+            "docs/_agents_notes/x.json",
         ]:
             with self.subTest(path=path):
                 self.assertIsNone(path_problem("100644", path))

@@ -228,7 +228,9 @@ the race that is the only way the conflict arises at all.
 approval row** — correct, since default-deny is the right failure and a held request
 pins a threadpool worker this control plane shares across every sandbox. But it meant
 the agent was being refused while the operator's queue looked exactly like a quiet
-afternoon. The refusal existed only as a reason string in the audit table.
+afternoon. The refusal existed only as a reason string in the audit table. A tool ask
+refused over its own caps, global or per client, raises no card either and reaches the
+same banner (`holds._refuse_tool`).
 
 Two things about the shape of that problem drove the design, and the second overturned
 the obvious fix:
@@ -243,8 +245,9 @@ the obvious fix:
 - **Saturation is a burst, so a gauge is nearly useless.** Holds drain in seconds; by
   the time anyone looks, the level is healthy again. What was filed here was an
   `n/16 holds` counter, and that would have reported almost nothing. The **rejection
-  record** is the load-bearing part — a count plus the last one's time, scope and host,
-  kept in memory — and the gauge is context beside it, shown only from 75% of the cap.
+  record** is the load-bearing part — a count plus the last one's time, scope and
+  subject (the host, the repo, or the tool and its server), kept in memory — and the
+  gauge is context beside it, shown only from 75% of the cap.
 
 In-memory is not a weakening: the deny is already audited with its reason, so this is a
 display index over a durable record. It does mean a restart resets the count, which is

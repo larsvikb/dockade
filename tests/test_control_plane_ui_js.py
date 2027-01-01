@@ -1157,7 +1157,9 @@ console.log(JSON.stringify({
         { ...base, in_flight: 5, max_pending: 0, max_waiters: 0 }, NOW, 0),
       scopes: ["global cards", "global waiters",
                "client 172.30.0.9 cards", "client 172.30.0.9 waiters",
-               "", "nonsense"].map(s => [s, m.capScope(s)]),
+               "global tool asks", "client 172.30.0.9 tool asks",
+               "", "nonsense", "not global tool asks",
+               "global tool asks again"].map(s => [s, m.capScope(s)]),
       recent: m.saturationState(rej(5000), NOW, 0),
       just_inside: m.saturationState(rej(m.SATURATION_RECENT_MS - 1), NOW, 0),
       just_outside: m.saturationState(rej(m.SATURATION_RECENT_MS + 1), NOW, 0),
@@ -1165,6 +1167,10 @@ console.log(JSON.stringify({
       no_stamp: m.saturationState({ ...base, rejections: 1 }, NOW, 0),
       global_scope: m.saturationState(
         { ...rej(5000), last_scope: "global waiters" }, NOW, 0).detail,
+      tool_scopes: ["global tool asks", "client 172.30.0.9 tool asks"].map(
+        s => m.saturationState({ ...rej(5000), last_scope: s,
+                                 last_host: "issue_write on mcp-github" },
+                               NOW, 0).detail),
       no_scope: m.saturationState(
         { ...rej(5000), last_scope: null, last_host: null }, NOW, 0).detail,
       dismissed: m.saturationState(rej(5000), NOW, 3),
@@ -3046,10 +3052,16 @@ class PageScriptTests(unittest.TestCase):
                          "the per-client card cap for 172.30.0.9")
         self.assertEqual(phrases["client 172.30.0.9 waiters"],
                          "the per-client blocked-request cap for 172.30.0.9")
+        self.assertEqual(phrases["global tool asks"], "the global tool-ask cap")
+        self.assertEqual(phrases["client 172.30.0.9 tool asks"],
+                         "the per-client tool-ask cap for 172.30.0.9")
         # An absent or unrecognised scope shortens the sentence rather than inventing
         # a phrase around a word this does not know.
         self.assertEqual(phrases[""], "")
         self.assertEqual(phrases["nonsense"], "")
+        # A known scope inside a longer string is not that scope.
+        self.assertEqual(phrases["not global tool asks"], "")
+        self.assertEqual(phrases["global tool asks again"], "")
 
     def test_a_rejection_is_reported_as_an_event_not_a_level(self):
         sat = self.probe["saturation"]
@@ -3072,6 +3084,11 @@ class PageScriptTests(unittest.TestCase):
         # loaded" are different situations.
         self.assertIn("per-client card cap for 172.30.0.9", sat["recent"]["detail"])
         self.assertIn("the global blocked-request cap", sat["global_scope"])
+        # A refused tool ask names the tool and its server where a hold names its host.
+        self.assertEqual(sat["tool_scopes"], [
+            "last: issue_write on mcp-github — hit the global tool-ask cap",
+            "last: issue_write on mcp-github — hit the per-client tool-ask cap for "
+            "172.30.0.9"])
         # A rejection with neither host nor scope must still render a sentence.
         self.assertEqual(sat["no_scope"], "last: unknown host")
 

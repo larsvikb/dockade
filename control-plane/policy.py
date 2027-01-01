@@ -62,7 +62,11 @@ def _parse_client_classes(spec: str) -> tuple[tuple[str, object], ...]:
     that class's rules and leases. Host bits are FATAL too, not masked off: masking
     reads a one-digit typo, ``172.30.0.128/2`` for ``/25``, as ``128.0.0.0/2``, a
     class that takes every client. UNCLASSIFIED is refused as a name: rules written
-    for clients nobody could place would start deciding for a real network."""
+    for clients nobody could place would start deciding for a real network. An entry
+    whose range is equal to or inside an earlier entry of the same IP version under
+    another name is also FATAL: the earlier entry is listed first and the first
+    match wins, so this one would never match (for a range strictly inside it, list
+    the narrower range first)."""
     out = []
     for entry in (part.strip() for part in spec.split(",")):
         if not entry:
@@ -72,7 +76,17 @@ def _parse_client_classes(spec: str) -> tuple[tuple[str, object], ...]:
         try:
             if not name or name == UNCLASSIFIED:
                 raise ValueError(f"the class name must be set and not {UNCLASSIFIED!r}")
-            out.append((name, ipaddress.ip_network(cidr.strip())))
+            net = ipaddress.ip_network(cidr.strip())
+            for prev_name, prev_net in out:
+                if (prev_name != name
+                        and net.version == prev_net.version
+                        and net.subnet_of(prev_net)):
+                    hint = ("; list the narrower range first"
+                            if net != prev_net else "")
+                    raise ValueError(
+                        f"{prev_name}={prev_net} is listed first and the first match "
+                        f"wins, so this entry would never match{hint}")
+            out.append((name, net))
         except ValueError as exc:
             raise SystemExit(
                 f"control-plane: CONTROL_CLIENT_CLASSES entry {entry!r} is not a usable "

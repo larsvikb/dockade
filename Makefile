@@ -1257,20 +1257,21 @@ MCP_PATH ?= /mcp
 # running stack.
 CURL_IMAGE ?= curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
 
-# Reads the SSE reply on stdin. Exists mostly to make the failure modes legible: the
-# server answers a bad bearer with a bare line of prose and no JSON at all, which
-# `jq` reports as a parse error rather than as what happened.
+# Reads the reply on stdin, SSE or plain JSON. Exists mostly to make the failure modes
+# legible: the server answers a bad bearer with a bare line of prose and no JSON at all,
+# which `jq` reports as a parse error rather than as what happened.
 # Takes the response by tool-gateway/discovery.py's rule, not the first payload.
 define MCP_TOOLS_PY
-import json, os, sys
+import json, os, re, sys
 
 # The JSON-RPC id in the mcp-tools recipe's -d body.
 REQUEST_ID = 1
 
 raw = sys.stdin.read()
-payloads = [line[6:] for line in raw.splitlines() if line.startswith("data: ")]
-if not payloads:
-    sys.exit(f"mcp-tools: not an MCP reply — the server said: {raw.strip()[:200]!r}")
+# Not splitlines(), which also splits on characters JSON allows raw in a string, such as
+# U+2028. A CRLF leaves an empty line, which is no payload.
+payloads = [line[5:].removeprefix(" ") for line in re.split(r"[\r\n]", raw)
+            if line.startswith("data:")] or [raw.strip()]
 
 reply = None
 message = None
@@ -1312,8 +1313,13 @@ if message is None:
     sys.exit(f"mcp-tools: not an MCP reply — the server said: {shown.strip()[:200]!r}")
 if "error" in message:
     sys.exit(f"mcp-tools: the server returned an error — {message['error']}")
-result = message["result"]
-tools = sorted(result["tools"], key=lambda t: t["name"])
+result = message.get("result")
+tools = result.get("tools") if isinstance(result, dict) else None
+if not isinstance(tools, list) or not all(
+    isinstance(tool, dict) and isinstance(tool.get("name"), str) for tool in tools
+):
+    sys.exit(f"mcp-tools: not an MCP reply — the server said: {reply[:200]!r}")
+tools = sorted(tools, key=lambda t: t["name"])
 
 for tool in tools:
     notes = tool.get("annotations", {})
@@ -1369,8 +1375,9 @@ mcp-tools: ## List one server's tools and read-only hints: make mcp-tools SERVER
 	# A sessionless probe on purpose: a server that issues sessions answers it with a
 	# 400, where the gateway goes on to MCP revision 2026-07-28, and to a session if
 	# the server does not speak that (tool-gateway/sessions.py).
+	# --noproxy, so a proxy variable in the container cannot send the bearer to a proxy.
 	docker run --rm --network mcp-net $(CURL_IMAGE) \
-	  -sS -X POST 'http://mcp-$(SERVER):$(MCP_PORT)$(MCP_PATH)' \
+	  --noproxy '*' -sS -X POST 'http://mcp-$(SERVER):$(MCP_PORT)$(MCP_PATH)' \
 	  --resolve "mcp-$(SERVER):$(MCP_PORT):$$addr" \
 	  -H 'Authorization: Bearer $(MCP_PROBE_TOKEN)' \
 	  -H 'Content-Type: application/json' \
@@ -1462,7 +1469,7 @@ gateway-tools: ## List what the gateway serves the AGENT: make gateway-tools [RA
 	# leg is reachable by the sandbox alone, and a credential the agent had to hold
 	# would be a credential the agent holds.
 	docker run --rm --network sandbox-net $(CURL_IMAGE) \
-	  -sS -X POST 'http://$(GATEWAY_ADDR):$(GATEWAY_PORT)/mcp' \
+	  --noproxy '*' -sS -X POST 'http://$(GATEWAY_ADDR):$(GATEWAY_PORT)/mcp' \
 	  -H 'Content-Type: application/json' \
 	  -H 'Accept: application/json, text/event-stream' \
 	  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \

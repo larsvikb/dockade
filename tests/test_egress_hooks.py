@@ -648,6 +648,11 @@ def _next_layer(data=b"", *, above=("proxy", "http", "stream"), cid="c1",
 _TLS_START = b"\x16\x03\x01"
 
 
+def _client_tls():
+    """mitmproxy's layer for a client's TLS, as found among the layers of a connection."""
+    return addon.layers.ClientTLSLayer(SimpleNamespace(layers=[]))
+
+
 class NextLayerTests(unittest.TestCase):
     """What may follow on a connection: TLS at the start of a tunnel, nothing after a
     refused handshake. ``tests/_egress_tunnel.py`` shows what mitmproxy makes of it."""
@@ -683,11 +688,15 @@ class NextLayerTests(unittest.TestCase):
     def test_a_tls_record_at_the_start_of_a_tunnel_goes_on(self):
         # The second stack is a CONNECT sent over TLS to the proxy itself.
         for above in (("proxy", "http", "stream"),
-                      ("proxy", addon.layers.ClientTLSLayer(), "http", "stream")):
+                      ("proxy", _client_tls(), "http", "stream")):
             with self.subTest(above=above):
                 nextlayer = _next_layer(_TLS_START, above=above)
                 self.assertEqual(self._asked(nextlayer), [])
-                self.assertIsNone(nextlayer.layer)
+                # The pair mitmproxy would choose, but for the check on later hellos.
+                self.assertIs(type(nextlayer.layer), addon.layers.ServerTLSLayer)
+                self.assertIs(type(nextlayer.layer.child_layer), addon._CheckedClientTLS)
+                self.assertEqual(nextlayer.context.layers[len(above):],
+                                 [nextlayer.layer, nextlayer.layer.child_layer])
 
     def test_anything_else_at_the_start_of_a_tunnel_is_closed_and_audited(self):
         for data in (b"\x16\x03", b"\x16\x03\x04", b"GET / HTTP/1.1\r\n",
@@ -714,9 +723,166 @@ class NextLayerTests(unittest.TestCase):
         for data in (_TLS_START, b"GET / HTTP/1.1\r\n", b"\r\n"):
             with self.subTest(data=data):
                 nextlayer = _next_layer(data, above=(
-                    "proxy", "http", "stream", "server-tls", addon.layers.ClientTLSLayer()))
+                    "proxy", "http", "stream", "server-tls", _client_tls()))
                 self.assertEqual(self._asked(nextlayer), [])
                 self.assert_closes(nextlayer)
+
+
+def _record(content, kind=22):
+    return bytes([kind, 3, 3]) + len(content).to_bytes(2, "big") + content
+
+
+def _message(kind, body):
+    return bytes([kind]) + len(body).to_bytes(3, "big") + body
+
+
+def _hello(name):
+    """A ClientHello as ``_parsed_hello`` reads it: a name and nothing else."""
+    return _message(1, name.encode())
+
+
+def _parsed_hello(body):
+    return SimpleNamespace(sni=body.decode("ascii"), extensions=[(0, body)])
+
+
+# The random is RFC 8446's (4.1.3), and the rest of each message is not looked at.
+_RETRY = _message(2, b"\x03\x03" + bytes.fromhex(
+    "CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C") + b"rest")
+_SERVER_HELLO = _message(2, b"\x03\x03" + b"r" * 32 + b"rest")
+_CHANGE_CIPHER_SPEC = _record(b"\x01", 20)
+
+
+@mock.patch.object(addon.tls, "ClientHello", _parsed_hello)
+class ClearHandshakeTests(unittest.TestCase):
+    """What the relay lets on of a handshake, and when it stops looking. The cases of
+    ``tests/_egress_tunnel.py`` do this with real peers; these are what they cannot show."""
+
+    def setUp(self):
+        self.handshake = addon._ClearHandshake("example.com")
+
+    def test_the_server_has_answered_once_it_sends_anything_but_a_retry(self):
+        for what, data, answered in (
+                ("a ServerHello", _record(_SERVER_HELLO), True),
+                ("a retry", _record(_RETRY), False),
+                ("a retry and its change_cipher_spec", _record(_RETRY) + _CHANGE_CIPHER_SPEC,
+                 False),
+                ("a ServerHello after a retry", _record(_RETRY) + _CHANGE_CIPHER_SPEC
+                 + _record(_SERVER_HELLO), True),
+                ("the two in one record", _record(_RETRY + _SERVER_HELLO), True),
+                ("another handshake message", _record(_message(0, b"")), True),
+                ("an alert", _record(b"\x01\x00", 21), False),
+                ("plain text", b"HTTP/1.1 400 Bad Request\r\n\r\n", True),
+                ("nothing readable yet", b"\x16", False)):
+            with self.subTest(what):
+                self.assertEqual(
+                    addon._ClearHandshake("example.com").answered(data), answered)
+
+    def test_an_answer_is_judged_once_it_is_whole(self):
+        answer = _record(_RETRY[:20]) + _record(_RETRY[20:] + _SERVER_HELLO[:20]) \
+            + _record(_SERVER_HELLO[20:])
+        seen = [self.handshake.answered(answer[at:at + 1]) for at in range(len(answer))]
+        self.assertEqual(seen, [False] * (len(answer) - 1) + [True])
+
+    def test_no_byte_of_a_hello_goes_on_before_all_of_it_has_passed(self):
+        early_data = _record(b"x", 23)
+        sent = (_record(_hello("example.com")) + _CHANGE_CIPHER_SPEC + early_data
+                + _record(_hello("example.com")[:7]) + _record(_hello("example.com")[7:]))
+        seen = [self.handshake.checked(sent[at:at + 1]) for at in range(len(sent))]
+        self.assertEqual([part for part in seen if part], [
+            _record(_hello("example.com")), _CHANGE_CIPHER_SPEC, early_data,
+            _record(_hello("example.com")[:7]) + _record(_hello("example.com")[7:])])
+        self.assertEqual(self.handshake.held(), b"")
+
+    def test_what_is_held_is_all_that_has_not_gone_on(self):
+        begun, cut = _record(_hello("example.com")[:7]), _CHANGE_CIPHER_SPEC[:3]
+        self.assertEqual(self.handshake.checked(begun + cut), b"")
+        self.assertEqual(self.handshake.held(), begun + cut)
+
+    def test_a_refused_hello_leaves_its_own_name_and_no_earlier_one(self):
+        for what, later, sni in (
+                ("another name", _record(_hello("evil.com")), "evil.com"),
+                ("no hello", _record(_message(11, b"example.com")), None),
+                ("two in a record", _record(_hello("example.com") * 2), None),
+                ("one that does not parse", _record(_message(1, b"\xff")), None),
+                ("one cut by another record",
+                 _record(_hello("example.com")[:7]) + _CHANGE_CIPHER_SPEC, None)):
+            with self.subTest(what):
+                handshake = addon._ClearHandshake("example.com")
+                handshake.checked(_record(_hello("example.com")))
+                self.assertEqual(handshake.sni, "example.com")
+                with self.assertRaises(ValueError):
+                    handshake.checked(later)
+                self.assertEqual(handshake.sni, sni)
+
+
+@mock.patch.object(addon.tls, "ClientHello", _parsed_hello)
+class CheckedRelayTests(unittest.TestCase):
+    """How the relay acts on that: see ``ClearHandshakeTests``."""
+
+    def setUp(self):
+        addon._conn_authority.clear()
+        addon._conn_authority["c1"] = "example.com"
+        self.client = SimpleNamespace(id="c1", peername=(SANDBOX_PEER, 5000))
+        self.server = SimpleNamespace()
+        self.relay = addon._CheckedRelay(
+            SimpleNamespace(layers=[], client=self.client, server=self.server))
+
+    def _received(self, connection, data):
+        """The commands for ``data`` from ``connection``, as (kind, connection, data)."""
+        return [(type(c), c.connection, getattr(c, "data", None))
+                if not isinstance(c, (tuple, addon.commands.RequestWakeup)) else c
+                for c in self.relay._handle_event(
+                    addon.events.DataReceived(connection, data))]
+
+    def test_the_answer_sends_on_what_is_held_and_leaves_the_rest_to_mitmproxy(self):
+        send = addon.commands.SendData
+        self.assertTrue(self.relay.ignore)
+        hello, answer = _record(_hello("example.com")), _record(_SERVER_HELLO)
+        self.assertEqual(self._received(self.client, hello + b"\x17\x03"),
+                         [(send, self.server, hello)])
+        self.assertEqual(self._received(self.client, b"\x03"), [])
+        self.assertEqual(self._received(self.server, answer),
+                         [(send, self.client, answer), (send, self.server, b"\x17\x03\x03")])
+        event = addon.events.DataReceived(self.client, b"anything")
+        self.assertEqual(list(self.relay._handle_event(event)), [("relayed", event)])
+        self.assertIsNone(self.relay._handshake)
+
+    def test_an_answer_with_nothing_held_sends_nothing_on(self):
+        answer = _record(_SERVER_HELLO)
+        self.assertEqual(self._received(self.server, answer),
+                         [(addon.commands.SendData, self.client, answer)])
+
+    def test_a_close_is_mitmproxy_s_to_relay(self):
+        self._received(self.client, b"\x16")
+        closed = object()
+        self.assertEqual(list(self.relay._handle_event(closed)), [("relayed", closed)])
+
+    def test_a_refusal_and_any_error_close_both_sides_and_audit_once(self):
+        for what, connection, data, broken, sni in (
+                ("another name", self.client, _record(_hello("evil.com")), None, "evil.com"),
+                ("an error on the client's bytes", self.client, b"x", "checked", None),
+                ("an error on the server's", self.server, b"x", "answered", None)):
+            with self.subTest(what):
+                self.setUp()
+                if broken:
+                    setattr(self.relay._handshake, broken,
+                            mock.Mock(side_effect=RuntimeError("bug")))
+                with mock.patch.object(addon, "_audit") as audited:
+                    closed, wakeup = self._received(connection, data)
+                self.assertEqual(closed,
+                                 (addon.commands.CloseConnection, self.server, None))
+                self.assertIsInstance(wakeup, addon.commands.RequestWakeup)
+                audited.assert_called_once_with(
+                    "deny", stage="sni", host=sni or "example.com", client=SANDBOX_PEER,
+                    sni=sni, authority="example.com", central=False,
+                    reason="after an accepted ClientHello the client sent something other "
+                           "than one ClientHello for the authorized CONNECT authority "
+                           "(example.com); closing the tunnel")
+                self.assertEqual(self._received(self.client, _record(_hello("example.com"))),
+                                 [])
+                [command] = self.relay._handle_event(addon.events.Wakeup())
+                self.assertIsInstance(command, addon.commands.CloseConnection)
+                self.assertIs(command.connection, self.client)
 
 
 class InternationalizedHostTests(unittest.TestCase):

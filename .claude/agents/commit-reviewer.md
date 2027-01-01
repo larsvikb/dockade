@@ -79,11 +79,11 @@ production runs, what was tested where — check it.
    claims about what was tested and under which conditions; host-check steps; a doc claim
    with a machine-checkable counterpart and no guard in `tests/test_docs.py`; and on a
    change that names hidden characters (bidi, zero-width, control characters, escapes),
-   a character the change did not mean to contain. Scan every changed file in
-   `D/repo` and the commit body (`git -C D/repo log -1 --format=%B`) for category Cf,
-   Zl, Zp or Cc other than tab and newline: a typed escape can arrive as the real
-   character (NOTES.md, "A backslash-u escape typed into a tool parameter arrives as the
-   character").
+   a character the change did not mean to contain. Scan every changed file and the
+   commit body for what `_hidden` in `task-registry/export.py` counts, other than tab
+   and newline: a typed escape can arrive as the real character. The command is in
+   NOTES.md, "A backslash-u escape typed into a tool parameter arrives as the
+   character"; run it as `cd D/repo && …`, since it needs the repo root.
 8. **Writing:** placement per "Where writing goes"; a comment that narrates instead of
    recording a hard-won fact; the same reasoning in two places.
 9. **Commit trailer:** every commit in this repo is agent-written, so flag any

@@ -879,11 +879,15 @@ Nothing failed any of those times; the intent and the bytes differed silently. W
 works: spell a character as `U+XXXX` in prose, and where the escape itself must
 appear, build the text in Python with `chr(92)` for the backslash and read the result
 back. What caught every 2026-10-12 case was a scan of each changed file and of the
-commit body for characters of category Cf, Zl, Zp or Cc other than tab and newline,
-before anything was handed over. The body goes on stdin, the changed files as
-arguments:
+commit body, before anything was handed over. The command below is that scan, since
+widened. It reports, by offset and code point, every character that `_hidden` in
+`task-registry/export.py` counts, other than tab and newline, so a CR and a variation
+selector are reported too. Tracked files also have a guard,
+`tests/test_hidden_characters.py`; a commit body has only this. Run it from the repo
+root, the body on stdin and the changed files as arguments. Clean means no output at
+all: a traceback is a scan that did not run.
 
-    git log -1 --format=%B | python3 -c 'import sys, unicodedata as u; texts = [("body", sys.stdin.buffer.read().decode("utf-8"))] + [(f, open(f, encoding="utf-8").read()) for f in sys.argv[1:]]; [print(n, i, hex(ord(c))) for n, t in texts for i, c in enumerate(t) if u.category(c) in ("Cf", "Zl", "Zp", "Cc") and c not in (chr(9), chr(10))]' <changed files>
+    git log -1 --format=%B | PYTHONPATH=task-registry python3 -c 'import sys, export; texts = [("body", sys.stdin.buffer.read().decode("utf-8"))] + [(f, open(f, "rb").read().decode("utf-8")) for f in sys.argv[1:]]; [print(n, i, hex(ord(c))) for n, t in texts for i, c in enumerate(t) if export._hidden(c) and c not in (chr(9), chr(10))]' <changed files>
 
 ## An MCP server container really does honour `HTTPS_PROXY` — and how to tell
 

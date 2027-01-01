@@ -85,9 +85,10 @@ sc_jdk_variant() {
 # the sandbox.
 #
 # So: hard-refuse the clearly-dangerous roots, and warn (non-fatal) when
-# credential material lives inside the chosen workspace. Override the hard
-# refusal with ALLOW_UNSAFE_WORKSPACE=1 for the rare deliberate case — a
-# conscious, visible choice, in keeping with the "no silent unsafe defaults" ethos.
+# credential material, or a socket or FIFO near the top, lives inside the chosen
+# workspace. Override the hard refusal with ALLOW_UNSAFE_WORKSPACE=1 for the rare
+# deliberate case — a conscious, visible choice, in keeping with the "no silent
+# unsafe defaults" ethos.
 # The override passes this guard only: the folder must still be one
 # sc_workspace_mount can name, which `/` never is.
 #
@@ -122,14 +123,20 @@ _sc_windows_profile_reason() {
 # or not, and the sandbox user has the host's uid: a tmux server or an ssh-agent there
 # is host command execution. Prints the reason to refuse, or nothing.
 # /tmp also holds ordinary scratch directories, so only it and what holds it are
-# refused; /run and $XDG_RUNTIME_DIR hold nothing anyone means to hand over.
+# refused; /run, /mnt/wslg (WSLg's sockets, on a WSL host) and $XDG_RUNTIME_DIR hold
+# nothing anyone means to hand over.
 _sc_runtime_dir_reason() {
-    local real="$1" runtime
-    for runtime in /tmp /run /var/run ${XDG_RUNTIME_DIR:+"$XDG_RUNTIME_DIR"}; do
+    local real="$1" runtime holds_scratch
+    for runtime in /tmp /run /var/run /mnt/wslg ${XDG_RUNTIME_DIR:+"$XDG_RUNTIME_DIR"}; do
         [[ -d "$runtime" ]] || continue
-        _sc_real_dir -L "$runtime"   # left empty when it fails, which refuses every path below
+        # Asked before resolving, and by identity: /tmp can be a symlink, and
+        # $XDG_RUNTIME_DIR another spelling of it.
+        holds_scratch=false
+        [[ ! "$runtime" -ef /tmp ]] || holds_scratch=true
+        # Left empty when it fails, which refuses every path below.
+        _sc_real_dir -L "$runtime" || holds_scratch=false
         runtime="$_SC_REAL_DIR"
-        if [[ "$real" == "$runtime" || ( "$runtime" != /tmp && "$real" == "$runtime"/* ) ]]; then
+        if [[ "$real" == "$runtime" || ( "$holds_scratch" == false && "$real" == "$runtime"/* ) ]]; then
             echo "that is $runtime, where host processes keep their sockets."
             return 0
         elif [[ "$runtime" == "$real"/* ]]; then
@@ -294,6 +301,21 @@ _sc_warn_credentials() {
     done
 }
 
+# _sc_warn_sockets <dir>
+# Non-fatal, since a project can hold a socket of its own, and best effort: a scan that
+# fails says nothing, but what it printed first still counts.
+_sc_warn_sockets() {
+    local hit
+    hit="$(_sc_near_sockets "$1" 2>/dev/null || true)"
+    hit="${hit%%$'\n'*}"
+    # An agent can have named it in an earlier session, and an escape sequence or a
+    # carriage return in the name could rewrite this warning on the host's terminal.
+    hit="${hit//[[:cntrl:]]/?}"
+    if [[ -n "$hit" ]]; then
+        echo "WARNING: workspace contains a socket or FIFO ($hit) — the sandbox agent can use it." >&2
+    fi
+}
+
 sc_guard_workspace() {
     local real_workspace real_home config_home reason
 
@@ -355,6 +377,7 @@ sc_guard_workspace() {
     # refuse a workspace that holds it or a link or directory on the way to it (a
     # dotfiles-managed ~/.config/dockade), through _sc_ro_workspace_reason.
     _sc_warn_credentials "$real_workspace" "workspace" "RW"
+    _sc_warn_sockets "$real_workspace"
     # dockade's own state, when dockade is the workspace. A control-plane backup is
     # the whole policy store in a file `make restore` will install after checking its
     # shape, not its provenance — so a copy the agent can edit is a store the agent
@@ -455,6 +478,37 @@ sc_tier_config_dir() {
     exit 1
 }
 
+# _sc_near_sockets <canonical_dir>
+# Prints every socket and FIFO in the top three levels of <dir>, one per line, and
+# returns find's status. One definition of depth and pruning for the read-only mounts,
+# which refuse on a hit or a failed scan, and the workspace, which warns on a hit.
+#
+# Three levels reaches /tmp/tmux-<uid>/default and /tmp/ssh-*/agent.* from
+# anything holding them, without walking a whole checkout on every launch.
+# No -quit (not POSIX); -maxdepth stays (BSD finds have it), and a find
+# that refuses it fails, which refuses a read-only mount.
+#
+# Prune directories that neither the launching user nor the sandbox agent
+# can search, since connecting to a socket or opening a FIFO needs search
+# permission on every directory above it (a directory that is searchable
+# but not listable still fails the scan: a name inside it can be guessed). Both
+# checks are needed: for an image the launching user built, the sandbox
+# user shares their uid and gid (sc_build_image's USER_UID/USER_GID) with
+# no capabilities and cannot chmod through :ro, but lacks their
+# supplementary groups, so a group-denied directory with "other" search set
+# stays reachable by the agent. (A tier running as another uid or with
+# extra groups would break this premise. The read-write workspace does break it:
+# the agent can chmod a pruned directory open there, so for the workspace the
+# pruning is best effort.) ! -perm -001 comes first so ordinary 0755 directories
+# spawn no process, and -exec test ! -x prunes only on a positive "not
+# searchable" answer (so a failing test fails the scan instead of pruning,
+# unlike ! -exec test -x).
+_sc_near_sockets() {
+    find "$1" -maxdepth 3 \
+        \( -type d ! -perm -001 -exec test ! -x {} \; -prune \) \
+        -o \( -type s -o -type p \) -print
+}
+
 # ---------------------------------------------------------------------------
 # Read-only mount guard  ->  echoes why <canonical_dir> must not be mounted
 # ---------------------------------------------------------------------------
@@ -536,27 +590,7 @@ _sc_ro_mount_reason() {
         echo "$reason"
         return 0
     fi
-    # Three levels reaches /tmp/tmux-<uid>/default and /tmp/ssh-*/agent.* from
-    # anything holding them, without walking a whole checkout on every launch.
-    # No -quit (not POSIX); -maxdepth stays (BSD finds have it), and a find
-    # that refuses it fails loudly below.
-    #
-    # Prune directories that neither the launching user nor the sandbox agent
-    # can search, since connecting to a socket or opening a FIFO needs search
-    # permission on every directory above it (a directory that is searchable
-    # but not listable still refuses: a name inside it can be guessed). Both
-    # checks are needed: for an image the launching user built, the sandbox
-    # user shares their uid and gid (sc_build_image's USER_UID/USER_GID) with
-    # no capabilities and cannot chmod through :ro, but lacks their
-    # supplementary groups, so a group-denied directory with "other" search set
-    # stays reachable by the agent. (A tier running as another uid or with
-    # extra groups would break this premise.) ! -perm -001 comes first so
-    # ordinary 0755 directories spawn no process, and -exec test ! -x prunes
-    # only on a positive "not searchable" answer (so a failing test fails the
-    # scan instead of pruning, unlike ! -exec test -x).
-    hit="$(find "$real" -maxdepth 3 \
-        \( -type d ! -perm -001 -exec test ! -x {} \; -prune \) \
-        -o \( -type s -o -type p \) -print)" || status=$?
+    hit="$(_sc_near_sockets "$real")" || status=$?
     if [[ -n "$hit" ]]; then
         echo "it holds a socket or FIFO (${hit%%$'\n'*}), which read-only does not stop the agent using."
     elif (( status != 0 )); then

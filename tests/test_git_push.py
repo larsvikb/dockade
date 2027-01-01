@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -849,6 +850,107 @@ class UpstreamTests(_PushCase):
                       env.values())
         holding = [a for a, env in argv if any(s in v for s in secrets for v in env.values())]
         self.assertEqual([a[1] for a in holding], ["fetch"])
+
+    def echoed(self, handler) -> str:
+        """What the request carried, as an upstream would repeat it: whole, then bare."""
+        header = handler.headers["Authorization"]
+        token = base64.b64decode(header.removeprefix("Basic ")).decode().partition(":")[2]
+        self.assertIn(token, (READ, WRITE))
+        return f"Authorization: {header} for {token}"
+
+    HIDDEN = "Authorization: Basic [redacted] for [redacted]"
+
+    def says(self, stage: str, text) -> None:
+        """Have GitHub answer a command's first request with the error ``text(handler)``."""
+        def act(handler):
+            service = handler.path.partition("service=")[2]
+            handler.reply(200, gs._pkt(f"# service={service}\n".encode()) + b"0000"
+                          + gs._pkt(f"ERR {text(handler)}\n".encode()),
+                          {"Content-Type": f"application/x-{service}-advertisement"})
+        self.on(stage, act)
+
+    def logged(self, stage: str) -> str:
+        """GitHub's words in the line that ends the push's log, without the service's
+        own."""
+        if stage == "push":
+            return self.log_line("push-result")["github"]
+        line = self.log_line("refused" if stage == "refresh" else "push-refused")
+        opening, _, words = line["why"].partition(" could not be read: ")
+        self.assertEqual(opening, f"127.0.0.1:{self.upstream.port}")
+        return words
+
+    def assertNoToken(self, run) -> None:
+        """In nothing said or logged; after ``logged``, which waits for the last line."""
+        said = run.stdout + run.stderr + repr(self.log.call_args_list) \
+            + self.stream.read_text()
+        for token in (READ, WRITE):
+            self.assertNotIn(token, said)
+            self.assertNotIn(_basic(token).removeprefix("Basic "), said)
+
+    def test_a_token_github_repeats_in_an_error_is_hidden(self):
+        self.commit("one")
+        for stage in self.STAGES:
+            with self.subTest(stage=stage):
+                self.says(stage, self.echoed)
+                self.log.reset_mock()
+                run = self.push()
+                self.assertPushRefused(run, f"fatal: remote error: {self.HIDDEN}")
+                self.assertEqual(self.logged(stage), f"fatal: remote error: {self.HIDDEN}")
+                self.assertNoToken(run)
+
+    def test_a_token_github_repeats_in_refusing_the_ref_is_hidden(self):
+        self.commit("one")
+
+        def refuse(handler):
+            if handler.command == "GET":
+                return self.upstream.BACKEND
+            report = (gs._pkt(b"unpack ok\n")
+                      + gs._pkt(f"ng refs/heads/topic {self.echoed(handler)}\n".encode())
+                      + b"0000")
+            return handler.reply(200, gs._pkt(b"\x01" + report) + b"0000", {
+                "Content-Type": "application/x-git-receive-pack-result"})
+        self.on("push", refuse)
+        self.log.reset_mock()
+        run = self.push()
+        self.assertPushRefused(run, f"[remote rejected] ({self.HIDDEN})")
+        self.assertResult("rejected", "GitHub refused the update")
+        self.assertIn(f"[remote rejected] ({self.HIDDEN})", self.logged("push"))
+        self.assertNoToken(run)
+
+    def test_a_token_across_the_messages_cut_leaves_no_part_of_itself(self):
+        # Read from the log: the agent's line is cut again, short of this cut.
+        self.commit("one")
+        opening = "fatal: remote error: "
+        pad = "." * (gs.shared._MESSAGE_MAX - len(opening) - 5)
+        for stage in self.STAGES:
+            token = WRITE if stage == "push" else READ
+            for form in (token, _basic(token).removeprefix("Basic ")):
+                with self.subTest(stage=stage, form=form):
+                    self.says(stage, lambda h, form=form: pad + form)
+                    self.log.reset_mock()
+                    self.push()
+                    self.settled()
+                    self.assertEqual(self.logged(stage), f"{opening}{pad}[reda")
+
+    def test_output_searched_for_a_token_is_otherwise_byte_for_byte(self):
+        tip = self.ok("-C", str(self.github), "rev-parse", "trunk")
+        self.ok("-C", str(self.github), "update-ref", f"refs/heads/caf\udce9-{READ}", tip)
+        cfg = gs._push_config()
+        ran = push._git(["ls-remote", push._url(cfg, "github.com/acme/widgets"),
+                         "refs/heads/caf*"], push._env(cfg, token=READ), 30, token=READ)
+        self.assertEqual(ran.out, tip.encode() + b"\trefs/heads/caf\xe9-[redacted]\n")
+
+    def test_output_with_no_token_to_hide_is_not_held_as_text(self):
+        # One character past U+FFFF makes Python hold every other at four bytes too.
+        size = 4 << 20
+        (self.work / "big").write_text("\U0001f600" + "a" * size)
+        blob = self.ok("-C", str(self.work), "hash-object", "-w", "big")
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        ran = push._git(["cat-file", "blob", blob], push._env(gs._push_config()), 30,
+                        cwd=str(self.work))
+        self.assertEqual(len(ran.out), size + 4)
+        self.assertLess(tracemalloc.get_traced_memory()[1], 3 * size)
 
     def test_it_reaches_github_by_connect_through_the_proxy_alone(self):
         # The one leg the http:// stand-in cannot show: an https:// origin is tunnelled.

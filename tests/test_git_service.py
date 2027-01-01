@@ -288,6 +288,18 @@ class _Stack(unittest.TestCase):
             self.assertIn(why, body.decode())
             self.assertEqual(int(body[:4], 16), len(body))
 
+    def log_line(self, event: str) -> dict:
+        """The latest log line of ``event``, waited for: the service logs after it has
+        answered. ``self.log.reset_mock()`` before the request drops an earlier one."""
+        deadline = time.monotonic() + 10
+        while True:
+            lines = [call.kwargs for call in list(self.log.call_args_list)
+                     if call.kwargs.get("event") == event]
+            if lines:
+                return lines[-1]
+            self.assertLess(time.monotonic(), deadline, f"no {event} line was logged")
+            time.sleep(0.01)
+
     def assertNothingUpstream(self) -> None:
         self.assertEqual(self.proxy.connects, [])
         self.assertEqual(self.upstream.requests, [])
@@ -678,6 +690,30 @@ class UpstreamRefusalTests(_Stack):
                                                      if method == "POST" else None)
                 self.assertRefused(status, headers, data, "acme/gadgets.git")
                 self.assertEqual(len(self.upstream.requests), 1)
+
+    def test_a_token_a_redirect_repeats_is_hidden(self):
+        # The backslash is one the quoting doubles: hidden after it, the token would show.
+        token = "ghp_acme\\token"  # noqa: S105 (invented)
+        (self.secrets / "acme.read").write_text(token)
+        sent = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        self.upstream.script = lambda h: h.reply(301, b"", {
+            "Location": f"https://elsewhere.invalid/{h.headers['Authorization']}/{token}"})
+        for method, target in (("GET", ADVERTISE), ("POST", UPLOAD)):
+            with self.subTest(method=method):
+                self.log.reset_mock()
+                status, headers, data = self.request(method, target, b"0000"
+                                                     if method == "POST" else None)
+                self.assertEqual(self.upstream.requests[-1][2]["Authorization"],
+                                 f"Basic {sent}")
+                why = ("redirected github.com/acme/widgets to "
+                       "'https://elsewhere.invalid/Basic [redacted]/[redacted]'; ")
+                self.assertRefused(status, headers, data, why)
+                self.assertIn(why, self.log_line("refused")["why"])
+
+    def test_a_token_found_in_its_own_sent_form_is_hidden_with_it(self):
+        token = "eC1"  # noqa: S105 (how every sent form begins)
+        self.assertEqual(gs.shared.hide(f"{gs.shared.basic(token)} {token}", token),
+                         "[redacted] [redacted]")
 
     def test_another_status_is_refused_naming_it(self):
         self.upstream.script = lambda h: h.reply(404, b"nope")

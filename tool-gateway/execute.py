@@ -279,6 +279,11 @@ def _first_text(result: dict) -> str | None:
 #: The `why` a result gets in ``_unsendable`` when its content fails ``_misshapen``.
 MISSHAPEN = "its content was not a list of objects, which MCP requires of a tool result"
 
+#: How much of a server's JSON-RPC error a rejected call passes on, in characters.
+#: Bounded before it is formatted, since Python's repr can write one byte as four
+#: characters: a whole error at the reply cap could cost about 1 GiB.
+REJECTION_SHOWN = 65536
+
 
 def _misshapen(result: dict) -> bool:
     """Whether ``result``'s content is not one the agent's client can take.
@@ -376,9 +381,11 @@ def parse_call(message: dict) -> tuple[dict, str]:
     ``isError``) from "the request was rejected" (an error object), and flattening them
     would tell an agent its arguments were wrong when the server was unreachable, or
     the reverse. It becomes an error-flagged result here because that is the only shape
-    a tool call can answer in, but the TEXT says which it was."""
+    a tool call can answer in, but the TEXT says which it was, and quotes the error to
+    ``REJECTION_SHOWN`` characters."""
     if "error" in message:
-        return text_result(f"the server rejected the call: {message['error']}",
+        said = discovery.sessions.quoted_error(message["error"], None, REJECTION_SHOWN)
+        return text_result(f"the server rejected the call: {said}",
                            is_error=True), "rpc-error"
     result = message.get("result")
     if not isinstance(result, dict):
@@ -965,8 +972,13 @@ def _view(result: dict) -> tuple[str, bool]:
     ``HELD_VIEW_MAX`` characters; and whether it is PARTIAL — cut, or holding anything
     the view does not show (an image, a binary resource, a key beside ``content``), all
     of which Allow releases too. Plain text, never interpreted: the card sets it as
-    text (indenting JSON only by adding whitespace), and it is a third party's words."""
-    parts = []
+    text (indenting JSON only by adding whitespace), and it is a third party's words.
+
+    Stops at the block that takes the text past the cut: what is shown is then settled
+    and the view partial, whatever follows, and a placeholder for every block of a large
+    result could cost more than the result."""
+    parts: list[str] = []
+    length = -1  # of the joined text: each part brings its separator, the first none
     unshown = any(key not in _VIEW_SHOWN for key in result)
     for block in result.get("content") or []:
         if isinstance(block, dict) and isinstance(block.get("text"), str):
@@ -981,6 +993,9 @@ def _view(result: dict) -> tuple[str, bool]:
             unshown = True
             kind = block.get("type") if isinstance(block, dict) else None
             parts.append(f"[a {kind if isinstance(kind, str) else 'non-text'} block]")
+        length += 1 + len(parts[-1])
+        if length > HELD_VIEW_MAX:
+            break
     text = "\n".join(parts)
     return text[:HELD_VIEW_MAX], unshown or len(text) > HELD_VIEW_MAX
 

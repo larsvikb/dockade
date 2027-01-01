@@ -2323,17 +2323,17 @@ class RestartPolicyTests(unittest.TestCase):
 
 class GatewayMemoryCapTests(unittest.TestCase):
     """The one infra cap the operator sets: GATEWAY_MEM_LIMIT, by the name compose's
-    comment gives it, defaulting to 256m (DESIGN.md, "Resource limits —
+    comment gives it, defaulting to 1280m (DESIGN.md, "Resource limits —
     blast radius, not boundary"). test_a_memory_cap_always_disables_swap holds the two
     keys equal to each other; this holds each to the variable, so both keys at one
     literal, a renamed variable or a changed default fails here though the pair
     still matches."""
 
-    EXPRESSION = "${GATEWAY_MEM_LIMIT:-256m}"
+    EXPRESSION = "${GATEWAY_MEM_LIMIT:-1280m}"
 
     def test_both_keys_read_the_one_variable(self):
         # `:-` rather than `-`: an empty value takes the default as an unset one does,
-        # so a bare `GATEWAY_MEM_LIMIT=` in .env means 256m rather than an empty value.
+        # so a bare `GATEWAY_MEM_LIMIT=` in .env means 1280m rather than an empty value.
         body = _service("tool-gateway")
         for key in ("mem_limit", "memswap_limit"):
             with self.subTest(key=key):

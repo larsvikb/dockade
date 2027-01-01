@@ -31,12 +31,14 @@ import socket
 import sys
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.request
 from typing import ClassVar
 from unittest import mock
 
 from _loader import load_execute
+from test_topology import _scalar, _service
 
 #: One enabled server with one rule per action. Auth is `none`, so no secret file is
 #: read — the descriptor path is discovery's business and is tested there.
@@ -1819,6 +1821,27 @@ class OutcomeRecordTests(ExecutionTestCase):
         self.assertIs(row["wire"], returned.wire)
         self.assertEqual(self.execute.protocol.encode(returned.result), returned.wire)
 
+    def test_a_long_rejection_is_cut_before_the_agent_gets_it(self):
+        self.reply = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32603, "message": "\x7f" * 70_000}})
+        fixed = "the server rejected the call: "
+        said = self.text(self.allow())
+        self.assertEqual(
+            said, fixed + ("{'code': -32603, 'message': '" + "\\x7f" * 70_000)[:65536])
+        self.assertEqual([row["status"] for row in self.rows], ["rpc-error"])
+
+    def test_a_rejection_is_bounded_before_it_is_formatted(self):
+        # The marker comes from the bounded walk. Formatting the whole error and cutting
+        # the text would show the nesting instead, and cost about 1 GiB at the reply cap.
+        self.reply = json.dumps({"jsonrpc": "2.0", "id": 1,
+                                 "error": {"data": json.loads("[" * 30 + "]" * 30)}})
+        self.assertIn("(nested too deeply to show)", self.text(self.allow()))
+
+    def test_an_ordinary_rejection_is_quoted_whole(self):
+        error = {"code": -32602, "message": "bad field; " * 400, "data": [1, None, 2.5]}
+        self.reply = json.dumps({"jsonrpc": "2.0", "id": 1, "error": error})
+        self.assertEqual(self.text(self.allow()), f"the server rejected the call: {error}")
+
     def test_any_other_encode_failure_is_replaced_and_never_raises(self):
         # Escaping `recorded`, it would skip the record and leave a 500 with no row.
         real_encode = self.execute.protocol.encode
@@ -2138,6 +2161,109 @@ HELD_WORDS = ("acme", "widgets")
 #: The sandbox address every run-first call here comes from, and another one.
 CLIENT = "172.30.0.5"
 OTHER_CLIENT = "172.30.0.6"
+
+
+class OneShotReply:
+    """A reply whose body only the reader holds once read, as off a socket: a stream
+    that kept its own copy would count it in what the gateway is measured to hold."""
+
+    def __init__(self, make):
+        self._make = make
+
+    def read(self) -> bytes:
+        return self._make()
+
+
+class ReplyMemoryTests(ExecutionTestCase):
+    """One reply at the size cap stays under 75% of the gateway's default memory limit,
+    the share the default was sized by, in the costliest shapes found (NOTES.md, "What
+    one tool reply costs the tool gateway in memory, by shape"): past the limit the
+    gateway is killed after the call ran and before its outcome row is written.
+
+    Measured at an eighth of the cap and multiplied, which holds since the cost is linear
+    in the reply's size. tracemalloc counts Python's own allocations, so what the process
+    holds besides is added as its idle size."""
+
+    SCALE = 8
+    IDLE = 47 << 20     # the gateway's idle size under docker stats (NOTES.md)
+    #: How deep each chain nests: far enough that the outer array's share is small.
+    DEPTH = 200
+
+    def setUp(self):
+        super().setUp()
+        self.size = self.execute.discovery.REPLY_MAX // self.SCALE
+        self.rows: list[str] = []
+        patched = mock.patch.object(
+            self.execute.outcomes, "record",
+            lambda status, *_args, **_kwargs: self.rows.append(status))
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.addCleanup(self.execute.held.clear)
+
+    def filled(self, unit: bytes, head: str, tail: bytes) -> bytes:
+        """A reply of exactly ``size`` bytes whose result is ``head``, ``unit`` repeated
+        with commas between, and ``tail``. Each head here holds one emoji, which has
+        Python keep any text holding it at four bytes a character."""
+        head = b'{"jsonrpc":"2.0","id":1,"result":' + head.encode()
+        tail += b"}"
+        room = self.size - len(head) - len(tail) - len(unit)
+        count = room // (len(unit) + 1)
+        return b"".join((head, (unit + b",") * count, unit,
+                         b" " * (room - count * (len(unit) + 1)), tail))
+
+    def peak(self, make, run_first: bool = False) -> int:
+        """The most memory held from reading the reply ``make`` gives to the bytes sent
+        to the agent, by a call policy allowed or one made before its card."""
+        discovery, protocol = self.execute.discovery, self.execute.protocol
+
+        def post(entry, message, deadline=None, headers=None):
+            return discovery.read_reply(
+                OneShotReply(make), "application/json", 1, lambda request: None)
+
+        discovery.post = post
+        self.rows.clear()
+        self.execute.held.clear()
+        # One answer for both questions of a call run first: the decision and the report.
+        self.answer = {"decision": "run_first" if run_first else "allow", "reason": "ok",
+                       "resume_token": TOKEN, "ok": True}
+        tracemalloc.start()
+        try:
+            protocol.encode(protocol.result(
+                1, self.execute.call("mcp-github__get_issue", {}, None)))
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_a_reply_at_the_cap_fits_the_default_limit_in_its_costliest_shapes(self):
+        default = re.fullmatch(r"\$\{GATEWAY_MEM_LIMIT:-(\d+)m\}",
+                               _scalar(_service("tool-gateway"), "mem_limit"))
+        self.assertIsNotNone(default, "the default is no longer a whole number of MiB")
+        limit = int(default[1]) << 20
+        lists = b"[" * self.DEPTH + b"]" * self.DEPTH
+        objects = b'{"":' * self.DEPTH + b"1" + b"}" * self.DEPTH
+        nested = '{"content":[],"structuredContent":{"v":["\N{GRINNING FACE}",'
+        array = '{"content":[],"structuredContent":["\N{GRINNING FACE}",'
+        blocks = '{"content":[{"type":"text","text":"\N{GRINNING FACE}"},'
+        for shape, unit, head, tail, enveloped, run_first in (
+                ("chained lists", lists, nested, b"]}}", False, False),
+                ("chained objects", objects, nested, b"]}}", False, False),
+                # Each block is three bytes, and its placeholder in the card's view 19
+                # characters (``_view``).
+                ("empty blocks, run first", b"{}", blocks, b"]}", False, True),
+                # A structuredContent that is no object is encoded to text and that text
+                # encoded again (``_judged``), and 1e15 prints as 18 characters.
+                ("floats as text", b"1e15", array, b"]}", True, False)):
+            with self.subTest(shape):
+                body = self.filled(unit, head, tail)
+                self.assertEqual(len(body), self.size)
+                del body
+                marked = {"mcp-github"} if enveloped else set()
+                with mock.patch.object(self.execute.discovery.sessions, "_MODERN", marked):
+                    peak = self.peak(lambda u=unit, h=head, t=tail: self.filled(u, h, t),
+                                     run_first)
+                self.assertEqual(self.rows, ["ok"])
+                self.assertEqual(self.execute.held.holds(TOKEN, None), run_first)
+                self.assertLess(peak * self.SCALE + self.IDLE, limit * 0.75)
 
 
 class EnvelopedCallTests(ExecutionTestCase):
@@ -3959,6 +4085,37 @@ class HeldViewTests(unittest.TestCase):
         # The block's own annotations are released and not shown.
         self.assertTrue(self.execute._view({"content": [
             {"type": "resource", "resource": self.FILE, "annotations": {}}]})[1])
+
+    def test_the_cut_counts_separators_and_looks_past_an_exact_fit(self):
+        cap = self.execute.HELD_VIEW_MAX
+        first = {"type": "text", "text": "x" * (cap - 2)}
+        one, none = {"type": "text", "text": "y"}, {"type": "text", "text": ""}
+        whole = "x" * (cap - 2) + "\ny"
+        for name, blocks, shown in (
+                ("an exact fit", [first, one], (whole, False)),
+                ("an empty block after it", [first, one, none], (whole, True)),
+                ("an exact fit whose last block is unshown in part",
+                 [first, {**one, "annotations": {}}], (whole, True)),
+                ("separators alone", [none] * (cap + 1), ("\n" * cap, False)),
+                ("one separator more", [none] * (cap + 2), ("\n" * cap, True))):
+            with self.subTest(name):
+                self.assertEqual(self.execute._view({"content": blocks}), shown)
+
+    def test_no_block_past_the_cut_is_visited(self):
+        seen = []
+
+        class Blocks(list):
+            def __iter__(self):
+                for block in super().__iter__():
+                    seen.append(block)
+                    yield block
+
+        cap = self.execute.HELD_VIEW_MAX
+        for block in ({}, {"type": "text", "text": ""}, {"type": "resource"}):
+            with self.subTest(block):
+                seen.clear()
+                self.assertTrue(self.execute._view({"content": Blocks([block] * 20_000)})[1])
+                self.assertLessEqual(len(seen), cap + 2)
 
     def test_a_long_text_is_cut_and_says_so(self):
         cap = self.execute.HELD_VIEW_MAX

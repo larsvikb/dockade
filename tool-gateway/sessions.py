@@ -277,12 +277,14 @@ def _redacted(value, session_id: str | None, shown: int, depth: int = _QUOTED_DE
     return walk(value, depth)
 
 
-def quoted_error(error, session_id: str | None) -> str:
-    """A server's JSON-RPC ``error`` as a round's status quotes it: at most
-    ``_ERROR_SHOWN`` characters, with ``session_id``, if there is one, as its hash. The
-    one place such an error is quoted: every server's status goes to the control plane
-    in one body, refused whole when it is too large."""
-    return str(_redacted(error, session_id, _ERROR_SHOWN))[:_ERROR_SHOWN]
+def quoted_error(error, session_id: str | None, shown: int = _ERROR_SHOWN) -> str:
+    """A server's JSON-RPC ``error`` as text: at most ``shown`` characters, with
+    ``session_id``, if there is one, as its hash. The one place such an error is quoted.
+
+    The default is a round's status: every server's goes to the control plane in one
+    body, refused whole when it is too large. A rejected call passes its own
+    (``execute.REJECTION_SHOWN``)."""
+    return str(_redacted(error, session_id, shown))[:shown]
 
 
 def _auth_of(entry: dict):

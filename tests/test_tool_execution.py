@@ -1593,7 +1593,7 @@ class OutcomeRecordTests(ExecutionTestCase):
                 self.assertEqual(row["status"], "transport-error")
                 self.assertEqual(row["resume_token"], TOKEN)
                 self.assertEqual(row["client"], "172.30.0.5")
-                self.assertIn("never made", row["reason"])
+                self.assertIn("no call was made for it", row["reason"])
                 self.assertIn("may be spent", row["reason"])
                 self.assertEqual(self.called, [])
 
@@ -3359,14 +3359,69 @@ class RunFirstTests(HeldTestCase):
         self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
         self.assertEqual([r["disposition"] for r in self.rows], ["held"])
 
-    def test_an_unsettled_claim_says_the_result_is_still_held(self):
-        self.run_first()
-        self.replies["claim"] = self.execute.Unanswered("reset")
-        text = self.text(self.resume())
-        self.assertIn("The call was made when it was raised, and its result is still "
-                      "held; none of it was released.", text)
-        self.assertNotIn("Nothing ran", text)
-        self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
+    def test_a_claim_without_an_answer_depends_on_whether_a_result_is_held(self):
+        cases = (
+            ("undelivered, held",
+             self.execute.discovery.DiscoveryError("refused"), True, CLIENT,
+             f"could not reach governance to claim {TOKEN} (refused). The call was "
+             f"made when it was raised, and its result is still held; the approval "
+             f"is untouched — try again.",
+             []),
+            ("undelivered, gone",
+             self.execute.discovery.DiscoveryError("refused"), False, CLIENT,
+             f"could not reach governance to claim {TOKEN} (refused). Nothing ran, "
+             f"and the approval is untouched — try again.",
+             []),
+            ("undelivered, other client",
+             self.execute.discovery.DiscoveryError("refused"), True, OTHER_CLIENT,
+             f"could not reach governance to claim {TOKEN} (refused). Nothing ran, "
+             f"and the approval is untouched — try again.",
+             []),
+            ("unanswered, held",
+             self.execute.Unanswered("reset"), True, CLIENT,
+             f"governance received the claim for {TOKEN} but gave no usable answer "
+             f"(reset). The call was made when it was raised, and its result is "
+             f"still held; none of it was released. The claim may have gone through "
+             f"anyway, so try again with the same token; if that says it was already "
+             f"claimed, the call needs a new approval.",
+             ["the claim reached the control plane but got no usable answer (reset), "
+              "so its held result was not released; the approval may be spent"]),
+            ("unanswered, gone",
+             self.execute.Unanswered("reset"), False, CLIENT,
+             f"governance received the claim for {TOKEN} but gave no usable answer "
+             f"(reset). No call was made for this claim. The claim may have gone "
+             f"through anyway, so try again with the same token; if that says it was "
+             f"already claimed, the call needs a new approval.",
+             ["the claim reached the control plane but got no usable answer (reset), "
+              "so no call was made for it; the approval may be spent"]),
+            ("unanswered, other client",
+             self.execute.Unanswered("reset"), True, OTHER_CLIENT,
+             f"governance received the claim for {TOKEN} but gave no usable answer "
+             f"(reset). No call was made for this claim. The claim may have gone "
+             f"through anyway, so try again with the same token; if that says it was "
+             f"already claimed, the call needs a new approval.",
+             ["the claim reached the control plane but got no usable answer (reset), "
+              "so no call was made for it; the approval may be spent"]),
+        )
+        for label, exc, keep, caller, expected_text, expected_reasons in cases:
+            with self.subTest(case=label):
+                self.execute.held.clear()
+                self.execute._UNSETTLED.clear()
+                self.rows.clear()
+                self.called.clear()
+                self.run_first()
+                if not keep:
+                    self.execute.held.clear()
+                self.rows.clear()
+                self.called.clear()
+                self.replies["claim"] = exc
+                result = self.execute.call(self.execute.surface.RESUME_TOOL,
+                                           {"resume_token": TOKEN}, caller)
+                self.assertTrue(result["isError"])
+                self.assertEqual(self.text(result), expected_text)
+                self.assertEqual([r["reason"] for r in self.rows], expected_reasons)
+                self.assertEqual(self.called, [])
+                self.assertEqual(self.execute.held.holds(TOKEN, CLIENT), keep)
 
 
 class TaskTests(HeldTestCase):

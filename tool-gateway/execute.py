@@ -1187,14 +1187,16 @@ def _record_lost_claim(resume_token: str, client: str | None, why: str) -> bool:
     spent with nothing run, and that is recorded as an outcome for the reason every
     spent grant is: an approval must not end in silence. Server and tool are the
     claim's to supply and it supplied nothing; the token is what joins the row to the
-    ask. True if the call ran first and its result is still held."""
+    ask. True if the call ran first and its result is still held. With no result held,
+    the gateway cannot tell whether a call was made earlier, so the row and
+    ``_unsettled`` speak only of this claim."""
     _UNSETTLED.add((resume_token, client))
     ran = held.holds(resume_token, client)
     outcomes.record("transport-error", "(unknown)", "(unknown)",
                     reason=f"the claim reached the control plane but got no usable "
                            f"answer ({why}), so "
                            + ("its held result was not released"
-                              if ran else "the call was never made")
+                              if ran else "no call was made for it")
                            + "; the approval may be spent",
                     resume_token=resume_token, client=client)
     return ran
@@ -1207,7 +1209,7 @@ def _unsettled(resume_token: str, client: str | None, why: str) -> dict:
         f"governance received the claim for {resume_token} but gave no usable answer "
         f"({why}). "
         + ("The call was made when it was raised, and its result is still held; none "
-           "of it was released. " if ran else "Nothing ran. ")
+           "of it was released. " if ran else "No call was made for this claim. ")
         + "The claim may have gone through anyway, so try again with the same token; "
           "if that says it was already claimed, the call needs a new approval.",
         is_error=True)
@@ -1321,9 +1323,13 @@ def resume(arguments: object, client: str | None,
             return _unsettled(resume_token, client, str(exc))
         except discovery.DiscoveryError as exc:
             # Never delivered, so this one IS certain: the control plane did not see it.
+            middle = ("The call was made when it was raised, and its result is still "
+                      "held; "
+                      if held.holds(resume_token, client)
+                      else "Nothing ran, and ")
             return text_result(
-                f"could not reach governance to claim {resume_token} ({exc}). Nothing "
-                f"ran, and the approval is untouched — try again.", is_error=True)
+                f"could not reach governance to claim {resume_token} ({exc}). "
+                f"{middle}the approval is untouched — try again.", is_error=True)
         # Only PENDING is worth asking again. Re-asking it is the same free question the
         # agent would ask by calling again, which is what lets this loop exist without a
         # second endpoint and without the control plane learning anything about waiting.

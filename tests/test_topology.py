@@ -6311,7 +6311,7 @@ esac
 
 class McpToolsRecipeTests(_MakeRun):
     """``mcp-tools`` against a stub ``docker`` answering ``ps`` with ``mcp-acme``,
-    ``inspect`` with ``mcp-acme``'s mcp-net address, and ``run`` with a canned SSE
+    ``inspect`` with ``mcp-acme``'s mcp-net address, and ``run`` with a canned
     reply, so the recipe's pin, pipe, ``MCP_RAW`` wiring, and ``-d`` request id are
     exercised directly. The stub answers ``inspect`` only for the container
     ``mcp-acme`` and a format naming ``mcp-net``, and refuses any other call. Responses
@@ -6371,7 +6371,7 @@ class McpToolsRecipeTests(_MakeRun):
     def setUp(self):
         super().setUp()
         self.args_file = self.tmp / "docker-run-args"
-        self.fixture_file = self.tmp / "sse-fixture"
+        self.fixture_file = self.tmp / "reply-fixture"
         stub = self.tmp / "bin"
         stub.mkdir()
         (stub / "docker").write_text(f"""#!/bin/sh
@@ -6395,7 +6395,7 @@ esac
 
     def probe(self, fixture: str, *extra: str, raw: bool = False,
               address: str = ADDRESS) -> subprocess.CompletedProcess[str]:
-        self.fixture_file.write_text(fixture)
+        self.fixture_file.write_text(fixture, encoding="utf-8")
         self.args_file.unlink(missing_ok=True)
         args = ["mcp-tools", "SERVER=acme", *extra]
         if raw:
@@ -6604,13 +6604,60 @@ esac
             "mcp-tools: not an MCP reply — the server said: 'Unauthorized'",
             run.stderr)
 
+    def test_an_empty_reply_is_reported(self):
+        run = self.probe("")
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("mcp-tools: not an MCP reply — the server said: ''", run.stderr)
+
+    def test_every_valid_framing_lists_tools(self):
+        separator = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {
+                "tools": [{"name": "list_widgets",
+                           "annotations": {"readOnlyHint": True,
+                                           "title": "List\u2028widgets"}}]}},
+            ensure_ascii=False)
+        self.assertIn("\u2028", separator)
+        for label, fixture, payload in (
+            ("no space after data:", f"event: message\ndata:{self.RESPONSE}\n\n",
+             self.RESPONSE),
+            ("raw U+2028 in a string", self._sse(separator), separator),
+            ("lone CRs", f"event: message\rdata: {self.RESPONSE}\r\r", self.RESPONSE),
+            ("plain JSON", f"{self.RESPONSE}\n", self.RESPONSE),
+        ):
+            with self.subTest(label):
+                run = self.probe(fixture)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("RO  list_widgets", run.stdout)
+                self.assertIn("1 tools, 0 not read-only", run.stdout)
+                raw = self.probe(fixture, raw=True)
+                self.assertEqual(raw.returncode, 0, raw.stdout + raw.stderr)
+                self.assertEqual(raw.stdout, payload + "\n")
+                self._assert_agrees(fixture, raw.stdout)
+
+    def test_a_json_reply_with_no_usable_tool_list_is_reported(self):
+        for body in ('{"detail": "Not Found"}', '{"result": null}', '{"result": []}',
+                     '{"result": {}}', '{"result": {"tools": null}}',
+                     '{"result": {"tools": {}}}', '{"result": {"tools": ["a"]}}',
+                     '{"result": {"tools": [{}]}}',
+                     '{"result": {"tools": [{"name": null}]}}',
+                     '{"result": {"tools": [{"name": "list_widgets"}, {}]}}',
+                     json.dumps({"detail": "x" * 300})):
+            with self.subTest(body=body):
+                run = self.probe(body)
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                self.assertIn(
+                    f"mcp-tools: not an MCP reply — the server said: {body[:200]!r}\n",
+                    run.stderr)
+                self.assertEqual(run.stdout, "")
+
 
 class ProbeRunningCheckTests(_MakeRun):
     """``mcp-tools`` and ``gateway-tools`` each ask ``docker ps`` whether the container
     they probe is running. The stub ``docker`` lists the names a test gives, then about
     1 MiB of others when asked to, built there because Linux caps an environment
     variable at 128 KiB; a write cut off by a reader that left ends it by SIGPIPE, as it
-    ends docker. ``run`` leaves a marker, so a test sees whether the probe started."""
+    ends docker. ``run`` leaves its arguments in a marker file, so a test sees whether the
+    probe started, and with what."""
 
     #: Each target's arguments, its container, and what it says when that is absent.
     TARGETS = (
@@ -6639,7 +6686,7 @@ case "$1" in
     ;;
   inspect) echo 172.28.0.42;;
   run)
-    : > "$STUB_MARKER"
+    printf '%s\0' "$@" > "$STUB_MARKER"
     echo 'data: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
     ;;
   *) echo "unexpected docker call: $*" >&2; exit 99;;
@@ -6665,6 +6712,17 @@ esac
                 run = self.probe(args, container, pad=True)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertTrue(self.marker.exists(), "the probe did not run")
+
+    def test_curl_is_told_to_use_no_proxy(self):
+        for args, container, _ in self.TARGETS:
+            with self.subTest(target=args[0]):
+                run = self.probe(args, container)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                argv = self.marker.read_bytes().decode().rstrip("\0").split("\0")
+                # Past `--network <name> <image>`: curl's arguments, not docker's.
+                curl = argv[argv.index("--network") + 3:]
+                self.assertIn("--noproxy", curl)
+                self.assertEqual(curl[curl.index("--noproxy") + 1], "*")
 
     def test_a_listing_that_fails_stops_with_dockers_own_error(self):
         for args, container, _ in self.TARGETS:

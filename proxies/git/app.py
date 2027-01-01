@@ -28,7 +28,6 @@ has an upstream, so the fewer moving parts the better.
 """
 from __future__ import annotations
 
-import base64
 import http.client
 import http.server
 import io
@@ -541,8 +540,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         headers = {h: self.headers[h] for h in PASS_REQUEST if self.headers[h] is not None}
         token = _token(owner, "read")
         if token is not None:
-            headers["Authorization"] = "Basic " + base64.b64encode(
-                f"x-access-token:{token}".encode()).decode()
+            headers["Authorization"] = f"Basic {shared.basic(token)}"
         conn = _upstream_connection()
         try:
             try:
@@ -567,8 +565,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     f"and {held}", client, upstream=resp.status)
                 return
             if 300 <= resp.status < 400:
-                self._refuse(route, f"{UPSTREAM_HOST} redirected {route.repo} to "
-                                    f"{resp.getheader('Location', '(no location)')!r}; "
+                where = shared.hide(resp.getheader("Location", "(no location)"), token)
+                self._refuse(route, f"{UPSTREAM_HOST} redirected {route.repo} to {where!r}; "
                                     f"redirects are not followed, so point the remote "
                                     f"there", client, upstream=resp.status)
                 return

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """What the service (``app.py``) and the push half (``push.py``, which git also runs as
 a hook, in a process of its own) both do: put one question to the control plane, read
-an owner's token, and clean a message for git to print. Stdlib only."""
+an owner's token, build the credential GitHub is sent for it, hide both in text, and
+clean a message for git to print. Stdlib only."""
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -64,3 +66,16 @@ def token(secrets_dir: str, owner: str, kind: str) -> str | None:
     except (OSError, UnicodeDecodeError) as exc:
         log(event="token-unreadable", owner=owner, kind=kind, error=str(exc))
         return None
+
+
+def basic(token: str) -> str:
+    """What GitHub is sent for ``token``, after the word ``Basic``."""
+    return base64.b64encode(f"x-access-token:{token}".encode()).decode()
+
+
+def hide(text: str, token: str | None) -> str:
+    """``text`` with the token a request carried, and its form as sent, replaced. Before
+    anything cuts or escapes the text, or a part of either could be left in it."""
+    if token is None:
+        return text
+    return text.replace(basic(token), "[redacted]").replace(token, "[redacted]")

@@ -19,7 +19,6 @@ proxies/git/DESIGN.md, "The push half".
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import fcntl
 import json
@@ -102,8 +101,8 @@ def _env(cfg: Config, *, token: str | None = None,
         ("core.deltaBaseCacheLimit", "16m"), ("core.bigFileThreshold", "16m"),
         *settings]
     if token is not None:
-        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-        config.append((f"http.{cfg.origin}/.extraHeader", f"Authorization: Basic {basic}"))
+        config.append((f"http.{cfg.origin}/.extraHeader",
+                       f"Authorization: Basic {shared.basic(token)}"))
     env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": "/nonexistent",
            "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_CONFIG_COUNT": str(len(config))}
@@ -113,9 +112,10 @@ def _env(cfg: Config, *, token: str | None = None,
 
 
 def _git(args: list[str], env: dict[str, str], timeout: float,
-         cwd: str | None = None) -> Ran:
+         cwd: str | None = None, token: str | None = None) -> Ran:
     """One git command, killed with every process it started at ``timeout``. A session
-    of its own also leaves it no terminal to prompt on."""
+    of its own also leaves it no terminal to prompt on. ``token`` is the one ``env``
+    gives it: GitHub's words are in both streams, so it is hidden in both."""
     proc = subprocess.Popen(["git", *args], env=env, cwd=cwd,  # noqa: S603, S607
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, start_new_session=True)
@@ -126,7 +126,11 @@ def _git(args: list[str], env: dict[str, str], timeout: float,
         os.killpg(proc.pid, signal.SIGKILL)
         out, err = proc.communicate()
         code = None
-    return Ran(code, out, err.decode("utf-8", "replace"))
+    if token is not None:
+        # Only then: as text, a large diffstat can take several times its size.
+        out = shared.hide(out.decode("utf-8", "surrogateescape"), token).encode(
+            "utf-8", "surrogateescape")
+    return Ran(code, out, shared.hide(err.decode("utf-8", "replace"), token))
 
 
 def _upstream_why(cfg: Config, owner: str, ran: Ran, timeout: float) -> str:
@@ -213,10 +217,11 @@ def refresh(cfg: Config, repo: str) -> str | None:
         if made.code != 0:
             return f"the mirror could not be made: {shared.one_line(made.err)}"
         _sweep(mirror)
+        token = shared.token(cfg.secrets_dir, owner, "read")
         ran = _git(["fetch", "-q", "--prune", "--no-tags",
                     _url(cfg, repo), f"+{HEADS}*:{HEADS}*"],
-                   _env(cfg, token=shared.token(cfg.secrets_dir, owner, "read")),
-                   cfg.refresh_timeout, cwd=str(mirror))
+                   _env(cfg, token=token), cfg.refresh_timeout, cwd=str(mirror),
+                   token=token)
     finally:
         lock.release()
     return None if ran.code == 0 else _upstream_why(cfg, owner, ran, cfg.refresh_timeout)
@@ -313,7 +318,8 @@ class _Hook:
         # shallow client's boundary, at which git would cut the history: the card would
         # count too few commits and diff against nothing, and GitHub refuse the push.
         inherited = {k: v for k, v in os.environ.items() if k != "GIT_SHALLOW_FILE"}
-        return _git(list(args), {**inherited, **_env(self.cfg, token=token)}, timeout)
+        return _git(list(args), {**inherited, **_env(self.cfg, token=token)}, timeout,
+                    token=token)
 
     def read(self, *args: str) -> bytes:
         ran = self.git(*args)

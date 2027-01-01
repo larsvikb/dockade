@@ -114,7 +114,9 @@ Anything that **crosses a boundary the design claims to hold**:
   or a deletion, any request but a fetch or a push reaching github.com, a refused request
   the control plane never hears of beyond those `proxies/git/DESIGN.md` lists as not
   asked, a route from a sandbox to `git-authorize-net` or `git-egress-net`, and any way
-  a token reaches the sandbox — through a response, an error message or the log.
+  a token reaches the sandbox — through a response, an error message or the log. What
+  GitHub sends back of a token is partly accepted: see "GitHub sending a token back"
+  under [Out of scope](#out-of-scope).
 - **Acting as the operator in the task registry from anywhere else.** Its operator
   listener takes no token and answers on `tasks-operator-net` alone, and its agent
   listener answers only the gateway's secret. In scope: a route to the operator
@@ -373,6 +375,12 @@ report.
   Nor does it look in an error for any other form of it: a server that means to leak it
   can encode it. An error that reaches the sandbox with the credential in one of the
   hidden forms is still in scope. See "What a call returned" in `tool-gateway/DESIGN.md`.
+- **GitHub sending a token back.** The git service hides the token it sent, bare and as
+  the base64 value, in what its own git prints and in a redirect it quotes. It relays
+  the rest unsearched: a 200 answer to a fetch, with any error inside it, and the branch
+  names GitHub lists, which a push's advertisement shows too. Nor does it look for any
+  other form of either token. An error the service quotes with a token in one of the two
+  hidden forms is still in scope. See "The push half" in `proxies/git/DESIGN.md`.
 - **The standalone (proxy-less) fallback being weaker than governed mode.** It
   keeps a narrow, allowlisted, *unaudited* direct path by design, for hosts that
   cannot run the infrastructure. Governed mode is the default and the one the

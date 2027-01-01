@@ -131,7 +131,12 @@ repo does not exist, or is private and no token is configured for its owner.
 - **A token is in one process's environment.** The read token goes to the refresh and
   the lookup, the write token to the push alone. git takes each as an extra header from
   configuration in its environment, never as an argument, and no redirect is followed,
-  so neither can be sent to another host.
+  so neither can be sent to another host. Should GitHub repeat the token, or the
+  credential made from it, both are replaced in what git prints before anything reads it
+  (`push._git`), and in the redirect a fetch's refusal quotes (`shared.hide`). A fetch's
+  200 answer is relayed unsearched, an `ERR` packet in it included: replacing text in a
+  packet changes its length, so hiding it there would take a packet parser on every
+  fetch. Branch names are shown as GitHub has them, there and in a push's advertisement.
 - **The whole push has one time limit,** `PUSH_TIMEOUT`, and is killed with its children
   at it. `GIT_UPSTREAM_TIMEOUT` would not bound it, and the control plane calls a later
   result stalled.

@@ -1341,9 +1341,10 @@ def resume(arguments: object, client: str | None,
             stopped = True
             break
 
-    if not answer.get("ok"):
+    if answer.get("ok") is not True:
         if answer.get("terminal"):
-            if answer.get("spent") and call_tasks.claimed(resume_token, client):
+            if (answer.get("spent") is True and answer.get("status") == "allowed"
+                    and call_tasks.claimed(resume_token, client)):
                 return text_result(
                     f"{resume_token} is followed as a task, which has claimed its "
                     f"approval or is asking for it now. The task's result says what "
@@ -1569,7 +1570,7 @@ def _claim_for_task(task_id: str, client: str | None,
     except discovery.DiscoveryError:
         return call_tasks.current(task_id, client), None
     else:
-        if answer.get("ok"):
+        if answer.get("ok") is True:
             return (call_tasks.start(task_id, client),
                     functools.partial(_run_task, task_id, answer, client))
         if _pending(answer):

@@ -133,7 +133,7 @@ sc_wait_healthy "$LLM_NAME" \
     600
 
 sc_alloc_container_name "${SANDBOX_NAME:-opencode-sandbox}"
-sc_git_identity
+sc_git_identity "$WORKSPACE"
 sc_host_timezone
 
 echo "Sandbox:   $SC_CONTAINER_NAME (tier 2 — opencode, local model)"

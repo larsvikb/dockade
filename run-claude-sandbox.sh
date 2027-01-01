@@ -146,7 +146,7 @@ sc_refuse_dual_homed "$SANDBOX_NET"
 sc_governed_egress "$SANDBOX_NET"
 
 sc_alloc_container_name "${SANDBOX_NAME:-claude-sandbox}"
-sc_git_identity
+sc_git_identity "$WORKSPACE"
 sc_upstream_dns
 sc_host_timezone
 

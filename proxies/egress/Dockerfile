@@ -20,7 +20,8 @@
 #   - Re-measure what NOTES.md records of mitmproxy's behaviour, in
 #     NOTES.md, "mitmproxy decodes IDNA on the authority it parses",
 #     NOTES.md, "mitmproxy decodes a raw path byte to a lone surrogate",
-#     NOTES.md, "mitmproxy binds an IP-literal listener before any script loads" and
+#     NOTES.md, "mitmproxy binds an IP-literal listener before any script loads",
+#     NOTES.md, "mitmproxy picks a tunnel's next layer from its first bytes" and
 #     NOTES.md, "Node's fetch reads the proxy variables only with `NODE_USE_ENV_PROXY`"
 #     (its bullet on the close, run against the addon itself).
 FROM mitmproxy/mitmproxy:12.3.2@sha256:1287b9c8624fb66542863408db36775f990404ad3963df85557ad430057e7687
@@ -61,15 +62,16 @@ ENV PYTHONUNBUFFERED=1
 
 # Regular (forward) proxy on 8080.
 #   connection_strategy=lazy — don't dial upstream until after we've decided, so a
-#     CONNECT refused at the connect stage never opens an outbound connection. At
-#     the SNI stage nothing is dialled for a refused fronting mismatch or missing SNI,
-#     and there it is this flag that prevents it: the refusal KEEPS interception on
-#     rather than killing the flow (addon.py, `tls_clienthello`), and under `eager`
-#     mitmproxy would dial upstream, carrying any SNI the client sent, before
-#     answering its handshake (`establish_server_tls_first`, set in `tls_clienthello`
-#     in mitmproxy/addons/tlsconfig.py).
+#     CONNECT refused at the connect stage never opens an outbound connection. In a
+#     tunnel, addon.py's `next_layer` closes what it refuses before anything is
+#     dialled, but only this flag covers the time before it: under `eager` mitmproxy
+#     would dial as it answers the CONNECT, and for a refused SNI would finish the
+#     upstream's handshake, carrying any SNI the client sent, before the client's
+#     (`establish_server_tls_first`, set in `tls_clienthello` in
+#     mitmproxy/addons/tlsconfig.py).
 #   flow_detail=1 — keep mitmdump's own output terse; our addon emits the
 #     structured JSON audit lines.
+# tests/_egress_tunnel.py starts mitmdump with the same flags: change them together.
 ENTRYPOINT ["mitmdump", \
     "--mode", "regular", \
     "--listen-host", "0.0.0.0", \

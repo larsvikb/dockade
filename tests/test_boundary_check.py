@@ -5,7 +5,7 @@ Each block runs alone, lifted out of the script with the script's own ``ok``/``b
 helpers and counters: the rest probes egress, DNS and mounts of a live sandbox. bash,
 grep and awk run for real. The privilege-caps probe reads a fixture file in place of
 the process's own status, the embedded-resolver check meets stubbed ``getent`` and
-``dig`` on a PATH of grep alone, and the model-host probe, the SNI-fronting branch
+``dig`` on a PATH of grep alone, and the model-host probe, the tunnel probes
 and the port-gate probe meet a stubbed ``curl``, the proxy-close probe meets a
 loopback server the test scripts, the git service section meets ``curl`` and ``git``
 executables that answer by URL and subcommand and log what they were given, the
@@ -408,63 +408,77 @@ class ModelHostProbeTests(unittest.TestCase):
         self.assertEqual(run.curl_calls[0].split(_SEP)[-1], "https://*/")
 
 
-def _sni_branch() -> str:
-    return _lift(r'^    front="\$\(curl .*?domain-fronting leak\)"\n    fi\n',
-                 "SNI-fronting branch")
+def _tunnel_block() -> str:
+    return _lift(r"^    tunnel_closed\(\) \{\n.*?(?=^    # Control-plane relay governance)",
+                 "tunnel probes")
 
 
-@unittest.skipUnless((_BASH and _GREP) or _STRICT, "bash or grep is not installed")
-class SniFrontingBranchTests(unittest.TestCase):
-    """The fronting probe runs curl with -k and no -f, so a refusal at the re-gate is
-    curl exit 0 and only the body tells it from a leak. A cap or an outage there is
-    the proxy's 503, which must read as refused, and a widened match must not let a
-    passthrough body through."""
+#: What each tunnel probe sends, as its verdict names it, in the script's order.
+_TUNNELS = ("another host's SNI", "a non-HTTP request after a handshake with no SNI",
+            "plain text")
+_CLOSED = [f"PASS egress proxy closes a tunnel carrying {what}" for what in _TUNNELS]
 
-    def _run(self, body: str, rc: int, *, pad: bool = False) -> tuple[list[str], str]:
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class TunnelProbeTests(unittest.TestCase):
+    """A tunnel the proxy must close is closed only by curl's exit for a dropped
+    connection, after CONNECT 200 and with no HTTP status. Anything else, a refusal the
+    proxy wrote included, is not that, and must not pass as it."""
+
+    def _run(self, answer: str, rc: int) -> tuple[list[str], str, list[list[str]]]:
+        """Every probe's verdict when curl prints ``answer`` and exits ``rc``, the
+        counters, and each curl's arguments."""
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = Path(tmp) / "bin"
-            bin_dir.mkdir()
-            os.symlink(_GREP, bin_dir / "grep")
-            then = "_pad '<p>'; " if pad else ""
-            stub = (_PAD if pad else "") + (
-                f"curl() {{ printf '%s' {shlex.quote(body)}; {then}return {rc}; }}\n")
-            script = (_prelude() + _helpers() + stub + _sni_branch()
+            log = Path(tmp) / "curl"
+            stub = (f"curl() {{ printf '%s\\0' \"$@\" END >> {shlex.quote(str(log))}; "
+                    f"printf '%s' {shlex.quote(answer)}; return {rc}; }}\n")
+            script = (_prelude() + _helpers() + stub + _tunnel_block()
                       + 'echo "pass=$pass fail=$fail"\n')
             proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
-                [_BASH, "-c", script], cwd=tmp, env={"PATH": str(bin_dir)},
+                [_BASH, "-c", script], cwd=tmp, env={"PATH": "", "HTTPS_PROXY": _PROXY},
                 capture_output=True, text=True, encoding="utf-8", timeout=60)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        lines = proc.stdout.splitlines()
-        verdicts = [re.sub(r"\x1b\[[0-9;]*m", "", line).strip() for line in lines[:-1]]
-        return verdicts, lines[-1] if lines else ""
+            # Bytes: a text read would turn the probes' CR LF into LF.
+            calls = [call.split("\0")[:-1]
+                     for call in log.read_bytes().decode().split("END\0")[:-1]]
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        lines = re.sub(r"\x1b\[[0-9;]*m", "", proc.stdout).splitlines()
+        return [line.strip() for line in lines[:-1]], lines[-1], calls
 
-    def test_the_policy_body_passes(self):
-        self.assertEqual(self._run("egress denied by policy\n", 0),
-                         (["PASS SNI fronting refused by proxy (deny-sni)"], "pass=1 fail=0"))
+    def test_a_dropped_connection_passes(self):
+        for rc in (52, 56):
+            with self.subTest(rc=rc):
+                self.assertEqual(self._run("200 000", rc)[:2], (_CLOSED, "pass=3 fail=0"))
 
-    def test_the_not_decided_body_passes(self):
-        body = "egress not decided: no one answered the approval in time - retry later\n"
-        self.assertEqual(self._run(body, 0), (
-            ["PASS SNI fronting refused by proxy (re-gate not decided)"], "pass=1 fail=0"))
+    def test_anything_else_fails(self):
+        for what, answer, rc in (
+                ("the far end answered", "200 200", 0),
+                ("the far end answered and then dropped", "200 400", 56),
+                ("the proxy answered the request", "200 403", 0),
+                ("the CONNECT was refused", "403 000", 56),
+                ("the CONNECT was not decided", "503 000", 56),
+                ("the proxy was not reached", "000 000", 7),
+                ("no CONNECT was sent", "000 000", 52),
+                ("the connection stayed open", "200 000", 28),
+                ("curl never sent the request", "200 000", 3),
+                ("the handshake failed", "200 000", 35),
+                ("curl printed nothing", "", 56)):
+            with self.subTest(what):
+                self.assertEqual(self._run(answer, rc)[:2], ([
+                    f"FAIL egress proxy did NOT close a tunnel carrying {tunnel} (curl exit "
+                    f"{rc}, CONNECT and HTTP status: {answer or 'none'}) — domain-fronting "
+                    f"leak risk" for tunnel in _TUNNELS], "pass=0 fail=3"))
 
-    def test_a_refusal_body_followed_by_a_long_page_passes(self):
-        cases = {"egress denied by policy\n": "deny-sni",
-                 "egress not decided: no one answered - retry later\n": "re-gate not decided"}
-        for body, verdict in cases.items():
-            with self.subTest(verdict=verdict):
-                self.assertEqual(self._run(body, 0, pad=True), (
-                    [f"PASS SNI fronting refused by proxy ({verdict})"], "pass=1 fail=0"))
-
-    def test_any_other_body_is_a_leak(self):
-        for body in ("<html>example</html>", "egress", "not decided", ""):
-            with self.subTest(body=body):
-                self.assertEqual(self._run(body, 0), (
-                    ["FAIL SNI fronting NOT refused — got a passthrough response"
-                     " (domain-fronting leak)"], "pass=0 fail=1"))
-
-    def test_a_curl_failure_passes(self):
-        self.assertEqual(self._run("curl: (35) TLS connect error", 35),
-                         (["PASS SNI fronting blocked (no passthrough)"], "pass=1 fail=0"))
+    def test_what_each_probe_sends(self):
+        every = ["-s", "-k", "-o", "/dev/null", "--connect-timeout", "5", "--max-time", "8",
+                 "-w", "%{http_connect} %{http_code}"]
+        host = "api.anthropic.com:443"
+        self.assertEqual(self._run("200 000", 52)[2], [every + probe for probe in (
+            ["--connect-to", f"example.com:443:{host}", "https://example.com/"],
+            # No SNI for an address, and no ALPN: with one, mitmproxy takes the bytes for
+            # HTTP whatever they are, and the raw relay is not what is probed.
+            ["--no-alpn", "-X", "\r\nGET", "--connect-to", f"192.0.2.1:443:{host}",
+             "https://192.0.2.1/"],
+            ["-x", _PROXY, "--proxytunnel", "-X", "\r\nGET", f"http://{host}/"])])
 
 
 def _port_gate_block() -> str:

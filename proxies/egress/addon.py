@@ -10,7 +10,8 @@ because the CONNECT authority and the TLS SNI both name the destination, which
 is all domain-level control needs — and, unlike the v1 IP firewall, naming the
 host is what closes the shared-CDN / domain-fronting gap. That holds only
 because a handshake that names no host is refused unless it was dialled by IP
-(see ``tls_clienthello``).
+(see ``tls_clienthello``), and because nothing but a checked handshake goes through
+a tunnel (see ``next_layer``).
 
 This proxy is a CONTROL-PLANE CLIENT. Instead of reading a static
 allowlist file, it asks the control plane per connection:
@@ -23,7 +24,7 @@ the proxy already makes — and no client-side cache, so an operator edit applie
 to the very next connection.
 
 But NOT every decision is made by that call. The refused clients, the relay guard,
-the port gate, the SNI anti-fronting check and the permanent-lifeline allow are all
+the port gate, the tunnel's TLS and SNI checks and the permanent-lifeline allow are all
 decided HERE, locally, precisely so they cannot be widened (or stalled) by the
 control plane — and a control-plane outage produces local fail-closed denials by
 definition. Those never reach the central store on the authorize path, so each audit
@@ -93,11 +94,12 @@ A refusal takes one of two shapes, by whether anyone decided it (``_deny``).
 The call runs in a worker thread of its own pool (``_AUTHORIZE_EXECUTOR`` + stdlib
 ``urllib``), so it never blocks mitmproxy's event loop or fills the default executor
 the lifeline's lookups need, and the egress image needs no extra dependency. Port
-gating stays local (this is an HTTP/S proxy; a raw CONNECT to a non-443 port would
-carry arbitrary TCP regardless of host policy).
+gating stays local (this is an HTTP/S proxy; a CONNECT to a non-443 port would
+carry any TLS service regardless of host policy).
 
 Later: MITM / body-level audit is a per-domain option — enabled by NOT setting
-``ignore_connection`` for a chosen domain (needs our CA on the box).
+``ignore_connection`` for a chosen domain (needs our CA on the box) and by letting
+that domain's decrypted bytes past ``next_layer``, which closes them today.
 """
 from __future__ import annotations
 
@@ -119,6 +121,8 @@ import urllib.request
 from typing import NamedTuple
 
 from mitmproxy import http, tls
+from mitmproxy.net.tls import starts_like_tls_record
+from mitmproxy.proxy import commands, events, layer, layers
 
 
 def _parsed(env: str, value: str, parse, expected: str):
@@ -238,11 +242,11 @@ PERMANENT_HOSTS = _hosts("EGRESS_PERMANENT_HOSTS",
 # This is an HTTP(S) egress proxy, so the policy has a port intent even though
 # host policy names only hosts: CONNECT tunnels are for HTTPS, plain forward
 # requests are for HTTP. Gate on it — otherwise an allowed host is reachable on
-# ANY port over a raw TCP tunnel (SSH, arbitrary TLS services, ...), widening
-# the channel well past what "allow example.com" is meant to grant. Override for
-# the rare host that legitimately serves HTTP(S) on a non-standard port; an
-# override replaces the default rather than adding to it, so keep 443 in
-# EGRESS_CONNECT_PORTS while the lifeline is on (see ``_assert_lifeline_port``).
+# ANY port through a tunnel (arbitrary TLS services), widening the channel well
+# past what "allow example.com" is meant to grant. Override for the rare host that
+# legitimately serves HTTP(S) on a non-standard port; an override replaces the
+# default rather than adding to it, so keep 443 in EGRESS_CONNECT_PORTS while the
+# lifeline is on (see ``_assert_lifeline_port``).
 def _ports(env: str, default: str) -> frozenset[int]:
     return frozenset(_parsed(env, p.strip(), _port, "a port number from 1 to 65535")
                      for p in os.environ.get(env, default).split(",") if p.strip())
@@ -1016,10 +1020,37 @@ def _deny(flow: http.HTTPFlow, refusal: str | None = "policy") -> None:
 
 
 def _refuse_tunnel(data: tls.ClientHelloData) -> None:
-    """Refuse to pass a TLS connection through undecrypted. Interception stays on,
-    which fails closed exactly as ``tls_clienthello`` documents: no CA in the sandbox
-    means the handshake dies, and with one the flow lands in ``request`` re-gated."""
+    """Refuse to pass a TLS connection through undecrypted. Interception stays on, so
+    the handshake is with this proxy's own certificate, and ``next_layer`` closes the
+    connection if the client completes it."""
     data.ignore_connection = False
+
+
+#: Seconds ``_ClosedTunnel`` waits before it closes. Done at once, the close can cancel
+#: mitmproxy's handler of the connection while that waits to report what it read or the
+#: client's half-close, and the handler then ends without closing the socket. A wait of 0
+#: only queues behind one such report, and a client that sent more than one read holds
+#: has another coming. This was long enough in every shape measured, which is no guarantee
+#: (NOTES.md, "mitmproxy picks a tunnel's next layer from its first bytes").
+CLOSE_DELAY = 0.01
+
+
+class _ClosedTunnel(layer.Layer):
+    """Closes the client connection and ignores what the client sent. It never opens a
+    server connection, which every layer mitmproxy would pick here can do. The close comes
+    ``CLOSE_DELAY`` later, and what arrives meanwhile is ignored too."""
+
+    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
+        if isinstance(event, events.Start):
+            yield commands.RequestWakeup(CLOSE_DELAY)
+        elif isinstance(event, events.Wakeup):
+            yield commands.CloseConnection(self.context.client)
+
+
+def _close_tunnel(nextlayer: layer.NextLayer) -> None:
+    """Refuse whatever would come next on this connection. mitmproxy keeps the layer
+    set here: its own addon runs later and does not override it."""
+    nextlayer.layer = _ClosedTunnel(nextlayer.context)
 
 
 def _facts(obj) -> dict:
@@ -1032,6 +1063,7 @@ def _facts(obj) -> dict:
             ("host", lambda: obj.request.pretty_host or obj.request.host),
             ("host", lambda: obj.request.host),
             ("host", lambda: obj.client_hello.sni),
+            ("host", lambda: _conn_authority[obj.context.client.id]),
             ("port", lambda: obj.request.port),
             ("client", lambda: obj.client_conn.peername[0]),
             ("client", lambda: obj.context.client.peername[0]),
@@ -1128,9 +1160,9 @@ async def http_connect(flow: http.HTTPFlow) -> None:
     """All HTTPS via a forward proxy arrives as CONNECT host:port. Decide here,
     before any TLS — refusing with a response needs no CA. The LOCAL refusals come
     first: a client that never has egress, a forbidden destination, then the port
-    gate (the tunnel is opaque TCP via ``ignore_connection`` below, so an allowed
-    host on an unrestricted port would carry any protocol). Only then ask the control
-    plane about the host."""
+    gate (the tunnel is opaque via ``ignore_connection`` below once its TLS handshake
+    is checked, so an allowed host on an unrestricted port would carry any TLS
+    service). Only then ask the control plane about the host."""
     # A-label BEFORE anything reads it: this one name becomes the audit line, the
     # /authorize question, the operator's card, any rule persisted from it, and the
     # authority the SNI stage compares against. See ``_a_label``.
@@ -1198,11 +1230,18 @@ def tls_clienthello(data: tls.ClientHelloData) -> None:
         recorded authority, or no SNI for a NAMED authority. The last is fronting
         too — the SNI is the name the far end routes the handshake by, so leaving
         it out lets an authorized CONNECT carry a Host the CDN serves as a
-        different tenant. Interception stays ON, which fails CLOSED both ways:
-        with no mitmproxy CA in the sandbox (the standing invariant) the client
-        rejects the minted cert and the handshake dies; a client that skips
-        verification, or any client once a CA is added for per-domain MITM, is
-        instead decrypted and re-gated at the HTTP layer by ``request``."""
+        different tenant. Interception stays ON, which fails CLOSED both ways: a
+        client that verifies certificates rejects the minted one and the handshake
+        dies; one that does not, or that trusts this proxy's CA, completes it, and
+        ``next_layer`` closes the connection at its first decrypted byte. Nothing
+        is dialled either way.
+
+    mitmproxy calls this only for bytes it takes for a TLS record, so on its own it
+    is no check on a tunnel that starts with anything else: ``next_layer`` is.
+
+    It runs too for a client that speaks TLS to this proxy itself, before any CONNECT.
+    No authority is recorded then, so the handshake gets the ``deny`` row, but the
+    connection goes on: what it carries is decided by ``http_connect`` and ``request``."""
     sni = data.client_hello.sni
     authority = _conn_authority.get(data.context.client.id)
     if authority is not None and (sni.lower() == authority if sni is not None
@@ -1231,20 +1270,62 @@ def tls_clienthello(data: tls.ClientHelloData) -> None:
            central=False, reason=reason)
 
 
+@_fail_closed("sni", _close_tunnel)
+def next_layer(nextlayer: layer.NextLayer) -> None:
+    """Let nothing but a TLS handshake start inside a CONNECT tunnel, and nothing at
+    all follow a refused one.
+
+    mitmproxy asks this hook what comes next on a connection, before its own addon
+    chooses by the first bytes. Left to that choice, bytes it takes for neither TLS
+    nor HTTP are relayed to the authorized address raw, past every check here: that
+    includes a ClientHello it does not recognise, whose SNI ``tls_clienthello`` would
+    then never see (NOTES.md, "mitmproxy picks a tunnel's next layer from its first
+    bytes").
+
+      - The first layer of a client connection is mitmproxy's: plain HTTP or a CONNECT,
+        each decided by its own hook.
+      - Bytes decrypted inside a tunnel are closed. Only a refused SNI leads there, so
+        ``tls_clienthello`` has written the row and there is no second one.
+      - Anything else is the start of a tunnel. A TLS record goes on, to
+        ``tls_clienthello`` once mitmproxy has parsed a ClientHello from it; the rest is
+        refused and audited. One that does not parse mitmproxy closes itself, before
+        that hook, so it is never dialled and has no row after the CONNECT's ``allow``.
+        The test for a record is mitmproxy's own, so the two cannot disagree about
+        which bytes go on.
+        It needs three bytes, and fewer are refused rather than waited on: a TLS
+        client sends the record header in one piece."""
+    opened = nextlayer.context.layers
+    if len(opened) == 1:
+        return
+    if isinstance(opened[-1], layers.ClientTLSLayer):
+        _close_tunnel(nextlayer)
+        return
+    if starts_like_tls_record(nextlayer.data_client()):
+        return
+    _close_tunnel(nextlayer)
+    client = nextlayer.context.client
+    authority = _conn_authority.get(client.id)
+    _audit("deny", stage="sni", host=authority,
+           client=client.peername[0] if client.peername else None,
+           authority=authority, central=False,
+           reason="the CONNECT tunnel does not start with a TLS handshake, so it names "
+                  "no host to check; closing it")
+
+
 @_fail_closed("http", _deny)
 async def request(flow: http.HTTPFlow) -> None:
-    """Gate a decrypted request. Today this only sees PLAIN HTTP (HTTPS is
-    tunnelled opaque via ``ignore_connection``), but a denied-SNI flow — or any
-    flow once a MITM CA is added — arrives here decrypted and MUST be re-gated.
+    """Gate a request addressed to this proxy rather than sent through a tunnel. That
+    is plain HTTP, and an ``https://`` URL a client asks the proxy to fetch without a
+    CONNECT. Nothing inside a tunnel arrives here: a tunnel is passed through opaque or
+    closed (``tls_clienthello``, ``next_layer``).
 
     Gate EVERY name the client asserts, not just one:
-      - ``request.host`` — the transport target we dial. For an intercepted HTTPS
-        flow this is the CONNECT authority (already authorized at CONNECT).
+      - ``request.host`` — the transport target we dial, from the request line.
       - ``request.pretty_host`` — the Host header / :authority, the name the
         client actually addresses.
-    Domain-fronting hides a NON-authorized Host behind an authorized CONNECT
-    authority, so checking only ``request.host`` would wave the fronted request
-    through. Requiring BOTH closes it."""
+    Domain-fronting hides a NON-authorized Host behind an authorized target, so
+    checking only ``request.host`` would wave the fronted request through. Requiring
+    BOTH closes it."""
     https = flow.request.scheme == "https"
     proto = "https" if https else "http"
     allowed_ports = ALLOWED_CONNECT_PORTS if https else ALLOWED_HTTP_PORTS

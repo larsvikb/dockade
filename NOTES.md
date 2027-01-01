@@ -2138,6 +2138,63 @@ Re-measured 2026-12-28 the same way on mitmproxy 12.3.2 under Python 3.15.3: the
 measured in a running `mitmdump` with the egress addon, on loopback: a client that sent
 the SNI `xn--bcher-kva.de` reached the `tls_clienthello` hook with that ASCII string.
 
+## mitmproxy picks a tunnel's next layer from its first bytes
+
+Measured 2027-01-01 on mitmproxy 12.3.2 from PyPI, Python 3.13.5, on loopback, with a
+stub `/authorize`, `connection_strategy=lazy` and no addon hook on `next_layer`. After a
+CONNECT, and again on what it decrypts inside one, mitmproxy's own addon looks at the
+first bytes the client sent, once, and keeps the layer it picks
+(`mitmproxy/addons/next_layer.py`):
+
+| The client's first bytes | Layer | What an addon still sees |
+|---|---|---|
+| a TLS record: `16 03`, then `00` to `03` | TLS | `tls_clienthello`, if a ClientHello parses |
+| decrypted, and HTTP was agreed by ALPN | HTTP | `request` |
+| fewer than three, or not like an HTTP request line | raw TCP | the `tcp_*` hooks, no name |
+| anything else | HTTP | `request` |
+
+A record that holds no parseable ClientHello, such as an empty one, is closed by the TLS
+layer with no hook an addon could refuse in and nothing dialled. One that announces more
+than it sends is waited on.
+
+The raw layer dials the CONNECT's address and relays both ways. So each of these reached
+the upstream with no `tls_clienthello` and no `request`:
+
+- a ClientHello whose first two bytes came in a segment of their own, and one in a record
+  of version `03 04`. The upstream completed both handshakes;
+- a request led by an empty line, and an SSH banner, in the clear;
+- after a handshake with mitmproxy's own certificate: a request led by an empty line, one
+  whose first two bytes came alone, and a second ClientHello. Here mitmproxy's own TLS
+  connection to the upstream carries them.
+
+A request decrypted after a handshake does reach `request`, and if that allows it,
+mitmproxy dials with the SNI the client sent in the handshake, not the request's host.
+
+`rawtcp=false` removes the raw layer, and with it a 101 upgrade of plain HTTP.
+
+A layer that closes the client as soon as it is set can leave the socket open. The close
+cancels mitmproxy's handler of the connection, and while that waits for the lock in
+`server_event` (`mitmproxy/proxy/server.py`) to report a read or the client's half-close,
+nothing closes the socket after it. Clients that finished a refused handshake, sent a
+request and half-closed at once, still connected after 1.5 s:
+
+| The close | Sent | Still connected |
+|---|---|---|
+| at once | a short request | 37 of 60 |
+| after `RequestWakeup(0)` | a short request | 0 of 100 |
+| after `RequestWakeup(0)` | 70,000 and 130,000 bytes | 8 and 10 of 30 |
+| after `RequestWakeup(0.01)` | 24 shapes, 30 clients each | 0 of 720 |
+
+The last two rows are the commit review's. A read takes at most 65,535 bytes, so a longer
+request has a second report waiting when a wakeup of 0 fires. The review also saw
+mitmproxy's own close of a bad TLS record leave sockets open the same way, with or without
+the addon's hook.
+
+What curl reports of a tunnel closed by the addon, 8.14.1, four runs each: exit 56 after a
+handshake, 52 in plain text, `%{http_connect}` 200 and `%{http_code}` 000. With ALPN left
+on, a method that starts with an empty line is exit 3 and never sent, since curl then
+speaks HTTP/2.
+
 ## mitmproxy decodes a raw path byte to a lone surrogate
 
 Measured against `mitmproxy 12.2.3`, the version then pinned in

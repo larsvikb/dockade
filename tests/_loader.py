@@ -4,9 +4,10 @@
 The two governance modules import third-party packages at module scope that we
 deliberately do NOT want to install just to unit-test pure decision logic:
 
-  - ``proxies/egress/addon.py``  imports ``mitmproxy`` (only for hook signatures
-    and ``http.Response.make`` inside the async hooks — never in the functions we
-    test).
+  - ``proxies/egress/addon.py``  imports ``mitmproxy`` (for hook signatures,
+    ``http.Response.make`` inside the async hooks, and the layer ``next_layer`` closes
+    a tunnel with). What mitmproxy does with that layer, ``tests/_egress_tunnel.py``
+    checks on the real one.
   - ``control-plane/app.py``     imports ``fastapi`` / ``pydantic`` and builds a
     ``FastAPI`` app + ``BaseModel`` request models at import time.
 
@@ -53,6 +54,40 @@ def _install_mitmproxy_stub() -> None:
         def make(*args, **kwargs):  # addon calls http.Response.make(...)
             return object()
 
+    net = types.ModuleType("mitmproxy.net")
+    net_tls = types.ModuleType("mitmproxy.net.tls")
+    proxy = types.ModuleType("mitmproxy.proxy")
+    commands = types.ModuleType("mitmproxy.proxy.commands")
+    events = types.ModuleType("mitmproxy.proxy.events")
+    layer = types.ModuleType("mitmproxy.proxy.layer")
+    layers = types.ModuleType("mitmproxy.proxy.layers")
+
+    class _CloseConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+    class _RequestWakeup:
+        def __init__(self, delay):
+            self.delay = delay
+
+    class _Layer:
+        def __init__(self, context):  # the real one joins the stack it is built on
+            self.context = context
+            context.layers.append(self)
+
+    # The real predicate's answer for every input (mitmproxy 12.3.2, net/tls.py).
+    net_tls.starts_like_tls_record = (
+        lambda d: len(d) > 2 and d[0] == 0x16 and d[1] == 0x03 and d[2] <= 0x03)
+    commands.CloseConnection = _CloseConnection
+    commands.RequestWakeup = _RequestWakeup
+    events.Event = object
+    events.Start = type("Start", (), {})
+    events.Wakeup = type("Wakeup", (), {})
+    layer.Layer = _Layer
+    layer.NextLayer = object
+    layer.CommandGenerator = {None: object}  # only ever subscripted, in annotations
+    layers.ClientTLSLayer = type("ClientTLSLayer", (), {})
+
     http.Response = _Response
     http.HTTPFlow = object
     tls.ClientHelloData = object
@@ -61,6 +96,10 @@ def _install_mitmproxy_stub() -> None:
     sys.modules["mitmproxy"] = mitm
     sys.modules["mitmproxy.http"] = http
     sys.modules["mitmproxy.tls"] = tls
+    for module in (net, net_tls, proxy, commands, events, layer, layers):
+        sys.modules[module.__name__] = module
+        parent, _, name = module.__name__.rpartition(".")
+        setattr(sys.modules[parent], name, module)
 
 
 def _route_recorder(method: str):

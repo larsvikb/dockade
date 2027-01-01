@@ -3,7 +3,8 @@
 ``proxies/egress/addon.py`` that ``boundary-check.sh`` cannot reach: the
 control-plane call ``_authorize`` (permanent-lifeline short-circuit + fail-closed)
 and the mitmproxy hooks that carry the real anti-domain-fronting logic
-(``http_connect``, ``tls_clienthello``, ``request``, ``client_disconnected``).
+(``http_connect``, ``tls_clienthello``, ``next_layer``, ``request``,
+``client_disconnected``).
 
 Kept dependency-free: mitmproxy is stubbed (``tests/_loader.py``), the flow /
 context objects the hooks read are small ``SimpleNamespace`` fakes, ``getaddrinfo``
@@ -341,17 +342,14 @@ class RefusalShapeTests(unittest.TestCase):
         self.assertEqual(make.call_args.args,
                          _not_decided("no one answered the approval in time"))
 
-    def test_every_not_decided_body_carries_the_marker_the_others_quote(self):
-        """boundary-check.sh's fronting probe greps the 503's body for it, and the
-        agent's instructions quote it: reworded in ``_deny`` alone, the probe would
-        report a refusal at the re-gate as a fronting leak."""
+    def test_every_not_decided_body_carries_the_marker_the_instructions_quote(self):
+        """The agent's instructions quote it: reworded in ``_deny`` alone, an agent would
+        not know a request nobody decided from a refusal."""
         root = Path(__file__).resolve().parents[1]
-        check = (root / "sandbox-common" / "boundary-check.sh").read_text()
         rules = (root / "sandbox-common" / "instructions" / "cloud-tier"
                  / "egress.md").read_text()
-        grepped = re.findall(r"grep -qi '(egress not decided[^']*)'", check)
         quoted = re.findall(r"`(egress not decided[^`]*)`", rules)
-        self.assertEqual((grepped, quoted), (["egress not decided"],) * 2)
+        self.assertEqual(quoted, ["egress not decided"])
         for kind in addon.NOT_DECIDED:
             with self.subTest(kind=kind):
                 flow = _connect_flow("held.example")
@@ -359,7 +357,7 @@ class RefusalShapeTests(unittest.TestCase):
                     addon._deny(flow, kind)
                 status, body, _headers = make.call_args.args
                 self.assertEqual(status, 503)
-                self.assertTrue(body.decode().startswith(grepped[0]), body)
+                self.assertTrue(body.decode().startswith(quoted[0]), body)
 
     def test_the_relay_guard_is_the_policy_403(self):
         self.assertEqual(self._made(addon.http_connect, _connect_flow("control-plane")),
@@ -600,6 +598,91 @@ class TlsClientHelloTests(unittest.TestCase):
             addon.tls_clienthello(self._data("example.com"))
             addon.tls_clienthello(self._data(None, cid="c2"))
         audited.assert_not_called()
+
+
+def _next_layer(data=b"", *, above=("proxy", "http", "stream"), cid="c1",
+                peer=SANDBOX_PEER):
+    """What mitmproxy hands ``next_layer``: the bytes so far, and the layers already on
+    the connection, by default those of a CONNECT just answered."""
+    return SimpleNamespace(
+        layer=None, data_client=lambda: data,
+        context=SimpleNamespace(
+            layers=list(above),
+            client=SimpleNamespace(id=cid, peername=(peer, 5000) if peer else None)))
+
+
+_TLS_START = b"\x16\x03\x01"
+
+
+class NextLayerTests(unittest.TestCase):
+    """What may follow on a connection: TLS at the start of a tunnel, nothing after a
+    refused handshake. ``tests/_egress_tunnel.py`` shows what mitmproxy makes of it."""
+
+    def setUp(self):
+        addon._conn_authority.clear()
+        addon._conn_authority["c1"] = "example.com"
+
+    def _asked(self, nextlayer):
+        with mock.patch.object(addon, "_audit") as audited:
+            addon.next_layer(nextlayer)
+        return audited.call_args_list
+
+    def assert_closes(self, nextlayer):
+        """The layer set closes the client, a moment after Start and not at it, and
+        answers nothing else."""
+        self.assertIsInstance(nextlayer.layer, addon._ClosedTunnel)
+        [command] = nextlayer.layer._handle_event(addon.events.Start())
+        self.assertIsInstance(command, addon.commands.RequestWakeup)
+        self.assertEqual(command.delay, 0.01)
+        [command] = nextlayer.layer._handle_event(addon.events.Wakeup())
+        self.assertIsInstance(command, addon.commands.CloseConnection)
+        self.assertIs(command.connection, nextlayer.context.client)
+        self.assertEqual(list(nextlayer.layer._handle_event(object())), [])
+
+    def test_the_first_layer_is_left_to_mitmproxy(self):
+        for data in (b"GET http://example.com/ HTTP/1.1\r\n", b"CONNECT", _TLS_START, b"\r\n"):
+            with self.subTest(data=data):
+                nextlayer = _next_layer(data, above=("proxy",))
+                self.assertEqual(self._asked(nextlayer), [])
+                self.assertIsNone(nextlayer.layer)
+
+    def test_a_tls_record_at_the_start_of_a_tunnel_goes_on(self):
+        # The second stack is a CONNECT sent over TLS to the proxy itself.
+        for above in (("proxy", "http", "stream"),
+                      ("proxy", addon.layers.ClientTLSLayer(), "http", "stream")):
+            with self.subTest(above=above):
+                nextlayer = _next_layer(_TLS_START, above=above)
+                self.assertEqual(self._asked(nextlayer), [])
+                self.assertIsNone(nextlayer.layer)
+
+    def test_anything_else_at_the_start_of_a_tunnel_is_closed_and_audited(self):
+        for data in (b"\x16\x03", b"\x16\x03\x04", b"GET / HTTP/1.1\r\n",
+                     b"\r\nGET / HTTP/1.1\r\n", b"SSH-2.0-client\r\n"):
+            with self.subTest(data=data):
+                nextlayer = _next_layer(data)
+                rows = self._asked(nextlayer)
+                self.assert_closes(nextlayer)
+                self.assertEqual(rows, [mock.call(
+                    "deny", stage="sni", host="example.com", client=SANDBOX_PEER,
+                    authority="example.com", central=False,
+                    reason="the CONNECT tunnel does not start with a TLS handshake, so it "
+                           "names no host to check; closing it")])
+
+    def test_a_connection_with_no_peer_or_authority_is_closed_and_audited(self):
+        nextlayer = _next_layer(b"GET", cid="unknown", peer=None)
+        [row] = self._asked(nextlayer)
+        self.assert_closes(nextlayer)
+        self.assertEqual((row.kwargs["host"], row.kwargs["client"]), (None, None))
+
+    def test_bytes_decrypted_in_a_tunnel_are_closed_with_no_second_row(self):
+        # Only a refused SNI is decrypted, and ``tls_clienthello`` wrote its row. A TLS
+        # start is a handshake nested in the refused one.
+        for data in (_TLS_START, b"GET / HTTP/1.1\r\n", b"\r\n"):
+            with self.subTest(data=data):
+                nextlayer = _next_layer(data, above=(
+                    "proxy", "http", "stream", "server-tls", addon.layers.ClientTLSLayer()))
+                self.assertEqual(self._asked(nextlayer), [])
+                self.assert_closes(nextlayer)
 
 
 class InternationalizedHostTests(unittest.TestCase):
@@ -1214,6 +1297,20 @@ class FailClosedTests(unittest.TestCase):
         self.assertEqual(fields["stage"], "sni")
         self.assertEqual(fields["host"], "example.com")
         self.assertEqual(fields["client"], SANDBOX_PEER)
+
+    def test_any_exception_in_next_layer_closes_and_audits(self):
+        """Left to mitmproxy's own error handling, its addon would choose the layer
+        next, and could relay. The object names no host, so the row takes it from the
+        authority recorded at the CONNECT."""
+        addon._conn_authority["c1"] = "example.com"
+        nextlayer = _next_layer()
+        nextlayer.data_client = mock.Mock(side_effect=RuntimeError("boom"))
+        with mock.patch.object(addon, "_audit") as audited:
+            addon.next_layer(nextlayer)
+        self.assertIsInstance(nextlayer.layer, addon._ClosedTunnel)
+        audited.assert_called_once_with(
+            "deny", stage="sni", central=False, host="example.com", client=SANDBOX_PEER,
+            reason="addon error, fail-closed (RuntimeError: boom)")
 
     def test_the_audit_row_survives_a_flow_it_cannot_read(self):
         """The row is what the operator has when the hook did not get to write its

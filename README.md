@@ -263,7 +263,8 @@ blocked, IPv6 blocked, the control plane unreachable on any of its internal
 networks, the operator's surfaces unreachable (the approval UI, the tasks UI and the
 task registry's operator listener), agent holds no capabilities, `no_new_privs` set,
 no Docker socket, plus a set of attempts to abuse the egress proxy (non-443 CONNECT,
-SNI fronting, relaying to a control network by name, and to a control or operator
+SNI fronting, a non-HTTP request after a handshake that names no host, plain text in a
+CONNECT tunnel, relaying to a control network by name, and to a control or operator
 network by IP and by IPv4-mapped IPv6, relaying to the metadata IP, and plaintext HTTP
 going through the proxy rather than around it). It prints a pass/fail line each and an
 aggregate; run it rather than counting them here.
@@ -989,7 +990,7 @@ dockade/
   metrics/                  # make metrics: where size and complexity sit, ranked; a map, not a gate
     report.py               #   the report: per component, file and function (scc and lizard)
     tools.lock              #   lizard and its closure, pinned with hashes; scc is pinned in the Makefile
-  tests/                    # dependency-free unit tests for the governance logic, and the images' refusal cases (make check)
+  tests/                    # dependency-free unit tests for the governance logic, and the images' refusal and tunnel cases (make check)
   .metrics-tools/           # make metrics's installed tools (gitignored)
   .test-deps/               # the services' Python packages, installed by make ui-test (gitignored)
   models/                   # GGUF weights for the local LLM (gitignored)

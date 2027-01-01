@@ -1804,7 +1804,7 @@ class SessionEndingTests(unittest.TestCase):
             self.discovery.sessions._run_end("mcp-acme", session, "removal")
         printed = out.getvalue()
         self.assertIn("could not end discovery session", printed)
-        self.assertIn(self._digest(sid), printed)
+        self.assertIn(f"server said: unknown session {self._digest(sid)};", printed)
         self.assertNotIn(sid, printed)
 
     def test_an_ender_error_under_an_empty_id_is_logged_as_it_is(self):
@@ -2059,7 +2059,8 @@ class SessionEndingTests(unittest.TestCase):
         self.upstream.delete_reason = f"refused {sid}"
         lines = self._retire_and_drain([])
         self.assertEqual(len(lines), 1)
-        self.assertIn(sid_hash, lines[0])
+        # The line opens with the id's hash whatever the server's text says.
+        self.assertIn(f"HTTP 500 from mcp-acme — 'refused {sid_hash}'", lines[0])
         self.assertNotIn("sid-a", lines[0])
         self.assertNotIn("z" * 10, lines[0])
         # 302 Location header
@@ -2076,7 +2077,6 @@ class SessionEndingTests(unittest.TestCase):
         self.upstream.delete_hook = redirect_hook
         lines = self._retire_and_drain([])
         self.assertEqual(len(lines), 1)
-        # The line opens with the id's hash whatever the Location says.
         self.assertIn(f"it pointed to 'http://127.0.0.1:9/{'p' * 20}/{sid_hash}'",
                       lines[0])
         self.assertNotIn("sid-a", lines[0])

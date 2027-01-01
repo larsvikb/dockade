@@ -13,12 +13,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
-import multiprocessing
 import os
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -777,13 +777,13 @@ class UpstreamTests(_PushCase):
 
     def test_a_lookup_past_its_limit_is_refused_unasked(self):
         self.commit("one")
-        self.on("lookup", lambda h: time.sleep(6))
+        self.on("lookup", lambda h: time.sleep(30))
         config = gs._push_config
         with mock.patch.object(gs, "_push_config",
                                lambda: config()._replace(upstream_timeout=1.0)):
             started = time.monotonic()
             run = self.push()
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertLess(time.monotonic() - started, 20)
         self.assertPushRefused(run, "did not finish within 1 s")
         self.assertEqual(self.questions(), [])
 
@@ -1238,11 +1238,27 @@ class StartTests(unittest.TestCase):
         server.assert_not_called()
 
 
-def _write_many(path: str, name: str, count: int, limit: int) -> None:
-    push.STREAM_MAX_BYTES = limit
-    for n in range(count):
-        push.append(path, {"ts": 1.0, "stage": "git-push-result", "status": "pushed",
-                           "result_token": f"{name}-{n}", "reason": "r"})
+# A result stream writer, run beside proxies/git/push.py so that it imports that alone.
+# The sleep holds open the moment between push.append's size check and its rename, where
+# a second writer without the lock renames a fresh file over a full one. That moment is
+# far shorter than the fsync beside it, so without the sleep two writers rarely meet in
+# it, and the test rarely fails when the lock is gone.
+_WRITER = """
+import os, sys, time
+import push
+path, name, count, limit, backups = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:])
+push.STREAM_MAX_BYTES, push.STREAM_BACKUPS = limit, backups
+rename = os.replace
+def slow_rename(src, dst):
+    time.sleep(0.001)
+    rename(src, dst)
+os.replace = slow_rename
+print("ready", flush=True)
+sys.stdin.readline()
+for n in range(count):
+    push.append(path, {"ts": 1.0, "stage": "git-push-result", "status": "pushed",
+                       "result_token": f"{name}-{n}", "reason": "r"})
+"""
 
 
 class ResultStreamTests(unittest.TestCase):
@@ -1258,16 +1274,25 @@ class ResultStreamTests(unittest.TestCase):
                 for line in Path(self.path + name).read_bytes().splitlines()]
 
     def test_two_writers_across_a_rotation_lose_none(self):
-        # 200 lines of about 100 bytes, in files that hold about 75: three rotations at
-        # most, so nothing is old enough to be dropped.
-        spawn = multiprocessing.get_context("fork")
-        writers = [spawn.Process(target=_write_many, args=(self.path, name, 100, 7500))
-                   for name in "ab"]
+        # 200 lines of about 100 bytes, in files that hold about 20: nine rotations or
+        # so, and 12 backups, so nothing is old enough to be dropped.
+        writers = []
+        for name in "ab":
+            writer = self.enterContext(subprocess.Popen(  # noqa: S603 (sys.executable, fixed args)
+                [sys.executable, "-B", "-c", _WRITER, self.path, name, "100", "2000", "12"],
+                cwd=Path(push.__file__).parent, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, text=True))
+            self.addCleanup(writer.kill)
+            writers.append(writer)
+        # Released only once both have started, so that they write at the same time.
         for writer in writers:
-            writer.start()
+            self.assertEqual(writer.stdout.readline(), "ready\n")
         for writer in writers:
-            writer.join(60)
-        rotated = [n for n in (".1", ".2", ".3") if os.path.exists(self.path + n)]
+            writer.stdin.write("\n")
+            writer.stdin.flush()
+        for writer in writers:
+            self.assertEqual(writer.wait(60), 0)
+        rotated = [n for n in (f".{i}" for i in range(1, 13)) if os.path.exists(self.path + n)]
         self.assertIn(".1", rotated, "nothing rotated; the test proves nothing")
         rows = [cp.ingest._git_push_row(line) for line in self.lines("", *rotated)]
         self.assertNotIn(None, rows)

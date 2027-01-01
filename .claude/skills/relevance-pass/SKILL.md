@@ -220,9 +220,9 @@ Run these steps cleanly and self-contained at the end of the pass:
 3. **File outside findings:** for each finding outside the checked tasks, search with
    `tasks__search_tasks`, then add a note to an existing task with `tasks__add_note` or
    file a new one with `tasks__propose`, its body saying whether the finding was
-   reproduced and on which commit, as AGENTS.md's `tasks__propose` bullet asks. A
-   finding not worth filing by the Worth line's test is named in the pass's report with
-   the reason instead; a suspected breach of an `AGENTS.md` invariant is always filed.
+   reproduced and on which commit, as AGENTS.md's `tasks__propose` bullet asks — that
+   bullet also decides whether and where to file. A finding the bullet says not to file
+   is named in the pass's report with its reason.
 4. **Closing read-back:** after step 5 stage (c)'s moves, run `tasks__search_tasks`
    (`repo: "dockade"`) for `**Folded (YYYY-MM-DD)` and
    `Operator direction (YYYY-MM-DD): close` once per date the pass wrote on, plus

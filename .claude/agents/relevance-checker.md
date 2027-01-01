@@ -36,8 +36,9 @@ that might run git elsewhere"):
       git clone -q --no-checkout R D/repo
       git -C D/repo checkout -q --detach origin/main
 
-  Run every probe as `cd D/repo && …` — if the clone fails, `D/repo` does not exist and
-  no probe runs — and delete `D` when you are done.
+  Run every probe as `cd D/repo && …`, and start a call of several statements with
+  `cd D/repo || exit 1`: if the clone fails, `D/repo` does not exist and no probe runs.
+  Delete `D` when you are done.
 
 In an isolated worktree, record your worktree path (`pwd`), branch
 (`git branch --show-current`), the commit you checked (`git rev-parse HEAD`), and local

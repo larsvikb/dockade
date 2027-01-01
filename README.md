@@ -702,6 +702,12 @@ until the sandbox is relaunched.
   approval page's rules view. Answered on its card, give it a lease or a standing
   rule, not allow-once: allow-once releases one connection, and every later request
   of the fetch raises another card. The repo card has no allow-once at all.
+- **A `WebFetch` card is different:** it is an egress card for client class `sandbox`, and
+  the `WebFetch` gives up after about 30 s without data, while the control plane keeps
+  holding its request. An allow-once given after that is spent on the abandoned request,
+  unless a retry is already waiting on the card. A lease or a standing rule covers the
+  next retry (`NOTES.md`, "WebFetch on a held host fails after 30 s without data, and so
+  does its retry").
 - **Private repos** need a read token for their owner, one line in
   `~/.config/dockade/git-secrets/<owner>.read`, the owner in lowercase (`0600`; the directory `0700`, which
   `make up` makes). A fine-grained, read-only token limited to the repos you choose is
@@ -842,7 +848,8 @@ dockade/
     mcp.js                  #   the MCP surface from the form: what a server registration
                             #   records, the tool picker, what a tool rule will do — and
                             #   the Tools tab itself, which start() mounts
-    payload.js              #   a tool ask's payload and held result as the operator sees them — imported by holds.js
+    payload.js              #   a tool ask's payload and held result, and an egress card's long
+                            #   URL, as the operator sees them — imported by holds.js
     policy-export.js        #   whole-policy JSON download across the Policy and Tools tabs
     provenance.js           #   who acted, cut to what a table cell can hold
     saturation.js           #   hold-cap pressure: when requests are being refused unheard,

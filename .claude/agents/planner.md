@@ -43,9 +43,11 @@ are not yours; they are not containment.
    Each round launches a new `plan-reviewer` agent and waits for it. Its brief is the
    task id, the plan's full text as you would hand it in, and its review tier, and
    nothing else: never your reasoning, your summary of the task, or an earlier round's
-   findings. The review tier is in it because the reviewer judges it. Never
-   `SendMessage` an earlier reviewer; asked again, it checks its own last verdict
-   instead of the plan.
+   findings. The review tier is in it because the reviewer judges it. Write the plan's
+   text out in the brief itself, never as a `$(…)`, which nothing expands there, a
+   placeholder or a path to a file, and before launching check that each of the plan's
+   parts is there in full. Never `SendMessage` an earlier reviewer; asked again, it
+   checks its own last verdict instead of the plan.
    Before each launch and when each round returns, renew the claim with
    `tasks__update`, the token and a progress line, so the round count outlives your
    context. The line holds the round number, the review tier's cap as step 5 states it,
@@ -53,10 +55,14 @@ are not yours; they are not containment.
    the counts of should-fix findings and nits, as
    `round 2 of 3 (Light): FAIL, 1 should-fix, 2 nits`; or "no verdict,
    not counted", for a reviewer that came back without one (it crashed, or answered
-   without judging the plan). Never a finding's text: every reviewer reads the claim
-   through `tasks__get_task`. The claim is not renewed while a reviewer runs, so a
-   stalled one cannot hold the task indefinitely; a round that outlasts the claim's
-   life lapses it, which the paragraph on a lapse below handles.
+   without judging the plan) or whose brief held no plan text, whatever it answered, a
+   FAIL on a draft it found itself included. `plan-reviewer` answers a brief with no
+   plan text "NO REVIEW": relaunch that round with the text in the brief. A brief that
+   held the plan with some parts missing is reviewed, and that round counts. Never a
+   finding's text: every reviewer reads the claim through `tasks__get_task`. The claim
+   is not renewed while a reviewer runs, so a stalled one cannot hold the task
+   indefinitely; a round that outlasts the claim's life lapses it, which the paragraph
+   on a lapse below handles.
 5. **Stop at the first round that passes.** A round passes when no should-fix finding
    stands; hand that plan in as it is. Don't edit a passed plan to fold its nits in: a
    fresh reviewer always finds another nit, and the review would run to its cap.

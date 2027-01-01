@@ -509,7 +509,7 @@ class ApproveTests(_Store):
         self.assertEqual(op.approve(task, self.revision(task))["state"], "open")
         every = {p["id"]: p["approved_at"] for p in reads.task_plans(task)}
         self.assertEqual(every[first["id"]], first["approved_at"])
-        self.assertGreater(every[second], first["approved_at"])
+        self.assertEqual(every[second], op.history(task)["history"][-1]["ts"])
 
     def test_an_approve_that_opens_approves_its_plan_and_one_sending_back_does_not(self):
         opened = self.refined()

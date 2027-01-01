@@ -171,7 +171,7 @@ class HidingTests(_Store):
         # A claim taken after the hidden note and lapsed, swept, so that it is listed
         # from the history that holds the note.
         agent.claim_work(BOB, "widgets", self.task, "fix", ["."])
-        lapse = time.time() + reg.claims.CLAIM_SECONDS
+        lapse = time.time() + reg.claims.CLAIM_SECONDS + 3600
         self.enterContext(mock.patch.object(time, "time", lambda: lapse))
         other = op.create("widgets", "Another", "What to do.", "open")["task"]
         agent.claim_work(ALICE, "widgets", other, "other", ["."])
@@ -210,7 +210,7 @@ class HidingTests(_Store):
     def test_a_lapsed_claims_progress_reaches_agents(self):
         token = agent.claim_work(ALICE, "widgets", self.task, "fix", ["."])["token"]
         agent.update(ALICE, "widgets", self.task, token, progress="Half done")
-        lapse = time.time() + reg.claims.CLAIM_SECONDS
+        lapse = time.time() + reg.claims.CLAIM_SECONDS + 3600
         with mock.patch.object(time, "time", lambda: lapse):
             [listed] = reads.lapsed_claims()
         self.assertEqual((listed["ended"], listed["progress"]), ("lapsed", "Half done"))

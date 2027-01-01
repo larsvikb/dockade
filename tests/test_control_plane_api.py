@@ -1067,7 +1067,7 @@ class LeaseAuditApprovalIdTests(_HoldAuditCase):
             lease_id = conn.execute(
                 "INSERT INTO leases(host, client_class, approval_id, created_at, "
                 "expires_at, granted_by) VALUES ('leased.example', ?, ?, ?, ?, 'x')",
-                (CLASS, self.CARD, now - 100, now - 1)).lastrowid
+                (CLASS, self.CARD, now - 7200, now - 3600)).lastrowid
             conn.commit()
         cp.api_egress.revoke_lease(lease_id, _FakeRequest())
         self.assertEqual(
@@ -4122,7 +4122,7 @@ class LeaseGrantTests(_CPTestCase):
             conn.execute(
                 "INSERT INTO leases(host, client_class, approval_id, created_at, "
                 "expires_at, granted_by) VALUES ('old.example.com', ?, 'x', ?, ?, 'y')",
-                (CLASS, now - 100, now - 1))
+                (CLASS, now - 7200, now - 3600))
             conn.commit()
         _hold("api.example.com")
         _resolve("hold-1", "allow_lease")
@@ -4136,7 +4136,7 @@ class LeaseGrantTests(_CPTestCase):
             swept = conn.execute(
                 "INSERT INTO leases(host, client_class, approval_id, created_at, "
                 "expires_at, granted_by) VALUES ('old.example.com', ?, 'x', ?, ?, 'y')",
-                (CLASS, now - 100, now - 1)).lastrowid
+                (CLASS, now - 7200, now - 3600)).lastrowid
             conn.commit()
         _hold("api.example.com")
         _resolve("hold-1", "allow_lease")
@@ -4241,7 +4241,7 @@ class LeaseViewTests(_CPTestCase):
     def test_an_expired_lease_is_not_listed(self):
         # An expired lease is not policy, so listing it would put something in the
         # operator's "what is granted" view that grants nothing.
-        self._insert("gone.example.com", -1)
+        self._insert("gone.example.com", -3600)
         self.assertEqual(cp.api_egress.api_leases(), [])
 
     def test_the_deadline_is_absolute_not_a_remaining_count(self):
@@ -8017,7 +8017,7 @@ class PinAuditApprovalIdTests(_ToolBridgeTestCase):
                           ("revoke", "tool-policy", self.CARD)])
 
     def test_removing_an_expired_pin_names_its_card(self):
-        pin_id = _pin(_PINNED, expires_at=time.time() - 1, approval_id=self.CARD)
+        pin_id = _pin(_PINNED, expires_at=time.time() - 3600, approval_id=self.CARD)
         cp.api_mcp.revoke_mcp_pin(pin_id, _FakeRequest())
         [row] = cp.api_views.api_audit_events(q=self.CARD)["rows"]
         self.assertEqual((row["kind"], row["approval_id"]), ("revoke", self.CARD))
@@ -8360,7 +8360,7 @@ class McpPinTests(_CPTestCase):
         self._expire(self.pin_id, 600)
         [served] = cp.api_mcp.api_mcp_pins()
         self.assertAlmostEqual(served["expires_at"], deadline, delta=5)
-        self._expire(self.pin_id, -1)
+        self._expire(self.pin_id, -3600)
         self.assertEqual(cp.api_mcp.api_mcp_pins(), [])
 
     def test_revoking_a_timed_pin_names_the_time_it_had_left(self):
@@ -8374,7 +8374,7 @@ class McpPinTests(_CPTestCase):
 
     def test_revoking_an_expired_pin_says_it_had_already_stopped(self):
         # The page listed it before it lapsed; the click still removes it.
-        self._expire(self.pin_id, -1)
+        self._expire(self.pin_id, -3600)
         resp = cp.api_mcp.revoke_mcp_pin(self.pin_id, _FakeRequest())
         self.assertEqual(resp.status_code, 200)
         self.assertFalse(resp.body["was_live"])
@@ -8386,7 +8386,7 @@ class McpPinTests(_CPTestCase):
             cp.api_mcp.revoke_mcp_rule(self.rule_id, _FakeRequest()).status_code, 409)
 
     def test_a_refused_rule_revoke_counts_only_live_pins_and_keeps_the_lapsed_one(self):
-        lapsed = _pin({"owner": "acme"}, expires_at=time.time() - 1)
+        lapsed = _pin({"owner": "acme"}, expires_at=time.time() - 3600)
         refused = cp.api_mcp.revoke_mcp_rule(self.rule_id, _FakeRequest())
         self.assertEqual((refused.status_code, refused.body["tool_pins"]), (409, 1))
         with cp.store._connect() as conn:
@@ -8403,7 +8403,8 @@ class McpPinTests(_CPTestCase):
         with mock.patch("time.time", return_value=deadline):
             self.assertEqual(cp.api_mcp.api_mcp_pins(), [])
             self.assertEqual(cp.policy._decide_tool(
-                "mcp-github", "create_pull_request", _PR_ARGS, _SCHEMA)[0], "ask")
+                "mcp-github", "create_pull_request", _PR_ARGS, _SCHEMA,
+                _SBX)[0], "ask")
 
     def test_a_live_timed_pin_answers_again_when_its_rule_asks_again(self):
         # Editing the rule keeps its pins, and a timed one keeps its deadline.
@@ -8432,8 +8433,8 @@ class McpPinTests(_CPTestCase):
         # An expired pin cannot come back with the next `ask` rule, so it holds
         # nothing back; a pin on another tool is not touched.
         _tool_rule("update_pull_request", "ask")
-        other = _pin(_PINNED, tool="update_pull_request", expires_at=time.time() - 1)
-        self._expire(self.pin_id, -1)
+        other = _pin(_PINNED, tool="update_pull_request", expires_at=time.time() - 3600)
+        self._expire(self.pin_id, -3600)
         self.assertEqual(
             cp.api_mcp.revoke_mcp_rule(self.rule_id, _FakeRequest()).status_code, 200)
         with cp.store._connect() as conn:
@@ -8737,14 +8738,13 @@ class TimedPinFromCardTests(_ToolBridgeTestCase):
         self.assertEqual(resp.status_code, 200)
         pin = resp.body["pin"]
         self.assertTrue(pin["created"])
-        self.assertGreaterEqual(pin["expires_at"], before + 300)
-        self.assertLess(pin["expires_at"], before + 310)
+        self.assertAlmostEqual(pin["expires_at"], before + 300, delta=10)
         # What the card is told is what was stored.
         self.assertEqual(self._pins(), [{"id": pin["id"],
                                          "expires_at": pin["expires_at"]}])
         self.assertEqual(self._later_call(), "allow")
         with cp.store._connect() as conn:
-            conn.execute("UPDATE tool_pins SET expires_at=?", (time.time() - 1,))
+            conn.execute("UPDATE tool_pins SET expires_at=?", (time.time() - 3600,))
             conn.commit()
         self.assertEqual(self._later_call(), "ask")
 
@@ -8820,7 +8820,7 @@ class TimedPinFromCardTests(_ToolBridgeTestCase):
 
     def test_a_lapsed_pin_is_swept_and_granted_again_under_a_new_id(self):
         # AUTOINCREMENT: the swept row had the highest id, and it is not handed on.
-        lapsed = _pin(_PINNED, expires_at=time.time() - 1)
+        lapsed = _pin(_PINNED, expires_at=time.time() - 3600)
         resp = _resolve(self.ask, "allow_pinned_lease", pins=["owner", "repo"])
         self.assertTrue(resp.body["pin"]["created"])
         [row] = self._pins()
@@ -8901,9 +8901,17 @@ class SchemaBoundPinFromCardTests(_ToolBridgeTestCase):
         self.addCleanup(setattr, cp.policy, "PIN_LEASE_SECONDS", saved)
         _tool_rule("create_pull_request", "ask")
 
-    def _card(self, digest=_SCHEMA, **changes):
-        return _ask_id(_tool_call(tool="create_pull_request", args={**_PR_ARGS, **changes},
-                          schema_digest=digest))
+    def _card(self, digest=_SCHEMA, ago=0, **changes):
+        """A new card, raised ``ago`` seconds before now."""
+        approval_id = _ask_id(_tool_call(
+            tool="create_pull_request", args={**_PR_ARGS, **changes},
+            schema_digest=digest))
+        if ago:
+            with cp.store._connect() as conn:
+                conn.execute("UPDATE tool_approvals SET ts = ts - ? WHERE id=?",
+                             (ago, approval_id))
+                conn.commit()
+        return approval_id
 
     def _pins(self):
         with cp.store._connect() as conn:
@@ -8952,7 +8960,7 @@ class SchemaBoundPinFromCardTests(_ToolBridgeTestCase):
         self.assertEqual(self._call(_SCHEMA), "ask")
 
     def test_the_card_names_a_pin_its_call_met_under_another_digest(self):
-        first = self._card()
+        first = self._card(ago=10)
         _resolve(first, "allow_pinned", pins=["owner", "repo"])
         [pin] = self._pins()
         moved = self._card(digest=_MOVED)
@@ -8981,7 +8989,7 @@ class SchemaBoundPinFromCardTests(_ToolBridgeTestCase):
                 self.assertEqual(self._options(ask)["stale"], [])
 
     def test_a_rebound_pin_answers_under_the_new_digest_and_asks_under_the_old(self):
-        first = self._card()
+        first = self._card(ago=10)
         _resolve(first, "allow_pinned", pins=["owner", "repo"])
         [before] = self._pins()
         self.assertEqual(self._call(_MOVED), "ask")
@@ -9008,7 +9016,7 @@ class SchemaBoundPinFromCardTests(_ToolBridgeTestCase):
         # The operator's answer on plan 112: the timed click writes this sandbox's own
         # row, and the permanent pin, which answers no sandbox under the moved
         # arguments, goes, audited. No row moves across scopes.
-        first = self._card()
+        first = self._card(ago=10)
         _resolve(first, "allow_pinned", pins=["owner", "repo"])
         [permanent] = self._pins()
         moved = self._card(digest=_MOVED)
@@ -9019,8 +9027,7 @@ class SchemaBoundPinFromCardTests(_ToolBridgeTestCase):
         self.assertFalse(pin["rebound"])
         self.assertEqual(pin["revoked"], {"id": permanent["id"]})
         self.assertEqual(pin["sandbox_prefix"], _SBX[:8])
-        self.assertGreaterEqual(pin["expires_at"], now + 300)
-        self.assertLess(pin["expires_at"], now + 310)
+        self.assertAlmostEqual(pin["expires_at"], now + 300, delta=10)
         [row] = self._pins()
         self.assertNotEqual(row["id"], permanent["id"])
         self.assertEqual((row["expires_at"], row["schema_digest"]),
@@ -9041,7 +9048,7 @@ class SchemaBoundPinFromCardTests(_ToolBridgeTestCase):
         self.assertEqual(self._call(_SCHEMA), "ask")
 
     def test_a_rebind_of_a_timed_pin_says_how_long_it_had_left(self):
-        first = self._card()
+        first = self._card(ago=10)
         _resolve(first, "allow_pinned_lease", pins=["owner", "repo"])
         moved = self._card(digest=_MOVED)
         _resolve(moved, "allow_pinned", pins=["owner", "repo"])
@@ -9197,9 +9204,10 @@ class SandboxScopedPinFromCardTests(_ToolBridgeTestCase):
 
     def test_a_timed_click_beside_its_own_timed_row_rebinds_it_and_revokes_the_stale_one(
             self):
-        first = self._card()
+        first = self._card(ago=10)
         own = self._pin_both("allow_pinned_lease", first).body["pin"]
-        shared = self._pin_both("allow_pinned", self._card(sandbox=_SBX_B)).body["pin"]
+        shared = self._pin_both(
+            "allow_pinned", self._card(sandbox=_SBX_B, ago=10)).body["pin"]
         moved = self._card(digest=_MOVED)
         resp = self._pin_both("allow_pinned_lease", moved)
         pin = resp.body["pin"]
@@ -9494,7 +9502,7 @@ class ToolClaimTests(_ToolBridgeTestCase):
         expiring = self._ask(args={"n": 2})
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET deadline=? WHERE id=?",
-                         (time.time() - 1, expiring))
+                         (time.time() - 3600, expiring))
             conn.commit()
         resp = _claim(expiring)
         self.assertEqual(resp.body["status"], "expired")
@@ -9655,7 +9663,7 @@ class ToolClaimTests(_ToolBridgeTestCase):
         _resolve(ask, "allow")
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET resolved_at=? WHERE id=?",
-                         (time.time() - cp.holds.TOOL_GRANT_TIMEOUT - 1, ask))
+                         (time.time() - cp.holds.TOOL_GRANT_TIMEOUT - 3600, ask))
             conn.commit()
 
     def _assert_no_provenance(self, body):
@@ -9679,7 +9687,7 @@ class ToolClaimTests(_ToolBridgeTestCase):
         unanswered = self._ask(args={"n": 2})
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET deadline=? WHERE id=?",
-                         (time.time() - 1, unanswered))
+                         (time.time() - 3600, unanswered))
             conn.commit()
         resp = _claim(unanswered)
         self.assertEqual(resp.body["status"], "expired")
@@ -9840,7 +9848,7 @@ class ToolClaimTests(_ToolBridgeTestCase):
         unanswered = self._ask(args={"n": 2})
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET deadline=? WHERE id=?",
-                         (time.time() - 1, unanswered))
+                         (time.time() - 3600, unanswered))
             conn.commit()
         withdrawn = self._ask(args={"n": 3})
         _withdraw(withdrawn)
@@ -9935,7 +9943,7 @@ class ToolWithdrawTests(_ToolBridgeTestCase):
         # expired, and must not be rewritten as something the agent did.
         ask = self._ask()
         _resolve(ask, "allow")
-        with mock.patch.object(cp.holds, "TOOL_GRANT_TIMEOUT", -1):
+        with mock.patch.object(cp.holds, "TOOL_GRANT_TIMEOUT", -3600):
             resp = _withdraw(ask)
         self.assertEqual(resp.status_code, 409)
         self.assertEqual(resp.body["status"], "expired")
@@ -9962,7 +9970,7 @@ class ToolWithdrawTests(_ToolBridgeTestCase):
             self.assertIn("withdrawn in the last 60s", refused["reason"])
             with cp.store._connect() as conn:
                 conn.execute("UPDATE tool_approvals SET resolved_at=? WHERE id=?",
-                             (time.time() - 61, first))
+                             (time.time() - 3600, first))
                 conn.commit()
             self.assertEqual(
                 _tool_call(tool="create_pull_request", args={"n": 2})["decision"],
@@ -10014,7 +10022,7 @@ class WithdrawnPayloadTests(_ToolBridgeTestCase):
         expired = self._ask(3)
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET deadline=? WHERE id=?",
-                         (time.time() - 1, expired))
+                         (time.time() - 3600, expired))
             conn.commit()
         self.assertEqual(cp.holds._get_tool_ask(approved)["status"], "withdrawn")
         self.assertEqual(cp.holds._pending_payload()["withdrawn"], [])
@@ -10181,7 +10189,7 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
         # own expiry pass, run before this list is built, can make it read as lapsed.
         ask = self._allowed()
         with mock.patch.object(cp.holds, "TOOL_GRANT_TIMEOUT", 10.0):
-            self._set(ask, resolved_at=time.time() - 11)
+            self._set(ask, resolved_at=time.time() - 120)
             self.assertEqual(self._entry(ask), {**self._base(ask), "state": "lapsed"})
 
     def test_refused_once_a_claim_is_refused_by_policy_then_running_once_one_lands(self):
@@ -10260,7 +10268,7 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
         denied = self._ask()
         _resolve(denied, "deny")
         unanswered = self._ask()
-        self._set(unanswered, deadline=time.time() - 1)
+        self._set(unanswered, deadline=time.time() - 3600)
         withdrawn = self._ask()
         _withdraw(withdrawn)
         retired = self._ask()
@@ -10327,8 +10335,8 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
             self.assertEqual({e["id"] for e in cp.holds._list_granted()},
                              {waiting_rf, refused_rf})
         # And gone after _pending_payload runs _expire_tool_asks.
-        for ask in (waiting_rf, refused_rf):
-            self._set(ask, resolved_at=now - grant_window - 1)
+        for ask in (waiting, waiting_rf, refused, refused_rf):
+            self._set(ask, resolved_at=now - grant_window - 3600)
         self.assertEqual(self._granted(), [])
 
     def test_card_window_exceeding_grant_plus_stall_still_lists_finished_entries(self):
@@ -10422,7 +10430,7 @@ class GrantedPayloadTests(_ToolBridgeTestCase):
         # Lapsed, a timed pin answers nothing, though the sweep has not taken it yet.
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_pins SET expires_at=? WHERE approval_id=?",
-                         (time.time() - 1, pinned))
+                         (time.time() - 3600, pinned))
             conn.commit()
         self.assertFalse(self._entry(pinned)["pinned"])
 
@@ -10750,7 +10758,7 @@ class ResumeTokenSeparationTests(_ToolBridgeTestCase):
         tokens.append(lapsing["resume_token"])
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET deadline=? WHERE id=?",
-                         (time.time() - 1, _ask_id(lapsing)))
+                         (time.time() - 3600, _ask_id(lapsing)))
             conn.commit()
         cp.holds._expire_tool_asks()
         with cp.store._connect() as conn:
@@ -11057,7 +11065,7 @@ class ActorColumnTests(_ToolBridgeTestCase):
         _tool_call(tool="get_me")
         _tool_rule("create_pull_request", "ask")
         saved = cp.holds.HOLD_TIMEOUT, cp.holds.TOOL_HOLD_TIMEOUT
-        cp.holds.HOLD_TIMEOUT, cp.holds.TOOL_HOLD_TIMEOUT = 0.05, -1
+        cp.holds.HOLD_TIMEOUT, cp.holds.TOOL_HOLD_TIMEOUT = 0.05, -3600
         try:
             cp.api_authorize.authorize(_auth_req("nobody.example.com", stage="connect"))
             _tool_call(tool="create_pull_request", args={"title": "x"})
@@ -15317,7 +15325,7 @@ class PreparingAskTests(_RunFirstCase):
     def test_it_expires_after_its_own_bound(self):
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET ts=? WHERE id=?",
-                         (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT - 1, self.ask))
+                         (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT - 3600, self.ask))
             conn.commit()
         self.assertEqual(cp.holds._expire_tool_asks(), 1)
         self.assertEqual(_ask_row(self.ask)["status"], "expired")
@@ -15575,7 +15583,7 @@ class HeldResultReportTests(_RunFirstCase):
     def test_a_report_past_the_bound_changes_nothing(self):
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET ts=? WHERE id=?",
-                         (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT - 1, self.ask))
+                         (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT - 3600, self.ask))
             conn.commit()
         self.assertFalse(cp.holds._held_result(self.ask, "v", False, 1, _HELD_SHA))
 
@@ -15646,7 +15654,7 @@ class HeldResultLifecycleTests(_RunFirstCase):
     def test_expiry_clears_the_view(self):
         with cp.store._connect() as conn:
             conn.execute("UPDATE tool_approvals SET deadline=? WHERE id=?",
-                         (time.time() - 1, self.ask))
+                         (time.time() - 3600, self.ask))
             conn.commit()
         cp.holds._expire_tool_asks()
         self.assert_closed("expired")
@@ -15661,7 +15669,7 @@ class HeldResultLifecycleTests(_RunFirstCase):
             conn.execute("UPDATE tool_approvals SET result_view='again' WHERE id=?",
                          (self.ask,))
             conn.execute("UPDATE tool_approvals SET resolved_at=? WHERE id=?",
-                         (time.time() - cp.holds.TOOL_GRANT_TIMEOUT - 1, self.ask))
+                         (time.time() - cp.holds.TOOL_GRANT_TIMEOUT - 3600, self.ask))
             conn.commit()
         cp.holds._expire_tool_asks()
         self.assertEqual(_ask_row(self.ask)["result_view"], None)

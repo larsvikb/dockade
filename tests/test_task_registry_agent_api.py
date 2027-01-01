@@ -798,7 +798,7 @@ class CallTests(_Store):
         self.ok("claim_work", agent=ALICE, repo="widgets", task=self.task,
                 branch="fix-widgets", footprint=["src"])
         self.assertEqual(self.ok("lapsed_claims"), [])
-        later = time.time() + reg.claims.CLAIM_SECONDS
+        later = time.time() + reg.claims.CLAIM_SECONDS + 3600
         with mock.patch.object(time, "time", lambda: later):
             [lapsed] = self.ok("lapsed_claims", repo="widgets")
             self.assertEqual(self.ok("lapsed_claims", repo="gadgets"), [])

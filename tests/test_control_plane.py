@@ -679,7 +679,7 @@ class ToolRulingTests(unittest.TestCase):
                  {"args": {**_PR, "repo": "widgets"}}, "ask"),
                 ("met only under another digest", None,
                  [(*pin, _MOVED)], {}, "ask"),
-                ("an expired pin", None, [(*pin[:3], -1, "card-pin")], {}, "ask"),
+                ("an expired pin", None, [(*pin[:3], -3600, "card-pin")], {}, "ask"),
                 ("a call with no digest", None, [pin], {"schema_digest": None}, "ask"),
                 ("a pin on another tool", None,
                  [("mcp-github", "merge_pull_request", *pin[2:])], {}, "ask")):
@@ -723,7 +723,7 @@ class TimedPinDecisionTests(unittest.TestCase):
 
     def test_an_expired_pin_asks_and_is_still_in_the_table(self):
         # Present and inert: the read enforces the deadline, not a sweep.
-        _set_pins([("mcp-github", "create_pull_request", {"repo": "dockade"}, -1)])
+        _set_pins([("mcp-github", "create_pull_request", {"repo": "dockade"}, -3600)])
         self.assertEqual(self._decide()[0], "ask")
         with cp.store._connect() as conn:
             self.assertEqual(
@@ -949,14 +949,15 @@ class LeaseDecisionTests(unittest.TestCase):
         # deadline must decide NOTHING — if this passes only because the row was
         # deleted, the sweep has become load-bearing, which is exactly what
         # `_live_lease` filtering on the deadline exists to prevent.
-        _set_leases([("api.example.com", -1)])
-        self.assertEqual(cp.policy._decide("api.example.com", CLASS)[0], "hold")
+        with mock.patch("time.time", return_value=time.time()):
+            _set_leases([("api.example.com", -1)])
+            self.assertEqual(cp.policy._decide("api.example.com", CLASS)[0], "hold")
 
     def test_an_expired_lease_is_still_in_the_table(self):
         # States the above properly: the row is present and inert, not absent. Written
         # as its own test because a future sweeper that deleted eagerly would make the
         # previous test pass for the wrong reason and nothing would say so.
-        _set_leases([("api.example.com", -1)])
+        _set_leases([("api.example.com", -3600)])
         cp.policy._decide("api.example.com", CLASS)
         with cp.store._connect() as conn:
             self.assertEqual(
@@ -1082,7 +1083,7 @@ class RulingTests(unittest.TestCase):
                 ([("api.example.com", "allow")], [("api.example.com", 300)], "allow"),
                 ([("api.example.com", "block")], [("api.example.com", 300)], "deny"),
                 ([], [("api.example.com", 300, "mcp")], "hold"),
-                ([], [("api.example.com", -1)], "hold")):
+                ([], [("api.example.com", -3600)], "hold")):
             with self.subTest(rules=rules, leases=leases):
                 _set_rules(rules)
                 _set_leases(leases)
@@ -1570,7 +1571,7 @@ class ToolAskCapTests(_ToolAskTestCase):
         cp.holds.MAX_TOOL_PENDING = 100
         cp.holds.MAX_TOOL_PENDING_PER_CLIENT = 1
         cp.holds.TOOL_WITHDRAW_COOLDOWN = 60
-        cp.holds.TOOL_HOLD_TIMEOUT = -1
+        cp.holds.TOOL_HOLD_TIMEOUT = -3600
         self._ask(1)
         cp.holds._expire_tool_asks()
         self.assertEqual(len(self._rows("expired")), 1)
@@ -1633,7 +1634,7 @@ class ToolAskCapTests(_ToolAskTestCase):
         cp.holds.MAX_TOOL_PENDING = 100
         cp.holds.MAX_TOOL_PENDING_PER_CLIENT = 1
         cp.holds.TOOL_WITHDRAW_COOLDOWN = 60
-        self._withdraw_ago(self._ask(1), 61)
+        self._withdraw_ago(self._ask(1), 3600)
         self.assertIsNotNone(self._ask(2).approval_id)
 
     def test_an_approval_withdrawn_later_does_not_count(self):
@@ -1706,14 +1707,14 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         # Lazy rather than swept by a timer: nothing is blocked, so there is no waiter
         # whose timeout would enforce the window, and a row can simply be read as
         # expired. It also means a restart cannot leave an ask pending forever.
-        cp.holds.TOOL_HOLD_TIMEOUT = -1
+        cp.holds.TOOL_HOLD_TIMEOUT = -3600
         ask = self._ask()
         self.assertEqual(cp.holds._get_tool_ask(ask.approval_id)["status"], "expired")
 
     def test_expired_is_distinct_from_denied(self):
         # Both refuse the call; only one of them means a human decided. An agent — or
         # someone reading the record a month later — has to be able to tell.
-        cp.holds.TOOL_HOLD_TIMEOUT = -1
+        cp.holds.TOOL_HOLD_TIMEOUT = -3600
         expired = self._ask()
         cp.holds.TOOL_HOLD_TIMEOUT = 3600
         denied = cp.holds._register_tool_ask("mcp-github", "issue_write", {"n": 2})
@@ -1724,7 +1725,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
                          "denied")
 
     def test_an_expired_ask_cannot_be_decided_afterwards(self):
-        cp.holds.TOOL_HOLD_TIMEOUT = -1
+        cp.holds.TOOL_HOLD_TIMEOUT = -3600
         ask = self._ask()
         cp.holds._expire_tool_asks()
         self.assertIsNone(
@@ -1739,7 +1740,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
     def test_an_ask_nobody_answered_leaves_a_deny_row(self):
         # The egress expiry writes one through its released waiter; this one wrote
         # nothing, so the trail could not tell a still-pending ask from a lapsed one.
-        cp.holds.TOOL_HOLD_TIMEOUT = -1
+        cp.holds.TOOL_HOLD_TIMEOUT = -3600
         ask = self._ask(client="172.30.0.7")
         self.assertEqual(cp.holds._expire_tool_asks(), 1)
         rows = [r for r in self._audit_rows(ask.approval_id) if r["kind"] == "deny"]
@@ -1757,7 +1758,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         # question nobody answered from an answer nobody collected.
         ask = self._ask()
         cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
-        cp.holds.TOOL_GRANT_TIMEOUT = -1
+        cp.holds.TOOL_GRANT_TIMEOUT = -3600
         self.assertEqual(cp.holds._expire_tool_asks(), 1)
         rows = [r for r in self._audit_rows(ask.approval_id) if r["kind"] == "deny"]
         self.assertEqual(len(rows), 1)
@@ -1767,7 +1768,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
     def test_expiry_is_audited_once_however_often_the_sweep_runs(self):
         # The sweep runs on every read of the queue — once a second from the SSE
         # tick. A row per sweep would bury the one that matters.
-        cp.holds.TOOL_HOLD_TIMEOUT = -1
+        cp.holds.TOOL_HOLD_TIMEOUT = -3600
         ask = self._ask()
         cp.holds._expire_tool_asks()
         cp.holds._expire_tool_asks()
@@ -1780,7 +1781,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         ask = self._ask()
         cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
         cp.holds._claim_tool_ask(ask.approval_id)
-        cp.holds.TOOL_GRANT_TIMEOUT = -1
+        cp.holds.TOOL_GRANT_TIMEOUT = -3600
         self.assertEqual(cp.holds._expire_tool_asks(), 0)
         self.assertEqual(
             [r for r in self._audit_rows(ask.approval_id) if r["kind"] == "deny"], [])
@@ -1819,7 +1820,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         # The half the ask window does not cover: a click nobody redeemed. Without
         # this an approval is a STANDING authorization — redeemable by a session the
         # operator has forgotten, against conditions they would no longer approve.
-        cp.holds.TOOL_GRANT_TIMEOUT = -1
+        cp.holds.TOOL_GRANT_TIMEOUT = -3600
         ask = self._ask()
         cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
         self.assertEqual(cp.holds._get_tool_ask(ask.approval_id)["status"], "expired")
@@ -1842,7 +1843,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         ask = self._ask()
         cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
         with mock.patch.object(cp.holds, "_expire_tool_asks", return_value=0):
-            cp.holds.TOOL_GRANT_TIMEOUT = -1
+            cp.holds.TOOL_GRANT_TIMEOUT = -3600
             self.assertIsNone(cp.holds._claim_tool_ask(ask.approval_id))
         self.assertIsNone(
             cp.holds._get_tool_ask(ask.approval_id)["claimed_at"])
@@ -1853,7 +1854,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         ask = self._ask()
         cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
         with mock.patch.object(cp.holds, "_expire_tool_asks", return_value=0):
-            cp.holds.TOOL_GRANT_TIMEOUT = -1
+            cp.holds.TOOL_GRANT_TIMEOUT = -3600
             self.assertFalse(cp.holds._withdraw_tool_ask(ask.approval_id))
         self.assertEqual(cp.holds._get_tool_ask(ask.approval_id)["status"], "expired")
 
@@ -1864,7 +1865,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         ask = self._ask()
         cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
         self.assertIsNotNone(cp.holds._claim_tool_ask(ask.approval_id))
-        cp.holds.TOOL_GRANT_TIMEOUT = -1
+        cp.holds.TOOL_GRANT_TIMEOUT = -3600
         cp.holds._expire_tool_asks()
         row = cp.holds._get_tool_ask(ask.approval_id)
         self.assertEqual(row["status"], "allowed")
@@ -1877,7 +1878,7 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         ask = self._ask()
         cp.holds._resolve_tool_ask(ask.approval_id, "allowed", "operator")
         decided_at = cp.holds._get_tool_ask(ask.approval_id)["resolved_at"]
-        cp.holds.TOOL_GRANT_TIMEOUT = -1
+        cp.holds.TOOL_GRANT_TIMEOUT = -3600
         cp.holds._expire_tool_asks()
         row = cp.holds._get_tool_ask(ask.approval_id)
         self.assertEqual(row["status"], "expired")
@@ -2741,7 +2742,7 @@ class RepoDecideTests(unittest.TestCase):
         self.assertIn("allowed by lease", reason)
 
     def test_a_lapsed_lease_allows_nothing(self):
-        _set_repo_leases([(self.REPO, -1)])
+        _set_repo_leases([(self.REPO, -3600)])
         self.assertEqual(self._ruling()[0], "hold")
 
     def test_a_lease_is_for_its_repo_and_its_class_only(self):

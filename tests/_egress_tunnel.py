@@ -6,10 +6,12 @@ verify-build``.
 The unit tests stub mitmproxy, so they show what ``next_layer`` sets and not what
 mitmproxy does with it, nor which bytes it would relay without it. So each case below
 is a client talking to ``mitmdump`` as the image's ENTRYPOINT starts it, with a stub
-``/authorize`` that allows one name and an upstream that counts its connections. All of
-it is on loopback. A refused case must open no upstream connection and leave its one
-``deny`` row, or none where mitmproxy itself closes the tunnel; a working case must
-still be answered by the upstream.
+``/authorize`` that allows one name and upstreams that count their connections and the
+names asked of them. All of it is on loopback. A case refused at its first ClientHello
+must open no upstream connection and leave its one ``deny`` row, or none where mitmproxy
+itself closes the tunnel. One refused after it has an upstream connection by then, but no
+other name may reach it, nor an answer the client. A working case must still be answered
+by the upstream.
 
 Runs in the built image, on the mitmproxy and Python it ships:
 
@@ -34,7 +36,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -65,23 +67,33 @@ HALF_CLOSERS = 20
 
 MISMATCH = "SNI does not match the authorized CONNECT authority"
 MISSING = "no SNI for the authorized CONNECT authority"
+NOT_ONE_NAME = "the handshake's SNI extensions do not give one name to check"
 NOT_TLS = "the CONNECT tunnel does not start with a TLS handshake"
+NOT_ONE_HELLO = ("after an accepted ClientHello the client sent something other than one "
+                 "ClientHello")
 
 
 # ── the two ends ─────────────────────────────────────────────────────────────────
 
-class Wire:
-    """A client's TCP connection. ``reshape`` turns the first write into the pieces
-    that go out one at a time."""
+#: Turns one write into the pieces that go out one at a time.
+Reshape = Callable[[bytes], list[bytes]]
 
-    def __init__(self, port: int, reshape: Callable[[bytes], list[bytes]] | None = None):
-        self.sock = socket.create_connection((LOOPBACK, port), timeout=DEADLINE)
+
+def whole(data: bytes) -> list[bytes]:
+    return [data]
+
+
+class Wire:
+    """One end of a TCP connection. Each of ``reshapes`` is for one write, in order."""
+
+    def __init__(self, sock: socket.socket, *reshapes: Reshape):
+        self.sock = sock
+        self.sock.settimeout(DEADLINE)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.reshape = reshape
+        self.reshapes = list(reshapes)
 
     def send(self, data: bytes) -> None:
-        pieces = self.reshape(data) if self.reshape else [data]
-        self.reshape = None
+        pieces = self.reshapes.pop(0)(data) if self.reshapes else [data]
         # A proxy that has closed by the second piece shows in what ``recv`` returns.
         with contextlib.suppress(BrokenPipeError, ConnectionResetError):
             for i, piece in enumerate(pieces):
@@ -98,13 +110,19 @@ class Wire:
             return b""
 
 
+def dial(port: int) -> Wire:
+    return Wire(socket.create_connection((LOOPBACK, port), timeout=DEADLINE))
+
+
 class Tls:
     """TLS over a ``Wire``, or over another ``Tls``."""
 
-    def __init__(self, below: Wire | Tls, sni: str | None, context: ssl.SSLContext):
+    def __init__(self, below: Wire | Tls, sni: str | None, context: ssl.SSLContext,
+                 server_side: bool = False):
         self.below = below
         self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-        self.tls = context.wrap_bio(self.incoming, self.outgoing, server_hostname=sni)
+        self.tls = context.wrap_bio(self.incoming, self.outgoing, server_side=server_side,
+                                    server_hostname=sni)
         self._run(self.tls.do_handshake)
 
     def _run(self, step: Callable[[], object]) -> object:
@@ -156,11 +174,16 @@ def soon(wire: Wire, end: Wire | Tls) -> bytes:
 
 class Upstream:
     """Answers one request head with one response, over TLS when given a context, and
-    counts the connections it accepts. After a 101 it echoes one message."""
+    counts the connections it accepts. After a 101 it echoes one message. ``names`` are
+    the SNIs of the ClientHellos it read, None for one without."""
 
     def __init__(self, context: ssl.SSLContext | None = None):
         self.context = context
         self.dials = 0
+        self.names: list[str | None] = []
+        self.reshapes: tuple[Reshape, ...] = ()
+        if context:
+            context.sni_callback = lambda _tls, name, _context: self.names.append(name)
         self.listener = socket.create_server((LOOPBACK, 0))
         self.port = self.listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -172,21 +195,20 @@ class Upstream:
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn: socket.socket) -> None:
-        conn.settimeout(DEADLINE)
         with contextlib.suppress(OSError), conn:
+            end = Wire(conn, *self.reshapes)
             if self.context:
-                conn = self.context.wrap_socket(conn, server_side=True)
-            with conn:
-                request = b""
-                while b"\r\n\r\n" not in request and (data := conn.recv(65536)):
-                    request += data
-                if b"Upgrade: echo" in request:
-                    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\n"
-                                 b"Connection: Upgrade\r\nUpgrade: echo\r\n\r\n")
-                    conn.sendall(conn.recv(65536))
-                elif request:
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
-                                 b"Content-Length: %d\r\n\r\n%s" % (len(BODY), BODY))
+                end = Tls(end, None, self.context, server_side=True)
+            request = b""
+            while b"\r\n\r\n" not in request and (data := end.recv()):
+                request += data
+            if b"Upgrade: echo" in request:
+                end.send(b"HTTP/1.1 101 Switching Protocols\r\n"
+                         b"Connection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+                end.send(end.recv())
+            elif request:
+                end.send(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+                         b"Content-Length: %d\r\n\r\n%s" % (len(BODY), BODY))
 
 
 class Authorize(http.server.BaseHTTPRequestHandler):
@@ -238,17 +260,20 @@ def certificate(directory: Path) -> Path:
 class Proxy(NamedTuple):
     port: int
     tunnel: Upstream
+    retrying: Upstream
     plain: Upstream
     audit: Path
     verifying: ssl.SSLContext
     trusting: ssl.SSLContext
 
-    def connect(self, reshape=None, host: str = ALLOWED, over: Callable | None = None):
+    def connect(self, *reshapes: Reshape, host: str = ALLOWED, over: Callable | None = None,
+                upstream: Upstream | None = None):
         """A tunnel to ``host``, once the proxy has answered the CONNECT with 200."""
-        end = Wire(self.port)
+        end = dial(self.port)
         if over:
             end = over(end)
-        end.send(f"CONNECT {host}:{self.tunnel.port} HTTP/1.1\r\n\r\n".encode())
+        port = (upstream or self.tunnel).port
+        end.send(f"CONNECT {host}:{port} HTTP/1.1\r\n\r\n".encode())
         answer = b""
         while b"\r\n\r\n" not in answer:
             data = end.recv()
@@ -258,12 +283,18 @@ class Proxy(NamedTuple):
         if not answer.startswith(b"HTTP/1.1 200 "):
             raise AssertionError(f"the CONNECT was answered {answer[:80]!r}")
         if isinstance(end, Wire):
-            end.reshape = reshape
+            end.reshapes = list(reshapes)
         return end
 
     def tls(self, below, sni: str | None, context: ssl.SSLContext | None = None) -> Tls:
         """A handshake by a client that takes any certificate, unless told otherwise."""
         return Tls(below, sni, context or self.trusting)
+
+    def dials(self) -> int:
+        return self.tunnel.dials + self.retrying.dials + self.plain.dials
+
+    def names(self) -> list[str | None]:
+        return self.tunnel.names + self.retrying.names
 
     def rows(self) -> list[dict]:
         return [row for line in self.audit.read_text().splitlines()
@@ -280,20 +311,23 @@ def running(addon: str) -> Iterator[Proxy]:
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         pem = certificate(directory)
-        serving = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        serving.load_cert_chain(pem)
+        serving, retrying = (ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER) for _ in range(2))
+        for context in (serving, retrying):
+            context.load_cert_chain(pem)
+        # A group OpenSSL offers with no key share, so this upstream asks for another hello.
+        retrying.set_ecdh_curve("secp521r1")
         trusting = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         trusting.check_hostname = False
         trusting.verify_mode = ssl.CERT_NONE
         control = http.server.ThreadingHTTPServer((LOOPBACK, 0), Authorize)
         threading.Thread(target=control.serve_forever, daemon=True).start()
-        proxy = Proxy(free_port(), Upstream(serving), Upstream(), directory / "audit.jsonl",
-                      ssl.create_default_context(), trusting)
+        proxy = Proxy(free_port(), Upstream(serving), Upstream(retrying), Upstream(),
+                      directory / "audit.jsonl", ssl.create_default_context(), trusting)
         env = {k: v for k, v in os.environ.items() if not k.startswith("EGRESS_")} | {
             "EGRESS_CONTROL_PLANE_URL": f"http://{LOOPBACK}:{control.server_port}",
             "EGRESS_AUDIT_LOG": str(proxy.audit),
             # Ports of their own, so the tunnel's is no HTTP port, as shipped.
-            "EGRESS_CONNECT_PORTS": str(proxy.tunnel.port),
+            "EGRESS_CONNECT_PORTS": f"{proxy.tunnel.port},{proxy.retrying.port}",
             "EGRESS_HTTP_PORTS": str(proxy.plain.port),
             # The lifeline needs 443 in the list above, and the upstream is on loopback.
             "EGRESS_LIFELINE_CIDRS": "",
@@ -329,22 +363,38 @@ def running(addon: str) -> Iterator[Proxy]:
 # ── the cases ────────────────────────────────────────────────────────────────────
 
 class Refused(NamedTuple):
-    """``client`` must get nothing and cause no dial, leaving the CONNECT's allow and one
-    deny at stage ``sni`` that names ``host`` and starts with ``reason``. Without a
-    ``reason`` the allow is the only row. ``clients`` is how many ``client`` runs in turn,
-    each leaving those rows."""
+    """``client`` must get nothing and cause no dial, leaving the CONNECT's allow, which
+    names ``authority``, and one deny at stage ``sni`` that names ``host`` and starts with
+    ``reason``. Without a ``reason`` the allow is the only row. ``clients`` is how many
+    ``client`` runs in turn, each leaving those rows."""
     name: str
     client: Callable[[Proxy], bytes]
     host: str = ALLOWED
     reason: str | None = None
     clients: int = 1
+    authority: str = ALLOWED
+
+
+class RefusedLater(NamedTuple):
+    """``client``'s first ClientHello is accepted, and what it sends after it is not. It
+    must get nothing, over the one upstream connection, which must see no name but
+    ``ALLOWED``. The rows are the CONNECT's allow and one deny, naming ``sni`` as what the
+    later hello asked for."""
+    name: str
+    client: Callable[[Proxy], bytes]
+    sni: str | None = None
 
 
 class Works(NamedTuple):
-    """``client`` must get ``answer`` from one upstream connection."""
+    """``client`` must get ``answer`` from one upstream connection, which must have read
+    ``names``, where given."""
     name: str
     client: Callable[[Proxy], bytes]
     answer: bytes = BODY
+    names: list[str | None] | None = None
+
+
+Case = Refused | RefusedLater | Works
 
 
 def after_handshake(sni: str | None, *writes: bytes) -> Callable[[Proxy], bytes]:
@@ -382,11 +432,13 @@ def nested(sni: str | None) -> Callable[[Proxy], bytes]:
     return client
 
 
-def reshaped(sni: str, reshape: Callable[[bytes], list[bytes]]) -> Callable[[Proxy], bytes]:
-    """A ClientHello naming ``sni``, sent in the pieces ``reshape`` makes of it."""
+def reshaped(sni: str, *reshapes: Reshape,
+             context: ssl.SSLContext | None = None) -> Callable[[Proxy], bytes]:
+    """A client naming ``sni``, its ClientHello sent in the pieces the first of
+    ``reshapes`` makes of it, and what follows by the next ones."""
     def client(proxy: Proxy) -> bytes:
         try:
-            end = proxy.tls(proxy.connect(reshape), sni)
+            end = proxy.tls(proxy.connect(*reshapes), sni, context)
         except ssl.SSLEOFError:
             return b""
         end.send(REQUEST)
@@ -394,12 +446,186 @@ def reshaped(sni: str, reshape: Callable[[bytes], list[bytes]]) -> Callable[[Pro
     return client
 
 
-def split(at: int) -> Callable[[bytes], list[bytes]]:
+def split(at: int) -> Reshape:
     return lambda hello: [hello[:at], hello[at:]]
 
 
 def record_version_1_3(hello: bytes) -> list[bytes]:
     return [hello[:1] + b"\x03\x04" + hello[3:]]
+
+
+def sized(data: bytes, width: int = 2) -> bytes:
+    """``data`` after its length, as TLS writes a field."""
+    return len(data).to_bytes(width, "big") + data
+
+
+def server_names(*names: bytes) -> bytes:
+    """The body of an SNI extension listing ``names`` as host names."""
+    return sized(b"".join(b"\0" + sized(name) for name in names))
+
+
+def with_sni(*bodies: bytes) -> Reshape:
+    """Replaces the SNI extension of a ClientHello with one extension per body."""
+    def reshape(hello: bytes) -> list[bytes]:
+        # The record's header (5), the handshake's (4), the version and the random (34);
+        # then the session id, the cipher suites and the compression methods, each after
+        # its length; then the extensions.
+        at = 43
+        for width in (1, 2, 1):
+            at += width + int.from_bytes(hello[at:at + width], "big")
+        head, rest = hello[9:at], hello[at + 2:]
+        extensions = b"".join(b"\0\0" + sized(body) for body in bodies)
+        while rest:
+            end = 4 + int.from_bytes(rest[2:4], "big")
+            if rest[:2] != b"\0\0":
+                extensions += rest[:end]
+            rest = rest[end:]
+        message = hello[5:6] + sized(head + sized(extensions), 3)
+        return [hello[:3] + sized(message)]
+    return reshape
+
+
+def rewritten(host: str, *bodies: bytes) -> Callable[[Proxy], bytes]:
+    """A ClientHello in a tunnel to ``host``, its SNI replaced on the way out. The client
+    does not know, so the handshake's own checksum fails at whoever answers it, and a TLS
+    error is no answer: the dials and the audit row decide."""
+    def client(proxy: Proxy) -> bytes:
+        try:
+            end = proxy.tls(proxy.connect(with_sni(*bodies), host=host), ALLOWED)
+        except ssl.SSLError:
+            return b""
+        end.send(REQUEST)
+        return read_all(end)
+    return client
+
+
+#: The record OpenSSL sends ahead of its second ClientHello, and what a record of
+#: handshake messages starts with.
+CHANGE_CIPHER_SPEC = b"\x14\x03\x03\0\x01\x01"
+HANDSHAKE = b"\x16\x03\x03"
+APPLICATION_DATA = b"\x17\x03\x03\0\x01x"
+
+
+def records(message: bytes, size: int) -> list[bytes]:
+    """``message`` in handshake records of ``size`` bytes each."""
+    return [HANDSHAKE + sized(message[at:at + size]) for at in range(0, len(message), size)]
+
+
+def second(reshape: Callable[[bytes], bytes]) -> Reshape:
+    """A client's write after a retry, less what goes ahead of the ClientHello in it, and
+    that hello's one record as ``reshape`` has it."""
+    def write(flight: bytes) -> list[bytes]:
+        if not flight.startswith(CHANGE_CIPHER_SPEC + HANDSHAKE[:2]):
+            raise AssertionError(f"no second ClientHello in {flight[:80].hex()}")
+        return [CHANGE_CIPHER_SPEC, reshape(flight[len(CHANGE_CIPHER_SPEC):])]
+    return write
+
+
+def in_records_of(size: int) -> Reshape:
+    return second(lambda hello: b"".join(records(hello[5:], size)))
+
+
+def interrupted(hello: bytes) -> bytes:
+    """``hello`` in two records with another one between them."""
+    first, rest = records(hello[5:], 200)[0], hello[5 + 200:]
+    return first + CHANGE_CIPHER_SPEC + HANDSHAKE + sized(rest)
+
+
+def retried(sni: str | None, reshape: Reshape = whole, *, first: str | None = ALLOWED,
+            host: str = ALLOWED) -> Callable[[Proxy], bytes]:
+    """A client whose first ClientHello names ``first``, and the one after the upstream's
+    HelloRetryRequest ``sni``. OpenSSL hashes the second as sent, so a handshake that
+    completes is one the upstream took under that name. pyOpenSSL, since ``ssl`` cannot
+    change the name once a handshake has begun."""
+    def client(proxy: Proxy) -> bytes:
+        from OpenSSL import SSL
+        wire = proxy.connect(whole, reshape, host=host, upstream=proxy.retrying)
+        tls = SSL.Connection(SSL.Context(SSL.TLS_CLIENT_METHOD))
+        tls.set_connect_state()
+
+        def flush() -> None:
+            out = b""
+            with contextlib.suppress(SSL.WantReadError):
+                while True:
+                    out += tls.bio_read(65536)
+            if out:
+                wire.send(out)
+
+        def finish(step: Callable[[], object]) -> object:
+            while True:
+                with contextlib.suppress(SSL.WantReadError):
+                    result = step()
+                    flush()
+                    return result
+                flush()
+                if not (data := wire.recv()):
+                    raise EOFError
+                tls.bio_write(data)
+
+        got = b""
+        # A TLS error, as a rewritten hello makes at the far end, is no answer.
+        with contextlib.suppress(EOFError, SSL.Error):
+            if first:
+                tls.set_tlsext_host_name(first.encode())
+            with contextlib.suppress(SSL.WantReadError):
+                tls.do_handshake()
+            flush()
+            if sni:
+                tls.set_tlsext_host_name(sni.encode())
+            finish(tls.do_handshake)
+            finish(lambda: tls.send(REQUEST))
+            while True:
+                got += finish(lambda: tls.recv(65536))
+        return got
+    return client
+
+
+def retry_in_pieces(flight: bytes) -> list[bytes]:
+    """An upstream's HelloRetryRequest in two records, each in two writes, all of them cut
+    before the end of the random that tells it from a ServerHello."""
+    size = int.from_bytes(flight[3:5], "big")
+    first, second = HANDSHAKE + sized(flight[5:25]), HANDSHAKE + sized(flight[25:5 + size])
+    return [first[:10], first[10:], second[:10], second[10:] + flight[5 + size:]]
+
+
+def answered_in(reshape: Reshape, client: Callable[[Proxy], bytes]) -> Callable[[Proxy], bytes]:
+    """``client`` of a retrying upstream whose first write goes out by ``reshape``."""
+    def reshaping(proxy: Proxy) -> bytes:
+        proxy.retrying.reshapes = (reshape,)
+        try:
+            return client(proxy)
+        finally:
+            proxy.retrying.reshapes = ()
+    return reshaping
+
+
+def two_hellos(join: Callable[[bytes, bytes], bytes]) -> Callable[[Proxy], bytes]:
+    """The allowed name's ClientHello and another name's, in one write, before the
+    upstream has asked for a second."""
+    def both(hello: bytes) -> list[bytes]:
+        [other] = with_sni(server_names(FRONTED.encode()))(hello)
+        return [join(hello, other)]
+    return retried_first(both)
+
+
+def retried_first(reshape: Reshape) -> Callable[[Proxy], bytes]:
+    """A client of the retrying upstream that sends its first write by ``reshape``."""
+    def client(proxy: Proxy) -> bytes:
+        try:
+            end = proxy.tls(proxy.connect(reshape, upstream=proxy.retrying), ALLOWED)
+        except ssl.SSLError:
+            return b""
+        end.send(REQUEST)
+        return read_all(end)
+    return client
+
+
+def tls_1_2(proxy: Proxy) -> bytes:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    context.maximum_version = ssl.TLSVersion.TLSv1_2
+    return reshaped(ALLOWED, context=context)(proxy)
 
 
 def raw(data: bytes) -> Callable[[Proxy], bytes]:
@@ -458,14 +684,14 @@ def by_address(proxy: Proxy) -> bytes:
 
 
 def plain_http(proxy: Proxy) -> bytes:
-    end = Wire(proxy.port)
+    end = dial(proxy.port)
     end.send(f"GET http://{ALLOWED}:{proxy.plain.port}/ HTTP/1.1\r\n"
              f"Host: {ALLOWED}:{proxy.plain.port}\r\nConnection: close\r\n\r\n".encode())
     return read_all(end)
 
 
 def upgrade(proxy: Proxy) -> bytes:
-    end = Wire(proxy.port)
+    end = dial(proxy.port)
     end.send(f"GET http://{ALLOWED}:{proxy.plain.port}/ HTTP/1.1\r\n"
              f"Host: {ALLOWED}:{proxy.plain.port}\r\n"
              f"Connection: Upgrade\r\nUpgrade: echo\r\n\r\n".encode())
@@ -476,7 +702,7 @@ def upgrade(proxy: Proxy) -> bytes:
 
 
 _SNIS = (("another SNI", FRONTED, FRONTED, MISMATCH), ("no SNI", None, ALLOWED, MISSING))
-CASES: tuple[Refused | Works, ...] = (
+CASES: tuple[Case, ...] = (
     Refused("another SNI, certificate verified", verifies(FRONTED), FRONTED, MISMATCH),
     *(Refused(f"{label}, {what}", client, host, reason)
       for label, sni, host, reason in _SNIS
@@ -499,25 +725,73 @@ CASES: tuple[Refused | Works, ...] = (
             reshaped(FRONTED, split(2)), ALLOWED, NOT_TLS),
     Refused("another SNI, ClientHello in a record of version 0x0304",
             reshaped(FRONTED, record_version_1_3), ALLOWED, NOT_TLS),
+    Refused("the allowed SNI and then another, in two extensions",
+            rewritten(ALLOWED, server_names(ALLOWED.encode()), server_names(FRONTED.encode())),
+            ALLOWED, NOT_ONE_NAME),
+    Refused("two names in one SNI extension, to an allowed address",
+            rewritten(LOOPBACK, server_names(ALLOWED.encode(), FRONTED.encode())),
+            LOOPBACK, NOT_ONE_NAME, authority=LOOPBACK),
+    Refused("an SNI that is no valid name, to an allowed address",
+            rewritten(LOOPBACK, server_names(b"not a name")),
+            LOOPBACK, NOT_ONE_NAME, authority=LOOPBACK),
     Refused("plain HTTP in the tunnel", raw(REQUEST), ALLOWED, NOT_TLS),
     Refused("plain HTTP after an empty line in the tunnel", raw(b"\r\n" + REQUEST),
             ALLOWED, NOT_TLS),
     Refused("an SSH banner in the tunnel", raw(b"SSH-2.0-client\r\n"), ALLOWED, NOT_TLS),
-    Works("the allowed SNI", reshaped(ALLOWED, lambda hello: [hello])),
+    RefusedLater("another SNI after a retry", retried(FRONTED), FRONTED),
+    RefusedLater("another SNI after a retry, in records of 1 byte",
+                 retried(FRONTED, in_records_of(1)), FRONTED),
+    RefusedLater("another SNI after a retry, in a record of version 0x0304",
+                 retried(FRONTED, second(lambda hello: record_version_1_3(hello)[0])), FRONTED),
+    RefusedLater("another SNI after a retry and an application-data record",
+                 retried(FRONTED, second(lambda hello: APPLICATION_DATA + hello)), FRONTED),
+    RefusedLater("another SNI after a retry, with another record inside the ClientHello",
+                 retried(FRONTED, second(interrupted))),
+    RefusedLater("another SNI after a retry that came in pieces",
+                 answered_in(retry_in_pieces, retried(FRONTED)), FRONTED),
+    RefusedLater("another SNI sent with the first ClientHello, in its own record",
+                 two_hellos(lambda hello, other: hello + other), FRONTED),
+    RefusedLater("another SNI sent with the first ClientHello, in the same record",
+                 two_hellos(lambda hello, other: hello[:3] + sized(hello[5:] + other[5:]))),
+    RefusedLater("no SNI after a retry",
+                 retried(ALLOWED, second(lambda hello: with_sni()(hello)[0]))),
+    RefusedLater("the allowed SNI and then another after a retry, in two extensions",
+                 retried(ALLOWED, second(lambda hello: with_sni(
+                     server_names(ALLOWED.encode()), server_names(FRONTED.encode()))(hello)[0])),
+                 ALLOWED),
+    RefusedLater("a ClientHello that does not parse after a retry",
+                 retried(ALLOWED, second(lambda hello: with_sni(b"")(hello)[0]))),
+    Works("the allowed SNI", reshaped(ALLOWED)),
     Works("the allowed SNI, ClientHello split after 3 bytes", reshaped(ALLOWED, split(3))),
     Works("the allowed SNI, ClientHello split after 100 bytes", reshaped(ALLOWED, split(100))),
     Works("an allowed address and no SNI", by_address),
     Works("the allowed SNI, in TLS to the proxy itself", through_tls_to_the_proxy),
+    Works("the allowed SNI again after a retry", retried(ALLOWED), names=[ALLOWED] * 2),
+    Works("the allowed SNI again after a retry, in records of 7 bytes",
+          retried(ALLOWED, in_records_of(7)), names=[ALLOWED] * 2),
+    Works("an allowed address and no SNI, again after a retry",
+          retried(None, first=None, host=LOOPBACK), names=[None] * 2),
+    Works("the allowed SNI in TLS 1.2", tls_1_2),
+    # A change_cipher_spec is the one record a client may send there and the upstream drops.
+    Works("the allowed SNI, and a record half sent before the upstream's answer",
+          reshaped(ALLOWED, lambda hello: [hello + CHANGE_CIPHER_SPEC[:3]],
+                   lambda flight: [CHANGE_CIPHER_SPEC[3:] + flight])),
     Works("plain HTTP through the proxy", plain_http),
     Works("a 101 upgrade of plain HTTP", upgrade, b"\x00 not HTTP"),
 )
 
 
-def wrong_with(case: Refused | Works, dials: int, got: bytes, rows: list[dict]) -> list[str]:
+def wrong_with(case: Case, dials: int, got: bytes, rows: list[dict],
+               names: Sequence[str | None] = ()) -> list[str]:
     """What is wrong with how ``case`` went, in words."""
     if isinstance(case, Works):
-        return [] if dials == 1 and got.endswith(case.answer) else [
+        wrong = [] if dials == 1 and got.endswith(case.answer) else [
             f"{dials} upstream connection(s), and the client got {got[:80]!r}"]
+        if case.names is not None and names != case.names:
+            wrong.append(f"the upstream was asked for {names}")
+        return wrong
+    if isinstance(case, RefusedLater):
+        return _wrong_later(case, dials, got, rows, names)
     wrong = []
     if dials:
         wrong.append(f"DIALLED the upstream {dials} time(s)")
@@ -525,24 +799,43 @@ def wrong_with(case: Refused | Works, dials: int, got: bytes, rows: list[dict]) 
         wrong.append(f"the client got {got[:80]!r}")
     seen = [(row["decision"], row["stage"], row["host"]) for row in rows]
     denied = [("deny", "sni", case.host)] if case.reason else []
-    if (seen != [("allow", "connect", ALLOWED), *denied] * case.clients
+    if (seen != [("allow", "connect", case.authority), *denied] * case.clients
             or (denied and not all(row["reason"].startswith(case.reason)
                                    for row in rows[1::2]))):
         wrong.append(f"audited {[(*s, r.get('reason')) for s, r in zip(seen, rows, strict=True)]}")
     return wrong
 
 
-def run(proxy: Proxy, case: Refused | Works) -> list[str]:
-    dialled = proxy.tunnel.dials + proxy.plain.dials
-    audited = len(proxy.rows())
+def _wrong_later(case: RefusedLater, dials: int, got: bytes, rows: list[dict],
+                 names: Sequence[str | None]) -> list[str]:
+    wrong = []
+    if dials != 1:
+        wrong.append(f"{dials} upstream connection(s)")
+    if set(names) - {ALLOWED}:
+        wrong.append(f"the upstream was ASKED for {names}")
+    if got:
+        wrong.append(f"the client got {got[:80]!r}")
+    allow = {"decision": "allow", "stage": "connect", "host": ALLOWED}
+    deny = {"decision": "deny", "stage": "sni", "host": case.sni or ALLOWED,
+            "client": LOOPBACK, "sni": case.sni, "authority": ALLOWED, "central": False}
+    seen = [{key: row.get(key, "missing") for key in want}
+            for row, want in zip(rows, (allow, deny), strict=False)]
+    if (len(rows) != 2 or seen != [allow, deny]
+            or not rows[1]["reason"].startswith(NOT_ONE_HELLO)):
+        wrong.append(f"audited {rows}")
+    return wrong
+
+
+def run(proxy: Proxy, case: Case) -> list[str]:
+    dialled, named, audited = proxy.dials(), len(proxy.names()), len(proxy.rows())
     got, failed = b"", []
     try:
         got = case.client(proxy)
     except (OSError, AssertionError) as exc:
         failed = [f"the client failed ({type(exc).__name__}: {exc})"]
     time.sleep(PAUSE)
-    dials = proxy.tunnel.dials + proxy.plain.dials - dialled
-    return failed + wrong_with(case, dials, got, proxy.rows()[audited:])
+    return failed + wrong_with(case, proxy.dials() - dialled, got, proxy.rows()[audited:],
+                               proxy.names()[named:])
 
 
 def main(addon: str = ADDON) -> int:
@@ -552,7 +845,7 @@ def main(addon: str = ADDON) -> int:
     with running(addon) as proxy:
         for case in CASES:
             wrong = run(proxy, case)
-            kind = "refused" if isinstance(case, Refused) else "works"
+            kind = "works" if isinstance(case, Works) else "refused"
             print(f"  {'FAIL' if wrong else 'ok'} {kind}: {case.name}"
                   + "".join(f"\n       {line}" for line in wrong), flush=True)
             failed += bool(wrong)

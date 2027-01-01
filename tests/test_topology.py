@@ -7137,6 +7137,14 @@ class EgressTunnelVerdictTests(unittest.TestCase):
                 [line] = _egress_tunnel.wrong_with(case, 0, b"", rows)
                 self.assertIn("audited", line)
 
+    def test_a_refused_case_to_another_authority(self):
+        case = self.REFUSED._replace(authority="192.0.2.1")
+        allow, deny = self.ROWS
+        self.assertEqual(_egress_tunnel.wrong_with(
+            case, 0, b"", [{**allow, "host": "192.0.2.1"}, deny]), [])
+        [line] = _egress_tunnel.wrong_with(case, 0, b"", self.ROWS)
+        self.assertIn("audited", line)
+
     def test_a_refused_case_of_several_clients(self):
         case = self.REFUSED._replace(clients=2)
         allow, deny = self.ROWS
@@ -7156,11 +7164,53 @@ class EgressTunnelVerdictTests(unittest.TestCase):
                 self.assertEqual(
                     not _egress_tunnel.wrong_with(self.WORKS, dials, got, []), holds)
 
+    def test_a_working_case_that_says_what_the_upstream_was_asked_for(self):
+        case = self.WORKS._replace(names=["localhost", "localhost"])
+        for names, holds in ((["localhost"] * 2, True), (["localhost"], False),
+                             (["localhost", None], False)):
+            with self.subTest(names=names):
+                self.assertEqual(
+                    not _egress_tunnel.wrong_with(case, 1, b"answer", [], names), holds)
+
+    def test_a_case_refused_after_its_first_hello(self):
+        reason = _egress_tunnel.NOT_ONE_HELLO + " and more"
+        for sni in ("widgets.example", None):
+            case = _egress_tunnel.RefusedLater("a case", lambda proxy: b"", sni)
+            allow = self.ROWS[0]
+            deny = {"decision": "deny", "stage": "sni", "host": sni or "localhost",
+                    "client": "127.0.0.1", "sni": sni, "authority": "localhost",
+                    "central": False, "reason": reason}
+            wrong = functools.partial(_egress_tunnel.wrong_with, case)
+            for names in ([], ["localhost"]):
+                self.assertEqual(wrong(1, b"", [allow, deny], names), [])
+            for what, args, said in (
+                    ("no dial", (0, b"", [allow, deny]), "0 upstream connection"),
+                    ("two dials", (2, b"", [allow, deny]), "2 upstream connection"),
+                    ("another name", (1, b"", [allow, deny], ["localhost", "other.example"]),
+                     "ASKED"),
+                    ("no name", (1, b"", [allow, deny], ["localhost", None]), "ASKED"),
+                    ("answered", (1, b"HTTP/1.1 200", [allow, deny]), "the client got"),
+                    ("no row", (1, b"", []), "audited"),
+                    ("no deny", (1, b"", [allow]), "audited"),
+                    ("a second deny", (1, b"", [allow, deny, deny]), "audited"),
+                    ("another authority allowed", (1, b"", [
+                        {**allow, "host": "192.0.2.1"}, deny]), "audited"),
+                    *((f"another {field}", (1, b"", [allow, {**deny, field: "other"}]),
+                       "audited") for field in deny),
+                    *((f"no {field}", (1, b"", [
+                        allow, {k: v for k, v in deny.items() if k != field}]), "audited")
+                      for field in deny if field != "reason")):
+                with self.subTest(what, sni=sni):
+                    [line] = wrong(*args)
+                    self.assertIn(said, line)
+
     def test_a_client_that_fails_fails_its_case(self):
         # A connection left open is the client's timeout, and no refusal.
         def times_out(_proxy):
             raise TimeoutError("timed out")
-        proxy = mock.Mock(tunnel=mock.Mock(dials=0), plain=mock.Mock(dials=0))
+        proxy = mock.Mock()
+        proxy.dials.return_value = 0
+        proxy.names.return_value = []
         proxy.rows.side_effect = [[], self.ROWS]
         with mock.patch.object(_egress_tunnel, "PAUSE", 0):
             self.assertEqual(

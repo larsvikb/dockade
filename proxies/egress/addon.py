@@ -10,8 +10,9 @@ because the CONNECT authority and the TLS SNI both name the destination, which
 is all domain-level control needs — and, unlike the v1 IP firewall, naming the
 host is what closes the shared-CDN / domain-fronting gap. That holds only
 because a handshake that names no host is refused unless it was dialled by IP
-(see ``tls_clienthello``), and because nothing but a checked handshake goes through
-a tunnel (see ``next_layer``).
+(see ``tls_clienthello``), because nothing but a checked handshake goes through a
+tunnel (see ``next_layer``), and because a handshake the server makes the client start
+again is checked again (see ``_CheckedRelay``).
 
 This proxy is a CONTROL-PLANE CLIENT. Instead of reading a static
 allowlist file, it asks the control plane per connection:
@@ -106,6 +107,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
+import hashlib
 import inspect
 import ipaddress
 import json
@@ -1212,6 +1214,59 @@ async def http_connect(flow: http.HTTPFlow) -> None:
         _deny(flow, v.refusal)
 
 
+#: The type of the server_name extension in a ClientHello (RFC 6066).
+SNI_EXTENSION = 0
+
+
+def _hello_refusal(hello: tls.ClientHello, authority: str | None) -> str | None:
+    """Why ``hello`` may not go through a tunnel to ``authority``, or None if it may. The
+    one rule for every ClientHello, a connection's first and any after it.
+
+      - one SNI extension, its name == the authority -> it may.
+      - no SNI extension and the authority an IP literal -> it may. RFC 6066 forbids
+        an address in SNI, so a client dialling an IP never sends one, and an
+        operator who allowed an IP allowed whatever answers there by any name.
+      - anything else -> it may not: an SNI naming a different host, no recorded
+        authority, no SNI for a NAMED authority, or SNI extensions that do not give one
+        name. No SNI is fronting too — the SNI is the name the far end routes the
+        handshake by, so leaving it out lets an authorized CONNECT carry a Host the CDN
+        serves as a different tenant. The extensions are counted because
+        ``ClientHello.sni`` skips one it cannot read and ignores every one after the
+        first it can, and the far end may choose differently."""
+    sni = hello.sni
+    sent = sum(kind == SNI_EXTENSION for kind, _ in hello.extensions)
+    one_reading = sent == (0 if sni is None else 1)
+    if one_reading and authority is not None and (
+            sni.lower() == authority if sni is not None else _is_ip_literal(authority)):
+        return None
+    recorded = authority or "none recorded"
+    if not one_reading:
+        return (f"the handshake's SNI extensions do not give one name to check "
+                f"({sent} sent) against the authorized CONNECT authority "
+                f"({recorded}); refusing passthrough")
+    if sni is None:
+        return (f"no SNI for the authorized CONNECT authority ({recorded}); "
+                f"refusing passthrough (the handshake names no host to check)")
+    return (f"SNI does not match the authorized CONNECT authority "
+            f"({recorded}); refusing passthrough (possible domain-fronting)")
+
+
+def _audit_refused_hello(client, sni: str | None, authority: str | None,
+                         reason: str) -> None:
+    # Recorded as a plain `deny` at stage `sni`, NOT as its own `deny-sni` decision
+    # verb, so it maps onto the audit table's decision vocabulary (allow|deny|hold)
+    # and renders in the UI with the stage as a qualifier — `deny  sni · fronted.host`
+    # — instead of arriving as an unstyled tag the frontend has no rule for. `host` is
+    # the SNI because that is the name the client actually asserted; the authority it
+    # contradicts is in the reason. With no SNI, or none that could be read, there is no
+    # asserted name to show, so `host` falls back to the authority, the only one the
+    # connection has. `sni`/`authority` stay as separate fields for the local stream,
+    # where they are still worth grepping on their own.
+    _audit("deny", stage="sni", host=sni or authority,
+           client=client.peername[0] if client.peername else None,
+           sni=sni, authority=authority, central=False, reason=reason)
+
+
 @_fail_closed("sni", _refuse_tunnel)
 def tls_clienthello(data: tls.ClientHelloData) -> None:
     """Decide whether to pass this HTTPS connection through undecrypted. The
@@ -1221,20 +1276,15 @@ def tls_clienthello(data: tls.ClientHelloData) -> None:
     local string comparison — NO second control-plane call — so a host a human
     approved "once" (no persisted rule) is never re-held mid-connection.
 
-      - SNI == the authorized authority -> tunnel it (``ignore_connection``); no
-        CA needed.
-      - SNI absent and the authority an IP literal -> tunnel it. RFC 6066 forbids
-        an address in SNI, so a client dialling an IP never sends one, and an
-        operator who allowed an IP allowed whatever answers there by any name.
-      - anything else -> refuse to tunnel: an SNI naming a different host, no
-        recorded authority, or no SNI for a NAMED authority. The last is fronting
-        too — the SNI is the name the far end routes the handshake by, so leaving
-        it out lets an authorized CONNECT carry a Host the CDN serves as a
-        different tenant. Interception stays ON, which fails CLOSED both ways: a
-        client that verifies certificates rejects the minted one and the handshake
-        dies; one that does not, or that trusts this proxy's CA, completes it, and
-        ``next_layer`` closes the connection at its first decrypted byte. Nothing
-        is dialled either way.
+    ``_hello_refusal`` is the rule. A hello that meets it is tunnelled
+    (``ignore_connection``); no CA needed. For any other, interception stays ON, which
+    fails CLOSED both ways: a client that verifies certificates rejects the minted one
+    and the handshake dies; one that does not, or that trusts this proxy's CA, completes
+    it, and ``next_layer`` closes the connection at its first decrypted byte. Nothing is
+    dialled either way.
+
+    mitmproxy calls this once, for a connection's first ClientHello. ``_CheckedRelay``
+    checks the ones after it.
 
     mitmproxy calls this only for bytes it takes for a TLS record, so on its own it
     is no check on a tunnel that starts with anything else: ``next_layer`` is.
@@ -1242,32 +1292,172 @@ def tls_clienthello(data: tls.ClientHelloData) -> None:
     It runs too for a client that speaks TLS to this proxy itself, before any CONNECT.
     No authority is recorded then, so the handshake gets the ``deny`` row, but the
     connection goes on: what it carries is decided by ``http_connect`` and ``request``."""
-    sni = data.client_hello.sni
-    authority = _conn_authority.get(data.context.client.id)
-    if authority is not None and (sni.lower() == authority if sni is not None
-                                  else _is_ip_literal(authority)):
+    client = data.context.client
+    authority = _conn_authority.get(client.id)
+    refusal = _hello_refusal(data.client_hello, authority)
+    if refusal is None:
         data.ignore_connection = True
         return
-    # Recorded as a plain `deny` at stage `sni`, NOT as its own `deny-sni` decision
-    # verb, so it maps onto the audit table's decision vocabulary (allow|deny|hold)
-    # and renders in the UI with the stage as a qualifier — `deny  sni · fronted.host`
-    # — instead of arriving as an unstyled tag the frontend has no rule for. `host` is
-    # the SNI because that is the name the client actually asserted; the authority it
-    # contradicts is in the reason. With no SNI there is no asserted name, so `host`
-    # falls back to the authority, the only one the connection has. `sni`/`authority`
-    # stay as separate fields for the local stream, where they are still worth
-    # grepping on their own.
-    recorded = authority or "none recorded"
-    if sni is None:
-        reason = (f"no SNI for the authorized CONNECT authority ({recorded}); "
-                  f"refusing passthrough (the handshake names no host to check)")
-    else:
-        reason = (f"SNI does not match the authorized CONNECT authority "
-                  f"({recorded}); refusing passthrough (possible domain-fronting)")
-    peer = data.context.client.peername
-    _audit("deny", stage="sni", host=sni or authority,
-           client=peer[0] if peer else None, sni=sni, authority=authority,
-           central=False, reason=reason)
+    _audit_refused_hello(client, data.client_hello.sni, authority, refusal)
+
+
+#: Where a TLS record and a handshake message have their length (RFC 8446, 5.1 and 4).
+#: It counts what follows it.
+RECORD_LENGTH, MESSAGE_LENGTH = slice(3, 5), slice(1, 4)
+#: The first byte of a record of handshake messages, and of a ClientHello in one.
+HANDSHAKE_RECORD, CLIENT_HELLO = 22, 1
+#: The second byte of every TLS record, whatever the version.
+TLS_MAJOR = b"\x03"
+#: The random that makes a ServerHello a HelloRetryRequest (RFC 8446, 4.1.3), and where
+#: it is in the message.
+RETRY_RANDOM = hashlib.sha256(b"HelloRetryRequest").digest()
+RANDOM = slice(6, 38)
+
+
+def _take(stream: bytearray, length: slice) -> bytes:
+    """The first record or message of ``stream``, taken off it once it is whole. Until
+    then, nothing."""
+    size = length.stop + int.from_bytes(stream[length], "big")
+    if len(stream) < size:
+        return b""
+    taken = bytes(stream[:size])
+    del stream[:size]
+    return taken
+
+
+class _ClearHandshake:
+    """The part of a tunnel's handshake that is in the clear, read as it passes: which of
+    the client's bytes may go on, and when the server has ended that part."""
+
+    def __init__(self, authority: str | None):
+        self.authority = authority
+        self.sni: str | None = None  # of the hello read last, if it got that far
+        self._client, self._server = bytearray(), bytearray()  # not a whole record yet
+        self._records = bytearray()  # the client's, of a hello that is not whole yet
+        self._hello, self._answer = bytearray(), bytearray()  # the messages in them
+
+    def checked(self, data: bytes) -> bytes:
+        """What may go on to the server now that the client sent ``data``: whole records,
+        those of a ClientHello only once it is whole and has passed. Raises on a handshake
+        message that is anything else."""
+        self._client += data
+        passed = bytearray()
+        while record := _take(self._client, RECORD_LENGTH):
+            # By the type alone: OpenSSL reads a second hello in a record of any 3.x
+            # version, more than mitmproxy's own test for a record knows.
+            if record[0] != HANDSHAKE_RECORD:
+                if self._records:
+                    raise ValueError("another record inside a ClientHello")
+                passed += record
+                continue
+            self.sni = None
+            self._records += record
+            self._hello += record[RECORD_LENGTH.stop:]
+            if message := _take(self._hello, MESSAGE_LENGTH):
+                self._check(message)
+                passed += self._records
+                self._records.clear()
+        return bytes(passed)
+
+    def _check(self, message: bytes) -> None:
+        if message[0] != CLIENT_HELLO or self._hello:
+            raise ValueError("a handshake message that is not one ClientHello")
+        hello = tls.ClientHello(message[MESSAGE_LENGTH.stop:])
+        self.sni = hello.sni
+        if refusal := _hello_refusal(hello, self.authority):
+            raise ValueError(refusal)
+
+    def answered(self, data: bytes) -> bool:
+        """Whether the server, which sent ``data``, has answered with a handshake message
+        other than a HelloRetryRequest, or with something that is not TLS. Other records
+        are no answer: OpenSSL sends a change_cipher_spec after its retry."""
+        self._server += data
+        while self._server[1:2] in (b"", TLS_MAJOR):
+            record = _take(self._server, RECORD_LENGTH)
+            if not record:
+                return False
+            if record[0] == HANDSHAKE_RECORD:
+                self._answer += record[RECORD_LENGTH.stop:]
+                while message := _take(self._answer, MESSAGE_LENGTH):
+                    if message[RANDOM] != RETRY_RANDOM:
+                        return True
+        return True
+
+    def held(self) -> bytes:
+        return bytes(self._records + self._client)
+
+
+class _CheckedRelay(layers.TCPLayer):
+    """mitmproxy's relay for a tunnel passed through undecrypted, which also checks every
+    ClientHello until the server has answered one. ``tls_clienthello`` sees only the
+    first, and a server that wants another key share has the client send a second, in the
+    clear too (RFC 8446, 4.1.2). A client can send that one early, so the check does not
+    wait for the retry.
+
+    The server's bytes go on at once. Its answer ends the check, since a TLS 1.2 client
+    then goes on in handshake records that are no hello: what is held goes on, and from
+    there it is mitmproxy's relay alone.
+
+    Records of other types go on, since early data and a change_cipher_spec can come
+    between two hellos. Anything in handshake records but a hello that passes, another
+    record inside a hello, or an error here ends the tunnel: none of that hello is sent,
+    both sides are closed and one ``deny`` is written."""
+
+    def __init__(self, context):
+        super().__init__(context, ignore=True)
+        self._handshake = _ClearHandshake(_conn_authority.get(context.client.id))
+
+    def relay_messages(self, event: events.Event) -> layer.CommandGenerator[None]:
+        if not isinstance(event, events.DataReceived):
+            # One side closed. mitmproxy closes the other whole, so what is held, which is
+            # no whole record or no whole hello, has nowhere to go.
+            yield from super().relay_messages(event)
+            return
+        from_client = event.connection == self.context.client
+        try:
+            if from_client:
+                passed = self._handshake.checked(event.data)
+            else:
+                answered = self._handshake.answered(event.data)
+        except Exception as exc:  # noqa: BLE001 — any error must refuse
+            yield from self._refuse(exc)
+            return
+        if from_client:
+            if passed:
+                yield commands.SendData(self.context.server, passed)
+            return
+        yield commands.SendData(self.context.client, event.data)
+        if answered:
+            held, self._handshake = self._handshake.held(), None
+            self._handle_event = super().relay_messages
+            if held:
+                yield commands.SendData(self.context.server, held)
+
+    def _refuse(self, exc: Exception) -> layer.CommandGenerator[None]:
+        logger.warning("tunnel closed after an accepted ClientHello: %r", exc)
+        closed = _ClosedTunnel(self.context)
+        self._handle_event = closed.handle_event
+        yield commands.CloseConnection(self.context.server)
+        yield from closed.handle_event(events.Start())
+        authority = self._handshake.authority
+        _audit_refused_hello(
+            self.context.client, self._handshake.sni, authority,
+            f"after an accepted ClientHello the client sent something other than one "
+            f"ClientHello for the authorized CONNECT authority "
+            f"({authority or 'none recorded'}); closing the tunnel")
+
+
+class _CheckedClientTLS(layers.ClientTLSLayer):
+    """mitmproxy's layer for a client's TLS, with ``_CheckedRelay`` in place of the plain
+    relay it sets once ``tls_clienthello`` has accepted the first hello. That relay has
+    been given nothing yet: mitmproxy queues its events until this returns."""
+
+    def receive_handshake_data(
+            self, data: bytes) -> layer.CommandGenerator[tuple[bool, str | None]]:
+        outcome = yield from super().receive_handshake_data(data)
+        if isinstance(self.child_layer, layers.TCPLayer):
+            self.child_layer = _CheckedRelay(self.context)
+        return outcome
 
 
 @_fail_closed("sni", _close_tunnel)
@@ -1287,8 +1477,9 @@ def next_layer(nextlayer: layer.NextLayer) -> None:
       - Bytes decrypted inside a tunnel are closed. Only a refused SNI leads there, so
         ``tls_clienthello`` has written the row and there is no second one.
       - Anything else is the start of a tunnel. A TLS record goes on, to
-        ``tls_clienthello`` once mitmproxy has parsed a ClientHello from it; the rest is
-        refused and audited. One that does not parse mitmproxy closes itself, before
+        ``tls_clienthello`` once mitmproxy has parsed a ClientHello from it, in the pair
+        of layers mitmproxy would choose, the client's being ``_CheckedClientTLS``; the
+        rest is refused and audited. One that does not parse mitmproxy closes itself, before
         that hook, so it is never dialled and has no row after the CONNECT's ``allow``.
         The test for a record is mitmproxy's own, so the two cannot disagree about
         which bytes go on.
@@ -1301,6 +1492,9 @@ def next_layer(nextlayer: layer.NextLayer) -> None:
         _close_tunnel(nextlayer)
         return
     if starts_like_tls_record(nextlayer.data_client()):
+        server_tls = layers.ServerTLSLayer(nextlayer.context)
+        server_tls.child_layer = _CheckedClientTLS(nextlayer.context)
+        nextlayer.layer = server_tls
         return
     _close_tunnel(nextlayer)
     client = nextlayer.context.client

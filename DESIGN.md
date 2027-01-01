@@ -1282,10 +1282,13 @@ generated CA the sandbox trusts. The CLI supports both (`NOTES.md` → "Claude C
 honours `HTTPS_PROXY`, and WebFetch inherits it"), so the depth is this repo's choice
 and not a tooling limit. What a tunnel may carry does not rest on the sandbox having no
 CA, since a client can skip verification: `next_layer` in `proxies/egress/addon.py`
-lets only a TLS handshake start one, `tls_clienthello` checks the name in it, and
-whatever a client sends after a refused handshake is closed unread. So the name is
-checked once, at the start: a later name inside the accepted tunnel, such as an
-encrypted Host header, is not seen. Interception stays available per domain — stop
+lets only a TLS handshake start one, `tls_clienthello` checks the name its first
+ClientHello gives in the clear, and whatever a client sends after a refused handshake is
+closed unread. `_CheckedRelay` holds every later ClientHello to the same rule until the
+server has answered one, since a server can ask for a second (HelloRetryRequest) and may
+route by the name in that. What follows the server's answer is not seen: a ClientHello
+sent after it, or a later name inside the accepted tunnel, such as an encrypted Host
+header. Interception stays available per domain — stop
 tunnelling that one host, and let its decrypted bytes past `next_layer` — and is filed
 under "Future improvements" as selective MITM on credentialed hosts, where it would buy
 true brokering.

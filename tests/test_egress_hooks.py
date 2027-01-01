@@ -469,34 +469,39 @@ class HttpConnectTests(unittest.TestCase):
         self.assertEqual(addon._conn_authority.get("c6"), "api.anthropic.com")
 
 
+def _client_hello(sni, *, cid="c1", peer=SANDBOX_PEER, extensions=None):
+    """What mitmproxy hands ``tls_clienthello``. Its ``extensions`` agree with ``sni``
+    unless given: without them the hook raises, and ``_fail_closed`` refuses for the
+    wrong reason."""
+    if extensions is None:
+        extensions = [] if sni is None else [(0, sni.encode())]
+    return SimpleNamespace(
+        client_hello=SimpleNamespace(sni=sni, extensions=extensions),
+        context=SimpleNamespace(client=SimpleNamespace(id=cid, peername=(peer, 5000))),
+        ignore_connection=False)
+
+
 class TlsClientHelloTests(unittest.TestCase):
     """The SNI-vs-CONNECT-authority check (anti-domain-fronting). Passthrough
-    (``ignore_connection``) is granted ONLY when the SNI matches the authority
-    recorded at CONNECT, or is absent for an authority that is an IP literal."""
-
-    def _data(self, sni, cid="c1", peer="172.30.0.130"):
-        # `peername` mirrors _connect_flow / _http_flow. Its absence here is why the
-        # fronting refusal could be recorded with no client for as long as it was.
-        return SimpleNamespace(
-            client_hello=SimpleNamespace(sni=sni),
-            context=SimpleNamespace(
-                client=SimpleNamespace(id=cid, peername=(peer, 5000))),
-            ignore_connection=False)
+    (``ignore_connection``) is granted ONLY when the ClientHello has one SNI and it matches the
+    authority recorded at CONNECT, or has none and that authority is an IP literal."""
 
     def setUp(self):
         addon._conn_authority.clear()
 
     def test_sni_matches_authority_tunnels(self):
         addon._conn_authority["c1"] = "example.com"
-        data = self._data("example.com")
-        addon.tls_clienthello(data)
-        self.assertTrue(data.ignore_connection)
+        for sni in ("example.com", "Example.COM"):
+            with self.subTest(sni=sni):
+                data = _client_hello(sni)
+                addon.tls_clienthello(data)
+                self.assertTrue(data.ignore_connection)
 
     def test_sni_absent_for_a_named_authority_refuses_passthrough(self):
         """Leaving the SNI out is fronting by omission: the CDN routes the handshake
         by it, so an authorized CONNECT with no SNI could carry any tenant's Host."""
         addon._conn_authority["c1"] = "example.com"
-        data = self._data(None)
+        data = _client_hello(None)
         addon.tls_clienthello(data)
         self.assertFalse(data.ignore_connection)            # fails closed
 
@@ -506,12 +511,12 @@ class TlsClientHelloTests(unittest.TestCase):
                           "[2606:2800:21f:cb07:6820:80da:af6b:8b2c]"):
             with self.subTest(authority=authority):
                 addon._conn_authority["c1"] = authority
-                data = self._data(None)
+                data = _client_hello(None)
                 addon.tls_clienthello(data)
                 self.assertTrue(data.ignore_connection)
 
     def test_sni_absent_with_no_recorded_authority_refuses(self):
-        data = self._data(None)                             # nothing recorded
+        data = _client_hello(None)                           # nothing recorded
         addon.tls_clienthello(data)
         self.assertFalse(data.ignore_connection)
 
@@ -519,18 +524,18 @@ class TlsClientHelloTests(unittest.TestCase):
         for authority in ("93.184.215.14.nip.io", "1.2.3", "0x5db8d70e"):
             with self.subTest(authority=authority):
                 addon._conn_authority["c1"] = authority
-                data = self._data(None)
+                data = _client_hello(None)
                 addon.tls_clienthello(data)
                 self.assertFalse(data.ignore_connection)
 
     def test_sni_mismatch_refuses_passthrough(self):
         addon._conn_authority["c1"] = "example.com"
-        data = self._data("evil.com")
+        data = _client_hello("evil.com")
         addon.tls_clienthello(data)
         self.assertFalse(data.ignore_connection)            # fails closed
 
     def test_no_recorded_authority_refuses_when_sni_present(self):
-        data = self._data("example.com")                    # nothing recorded
+        data = _client_hello("example.com")                  # nothing recorded
         addon.tls_clienthello(data)
         self.assertFalse(data.ignore_connection)
 
@@ -540,7 +545,7 @@ class TlsClientHelloTests(unittest.TestCase):
         the schema and the frontend's tag styling have no rule for."""
         addon._conn_authority["c1"] = "example.com"
         with mock.patch.object(addon, "_audit") as audited:
-            addon.tls_clienthello(self._data("evil.com"))
+            addon.tls_clienthello(_client_hello("evil.com"))
         audited.assert_called_once()
         decision, fields = audited.call_args[0][0], audited.call_args[1]
         self.assertEqual(decision, "deny")
@@ -555,7 +560,7 @@ class TlsClientHelloTests(unittest.TestCase):
 
     def test_refusal_with_no_authority_still_names_a_client_and_reason(self):
         with mock.patch.object(addon, "_audit") as audited:
-            addon.tls_clienthello(self._data("evil.com", peer="172.30.0.137"))
+            addon.tls_clienthello(_client_hello("evil.com", peer="172.30.0.137"))
         fields = audited.call_args[1]
         self.assertEqual(fields["client"], "172.30.0.137")
         self.assertEqual(fields["host"], "evil.com")
@@ -568,7 +573,7 @@ class TlsClientHelloTests(unittest.TestCase):
         rather than accusing a mismatch that did not happen."""
         addon._conn_authority["c1"] = "example.com"
         with mock.patch.object(addon, "_audit") as audited:
-            addon.tls_clienthello(self._data(None))
+            addon.tls_clienthello(_client_hello(None))
         audited.assert_called_once()
         decision, fields = audited.call_args[0][0], audited.call_args[1]
         self.assertEqual(decision, "deny")
@@ -583,11 +588,40 @@ class TlsClientHelloTests(unittest.TestCase):
 
     def test_sni_absent_refusal_with_no_authority_does_not_say_none(self):
         with mock.patch.object(addon, "_audit") as audited:
-            addon.tls_clienthello(self._data(None, peer="172.30.0.137"))
+            addon.tls_clienthello(_client_hello(None, peer="172.30.0.137"))
         fields = audited.call_args[1]
         self.assertEqual(fields["client"], "172.30.0.137")
         self.assertIsNone(fields["host"])
         self.assertNotIn("None", fields["reason"])
+
+    def test_sni_extensions_that_give_no_one_name_are_refused_and_audited(self):
+        """``sni`` is the first name mitmproxy can read, or None when it can read none, so
+        it does not say that another was sent, or that one was sent at all."""
+        named, address = "example.com", "93.184.215.14"
+        for what, authority, sni, sent in (
+                ("the allowed name first", named, named, 2),
+                ("another name first", named, "evil.com", 2),
+                ("unreadable, to a name", named, None, 1),
+                ("unreadable, to an address", address, None, 1),
+                ("two unreadable, to an address", address, None, 2)):
+            with self.subTest(what):
+                addon._conn_authority["c1"] = authority
+                data = _client_hello(sni, extensions=[(0, b"")] * sent)
+                with mock.patch.object(addon, "_audit") as audited:
+                    addon.tls_clienthello(data)
+                self.assertFalse(data.ignore_connection)
+                audited.assert_called_once_with(
+                    "deny", stage="sni", host=sni or authority, client=SANDBOX_PEER,
+                    sni=sni, authority=authority, central=False,
+                    reason="the handshake's SNI extensions do not give one name to check "
+                           f"({sent} sent) against the authorized CONNECT authority "
+                           f"({authority}); refusing passthrough")
+
+    def test_other_extensions_beside_the_sni_are_not_counted(self):
+        addon._conn_authority["c1"] = "example.com"
+        data = _client_hello("example.com", extensions=[(10, b""), (0, b""), (16, b"")])
+        addon.tls_clienthello(data)
+        self.assertTrue(data.ignore_connection)
 
     def test_tunnelled_connections_are_not_audited(self):
         """Passthrough is the non-event. Auditing it would put a line per TLS
@@ -595,8 +629,8 @@ class TlsClientHelloTests(unittest.TestCase):
         addon._conn_authority["c1"] = "example.com"
         addon._conn_authority["c2"] = "93.184.215.14"
         with mock.patch.object(addon, "_audit") as audited:
-            addon.tls_clienthello(self._data("example.com"))
-            addon.tls_clienthello(self._data(None, cid="c2"))
+            addon.tls_clienthello(_client_hello("example.com"))
+            addon.tls_clienthello(_client_hello(None, cid="c2"))
         audited.assert_not_called()
 
 
@@ -612,6 +646,11 @@ def _next_layer(data=b"", *, above=("proxy", "http", "stream"), cid="c1",
 
 
 _TLS_START = b"\x16\x03\x01"
+
+
+def _client_tls():
+    """mitmproxy's layer for a client's TLS, as found among the layers of a connection."""
+    return addon.layers.ClientTLSLayer(SimpleNamespace(layers=[]))
 
 
 class NextLayerTests(unittest.TestCase):
@@ -649,11 +688,15 @@ class NextLayerTests(unittest.TestCase):
     def test_a_tls_record_at_the_start_of_a_tunnel_goes_on(self):
         # The second stack is a CONNECT sent over TLS to the proxy itself.
         for above in (("proxy", "http", "stream"),
-                      ("proxy", addon.layers.ClientTLSLayer(), "http", "stream")):
+                      ("proxy", _client_tls(), "http", "stream")):
             with self.subTest(above=above):
                 nextlayer = _next_layer(_TLS_START, above=above)
                 self.assertEqual(self._asked(nextlayer), [])
-                self.assertIsNone(nextlayer.layer)
+                # The pair mitmproxy would choose, but for the check on later hellos.
+                self.assertIs(type(nextlayer.layer), addon.layers.ServerTLSLayer)
+                self.assertIs(type(nextlayer.layer.child_layer), addon._CheckedClientTLS)
+                self.assertEqual(nextlayer.context.layers[len(above):],
+                                 [nextlayer.layer, nextlayer.layer.child_layer])
 
     def test_anything_else_at_the_start_of_a_tunnel_is_closed_and_audited(self):
         for data in (b"\x16\x03", b"\x16\x03\x04", b"GET / HTTP/1.1\r\n",
@@ -680,9 +723,166 @@ class NextLayerTests(unittest.TestCase):
         for data in (_TLS_START, b"GET / HTTP/1.1\r\n", b"\r\n"):
             with self.subTest(data=data):
                 nextlayer = _next_layer(data, above=(
-                    "proxy", "http", "stream", "server-tls", addon.layers.ClientTLSLayer()))
+                    "proxy", "http", "stream", "server-tls", _client_tls()))
                 self.assertEqual(self._asked(nextlayer), [])
                 self.assert_closes(nextlayer)
+
+
+def _record(content, kind=22):
+    return bytes([kind, 3, 3]) + len(content).to_bytes(2, "big") + content
+
+
+def _message(kind, body):
+    return bytes([kind]) + len(body).to_bytes(3, "big") + body
+
+
+def _hello(name):
+    """A ClientHello as ``_parsed_hello`` reads it: a name and nothing else."""
+    return _message(1, name.encode())
+
+
+def _parsed_hello(body):
+    return SimpleNamespace(sni=body.decode("ascii"), extensions=[(0, body)])
+
+
+# The random is RFC 8446's (4.1.3), and the rest of each message is not looked at.
+_RETRY = _message(2, b"\x03\x03" + bytes.fromhex(
+    "CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C") + b"rest")
+_SERVER_HELLO = _message(2, b"\x03\x03" + b"r" * 32 + b"rest")
+_CHANGE_CIPHER_SPEC = _record(b"\x01", 20)
+
+
+@mock.patch.object(addon.tls, "ClientHello", _parsed_hello)
+class ClearHandshakeTests(unittest.TestCase):
+    """What the relay lets on of a handshake, and when it stops looking. The cases of
+    ``tests/_egress_tunnel.py`` do this with real peers; these are what they cannot show."""
+
+    def setUp(self):
+        self.handshake = addon._ClearHandshake("example.com")
+
+    def test_the_server_has_answered_once_it_sends_anything_but_a_retry(self):
+        for what, data, answered in (
+                ("a ServerHello", _record(_SERVER_HELLO), True),
+                ("a retry", _record(_RETRY), False),
+                ("a retry and its change_cipher_spec", _record(_RETRY) + _CHANGE_CIPHER_SPEC,
+                 False),
+                ("a ServerHello after a retry", _record(_RETRY) + _CHANGE_CIPHER_SPEC
+                 + _record(_SERVER_HELLO), True),
+                ("the two in one record", _record(_RETRY + _SERVER_HELLO), True),
+                ("another handshake message", _record(_message(0, b"")), True),
+                ("an alert", _record(b"\x01\x00", 21), False),
+                ("plain text", b"HTTP/1.1 400 Bad Request\r\n\r\n", True),
+                ("nothing readable yet", b"\x16", False)):
+            with self.subTest(what):
+                self.assertEqual(
+                    addon._ClearHandshake("example.com").answered(data), answered)
+
+    def test_an_answer_is_judged_once_it_is_whole(self):
+        answer = _record(_RETRY[:20]) + _record(_RETRY[20:] + _SERVER_HELLO[:20]) \
+            + _record(_SERVER_HELLO[20:])
+        seen = [self.handshake.answered(answer[at:at + 1]) for at in range(len(answer))]
+        self.assertEqual(seen, [False] * (len(answer) - 1) + [True])
+
+    def test_no_byte_of_a_hello_goes_on_before_all_of_it_has_passed(self):
+        early_data = _record(b"x", 23)
+        sent = (_record(_hello("example.com")) + _CHANGE_CIPHER_SPEC + early_data
+                + _record(_hello("example.com")[:7]) + _record(_hello("example.com")[7:]))
+        seen = [self.handshake.checked(sent[at:at + 1]) for at in range(len(sent))]
+        self.assertEqual([part for part in seen if part], [
+            _record(_hello("example.com")), _CHANGE_CIPHER_SPEC, early_data,
+            _record(_hello("example.com")[:7]) + _record(_hello("example.com")[7:])])
+        self.assertEqual(self.handshake.held(), b"")
+
+    def test_what_is_held_is_all_that_has_not_gone_on(self):
+        begun, cut = _record(_hello("example.com")[:7]), _CHANGE_CIPHER_SPEC[:3]
+        self.assertEqual(self.handshake.checked(begun + cut), b"")
+        self.assertEqual(self.handshake.held(), begun + cut)
+
+    def test_a_refused_hello_leaves_its_own_name_and_no_earlier_one(self):
+        for what, later, sni in (
+                ("another name", _record(_hello("evil.com")), "evil.com"),
+                ("no hello", _record(_message(11, b"example.com")), None),
+                ("two in a record", _record(_hello("example.com") * 2), None),
+                ("one that does not parse", _record(_message(1, b"\xff")), None),
+                ("one cut by another record",
+                 _record(_hello("example.com")[:7]) + _CHANGE_CIPHER_SPEC, None)):
+            with self.subTest(what):
+                handshake = addon._ClearHandshake("example.com")
+                handshake.checked(_record(_hello("example.com")))
+                self.assertEqual(handshake.sni, "example.com")
+                with self.assertRaises(ValueError):
+                    handshake.checked(later)
+                self.assertEqual(handshake.sni, sni)
+
+
+@mock.patch.object(addon.tls, "ClientHello", _parsed_hello)
+class CheckedRelayTests(unittest.TestCase):
+    """How the relay acts on that: see ``ClearHandshakeTests``."""
+
+    def setUp(self):
+        addon._conn_authority.clear()
+        addon._conn_authority["c1"] = "example.com"
+        self.client = SimpleNamespace(id="c1", peername=(SANDBOX_PEER, 5000))
+        self.server = SimpleNamespace()
+        self.relay = addon._CheckedRelay(
+            SimpleNamespace(layers=[], client=self.client, server=self.server))
+
+    def _received(self, connection, data):
+        """The commands for ``data`` from ``connection``, as (kind, connection, data)."""
+        return [(type(c), c.connection, getattr(c, "data", None))
+                if not isinstance(c, (tuple, addon.commands.RequestWakeup)) else c
+                for c in self.relay._handle_event(
+                    addon.events.DataReceived(connection, data))]
+
+    def test_the_answer_sends_on_what_is_held_and_leaves_the_rest_to_mitmproxy(self):
+        send = addon.commands.SendData
+        self.assertTrue(self.relay.ignore)
+        hello, answer = _record(_hello("example.com")), _record(_SERVER_HELLO)
+        self.assertEqual(self._received(self.client, hello + b"\x17\x03"),
+                         [(send, self.server, hello)])
+        self.assertEqual(self._received(self.client, b"\x03"), [])
+        self.assertEqual(self._received(self.server, answer),
+                         [(send, self.client, answer), (send, self.server, b"\x17\x03\x03")])
+        event = addon.events.DataReceived(self.client, b"anything")
+        self.assertEqual(list(self.relay._handle_event(event)), [("relayed", event)])
+        self.assertIsNone(self.relay._handshake)
+
+    def test_an_answer_with_nothing_held_sends_nothing_on(self):
+        answer = _record(_SERVER_HELLO)
+        self.assertEqual(self._received(self.server, answer),
+                         [(addon.commands.SendData, self.client, answer)])
+
+    def test_a_close_is_mitmproxy_s_to_relay(self):
+        self._received(self.client, b"\x16")
+        closed = object()
+        self.assertEqual(list(self.relay._handle_event(closed)), [("relayed", closed)])
+
+    def test_a_refusal_and_any_error_close_both_sides_and_audit_once(self):
+        for what, connection, data, broken, sni in (
+                ("another name", self.client, _record(_hello("evil.com")), None, "evil.com"),
+                ("an error on the client's bytes", self.client, b"x", "checked", None),
+                ("an error on the server's", self.server, b"x", "answered", None)):
+            with self.subTest(what):
+                self.setUp()
+                if broken:
+                    setattr(self.relay._handshake, broken,
+                            mock.Mock(side_effect=RuntimeError("bug")))
+                with mock.patch.object(addon, "_audit") as audited:
+                    closed, wakeup = self._received(connection, data)
+                self.assertEqual(closed,
+                                 (addon.commands.CloseConnection, self.server, None))
+                self.assertIsInstance(wakeup, addon.commands.RequestWakeup)
+                audited.assert_called_once_with(
+                    "deny", stage="sni", host=sni or "example.com", client=SANDBOX_PEER,
+                    sni=sni, authority="example.com", central=False,
+                    reason="after an accepted ClientHello the client sent something other "
+                           "than one ClientHello for the authorized CONNECT authority "
+                           "(example.com); closing the tunnel")
+                self.assertEqual(self._received(self.client, _record(_hello("example.com"))),
+                                 [])
+                [command] = self.relay._handle_event(addon.events.Wakeup())
+                self.assertIsInstance(command, addon.commands.CloseConnection)
+                self.assertIs(command.connection, self.client)
 
 
 class InternationalizedHostTests(unittest.TestCase):
@@ -761,11 +961,7 @@ class InternationalizedHostTests(unittest.TestCase):
             run(addon.http_connect(flow))
         self.assertEqual(addon._conn_authority.get("idn3"), self.ASCII)
 
-        data = SimpleNamespace(
-            client_hello=SimpleNamespace(sni=self.ASCII),   # what TLS carries
-            context=SimpleNamespace(
-                client=SimpleNamespace(id="idn3", peername=("172.30.0.130", 5000))),
-            ignore_connection=False)
+        data = _client_hello(self.ASCII, cid="idn3")   # what TLS carries
         addon.tls_clienthello(data)
         self.assertTrue(data.ignore_connection)
 
@@ -773,11 +969,7 @@ class InternationalizedHostTests(unittest.TestCase):
         """The fold must not become a way through: matching is still exact, it just
         happens in one alphabet."""
         addon._conn_authority["idn4"] = self.ASCII
-        data = SimpleNamespace(
-            client_hello=SimpleNamespace(sni="evil.com"),
-            context=SimpleNamespace(
-                client=SimpleNamespace(id="idn4", peername=("172.30.0.130", 5000))),
-            ignore_connection=False)
+        data = _client_hello("evil.com", cid="idn4")
         addon.tls_clienthello(data)
         self.assertFalse(data.ignore_connection)
 
@@ -1282,11 +1474,7 @@ class FailClosedTests(unittest.TestCase):
     def test_any_exception_in_tls_clienthello_refuses_passthrough_and_audits(self):
         """The TLS stage has no response to set; refusing means interception stays
         ON, which is the same fail-closed shape the hook already documents."""
-        data = SimpleNamespace(
-            client_hello=SimpleNamespace(sni="example.com"),
-            context=SimpleNamespace(
-                client=SimpleNamespace(id="c1", peername=(SANDBOX_PEER, 5000))),
-            ignore_connection=False)
+        data = _client_hello("example.com")
         with mock.patch.object(addon, "_conn_authority",
                                mock.Mock(get=mock.Mock(side_effect=RuntimeError("boom")))), \
              mock.patch.object(addon, "_audit") as audited:

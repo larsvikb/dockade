@@ -2204,6 +2204,38 @@ mitmproxy dials with the SNI the client sent in the handshake, not the request's
 
 `rawtcp=false` removes the raw layer, and with it a 101 upgrade of plain HTTP.
 
+A tunnel passed through undecrypted (`ignore_connection`) reaches no hook after
+`tls_clienthello`, which runs for its first ClientHello only. A second one, which the
+client sends when the server answers the first with a HelloRetryRequest, was relayed
+unseen. With an upstream that forced the retry (Python's `ssl`, its only group secp521r1)
+and a second hello naming another host than the first, the upstream called its SNI
+callback with the new name, completed the handshake and answered the request. That held
+with the second hello
+
+- whole, or in records of 1 byte;
+- in a record of version `03 04`, which mitmproxy's own test for a record does not know;
+- in two records with a change_cipher_spec between them.
+
+After an application-data record the upstream gave up before it read a name, as the first
+hello had not offered early data. Where it had, the upstream skipped the record and read
+the new name; the commit review saw that, and not a completed handshake. Two hellos in the
+client's first write reached the upstream too, where the second, a copy of the first but
+for the name, was not taken.
+
+mitmproxy's own way to see such bytes is to relay the tunnel with a flow (`TCPLayer`
+without `ignore`), which calls `tcp_message` for each read and keeps every message. On
+one mitmdump process, two transfers of 600 MB each way and 200 handshakes, each with a
+request:
+
+| The relay | 600 MB down | 600 MB up | 200 handshakes | Peak memory |
+|---|---|---|---|---|
+| mitmproxy's, no flow | 0.4 to 0.5 s | 0.4 s | 1.2 to 1.4 s | 78 MB |
+| one that reads records until the server answers | 0.4 to 0.5 s | 0.4 to 0.5 s | 1.3 to 1.4 s | 79 MB |
+| mitmproxy's, with a flow and an empty `tcp_message` | 1.3 to 1.5 s | 1.1 to 1.5 s | 1.3 to 1.4 s | 1,880 to 2,033 MB |
+
+Inside a CONNECT, mitmproxy relays a half-close by either side as a full close of the
+other (`HttpStream.passthrough` in `mitmproxy/proxy/layers/http/__init__.py`).
+
 A layer that closes the client as soon as it is set can leave the socket open. The close
 cancels mitmproxy's handler of the connection, and while that waits for the lock in
 `server_event` (`mitmproxy/proxy/server.py`) to report a read or the client's half-close,

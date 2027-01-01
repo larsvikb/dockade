@@ -5,8 +5,8 @@ The two governance modules import third-party packages at module scope that we
 deliberately do NOT want to install just to unit-test pure decision logic:
 
   - ``proxies/egress/addon.py``  imports ``mitmproxy`` (for hook signatures,
-    ``http.Response.make`` inside the async hooks, and the layer ``next_layer`` closes
-    a tunnel with). What mitmproxy does with that layer, ``tests/_egress_tunnel.py``
+    ``http.Response.make`` inside the async hooks, and the layers ``next_layer`` gives
+    a tunnel). What mitmproxy does with those layers, ``tests/_egress_tunnel.py``
     checks on the real one.
   - ``control-plane/app.py``     imports ``fastapi`` / ``pydantic`` and builds a
     ``FastAPI`` app + ``BaseModel`` request models at import time.
@@ -70,26 +70,50 @@ def _install_mitmproxy_stub() -> None:
         def __init__(self, delay):
             self.delay = delay
 
+    class _SendData:
+        def __init__(self, connection, data):
+            self.connection, self.data = connection, data
+
+    class _DataReceived(_SendData):
+        pass
+
     class _Layer:
         def __init__(self, context):  # the real one joins the stack it is built on
             self.context = context
             context.layers.append(self)
+
+        def handle_event(self, event):  # the real one also waits on blocking commands
+            return self._handle_event(event)
+
+    class _TCPLayer(_Layer):
+        def __init__(self, context, ignore=False):
+            super().__init__(context)
+            self.ignore = ignore
+            self._handle_event = self.relay_messages
+
+        def relay_messages(self, event):  # enough to tell it from a subclass's
+            yield ("relayed", event)
 
     # The real predicate's answer for every input (mitmproxy 12.3.2, net/tls.py).
     net_tls.starts_like_tls_record = (
         lambda d: len(d) > 2 and d[0] == 0x16 and d[1] == 0x03 and d[2] <= 0x03)
     commands.CloseConnection = _CloseConnection
     commands.RequestWakeup = _RequestWakeup
+    commands.SendData = _SendData
     events.Event = object
     events.Start = type("Start", (), {})
     events.Wakeup = type("Wakeup", (), {})
+    events.DataReceived = _DataReceived
     layer.Layer = _Layer
     layer.NextLayer = object
     layer.CommandGenerator = {None: object}  # only ever subscripted, in annotations
-    layers.ClientTLSLayer = type("ClientTLSLayer", (), {})
+    layers.TCPLayer = _TCPLayer
+    layers.ServerTLSLayer = type("ServerTLSLayer", (_Layer,), {})
+    layers.ClientTLSLayer = type("ClientTLSLayer", (_Layer,), {})
 
     http.Response = _Response
     http.HTTPFlow = object
+    tls.ClientHello = object
     tls.ClientHelloData = object
     mitm.http = http
     mitm.tls = tls

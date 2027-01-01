@@ -1670,11 +1670,19 @@ class DeadlineTests(_LoopbackCase):
     def test_a_watchdog_that_raised_is_replaced_by_the_next_dial(self):
         # The first dial is ended by its socket's own timeout, the watchdog having
         # died; the second needs a watchdog, which only a cleared one lets it start.
+        # The first is queued as already due, so the watchdog dies at once: left to
+        # its deadline, the socket's timeout, which ends with it, can take the dial
+        # off the heap before the watchdog reaches it.
         real = self.discovery.heapq
         failed = []
 
         class FailingOnce:
-            heappush, heapify = real.heappush, real.heapify
+            heapify = real.heapify
+
+            @staticmethod
+            def heappush(heap, item):
+                _end, order, watch = item
+                real.heappush(heap, (0.0, order, watch))
 
             @staticmethod
             def heappop(heap):

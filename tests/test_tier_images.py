@@ -4,7 +4,8 @@
 Each ``*-sandbox/Dockerfile`` copies the firewall, the entrypoint and the boundary
 check from ``sandbox-common/``, and a new tier starts as a copy of one. This holds each
 to the three COPY lines and the ENTRYPOINT line as written, over a glob, so a new tier
-is held without being registered.
+is held without being registered. It also holds each to installing ``dnsutils``, the
+package the scripts get ``dig`` from.
 
 The rule is literal, to catch a mistake rather than a Dockerfile written to pass it: a
 COPY that replaces a script without naming it, or a RUN that edits one, is left to
@@ -18,7 +19,7 @@ import unittest
 from pathlib import Path
 
 from test_launcher_run_flags import launchers
-from test_topology import _dockerfile_instructions
+from test_topology import _apt_installed_packages, _dockerfile_instructions
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -90,6 +91,15 @@ class TierImageTests(unittest.TestCase):
         for name, problems in every_tier(ROOT).items():
             with self.subTest(dockerfile=name):
                 self.assertEqual(problems, [])
+
+    def test_every_tier_installs_dnsutils(self):
+        """Without ``dig``, ``boundary-check.sh`` reports its two DNS checks as not
+        asserted and still passes, and ``init-firewall.sh`` skips every domain of the
+        standalone allowlist with a warning. The match is literal: ``bind9-dnsutils``,
+        a pinned version or an option before ``install`` fails here."""
+        for path in tier_dockerfiles(ROOT):
+            with self.subTest(dockerfile=path.relative_to(ROOT).as_posix()):
+                self.assertIn("dnsutils", _apt_installed_packages(path.read_text()))
 
     def test_every_launcher_builds_a_dockerfile_the_glob_reads(self):
         self.assertEqual(unglobbed_tiers(ROOT), [])

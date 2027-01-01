@@ -10,10 +10,10 @@
 import { fmtTime } from "./time.js";
 
 // Hold-cap pressure, as a banner state. Over any of the four hold caps (cards and
-// blocked requests, each global and per client — see holds.py) the control plane fails
-// closed WITHOUT creating an approval, so the agent is denied and no card is ever
-// raised — governance degrading to blanket-deny, and from this page indistinguishable
-// from a quiet afternoon.
+// blocked requests, each global and per client) or the two tool-ask caps (global and
+// per client; holds.py has all six) the control plane fails closed WITHOUT creating an
+// approval, so the agent is denied and no card is ever raised — governance degrading to
+// blanket-deny, and from this page indistinguishable from a quiet afternoon.
 //
 // The rejection RECORD is what this reports, not the live level. Saturation is a
 // burst: holds drain in seconds, so a gauge alone shows a healthy number to anyone who
@@ -27,10 +27,11 @@ import { fmtTime } from "./time.js";
 export const SATURATION_RECENT_MS = 60000;
 export const SATURATION_WARN_FRAC = 0.75;
 
-// Which of the four hold caps a rejection hit, as a phrase for the banner's detail.
+// Which cap a rejection hit, as a phrase for the banner's detail.
 //
 // The control plane records the cap it actually checked, as "<who> <what>": who is
-// `global` or `client <address>`, what is `cards` or `waiters` (see _reserve_hold).
+// `global` or `client <address>`, what is `cards` or `waiters` (see _reserve_hold), or
+// `tool asks` (see _register_tool_ask).
 // Both halves matter to the operator and they suggest different responses — "one agent
 // is hammering" versus "the whole control plane is loaded", and "too many questions on
 // screen" versus "too many blocked workers", which is a capacity problem rather than an
@@ -41,9 +42,10 @@ export const SATURATION_WARN_FRAC = 0.75;
 // operator has no reason to hold. An unrecognised scope yields "" so the sentence is
 // simply shorter, never a phrase invented around a word this does not know.
 export function capScope(scope) {
-  const m = /^(global|client .+) (cards|waiters)$/.exec(String(scope || ""));
+  const m = /^(global|client .+) (cards|waiters|tool asks)$/.exec(String(scope || ""));
   if (!m) return "";
-  const what = m[2] === "waiters" ? "blocked-request" : "card";
+  const what = { cards: "card", waiters: "blocked-request",
+                 "tool asks": "tool-ask" }[m[2]];
   return m[1] === "global"
     ? `the global ${what} cap`
     : `the per-client ${what} cap for ${m[1].replace(/^client /, "")}`;

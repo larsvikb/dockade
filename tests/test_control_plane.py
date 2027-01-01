@@ -1508,10 +1508,15 @@ class ToolAskCapTests(_ToolAskTestCase):
         # invisible in the queue — and an operator should not have to read two banners
         # to learn that governance is refusing things.
         cp.holds.MAX_TOOL_PENDING = 1
+        # Left by an earlier egress refusal: the banner must not show either for this one.
+        cp.holds._SATURATION.update(last_host="api.example.com", last_ts=1.0)
         self._ask(1)
         self._ask(2)
         self.assertEqual(cp.holds._saturation()["rejections"], 1)
         self.assertEqual(cp.holds._saturation()["last_scope"], "global tool asks")
+        self.assertEqual(cp.holds._saturation()["last_host"],
+                         "issue_write on mcp-github")
+        self.assertGreater(cp.holds._saturation()["last_ts"], 1.0)
 
     def test_a_joiner_is_never_refused_for_capacity_it_does_not_use(self):
         # The join sits BELOW the caps here and above them in ``_reserve_hold``, and
@@ -1541,6 +1546,7 @@ class ToolAskCapTests(_ToolAskTestCase):
         self._withdraw_ago(self._ask(1), 20)
         self._withdraw_ago(self._ask(2), 50)
         self.assertIsNotNone(self._ask(3).approval_id)
+        cp.holds._SATURATION["last_host"] = "api.example.com"  # an earlier refusal's
         refused = self._ask(4)
         self.assertIsNone(refused.approval_id)
         self.assertEqual(refused.cap, "client")
@@ -1552,6 +1558,8 @@ class ToolAskCapTests(_ToolAskTestCase):
         # The account keeps the scope alone: "in 10s" is only true right now.
         self.assertEqual(cp.holds._saturation()["last_scope"],
                          "client 172.30.0.2 tool asks")
+        self.assertEqual(cp.holds._saturation()["last_host"],
+                         "issue_write on mcp-github")
         # Another sandbox is unaffected, as with the cap itself. Three asks, so this
         # client's two withdrawals would fill its cap if they were counted here.
         for n in range(3):

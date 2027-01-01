@@ -121,10 +121,11 @@ _GROUPS: dict[tuple, str] = {}
 _PENDING_DEADLINE: dict[str, float] = {}
 
 # Over-cap rejections, for the UI's saturation banner. In memory is enough: each deny
-# is written to the audit table with its reason (``api_authorize.authorize``), so
-# losing this on restart costs a banner, not evidence.
+# is written to the audit table with its reason (``api_authorize.authorize``,
+# ``_authorize_repo``, ``_authorize_push``, and ``api_tool.tool_authorize`` for a tool
+# ask), so losing this on restart costs a banner, not evidence.
 #
-# Saturation is INVISIBLE and TRANSIENT: over a cap /authorize fails closed without
+# Saturation is INVISIBLE and TRANSIENT: over a cap a request is refused without
 # raising a card, so the queue looks as empty as when nothing is happening, and holds
 # drain in seconds, so a live gauge is healthy again by the time anyone looks. A
 # lasting count of the EVENT is what makes it noticeable.
@@ -1335,7 +1336,7 @@ def _register_tool_ask(server: str, tool: str, args: object,
                                or row["result_sha256"] is not None)
 
         if len(pending) >= MAX_TOOL_PENDING:
-            return _refuse_tool("global tool asks", MAX_TOOL_PENDING)
+            return _refuse_tool(server, tool, "global tool asks", MAX_TOOL_PENDING)
         if MAX_TOOL_PENDING_PER_CLIENT > 0:
             # Withdrawn WHILE PENDING only (``resolved_by`` NULL): an approved ask
             # withdrawn later already cost a human decision, which paces it.
@@ -1361,7 +1362,7 @@ def _register_tool_ask(server: str, tool: str, args: object,
                                  f"oldest stops counting in {math.ceil(frees)}s"
                                  if math.isfinite(frees) else
                                  "while pending, and the oldest stops counting never"))
-                return _refuse_tool(f"client {client} tool asks",
+                return _refuse_tool(server, tool, f"client {client} tool asks",
                                     MAX_TOOL_PENDING_PER_CLIENT, detail,
                                     clearable=clearable)
 
@@ -1381,15 +1382,15 @@ def _register_tool_ask(server: str, tool: str, args: object,
         return ToolAsk(approval_id, False, None, deadline, resume_token, run_first)
 
 
-def _refuse_tool(scope: str, limit: int, detail: str = "",
+def _refuse_tool(server: str, tool: str, scope: str, limit: int, detail: str = "",
                  clearable: bool = True) -> ToolAsk:
     """Record an over-cap tool ask in the ONE saturation account and refuse it.
     Caller holds ``_LOCK``.
 
     One account for every surface, so an operator reads one banner. ``last_host`` is
-    left alone: the banner's subject field is host-shaped, and the scope string says
-    what this was. ``detail`` reaches the refusal only, since it may be relative to
-    now and the account outlives the moment.
+    the banner's subject whatever the surface: a host, a repo, or here the tool on its
+    server. ``detail`` reaches the refusal only, since it may be relative to now and
+    the account outlives the moment.
 
     ``cap`` names the scope only when waiting can clear the refusal: a global cap at
     0 or below refuses every ask by configuration, and an unclearable per-client
@@ -1398,6 +1399,7 @@ def _refuse_tool(scope: str, limit: int, detail: str = "",
     _SATURATION["count"] = int(_SATURATION["count"]) + 1  # type: ignore[arg-type]
     _SATURATION["last_ts"] = time.time()
     _SATURATION["last_scope"] = scope
+    _SATURATION["last_host"] = f"{tool} on {server}"
     where = f"{scope}, {limit} at once"
     if limit <= 0:
         cap = None

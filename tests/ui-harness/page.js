@@ -156,8 +156,8 @@ function stampFetches() {
 // answers in the same order at the same fake time, whatever the network does.
 // `answer(route, line, now)` answers one and logs its line with the page's fake time;
 // `logLine` is the step's log, and `logAside` takes what the page asked for and never got
-// an answer to, whose moment depends on the network. A step that cannot go quiet within
-// `boundMs` fails.
+// an answer to, whose moment depends on the network. A step that is not quiet `boundMs`
+// after the last answer fails, however many answers came before it.
 //
 // Request order alone hides a page bug that depends on the order answers arrive in, so
 // `last(method, path)` names requests to answer after every other one held: the backend's
@@ -258,6 +258,7 @@ function answerQueue(page, answer, logLine, logAside,
       if (next) {
         quietRun = 0;
         await release(next);
+        for (const w of waiters) w.restartBound();
         continue;
       }
       for (const w of [...waiters]) {
@@ -271,20 +272,29 @@ function answerQueue(page, answer, logLine, logAside,
   }
 
   // Quiet, with a run of looks that began after the call; `empty` also wants nothing
-  // held. Past the bound it throws, naming what is held, so a request the queue cannot
-  // place fails its step instead of hanging the run.
+  // held. After `boundMs` without an answer it throws, naming what is held, so a request
+  // the queue cannot place fails its step instead of hanging the run. Only an answer
+  // restarts the bound: many requests may take longer than it to answer in turn.
   function idle({ empty }) {
     return new Promise((resolve, reject) => {
-      const w = { from: lookNo, empty, resolve: () => { clearTimeout(timer); resolve(); } };
-      const timer = setTimeout(() => {
+      let timer;
+      const fail = () => {
         waiters.splice(waiters.indexOf(w), 1);
         const lines = [...held.values()].map(h => h.line);
         const inPage = lastLook
           ? `fetches ${JSON.stringify(lastLook.fetches)}, body reads ${lastLook.reads}`
           : "no fetch wrapper";
-        reject(new Error(`the page did not go quiet in ${boundMs} ms; held: `
-                         + `${lines.join(", ") || "nothing"}; pending in the page: ${inPage}`));
-      }, boundMs);
+        reject(new Error(`the page did not go quiet, and ${boundMs} ms passed without an `
+                         + `answer; held: ${lines.join(", ") || "nothing"}; `
+                         + `pending in the page: ${inPage}`));
+      };
+      const w = {
+        from: lookNo,
+        empty,
+        resolve: () => { clearTimeout(timer); resolve(); },
+        restartBound: () => { clearTimeout(timer); timer = setTimeout(fail, boundMs); },
+      };
+      w.restartBound();
       waiters.push(w);
     });
   }
@@ -339,7 +349,8 @@ export async function launch() {
 // first, once the old document is quiet and before anything else of the navigation
 // happens. `viewport` sizes the window (1280 by 900 unless given), and `hash` is what
 // `load` opens the page at ("" unless given), so a test can load on a URL a link or a
-// reload would.
+// reload would. `boundMs` is the queue's bound, for a test of it that need not wait out
+// the default.
 //
 // What the page did, since the last `take()`: `log` the events in order, `files` what
 // it loaded outside the queue and `unanswered` what it asked for and never got, both in
@@ -347,7 +358,7 @@ export async function launch() {
 export async function openPage(browser, uiDir, { respond, answeredLast = () => false },
                                { beforeNavigate = async () => {},
                                  viewport = { width: 1280, height: 900 },
-                                 hash = "" } = {}) {
+                                 hash = "", boundMs } = {}) {
   // A zone with an offset, and a half-hour one with no DST: in UTC, local time and UTC
   // read the same, so a move that mixed them up would diff clean (NOTES.md,
   // "`toLocaleString()` renders one instant six ways").
@@ -403,7 +414,8 @@ export async function openPage(browser, uiDir, { respond, answeredLast = () => f
                                    contentType: answer.contentType });
     }
     await route.fulfill({ status: answer.status, json: answer.json });
-  }, line => log.push(line), line => unanswered.push(line), { last: answeredLast });
+  }, line => log.push(line), line => unanswered.push(line),
+  { boundMs, last: answeredLast });
 
   await page.route("**/*", async route => {
     const req = route.request();

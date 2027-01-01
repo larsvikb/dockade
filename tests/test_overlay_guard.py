@@ -34,9 +34,11 @@ _STRICT = bool(os.environ.get("DOCKADE_REQUIRE_TOOLS"))
 _SCRIPTS = ("entrypoint.sh", "init-firewall.sh", "boundary-check.sh", "tier-setup.sh")
 _STARTUP_ENVS = ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "POSIXLY_CORRECT")
 
-# As task 427 calls it: strict mode, umask 022, command substitution.
+# As task 427 calls it: strict mode, umask 022, command substitution. The no-op INT and
+# TERM traps are the test's own: they let this caller outlive a signal to the whole
+# process group and report the guard's status.
 _HARNESS = (
-    'umask 022; set -euo pipefail; source "$1"; '
+    'umask 022; set -euo pipefail; source "$1"; trap : INT TERM; '
     'rc=0; out="$(sc_overlay_guard "$2" "$3")" || rc=$?; '
     'if [[ -n "$out" ]]; then printf "%s\\n" "$out"; fi; '
     'exit "$rc"'
@@ -47,6 +49,7 @@ _HARNESS = (
 _DOCKER_STUB = r"""#!/usr/bin/env python3
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -126,6 +129,9 @@ if args[:1] == ["create"]:
     containers.mkdir(exist_ok=True)
     cid = f"cid-{meta['slot']}-{os.getpid()}"
     (containers / cid).write_text(img_id, encoding="utf-8")
+    if meta.get("create_signal"):
+        signal.signal(meta["create_signal"], signal.SIG_IGN)
+        os.killpg(os.getpgrp(), meta["create_signal"])
     sys.stdout.write(cid + "\n")
     sys.exit(0)
 
@@ -334,6 +340,7 @@ class OverlayGuardTests(unittest.TestCase):
         inspect_fail: bool = False,
         inspect_fail_noisy: bool = False,
         create_fail: bool = False,
+        create_signal: int = 0,
         cp_fail: bool = False,
         cp_fail_partial: bool = False,
         cp_sleep: float = 0.0,
@@ -379,6 +386,7 @@ class OverlayGuardTests(unittest.TestCase):
             "inspect_fail": inspect_fail,
             "inspect_fail_noisy": inspect_fail_noisy,
             "create_fail": create_fail,
+            "create_signal": int(create_signal),
             "cp_fail": cp_fail,
             "cp_fail_partial": cp_fail_partial,
             "cp_sleep": cp_sleep,
@@ -411,10 +419,22 @@ class OverlayGuardTests(unittest.TestCase):
         )
         return env
 
+    def _clear_leftovers(self) -> None:
+        """Keep what one failing subtest leaked from failing the next."""
+        for entry in (self.stub_dir / "containers").iterdir():
+            entry.unlink()
+        for entry in self.tmpdir.iterdir():
+            if entry.is_dir():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+
     def _run_guard(self, base: str = "b", derived: str = "d") -> tuple[subprocess.CompletedProcess[str], list[str]]:
         self.log.write_text("", encoding="utf-8")
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
             [_BASH, "-c", _HARNESS, "sc_overlay_guard", str(LIB), base, derived],
+            start_new_session=True,  # `create_signal` signals the whole process group
+            preexec_fn=_default_signals,
             capture_output=True,
             text=True,
             env=self._env(),
@@ -750,13 +770,7 @@ class OverlayGuardTests(unittest.TestCase):
     def test_signals_during_cp_clean_up_containers_and_tmpdir_without_touching_caller_traps(self):
         for sig, name in ((signal.SIGINT, "INT"), (signal.SIGTERM, "TERM")):
             with self.subTest(signal=name):
-                for entry in (self.stub_dir / "containers").iterdir():
-                    entry.unlink()
-                for entry in self.tmpdir.iterdir():
-                    if entry.is_dir():
-                        shutil.rmtree(entry)
-                    else:
-                        entry.unlink()
+                self._clear_leftovers()
                 self.log.write_text("", encoding="utf-8")
                 self._write_pair(derived_kw={"cp_sleep": 15.0})
                 script = (
@@ -805,6 +819,16 @@ class OverlayGuardTests(unittest.TestCase):
                 self.assertEqual(os.listdir(self.tmpdir), [])
                 self.assertIn(f"CALLER_TRAP_{name}", err)
                 self.assertIn("CALLER_TRAP_EXIT", err)
+
+    def test_signal_that_docker_create_survives_still_removes_its_container_and_stops_the_guard(self):
+        for sig, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=sig.name):
+                self._clear_leftovers()
+                self._write_pair(derived_kw={"create_signal": sig})
+                proc, calls = self._run_guard()
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertIn("create sha256:derivedid true", calls)
+                self.assertFalse(any(c.startswith("cp ") for c in calls), calls)
 
 
 if __name__ == "__main__":

@@ -1288,6 +1288,9 @@ sc_overlay_guard() (
 
     local base_cid="" derived_cid="" tmp_dir=""
     trap '_sc_overlay_cleanup "$base_cid" "$derived_cid" "$tmp_dir"' EXIT
+    # With EXIT alone, a signal during `docker create` loses the id it still prints, and
+    # its container is left; a Ctrl-C that `docker cp` survives or never receives is
+    # dropped. These run once the current command has finished and its result is stored.
     trap 'exit 130' INT
     trap 'exit 143' TERM
 

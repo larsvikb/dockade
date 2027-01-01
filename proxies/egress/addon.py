@@ -1212,6 +1212,10 @@ async def http_connect(flow: http.HTTPFlow) -> None:
         _deny(flow, v.refusal)
 
 
+#: The type of the server_name extension in a ClientHello (RFC 6066).
+SNI_EXTENSION = 0
+
+
 @_fail_closed("sni", _refuse_tunnel)
 def tls_clienthello(data: tls.ClientHelloData) -> None:
     """Decide whether to pass this HTTPS connection through undecrypted. The
@@ -1221,20 +1225,22 @@ def tls_clienthello(data: tls.ClientHelloData) -> None:
     local string comparison — NO second control-plane call — so a host a human
     approved "once" (no persisted rule) is never re-held mid-connection.
 
-      - SNI == the authorized authority -> tunnel it (``ignore_connection``); no
-        CA needed.
-      - SNI absent and the authority an IP literal -> tunnel it. RFC 6066 forbids
+      - one SNI extension, its name == the authorized authority -> tunnel it
+        (``ignore_connection``); no CA needed.
+      - no SNI extension and the authority an IP literal -> tunnel it. RFC 6066 forbids
         an address in SNI, so a client dialling an IP never sends one, and an
         operator who allowed an IP allowed whatever answers there by any name.
       - anything else -> refuse to tunnel: an SNI naming a different host, no
-        recorded authority, or no SNI for a NAMED authority. The last is fronting
-        too — the SNI is the name the far end routes the handshake by, so leaving
-        it out lets an authorized CONNECT carry a Host the CDN serves as a
-        different tenant. Interception stays ON, which fails CLOSED both ways: a
-        client that verifies certificates rejects the minted one and the handshake
-        dies; one that does not, or that trusts this proxy's CA, completes it, and
-        ``next_layer`` closes the connection at its first decrypted byte. Nothing
-        is dialled either way.
+        recorded authority, no SNI for a NAMED authority, or SNI extensions that do
+        not give one name. No SNI is fronting too — the SNI is the name the far end
+        routes the handshake by, so leaving it out lets an authorized CONNECT carry a
+        Host the CDN serves as a different tenant. The extensions are counted because
+        ``ClientHello.sni`` skips one it cannot read and ignores every one after the
+        first it can, and the far end may choose differently. Interception stays ON,
+        which fails CLOSED both ways: a client that verifies certificates rejects the
+        minted one and the handshake dies; one that does not, or that trusts this
+        proxy's CA, completes it, and ``next_layer`` closes the connection at its
+        first decrypted byte. Nothing is dialled either way.
 
     mitmproxy calls this only for bytes it takes for a TLS record, so on its own it
     is no check on a tunnel that starts with anything else: ``next_layer`` is.
@@ -1243,9 +1249,11 @@ def tls_clienthello(data: tls.ClientHelloData) -> None:
     No authority is recorded then, so the handshake gets the ``deny`` row, but the
     connection goes on: what it carries is decided by ``http_connect`` and ``request``."""
     sni = data.client_hello.sni
+    sent = sum(kind == SNI_EXTENSION for kind, _ in data.client_hello.extensions)
+    one_reading = sent == (0 if sni is None else 1)
     authority = _conn_authority.get(data.context.client.id)
-    if authority is not None and (sni.lower() == authority if sni is not None
-                                  else _is_ip_literal(authority)):
+    if one_reading and authority is not None and (
+            sni.lower() == authority if sni is not None else _is_ip_literal(authority)):
         data.ignore_connection = True
         return
     # Recorded as a plain `deny` at stage `sni`, NOT as its own `deny-sni` decision
@@ -1253,12 +1261,16 @@ def tls_clienthello(data: tls.ClientHelloData) -> None:
     # and renders in the UI with the stage as a qualifier — `deny  sni · fronted.host`
     # — instead of arriving as an unstyled tag the frontend has no rule for. `host` is
     # the SNI because that is the name the client actually asserted; the authority it
-    # contradicts is in the reason. With no SNI there is no asserted name, so `host`
-    # falls back to the authority, the only one the connection has. `sni`/`authority`
-    # stay as separate fields for the local stream, where they are still worth
-    # grepping on their own.
+    # contradicts is in the reason. With no SNI, or none that could be read, there is no
+    # asserted name to show, so `host` falls back to the authority, the only one the
+    # connection has. `sni`/`authority` stay as separate fields for the local stream,
+    # where they are still worth grepping on their own.
     recorded = authority or "none recorded"
-    if sni is None:
+    if not one_reading:
+        reason = (f"the handshake's SNI extensions do not give one name to check "
+                  f"({sent} sent) against the authorized CONNECT authority "
+                  f"({recorded}); refusing passthrough")
+    elif sni is None:
         reason = (f"no SNI for the authorized CONNECT authority ({recorded}); "
                   f"refusing passthrough (the handshake names no host to check)")
     else:

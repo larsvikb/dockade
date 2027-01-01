@@ -7137,6 +7137,14 @@ class EgressTunnelVerdictTests(unittest.TestCase):
                 [line] = _egress_tunnel.wrong_with(case, 0, b"", rows)
                 self.assertIn("audited", line)
 
+    def test_a_refused_case_to_another_authority(self):
+        case = self.REFUSED._replace(authority="192.0.2.1")
+        allow, deny = self.ROWS
+        self.assertEqual(_egress_tunnel.wrong_with(
+            case, 0, b"", [{**allow, "host": "192.0.2.1"}, deny]), [])
+        [line] = _egress_tunnel.wrong_with(case, 0, b"", self.ROWS)
+        self.assertIn("audited", line)
+
     def test_a_refused_case_of_several_clients(self):
         case = self.REFUSED._replace(clients=2)
         allow, deny = self.ROWS

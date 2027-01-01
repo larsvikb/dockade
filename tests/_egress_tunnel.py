@@ -65,6 +65,7 @@ HALF_CLOSERS = 20
 
 MISMATCH = "SNI does not match the authorized CONNECT authority"
 MISSING = "no SNI for the authorized CONNECT authority"
+NOT_ONE_NAME = "the handshake's SNI extensions do not give one name to check"
 NOT_TLS = "the CONNECT tunnel does not start with a TLS handshake"
 
 
@@ -329,15 +330,16 @@ def running(addon: str) -> Iterator[Proxy]:
 # ── the cases ────────────────────────────────────────────────────────────────────
 
 class Refused(NamedTuple):
-    """``client`` must get nothing and cause no dial, leaving the CONNECT's allow and one
-    deny at stage ``sni`` that names ``host`` and starts with ``reason``. Without a
-    ``reason`` the allow is the only row. ``clients`` is how many ``client`` runs in turn,
-    each leaving those rows."""
+    """``client`` must get nothing and cause no dial, leaving the CONNECT's allow, which
+    names ``authority``, and one deny at stage ``sni`` that names ``host`` and starts with
+    ``reason``. Without a ``reason`` the allow is the only row. ``clients`` is how many
+    ``client`` runs in turn, each leaving those rows."""
     name: str
     client: Callable[[Proxy], bytes]
     host: str = ALLOWED
     reason: str | None = None
     clients: int = 1
+    authority: str = ALLOWED
 
 
 class Works(NamedTuple):
@@ -400,6 +402,51 @@ def split(at: int) -> Callable[[bytes], list[bytes]]:
 
 def record_version_1_3(hello: bytes) -> list[bytes]:
     return [hello[:1] + b"\x03\x04" + hello[3:]]
+
+
+def sized(data: bytes, width: int = 2) -> bytes:
+    """``data`` after its length, as TLS writes a field."""
+    return len(data).to_bytes(width, "big") + data
+
+
+def server_names(*names: bytes) -> bytes:
+    """The body of an SNI extension listing ``names`` as host names."""
+    return sized(b"".join(b"\0" + sized(name) for name in names))
+
+
+def with_sni(*bodies: bytes) -> Callable[[bytes], list[bytes]]:
+    """Replaces the SNI extension of a ClientHello with one extension per body."""
+    def reshape(hello: bytes) -> list[bytes]:
+        # The record's header (5), the handshake's (4), the version and the random (34);
+        # then the session id, the cipher suites and the compression methods, each after
+        # its length; then the extensions.
+        at = 43
+        for width in (1, 2, 1):
+            at += width + int.from_bytes(hello[at:at + width], "big")
+        head, rest = hello[9:at], hello[at + 2:]
+        extensions = b"".join(b"\0\0" + sized(body) for body in bodies)
+        while rest:
+            end = 4 + int.from_bytes(rest[2:4], "big")
+            if rest[:2] != b"\0\0":
+                extensions += rest[:end]
+            rest = rest[end:]
+        message = hello[5:6] + sized(head + sized(extensions), 3)
+        return [hello[:3] + sized(message)]
+    return reshape
+
+
+def rewritten(host: str, *bodies: bytes) -> Callable[[Proxy], bytes]:
+    """A ClientHello in a tunnel to ``host``, its SNI replaced on the way out. The client
+    does not know, so the handshake's own checksum fails at whoever answers it, and a TLS
+    error is no answer: the dials and the audit row decide."""
+    def client(proxy: Proxy) -> bytes:
+        try:
+            end = proxy.tls(proxy.connect(with_sni(*bodies), host), ALLOWED)
+        except ssl.SSLError:
+            return b""
+        end.send(REQUEST)
+        return read_all(end)
+    return client
 
 
 def raw(data: bytes) -> Callable[[Proxy], bytes]:
@@ -499,6 +546,15 @@ CASES: tuple[Refused | Works, ...] = (
             reshaped(FRONTED, split(2)), ALLOWED, NOT_TLS),
     Refused("another SNI, ClientHello in a record of version 0x0304",
             reshaped(FRONTED, record_version_1_3), ALLOWED, NOT_TLS),
+    Refused("the allowed SNI and then another, in two extensions",
+            rewritten(ALLOWED, server_names(ALLOWED.encode()), server_names(FRONTED.encode())),
+            ALLOWED, NOT_ONE_NAME),
+    Refused("two names in one SNI extension, to an allowed address",
+            rewritten(LOOPBACK, server_names(ALLOWED.encode(), FRONTED.encode())),
+            LOOPBACK, NOT_ONE_NAME, authority=LOOPBACK),
+    Refused("an SNI that is no valid name, to an allowed address",
+            rewritten(LOOPBACK, server_names(b"not a name")),
+            LOOPBACK, NOT_ONE_NAME, authority=LOOPBACK),
     Refused("plain HTTP in the tunnel", raw(REQUEST), ALLOWED, NOT_TLS),
     Refused("plain HTTP after an empty line in the tunnel", raw(b"\r\n" + REQUEST),
             ALLOWED, NOT_TLS),
@@ -525,7 +581,7 @@ def wrong_with(case: Refused | Works, dials: int, got: bytes, rows: list[dict]) 
         wrong.append(f"the client got {got[:80]!r}")
     seen = [(row["decision"], row["stage"], row["host"]) for row in rows]
     denied = [("deny", "sni", case.host)] if case.reason else []
-    if (seen != [("allow", "connect", ALLOWED), *denied] * case.clients
+    if (seen != [("allow", "connect", case.authority), *denied] * case.clients
             or (denied and not all(row["reason"].startswith(case.reason)
                                    for row in rows[1::2]))):
         wrong.append(f"audited {[(*s, r.get('reason')) for s, r in zip(seen, rows, strict=True)]}")

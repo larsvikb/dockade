@@ -8,7 +8,9 @@
 // fails before or after one succeeded, stale vs failed (control-plane-ui/DESIGN.md,
 // "Empty vs. stale, on both polled lists"), what stays on screen when an older read
 // answers after a newer one (the same section), the decisions' outage line and rows, for a
-// proxy failing closed (DESIGN.md, "Telling an outage denial from a policy denial"),
+// proxy failing closed (DESIGN.md, "Telling an outage denial from a policy denial"), what
+// the decisions show when a changed filter, mode or page fails to load or an older poll
+// answers meanwhile (the "Empty vs. stale" section again),
 // and the desktop notification: when an arrival raises one, when its hold's leaving
 // closes it, the button that asks for it, and the notice the stream raises once it has
 // been down past a dwell, closed when it is heard again. Every expected value is worked
@@ -86,7 +88,8 @@ function litLamps(href) {
 // as long as it is listed; a list's write shares its read's path, so the method is part
 // of what is listed.
 // `boundMs` is the queue's bound (page.js), its default unless given.
-// `overtaking` makes the next read of its `request` answer last (`overtake`, below).
+// `overtaking` gives the next reads of its `request` its answers, and unless `held` is
+// already set makes the first of them answer last (`overtake`, below).
 const failingReads = new Set();
 let overtaking = null;
 const UNAVAILABLE = { status: 503, json: { detail: "upstream unavailable" } };
@@ -142,12 +145,14 @@ async function approvalPage(t, { silent = false, hash = "", notify = null,
     assert.equal(await page.locator(`#view-${view}`).isHidden(), false);
   };
   const answers = request => requests.filter(([r]) => r === request).map(([, s]) => s);
-  // Two overlapping reads of `request`, the older answered last: `askOlder` asks it,
-  // then `askNewer` whatever leads to the newer, which is answered `newer` and the older
-  // `older`. The older is held before the newer is asked, whatever the network does, and
-  // nothing is answered until both have run. Gives the reads' places in the order asked,
-  // in the order answered, so a test can assert the overtaking happened.
-  const overtake = async (request, { askOlder, askNewer, newer, older }) => {
+  // Two overlapping reads of `request`, the older answered last, or first when
+  // `olderFirst`: `askOlder` asks it, then `askNewer` whatever leads to the newer, which
+  // is answered `newer` and the older `older`. The older is held before the newer is
+  // asked, whatever the network does, and nothing is answered until both have run. Gives
+  // the reads' places in the order asked, in the order answered, so a test can assert
+  // which order happened.
+  const overtake = async (request, { askOlder, askNewer, newer, older,
+                                     olderFirst = false }) => {
     const [method, p] = request.split(" ");
     const isRead = r => r.method() === method && new URL(r.url()).pathname === p;
     const asked = [];
@@ -158,7 +163,8 @@ async function approvalPage(t, { silent = false, hash = "", notify = null,
     };
     page.on("request", onRequest);
     page.on("response", onResponse);
-    overtaking = { request, answers: [newer, older], held: false };
+    overtaking = { request, answers: olderFirst ? [older, newer] : [newer, older],
+                   held: olderFirst };
     // The queue's pause, which is all its `navigate` is.
     await run.queue.navigate(async () => {
       await askOlder();
@@ -825,7 +831,7 @@ test("the pins whose read on opening Tools fails read stale and keep their rows,
 // failure, and the table keeps what the newer one said (control-plane-ui/DESIGN.md,
 // "Empty vs. stale, on both polled lists"). `was` is the list the page loaded with and
 // the older read answers; `now` is the newer's, one entry fewer, as after a revoke.
-// The decisions are not here: their reads change with the filter and page too.
+// The decisions' are below, with their filter and page: their reads change with those too.
 const fixture = p => backend.respond("GET", p, null, new URLSearchParams()).json;
 // `module` and `fn` are the page's own read. `rows` is how many `now` draws.
 const OVERTAKEN = [
@@ -1017,6 +1023,286 @@ test("the record view marks only the raw fail-closed event and says 1 request; t
 
   await act(() => page.click("#audit-newer"));
   assert.deepEqual(await outageState(page, "audit-events"), first);
+});
+
+// ── the decisions when the filter, the mode or the page changes ─────────────
+
+// The decisions' table answers a question the operator can change, so its rows stay
+// through a failed read only while they answer the one now asked
+// (control-plane-ui/DESIGN.md, "Empty vs. stale, on both polled lists"). Each test reads
+// the whole view: the status line, the two tables' targets, hidden or not, and which
+// table shows, the outage and coverage lines, the pager and the heading's note. A table
+// hidden by a change of mode keeps its rows until a failed read clears both.
+const EVENTS_READ = "GET /api/audit/events";
+const REFUSAL = "q: the search text is longer than allowed";
+
+async function auditView(page) {
+  const line = async id => {
+    const el = page.locator(`#${id}`);
+    return await el.isVisible() ? el.textContent() : null;
+  };
+  const targets = id => page.locator(`#${id} > tr > td:nth-child(3)`).allTextContents();
+  const shown = [];
+  for (const mode of ["grouped", "events"]) {
+    if (await page.locator(`#audit-${mode}-table`).isVisible()) shown.push(mode);
+  }
+  return {
+    status: await line("audit-empty"),
+    shown,
+    grouped: await targets("audit"),
+    events: await targets("audit-events"),
+    outage: await line("audit-outage"),
+    coverage: await line("audit-coverage"),
+    pager: await page.locator("#audit-pager").isVisible()
+      ? [await page.locator("#audit-page").textContent(),
+         ...await page.locator("#audit-newer:enabled, #audit-older:enabled")
+           .evaluateAll(bs => bs.map(b => b.id))]
+      : null,
+    note: await line("audit-mode"),
+  };
+}
+
+// AUDIT: 5 + 4 + 1 + 1 events folded into four rows, of 40.
+const GROUPED = {
+  status: null,
+  shown: ["grouped"],
+  grouped: ["objects.example.net 5x", "pypi.org 4x", "http · evil.example",
+            "mcp-github__get_me"],
+  events: [],
+  outage: `5 requests to 1 host below were denied ${OUTAGE}they were refused `
+        + "without any rule being consulted.",
+  coverage: "Showing the 11 most recent of 40 recorded events.",
+  pager: null,
+  note: "· identical events folded",
+};
+// EVENTS, reached from the folded view; a page holds 100, so the second starts at 101.
+const PAGE_1 = {
+  status: null,
+  shown: ["events"],
+  grouped: GROUPED.grouped,
+  events: ["objects.example.net", "http · plain.example", "pypi.org"],
+  outage: `1 request to 1 host below was denied ${OUTAGE}it was refused `
+        + "without any rule being consulted.",
+  coverage: null,
+  pager: ["Events 1–3 of 102", "audit-older"],
+  note: "· every event, newest first",
+};
+const PAGE_2 = {
+  ...PAGE_1, events: ["http · evil.example"], outage: null,
+  pager: ["Events 101–101 of 102", "audit-newer"],
+};
+// The same record with a third page (`serveThirdPage`).
+const OF_3 = [
+  { ...PAGE_1, pager: ["Events 1–3 of 201", "audit-older"] },
+  { ...PAGE_2, pager: ["Events 101–101 of 201", "audit-newer", "audit-older"] },
+  { ...PAGE_2, events: ["first.example"], pager: ["Events 201–201 of 201", "audit-newer"] },
+];
+const stale = view => ({ ...view, status: DECISIONS.stale });
+// Nothing of the view before, in the mode of `view`.
+const cleared = (view, status = DECISIONS.cold) => ({
+  ...view, status, grouped: [], events: [], outage: null, coverage: null, pager: null });
+
+// The Audit tab open, in the record when `record`, with the polls' clock at the start.
+async function auditPage(t, { record = false, beforeLoad } = {}) {
+  const run = await approvalPage(t, { beforeLoad });
+  await run.show("audit");
+  if (record) {
+    await run.page.check("#audit-every");
+    await run.tick(1);
+  }
+  return {
+    ...run,
+    view: () => auditView(run.page),
+    fail: () => { failingReads.add(DECISIONS.read); failingReads.add(EVENTS_READ); },
+    restore: () => failingReads.clear(),
+    older: () => run.act(() => run.page.click("#audit-older")),
+    newer: () => run.act(() => run.page.click("#audit-newer")),
+  };
+}
+
+// `wait` is the filter's own timer: the search box's debounce, or none.
+const CHANGES = [
+  { what: "a kind picked", from: GROUPED, to: GROUPED, wait: 1,
+    change: page => page.selectOption("#audit-kind", "deny") },
+  { what: "a search typed", from: GROUPED, to: GROUPED, wait: 250,
+    change: page => page.fill("#audit-q", "pypi") },
+  { what: "a window picked in the record", from: PAGE_1, to: PAGE_1, wait: 1,
+    change: page => page.selectOption("#audit-window", "1h") },
+  { what: "the record switched on", from: GROUPED, to: PAGE_1, wait: 1,
+    change: page => page.check("#audit-every") },
+  { what: "the record switched off", from: PAGE_1, to: GROUPED, wait: 1,
+    change: page => page.uncheck("#audit-every") },
+];
+for (const { what, from, to, wait, change } of CHANGES) {
+  test(`${what}, its read failing, clears the decisions and reads as not loaded, until a `
+       + "poll succeeds", TIMEOUT, async t => {
+    const { page, tick, view, fail, restore } = await auditPage(t, { record: from === PAGE_1 });
+    assert.deepEqual(await view(), from);
+
+    fail();
+    await change(page);
+    // Nothing goes before the read has answered, or each keystroke would flash.
+    assert.deepEqual(await view(), from);
+    await tick(wait);
+    assert.deepEqual(await view(), cleared(to));
+
+    restore();
+    await tick(4000);
+    // The table not in use was emptied too, and nothing has filled it since.
+    assert.deepEqual(await view(), to === PAGE_1 ? { ...to, grouped: [] } : to);
+  });
+}
+
+test("a search the backend refuses clears the decisions and shows its sentence", TIMEOUT,
+     async t => {
+  const { page, tick, view } = await auditPage(t);
+  await page.fill("#audit-q", "refuse me");
+  await tick(250);
+  assert.deepEqual(await view(), cleared(GROUPED, REFUSAL));
+});
+
+test("a search refused with no reason says so", TIMEOUT, async t => {
+  const { page, view, overtake } = await auditPage(t);
+  const refused = { status: 400, json: {} };
+  assert.deepEqual(await overtake(DECISIONS.read, {
+    askOlder: async () => { await page.fill("#audit-q", "x"); await page.clock.runFor(250); },
+    askNewer: () => page.clock.runFor(4000),
+    older: refused, newer: refused, olderFirst: true,
+  }), [0, 1]);
+  assert.deepEqual(await view(), cleared(GROUPED,
+    "These filters were refused, with no reason given. Adjust them and try again."));
+});
+
+test("a failed Older click keeps the page drawn and its label under the stale line, and "
+     + "the next good poll shows the older page", TIMEOUT, async t => {
+  const { tick, view, fail, restore, older } = await auditPage(t, { record: true });
+  fail();
+  await older();
+  assert.deepEqual(await view(), stale(PAGE_1));
+
+  restore();
+  await tick(4000);
+  assert.deepEqual(await view(), PAGE_2);
+});
+
+// Two clicks while the reads fail, from `page` (an index into OF_3), then a good poll:
+// the first click's page opens, whichever button the second was.
+for (const { page: at, clicks, opens } of [
+  { page: 2, clicks: ["newer", "newer"], opens: 1 },
+  { page: 0, clicks: ["older", "older"], opens: 1 },
+  { page: 1, clicks: ["older", "newer"], opens: 2 },
+  { page: 1, clicks: ["newer", "older"], opens: 0 },
+]) {
+  test(`on page ${at + 1} of 3, ${clicks.join(" then ")} while the reads fail opens page `
+       + `${opens + 1} once one succeeds`, TIMEOUT, async t => {
+    const run = await auditPage(t, { record: true, beforeLoad: backend.serveThirdPage });
+    // To the last page and back, so every page's cursor is known.
+    await run.older();
+    await run.older();
+    for (let i = 2; i > at; i--) await run.newer();
+    assert.deepEqual(await run.view(), OF_3[at]);
+
+    run.fail();
+    for (const click of clicks) await run[click]();
+    assert.deepEqual(await run.view(), stale(OF_3[at]));
+
+    run.restore();
+    await run.tick(4000);
+    assert.deepEqual(await run.view(), OF_3[opens]);
+  });
+}
+
+test("after a failed Older click a filter change goes back to the first page, and the "
+     + "pager works from there", TIMEOUT, async t => {
+  const { page, tick, view, fail, restore, older, newer } = await auditPage(t, { record: true });
+  await older();
+  fail();
+  await newer();
+  assert.deepEqual(await view(), stale(PAGE_2));
+
+  restore();
+  await page.selectOption("#audit-kind", "deny");
+  await tick(1);
+  assert.deepEqual(await view(), PAGE_1);
+  await older();
+  assert.deepEqual(await view(), PAGE_2);
+});
+
+// The button on screen belongs to the old search, and its cursor to the old answer.
+test("Older clicked while a typed search waits for its timer asks nothing", TIMEOUT,
+     async t => {
+  const { page, tick, view, older, answers } = await auditPage(t, { record: true });
+  const before = answers(EVENTS_READ).length;
+  await page.fill("#audit-q", "pypi");
+  await older();
+  assert.equal(answers(EVENTS_READ).length, before);
+  await tick(250);
+  assert.deepEqual(await view(), PAGE_1);
+});
+
+// A poll is out when the question changes. The 4 s poll is asked first.
+const ok = json => ({ status: 200, json });
+const eventsPage = before => backend.respond(
+  "GET", "/api/audit/events", null, new URLSearchParams(before ? { before } : {})).json;
+const typeSearch = async page => {
+  await page.fill("#audit-q", "pypi");
+  await page.clock.runFor(250);
+};
+// What the poll says, which the page must not draw: of the folded view, a list of one.
+for (const [what, older] of [
+  ["list", ok], ["failure", () => UNAVAILABLE],
+  ["refusal", () => ({ status: 400, json: { detail: REFUSAL } })],
+]) {
+  test(`a poll's ${what} that answers after an Older click's read is dropped`, TIMEOUT,
+       async t => {
+    const { page, view, overtake } = await auditPage(t, { record: true });
+    assert.deepEqual(await overtake(EVENTS_READ, {
+      askOlder: () => page.clock.runFor(4000),
+      askNewer: () => page.click("#audit-older"),
+      newer: ok(eventsPage("cursor-11")), older: older(eventsPage()),
+    }), [1, 0]);
+    assert.deepEqual(await view(), PAGE_2);
+  });
+
+  test(`a poll's ${what} that answers after a typed search's read is dropped`, TIMEOUT,
+       async t => {
+    const { page, view, overtake } = await auditPage(t);
+    const all = fixture("/api/audit");
+    assert.deepEqual(await overtake(DECISIONS.read, {
+      askOlder: () => page.clock.runFor(4000),
+      askNewer: () => typeSearch(page),
+      newer: ok(all), older: older({ ...all, rows: all.rows.slice(1, 2) }),
+    }), [1, 0]);
+    assert.deepEqual(await view(), GROUPED);
+  });
+}
+
+// The poll answers first, but the question had changed: by order of answers alone it
+// would be drawn, and the new read's failure would then keep it under the stale line.
+test("a poll that answers between a typed search and its failed read is not drawn",
+     TIMEOUT, async t => {
+  const { page, view, overtake } = await auditPage(t);
+  assert.deepEqual(await overtake(DECISIONS.read, {
+    askOlder: () => page.clock.runFor(4000),
+    askNewer: () => typeSearch(page),
+    older: ok(fixture("/api/audit")), newer: UNAVAILABLE, olderFirst: true,
+  }), [0, 1]);
+  assert.deepEqual(await view(), cleared(GROUPED));
+});
+
+test("a poll that answers between an Older click and its failed read leaves the first "
+     + "page with its own pager, and the next good poll shows the older", TIMEOUT,
+     async t => {
+  const { page, tick, view, overtake } = await auditPage(t, { record: true });
+  assert.deepEqual(await overtake(EVENTS_READ, {
+    askOlder: () => page.clock.runFor(4000),
+    askNewer: () => page.click("#audit-older"),
+    older: ok(eventsPage()), newer: UNAVAILABLE, olderFirst: true,
+  }), [0, 1]);
+  assert.deepEqual(await view(), stale(PAGE_1));
+
+  await tick(4000);
+  assert.deepEqual(await view(), PAGE_2);
 });
 
 // ── the desktop notification ────────────────────────────────────────────────

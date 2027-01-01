@@ -36,7 +36,8 @@ const AUDIT = {
     { id: 1, ts: NOW - 300, kind: "tool-ask", server: "mcp-github", tool: "get_me",
       client: "172.28.0.5", reason: "rule ask", fail_closed: false },
   ],
-  total: 3, filtered: false, next: null,
+  // More than the 11 events the rows fold, so the coverage line shows.
+  total: 40, filtered: false, next: null,
 };
 
 export const RULES = [
@@ -348,10 +349,11 @@ export const REPO_LEASES = [
     expires_at: NOW + 900, granted_by: "operator@127.0.0.1" },
 ];
 
-// The record view, two pages of it: the first says there is an older one, and the
-// second, asked for with that cursor, says there is not. Only the first carries a
-// fail-closed denial, so paging to the second shows the outage line going away: it
-// counts the rows served, not the store.
+// The record view, two pages of it, or three once `serveThirdPage` is called: the first
+// says there is an older one, and the second, asked for with that cursor, says there is
+// not, unless there is the third. Only the first carries a fail-closed denial, so paging
+// to the second shows the outage line going away: it counts the rows served, not the
+// store.
 const EVENTS = {
   rows: [
     // One of the folded view's fail-closed denials, as the record serves it.
@@ -370,6 +372,11 @@ const EVENTS_OLDER = {
   rows: [{ id: 2, ts: NOW - 90, kind: "deny", host: "evil.example", stage: "http",
            client: "172.28.0.5", client_class: "agent", reason: "operator" }],
   total: 102, filtered: false, next: null,
+};
+const EVENTS_OLDEST = {
+  rows: [{ id: 1, ts: NOW - 300, kind: "allow", host: "first.example", port: 443,
+           client: "172.28.0.5", client_class: "agent", reason: "operator" }],
+  total: 201, filtered: false, next: null,
 };
 
 const GETS = {
@@ -532,6 +539,10 @@ export function answerToolRulesLast() { toolRulesLast = true; }
 let exportAnswer = "ok";
 export function answerExport(how) { exportAnswer = how; }
 
+// Whether the record has its third page. The tests' only.
+let thirdPage = false;
+export function serveThirdPage() { thirdPage = true; }
+
 // The servers read answering a new list, and a server edit refused because the server
 // changed after the row it was made from was read: the edit answers 409 and the servers
 // read `rows` from then on, never before, so a page showing them has read the list again
@@ -576,6 +587,7 @@ export function reset() {
   serversAfterEdit = null;
   rulesFailing = configAborted = toolRulesLast = outcomeWait = false;
   exportAnswer = "ok";
+  thirdPage = false;
   answered.length = 0;
   resolveOverride = null;
   ackOverride = null;
@@ -609,8 +621,13 @@ export function respond(method, path, body, query) {
   if (path.startsWith("/api/audit") && query.get("q") === "refuse me") {
     return { status: 400, json: { detail: "q: the search text is longer than allowed" } };
   }
-  if (path === "/api/audit/events" && query.get("before") === "cursor-11") {
-    return { status: 200, json: EVENTS_OLDER };
+  if (path === "/api/audit/events") {
+    const before = query.get("before");
+    const page = before === "cursor-2" ? EVENTS_OLDEST
+      : before === "cursor-11" ? EVENTS_OLDER : EVENTS;
+    if (!thirdPage) return { status: 200, json: page };
+    return { status: 200, json: { ...page, total: EVENTS_OLDEST.total,
+                                  next: page === EVENTS_OLDER ? "cursor-2" : page.next } };
   }
   // Lease 2 lapsed between the table being drawn and the click, as the backend's 404
   // says; any other revoke lands. The list stays fixed, like the Tools tab's.

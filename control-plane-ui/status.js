@@ -33,13 +33,12 @@ const AUDIT_FILTERED_EMPTY_TEXT =
 // backend's own sentence is specific — but it still has to name the filter bar as the
 // place to look, because the one thing we do know is that the control plane answered.
 export const AUDIT_REFUSED_FALLBACK =
-  "These filters were refused, so the events below still answer the previous " +
-  "question. Adjust them and try again.";
+  "These filters were refused, with no reason given. Adjust them and try again.";
 export function auditStatus(rowCount, failed, loaded, filtered, refused) {
-  // A REFUSED filter outranks every sentence below it. The query never ran, so the
-  // rows on screen are the PREVIOUS question's answer — and unlike a failed poll this
-  // is something the operator can act on, in the filter bar, right now. Leaving it to
-  // the stale wording would blame the control plane for a parameter the page sent.
+  // A REFUSED filter outranks every sentence below it. The query never ran, so any rows
+  // on screen are an earlier read's — and unlike a failed poll this is something the
+  // operator can act on, in the filter bar, right now. Leaving it to the stale wording
+  // would blame the control plane for a parameter the page sent.
   // The backend's sentence is used verbatim (`_bad_filter` in control-plane/api_views.py)
   // because it names which filter and why, which nothing written here could.
   if (refused) return { show: true, level: "warn", text: refused };

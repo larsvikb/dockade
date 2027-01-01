@@ -2294,19 +2294,23 @@ class ContentVolumeWiringTests(unittest.TestCase):
 
 
 class RestartPolicyTests(unittest.TestCase):
-    """`always` on the substrate, `unless-stopped` on the optional tier-2 model
-    server. The line is not stylistic: the two policies differ in exactly one case
-    — whether a container that was down when the daemon stopped comes back when it
-    starts — and that case cost this stack its governance authority across one
-    ordinary power cycle, silently, with the proxy still up and reporting healthy.
+    """`always` on every service docker-compose.yml starts without a profile (the
+    `always` services, derived so that a new one is held unlisted), `unless-stopped` on
+    the profile-gated ones. The line is not stylistic: the two policies differ in
+    exactly one case — whether a container that was down when the daemon stopped comes
+    back when it starts — and that case cost this stack its governance authority across
+    one ordinary power cycle, silently, with the proxy still up and reporting healthy.
 
     Asserted rather than left to review because the failure is invisible: a service
     demoted to `unless-stopped` behaves identically until the one reboot where it
     does not come back."""
 
-    def test_the_infra_services_always_come_back(self):
-        for service in ("egress-proxy", "control-plane", "control-plane-ui"):
-            self.assertEqual(_restart_of(service), "always", service)
+    def test_the_always_services_come_back(self):
+        for service in _file_services("docker-compose.yml"):
+            if _profiles_of(service):
+                continue
+            with self.subTest(service=service):
+                self.assertEqual(_restart_of(service), "always")
 
     def test_the_model_server_honours_a_deliberate_stop(self):
         # Stopping llm-intel to reclaim the shared memory pool is an ordinary
@@ -2357,6 +2361,18 @@ class MemoryCapPlacementTests(unittest.TestCase):
                         _scalar(body, "mem_limit"),
                         f"{svc} has no memory cap: "
                         'DESIGN.md, "Resource limits — blast radius, not boundary"')
+
+
+class EveryServiceHasAHealthcheckTests(unittest.TestCase):
+    """Every service in docker-compose.yml declares a healthcheck, the llm-* ones a
+    launcher waits on included: DESIGN.md, "Startup ordering — "running" is not
+    "ready"". A missing one is silent: `sc_wait_healthy` does not gate a container
+    that has none, so a sandbox can start before the service answers."""
+
+    def test_every_service_declares_a_probe(self):
+        for service in _file_services("docker-compose.yml"):
+            with self.subTest(service=service):
+                _probe(service)     # raises, naming the service, when there is no test
 
 
 class RelayGuardAgreesWithComposeTests(unittest.TestCase):

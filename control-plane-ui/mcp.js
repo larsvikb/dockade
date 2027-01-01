@@ -240,6 +240,19 @@ export function toolArgsChanged(entry, tool) {
   return at ? `arguments changed ${fmtStamp(at)}` : "";
 }
 
+// Whether the server still OFFERS a ruled tool: the rules table's `exposed` cell. A rule
+// naming one it does not is inert while reading there exactly like policy in force — the
+// confusion the gateway's `ruled_but_absent` report names, said next to the rule itself.
+// "unknown" and "no" are different facts: "unknown" means nobody has been able to ask, or
+// the tool is not in a list that left some out. A "yes" whose arguments moved says so,
+// since the rule now covers them too.
+export function toolExposed(entry, tool) {
+  if (!entry || !entry.enumerated) return "unknown";
+  if (!(entry.tools || []).includes(tool)) return entry.unnameable > 0 ? "unknown" : "no";
+  const reshaped = toolArgsChanged(entry, tool);
+  return reshaped ? `yes — ${reshaped}` : "yes";
+}
+
 // What a server exposes, split by whether policy has anything to say about it — plus
 // one sentence explaining the state the picker is in.
 //
@@ -248,6 +261,9 @@ export function toolArgsChanged(entry, tool) {
 // one that answered with nothing (it offers nothing). `inventory.py` takes the same
 // trouble to keep those apart, and dropping the distinction here would throw away the
 // half of it the operator actually reads.
+//
+// `rules` is null until the tool rules have loaded, here and in the two helpers below.
+// Every tool then lands in `unruled`, and the sentence says that is not known.
 export function toolChoices(server, inventory, rules) {
   const name = (server || "").trim();
   const entry = (inventory || {})[name] || null;
@@ -269,7 +285,8 @@ export function toolChoices(server, inventory, rules) {
   // Ruled but NOT exposed — the gateway's `ruled_but_absent`, seen from the other end.
   // Claimed only when the server was actually enumerated: before that every rule would
   // look absent, for the sole reason that nobody has been able to ask the server
-  // anything yet.
+  // anything yet. With `unnameable` above 0 it means only "not in the list", and the
+  // sentence below says so.
   const absent = enumerated
     ? mine.map(r => r.tool).filter(t => !exposed.includes(t)).sort() : [];
 
@@ -284,6 +301,9 @@ export function toolChoices(server, inventory, rules) {
              + `is not a claim that it exposes nothing — nobody has been able to ask.`);
   } else if (!exposed.length) {
     parts.push(`${name} answered, and offers no tools.`);
+  } else if (!rules) {
+    parts.push(`The tool rules have not loaded, so which of the tools ${name} exposes `
+             + `have a rule is unknown.`);
   } else if (unruled.length) {
     parts.push(`${unruled.length} of the ${exposed.length} tools ${name} exposes `
              + `${unruled.length === 1 ? "has" : "have"} no rule, so `
@@ -313,7 +333,11 @@ export function toolChoices(server, inventory, rules) {
   }
   if (absent.length) {
     parts.push(`${absent.length} rule${absent.length === 1 ? "" : "s"} below `
-             + `name${absent.length === 1 ? "s" : ""} a tool ${name} did not offer: `
+             + `name${absent.length === 1 ? "s" : ""} a tool `
+             + (unnameable
+               ? `that is not in this list, which is incomplete, so whether ${name} `
+                 + `offers it is unknown: `
+               : `${name} did not offer: `)
              + `${absent.join(", ")}.`);
   }
   return { server: name, known: Boolean(entry), enumerated, names: exposed.slice(),
@@ -348,12 +372,14 @@ export function toolPick(choices, current, origin, rulesKnown) {
 // it, and no other, in the order `/api/mcp/rules` gives them. `total` counts every
 // rule loaded, and `label`, the heading's count, adds "of M" whenever the rows are not
 // all of them, so the count never reads as the whole policy when it is one server's.
+// It is empty until the rules have loaded: "none" would be a claim about the policy.
 export function toolRulesShown(rules, server) {
   const all = rules || [];
   const rows = all.filter(r => r && r.server === server);
   const total = all.length;
   const n = `${rows.length} rule${rows.length === 1 ? "" : "s"}`;
-  const label = total === 0 ? "· none"
+  const label = !rules ? ""
+    : total === 0 ? "· none"
     : rows.length === total ? `· ${n}` : `· ${n} of ${total}`;
   return { rows, total, label };
 }
@@ -401,7 +427,10 @@ export function toolRulePreview(server, tool, action, rules) {
            // call unable to proceed on its own, so neither grants anything a missing
            // rule did not already withhold.
            danger: verb === "allow",
-           text: consequence };
+           text: rules ? consequence
+             : `The tool rules have not loaded, so whether ${t} on ${s} already has a `
+               + `rule is unknown. If it has one, nothing added here replaces it. If it `
+               + `has none: ${consequence}` };
 }
 
 // What the line under the add form shows: the last submit's notice while it stands,
@@ -958,7 +987,8 @@ function mountServers() {
 let toolRulesBody, toolRulesEmpty, toolRuleForm, toolRuleServer, toolRuleTool,
     toolRuleAction, toolRuleAdd, toolRuleNote, toolRulePreviewEl, toolRuleCountEl;
 
-let toolRules = [];
+// Null until the first good answer, so "not loaded" never reads as "no rules".
+let toolRules = null;
 let toolRulesById = new Map();
 let toolRulesFailed = false;
 const askToolRules = answerOrder();
@@ -1039,8 +1069,10 @@ function renderToolPicker() {
   };
   // Unruled FIRST, which is the point of the join rather than a sorting preference:
   // those are the tools denied today, and the only ones a new rule can be written
-  // for at all.
-  group("no rule yet — denied", choices.unruled);
+  // for at all. Until the rules have loaded every tool is in this group, and the label
+  // says why.
+  group(toolRulesLoaded ? "no rule yet — denied" : "rules not loaded",
+        choices.unruled);
   group("already ruled", choices.ruled);
   // Keep the operator's choice across a refresh; otherwise an inventory push landing
   // mid-edit silently re-points the rule they are composing at a different tool. A
@@ -1115,17 +1147,7 @@ function renderToolRules() {
       actionCell.appendChild(note);
     }
     tr.appendChild(actionCell);
-    // Whether the server still OFFERS this tool. A rule naming one it does not is
-    // inert while reading here exactly like policy in force — the confusion the
-    // gateway's `ruled_but_absent` report names, said next to the rule itself.
-    // "unknown" and "no" are different facts: the first means nobody has asked.
-    // A "yes" whose arguments moved says so, since the rule now covers them too.
-    const entry = inventory[row.server];
-    const reshaped = toolArgsChanged(entry, row.tool);
-    cell(!entry || !entry.enumerated
-           ? "unknown"
-           : !(entry.tools || []).includes(row.tool) ? "no"
-           : reshaped ? `yes — ${reshaped}` : "yes", "ts");
+    cell(toolExposed(inventory[row.server], row.tool), "ts");
     cell(row.created_at ? fmtStamp(row.created_at) : "", "ts");
     const actions = document.createElement("td");
     // The two actions this rule is NOT, rather than an edit mode: a tool rule's

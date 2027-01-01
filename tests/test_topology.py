@@ -4663,11 +4663,12 @@ class SecretsDirTests(_MakeRun):
             with self.subTest(store=store):
                 paths, env = self._secret_paths(store)
                 stubs = f"{self.tmp / 'stub-bin'}{os.pathsep}{os.environ['PATH']}"
-                if store:
-                    # Its target's mode counts, not the link's own.
-                    recipient = self.config / "secrets-store" / "recipient"
-                    recipient.rename(self.tmp / "recipient")
-                    recipient.symlink_to(self.tmp / "recipient")
+                # Its target's mode counts, not the link's own: one link for each check,
+                # secrets-store.sh's and the recipe's.
+                link = (self.config / "secrets-store" / "recipient" if store
+                        else self.secrets / "acme.json")
+                link.rename(self.tmp / link.name)
+                link.symlink_to(self.tmp / link.name)
                 (self.tmp / "stub-bin" / "find").unlink(missing_ok=True)
                 files = [path for path in paths if not path.is_dir()]
                 for shim in (False, True):

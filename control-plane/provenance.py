@@ -16,10 +16,11 @@ from __future__ import annotations
 # strips any client-supplied copy first (control-plane-ui/app.py), so a caller through
 # it cannot self-report it, and the management listener answers no one else but its own
 # address (``OnlyFrom`` in app.py). A caller inside the relay's or the backend's
-# container still can. It is only as trustworthy as whoever set it: hence
+# container, or inside the gateway's over the tool listener (``api_tool.py``), still
+# can. It is only as trustworthy as whoever set it: hence
 # ``via-ui=``, asserted rather than observed. A test pins the name against the relay's.
 ACTOR_HEADER = "x-dockade-actor"
-# Bound each recorded self-reported header (User-Agent, Origin) so a hostile one
+# Bound each header ``_actor`` records (via-ui, Origin, User-Agent) so a hostile one
 # cannot bloat the store.
 _ACTOR_UA_MAX = 120
 
@@ -49,8 +50,9 @@ def _actor(request) -> str:
     strips a caller's copy, and the tool gateway, which reaches the tool listener
     directly, sets none. Through either, neither value holds a space. ``via-ui`` is
     free text, which the cell cuts at the first whitespace, only in a row from a caller
-    inside the relay's or the backend's container, or in one written before the
-    management listener refused other peers, when a host process could set the header.
+    inside the relay's or the backend's container, inside the gateway's over the tool
+    listener (``api_tool.py``), or in one written before the management listener refused
+    other peers, when a host process could set the header.
 
     The format is what Python's ``shlex.split`` parses: space-separated
     ``label=value`` tokens, each self-reported value double-quoted with ``\\`` and
@@ -67,7 +69,7 @@ def _actor(request) -> str:
     headers = getattr(request, "headers", None) or {}
     asserted = headers.get(ACTOR_HEADER)
     if asserted:
-        parts.append(f"via-ui={asserted}")
+        parts.append(f"via-ui={asserted[:_ACTOR_UA_MAX]}")
     origin = headers.get("origin")
     if origin:
         parts.append(f"origin={_quoted(origin)}")

@@ -3599,9 +3599,13 @@ class ProvenanceTests(_CPTestCase):
         self.assertIn("peer=?", cp.provenance._actor(_FakeRequest(peer=None)))
         self.assertIn("unrecorded", cp.provenance._actor(None))
 
-    def test_actor_bounds_a_hostile_user_agent(self):
-        actor = cp.provenance._actor(_FakeRequest(headers={"user-agent": "A" * 5000}))
-        self.assertLess(len(actor), 400)
+    def test_what_the_caller_sent_is_cut_short(self):
+        long = "A" * 5000
+        actor = cp.provenance._actor(_FakeRequest(peer="172.31.0.3", headers={
+            cp.provenance.ACTOR_HEADER: long, "origin": long, "user-agent": long}))
+        cut = "A" * cp.provenance._ACTOR_UA_MAX
+        self.assertEqual(
+            actor, f'peer=172.31.0.3 via-ui={cut} origin="{cut}" ua="{cut}"')
 
     def test_resolution_records_provenance_on_the_approval_row(self):
         saved = cp.holds.HOLD_TIMEOUT

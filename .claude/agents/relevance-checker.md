@@ -124,10 +124,9 @@ For each assigned task id:
      stands.
 5. **Design applicability:** judge whether the task still applies to dockade's design
    against `AGENTS.md` invariants and conventions, `SECURITY.md`, "Out of scope", and
-   `SECURITY.md`, "The relay guard's resolve branch is beatable by DNS rebinding" (which
-   states the developer-machine target), plus `DESIGN.md` or a component's `DESIGN.md`
-   where relevant — and whether anyone would notice if it were left, or the fix would
-   cost more than the defect.
+   `SECURITY.md`, "The target is a developer's own machine", plus `DESIGN.md` or a
+   component's `DESIGN.md` where relevant — and whether anyone would notice if it were
+   left, or the fix would cost more than the defect.
 6. **Blockers and readiness:** check whether all of the task's blockers have closed (so
    the task is ready and waiting unnoticed), and check whether the task — or a related
    refined/open task whose plan names a prerequisite — is missing a blocker.

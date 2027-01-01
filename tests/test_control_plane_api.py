@@ -12,6 +12,7 @@ thread; ``HOLD_TIMEOUT`` is shortened per-test so a bug fails fast instead of
 blocking the default 120s."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import atexit
 import contextlib
@@ -1887,6 +1888,143 @@ def _assert_a_racing_write_stands(case, write):
                     "id": rule_id, "pattern": "race.example", "action": "block",
                     "client_class": CLASS, change[0]: change[1]})
             case.assertEqual(stored(), left)
+
+
+class RuleWriterTests(unittest.TestCase):
+    """Every pattern written to the egress ``rules`` table was first passed to
+    ``policy._rule_error``, in the function that writes it or, for the seed, before
+    the writer is called. The writers' own tests hold what each does with a refusal;
+    this fails when a new write skips the check.
+
+    It reads source, so it does not see:
+
+      - a table name built at run time, quoted or schema-qualified (``"rules"``,
+        ``[rules]``, ``main.rules``);
+      - a check in a branch the write does not depend on: it compares line numbers,
+        not control flow;
+      - a variable reassigned between the check and the write;
+      - a result that is ignored."""
+
+    #: ``rules`` alone: ``rules_migrating`` and ``repo_rules`` are other tables.
+    _WRITE = re.compile(
+        r"(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+rules\b"
+        r"|UPDATE(?:\s+OR\s+\w+)?\s+rules\s+SET", re.IGNORECASE)
+
+    def _unvalidated(self, source):
+        """The function around each write to ``rules`` in ``source`` that is not seen to
+        be validated, one entry per write, ``<module>`` for one outside any function.
+
+        Validated is one shape only: the statement passed straight to a call with a
+        tuple whose first two values are, as written, the arguments of an earlier
+        ``policy._rule_error`` call in the same function."""
+        tree = ast.parse(source)
+        parents = {child: node for node in ast.walk(tree)
+                   for child in ast.iter_child_nodes(node)}
+
+        def scope(node):
+            while node in parents and not isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                node = parents[node]
+            return node
+
+        checks = [(scope(node), node.lineno, [ast.unparse(arg) for arg in node.args])
+                  for node in ast.walk(tree) if isinstance(node, ast.Call)
+                  and ast.unparse(node.func) == "policy._rule_error"]
+        found = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and self._WRITE.search(node.value)):
+                continue
+            around = scope(node)
+            # An f-string's text is a constant inside it; the f-string is the statement.
+            statement = parents[node] if isinstance(parents[node], ast.JoinedStr) else node
+            match parents[statement]:
+                case ast.Call(args=[_, ast.Tuple(elts=[pattern, action, *_])], lineno=line):
+                    bound = [ast.unparse(pattern), ast.unparse(action)]
+                    validated = any(where is around and at < line and given == bound
+                                    for where, at, given in checks)
+                case _:
+                    validated = False
+            if not validated:
+                found.append(getattr(around, "name", "<module>"))
+        return sorted(found)
+
+    def test_every_write_to_rules_is_validated(self):
+        found = [(path.name, name)
+                 for path in sorted((ROOT / "control-plane").glob("*.py"))
+                 for name in self._unvalidated(path.read_text(encoding="utf-8"))]
+        # The one exception: store.py sits below policy and cannot call it, so the seed
+        # is validated by its caller, app.py's boot, which SeedTests holds. A new caller
+        # of _seed_if_empty adds no SQL, so it is not seen here.
+        self.assertEqual(
+            found, [("store.py", "_seed_if_empty")],
+            "a write to the egress rules table is not seen to be validated: call "
+            "policy._rule_error(pattern, action) earlier in the same function and bind "
+            "those two first, in a tuple passed with the statement. If the write is "
+            "validated elsewhere, update this test to say where")
+
+    _CHECK = "    error = policy._rule_error(pattern, action)\n"
+    _INSERT = ("    conn.execute('INSERT INTO rules(pattern, action) VALUES (?, ?)', "
+               "(pattern, action))\n")
+
+    def test_a_write_of_the_values_just_validated_is_accepted(self):
+        update = ("    conn.execute(f'UPDATE rules SET pattern=?, action=? WHERE {ROW}', "
+                  "(pattern, action, rule_id))\n")
+        for write in (self._INSERT, update):
+            with self.subTest(write=write):
+                self.assertEqual(
+                    self._unvalidated("def f():\n" + self._CHECK + write), [])
+
+    def test_a_write_not_seen_to_be_validated_is_reported(self):
+        check, insert = self._CHECK, self._INSERT
+        other_pattern = insert.replace("(pattern, action))", "(row['host'], action))")
+        other_action = insert.replace("(pattern, action))", "(pattern, 'allow'))")
+        as_list = insert.replace("(pattern, action))", "[pattern, action])")
+        for label, source, expected in (
+            ("no check", "def f():\n" + insert, ["f"]),
+            ("no check, async", "async def f():\n" + insert, ["f"]),
+            ("another check", "def f():\n"
+             + check.replace("_rule_error", "_repo_rule_error") + insert, ["f"]),
+            ("another pattern bound", "def f():\n" + check + other_pattern, ["f"]),
+            ("another action bound", "def f():\n" + check + other_action, ["f"]),
+            ("values not in a tuple", "def f():\n" + check + as_list, ["f"]),
+            ("the values of another statement", "def f():\n" + check
+             + insert.replace("execute(", "execute(other, (pattern, action), ")
+             .replace(", (pattern, action))", ")"), ["f"]),
+            ("checked after", "def f():\n" + insert + check, ["f"]),
+            ("checked after, on one line",
+             "def f():\n" + insert.rstrip() + "; " + check.strip(), ["f"]),
+            ("checked in another function",
+             "def g():\n" + check + "def f():\n" + insert, ["f"]),
+            ("a second write, not validated",
+             "def f():\n" + check + insert + other_pattern, ["f"]),
+            ("two writes, neither validated", "def f():\n" + insert + insert, ["f", "f"]),
+            ("SQL in a constant",
+             "SQL = 'INSERT INTO rules(pattern, action) VALUES (?, ?)'\n"  # noqa: S608 (parsed, never run)
+             "def f():\n" + check + "    conn.execute(SQL, (pattern, action))\n",
+             ["<module>"]),
+        ):
+            with self.subTest(label):
+                self.assertEqual(self._unvalidated(source), expected)
+
+    def test_which_statements_write_to_rules(self):
+        for sql, expected in (
+            ("INSERT INTO rules(pattern) VALUES (?)", ["<module>"]),
+            ("INSERT OR IGNORE INTO rules(pattern) VALUES (?)", ["<module>"]),
+            ("REPLACE INTO rules(pattern) VALUES (?)", ["<module>"]),
+            ("UPDATE rules SET pattern=?", ["<module>"]),
+            ("UPDATE OR REPLACE rules SET pattern=?", ["<module>"]),
+            ("insert\nor\tignore\n into\trules (pattern) values (?)", ["<module>"]),
+            ("update\nor\treplace\n rules\n set pattern=?", ["<module>"]),
+            ("INSERT INTO rules_migrating(pattern) VALUES (?)", []),
+            ("INSERT INTO repo_rules(pattern) VALUES (?)", []),
+            ("UPDATE repo_rules SET pattern=?", []),
+            ("SELECT pattern FROM rules", []),
+            ("DELETE FROM rules WHERE id=?", []),
+            ("cannot update rules from here", []),
+        ):
+            with self.subTest(sql):
+                self.assertEqual(self._unvalidated(f"conn.execute({sql!r})"), expected)
 
 
 #: Integers SQLite cannot bind (``store.SQLITE_INTEGERS``): the first past each end,

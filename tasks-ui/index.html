@@ -39,8 +39,10 @@
      `warn` is the one that says the data on screen may no longer be true. */
   .empty.warn { color: var(--hold); font-style: normal; }
   .empty.warn::before { content: "⚠ "; }
-  /* A history row's action: dim, and never wrapped. */
-  .qual { color: var(--dim); font-size: 11px; white-space: pre; }
+  /* A small label, such as a plan's heading or a fold's summary: dim, and wrapped inside
+     its box, an id with nowhere to break included. */
+  .qual { color: var(--dim); font-size: 11px; white-space: pre-wrap;
+    overflow-wrap: anywhere; }
   button { font: inherit; border: 1px solid var(--line); background: #202632;
     color: var(--fg); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
   button:hover { border-color: var(--accent); }
@@ -249,6 +251,18 @@
   .held-line { height: 22px; white-space: nowrap; overflow: hidden;
     text-overflow: ellipsis; font-size: 12px; }
   .held-line.warn { color: var(--hold); }
+  /* The timeline: a table, each row's action on one line. */
+  .timeline td.qual { white-space: pre; }
+  /* Narrower, a row stacks: when, who and the action side by side while they fit, and
+     the note with its controls under them, rather than four columns wider than the
+     window. The action wraps rather than being cut: a phone has no hover to show the
+     rest, and the marks at its end say the note's state. */
+  @media (width < 960px) {
+    .timeline tr { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+    .timeline td { border-bottom: none; }
+    .timeline td.qual { white-space: pre-wrap; }
+    .timeline td:last-child { flex: 0 0 100%; }
+  }
   /* The moves on a note, under it in the timeline. */
   .note-moves .moves { margin: 4px 0 0; }
   .note-moves button { font-size: 11px; padding: 2px 8px; }

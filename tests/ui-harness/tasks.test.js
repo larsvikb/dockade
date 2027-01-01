@@ -764,10 +764,10 @@ test("the save says the revision, and that the claim stays on a claimed task", T
   assert.equal(await text(save.locator(".second")), "revision 2");
 });
 
-// Every state's moves, and the note's add, inside the window, and no write control in
-// the detail clipping its words, at a desktop width and a phone's. The timeline's own
-// note controls are left out of the first: at 390 px its table is wider than the window
-// whatever they say.
+// The page no wider than the window, every state's moves, the note's add and the
+// timeline's note controls inside it, and no write control in the detail clipping its
+// words, at a desktop width and a phone's. A button not drawn has an empty box, which
+// would always count as inside, so those are skipped.
 for (const [name, viewport] of [["1280", { width: 1280, height: 900 }], ["390", PHONE]]) {
   test(`${name} px: every move lies in the window and no control clips its label`,
        TIMEOUT, async t => {
@@ -782,7 +782,10 @@ for (const [name, viewport] of [["1280", { width: 1280, height: 900 }], ["390", 
         const width = document.documentElement.clientWidth;
         const outside = [...document.querySelectorAll(
           '#task-detail button[data-write="approve"], #task-detail button[data-write="move"], '
-          + '#task-detail button[data-write="break"], #task-detail button[data-write="note"]')]
+          + '#task-detail button[data-write="break"], #task-detail button[data-write="note"], '
+          + '#task-detail button[data-write="hide"], #task-detail button[data-write="handle"], '
+          + "#task-detail button[data-reply-open]")]
+          .filter(b => b.getClientRects().length)
           .filter(b => {
             const r = b.getBoundingClientRect();
             return r.left < 0 || r.right > width;
@@ -798,7 +801,9 @@ for (const [name, viewport] of [["1280", { width: 1280, height: 900 }], ["390", 
                                    < row.getBoundingClientRect().top
                                    || approve.getBoundingClientRect().bottom
                                    > row.getBoundingClientRect().bottom);
-        return [...outside.map(b => `outside: ${b.textContent.trim()}`),
+        const wide = document.documentElement.scrollWidth;
+        return [...(wide > width ? [`the page is ${wide} px wide`] : []),
+                ...outside.map(b => `outside: ${b.textContent.trim()}`),
                 ...clipped.map(b => `clipped: ${b.textContent.trim()}`),
                 ...(spills ? [`spills from its row: ${approve.textContent.trim()}`] : [])];
       });
@@ -806,6 +811,51 @@ for (const [name, viewport] of [["1280", { width: 1280, height: 900 }], ["390", 
     }
   });
 }
+
+// Below 960 px a timeline row stacks, its note the full width under the rest and its
+// action wrapped where it must; from 960 px up it is a table row, its action on one
+// line. Either way one line divides it from the next.
+test("a timeline row stacks below 960 px, and the page fits the window either side",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  const note = backend.widenElsewhere(6);
+  await p.setHash("#task=6");
+  const drawn = async width => {
+    await p.page.setViewportSize({ width, height: 900 });
+    return p.page.evaluate(id => {
+      const row = document.querySelector(
+        `#task-detail button[data-write="hide"][data-note="${id}"]`).closest("tr");
+      const cells = [...row.cells];
+      const boxes = cells.map(c => c.getBoundingClientRect());
+      const last = boxes.at(-1);
+      const words = document.createRange();
+      words.selectNodeContents(cells[2]);
+      const ruled = el => getComputedStyle(el).borderBottomWidth !== "0px";
+      return {
+        action: cells[2].textContent,
+        lines: words.getClientRects().length,
+        sideBySide: boxes.slice(0, 3).every(b => b.top === boxes[0].top),
+        note: last.top >= Math.max(...boxes.slice(0, 3).map(b => b.bottom)) ? "under"
+          : last.left >= boxes[2].right ? "beside" : "neither",
+        noteFills: last.width === row.getBoundingClientRect().width,
+        ruled: [ruled(row), ...cells.map(ruled)],
+        over: document.documentElement.scrollWidth
+          - document.documentElement.clientWidth,
+      };
+    }, String(note));
+  };
+  const action = `note · #${note} · for you · handled · hidden from agents · submit_plan`
+    + " · reply to #10";
+  const stacked = { action, note: "under", noteFills: true,
+                    ruled: [true, false, false, false, false], over: 0 };
+  const { lines, sideBySide, ...phone } = await drawn(390);
+  assert.deepEqual(phone, stacked);
+  assert.ok(lines > 1, `the action takes ${lines} line at 390 px`);
+  assert.deepEqual(await drawn(959), { ...stacked, lines: 1, sideBySide: true });
+  assert.deepEqual(await drawn(960), {
+    action, lines: 1, sideBySide: true, note: "beside", noteFills: false,
+    ruled: [false, true, true, true, true], over: 0 });
+});
 
 // The boxes of every move, the break and every heading in the detail, in the page's
 // coordinates, so a scroll that brings a choice into view moves none: what must stay

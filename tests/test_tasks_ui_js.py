@@ -4599,6 +4599,8 @@ console.log(JSON.stringify({
     send_anyway: t.createLabel({...draft, state: "open"}, true),
     create_spelled: t.createLabel({...draft, repo: "a\u202eb"}, false).main,
     create_none: t.createLabel(null, false),
+    create_no_repo: t.createLabel({...draft, repo: ""}, false),
+    send_anyway_no_repo: t.createLabel({...draft, repo: ""}, true),
     reparent: t.reparentLabel(task, {revision: 4, parent: 5}),
     reparent_none: t.reparentLabel({...task, claim: {holder: "x"}},
                                    {revision: 4, parent: null}),
@@ -4606,6 +4608,14 @@ console.log(JSON.stringify({
     preview: t.createPreview("Rotate\u200b keys"),
     preview_none: t.createPreview(undefined),
     problem: t.parentProblem("x\u202e"),
+  },
+  repo_problems: {
+    active: t.repoProblem("widgets", ["gadgets", "widgets"]),
+    gone: t.repoProblem("widgets", ["gadgets"]),
+    gone_none_active: t.repoProblem("widgets", []),
+    none_picked: t.repoProblem("", ["gadgets"]),
+    none_active: t.repoProblem("", []),
+    spelled: t.repoProblem("a\u202eb", ["gadgets"]),
   },
   wire: sent,
 }));
@@ -4665,6 +4675,25 @@ class CreateTests(unittest.TestCase):
         self.assertEqual(self.probe["labels"]["problem"],
                          '"x\\u202e" is not a parent: a parent is one task id, such as '
                          "#7, or nothing for none.")
+
+    def test_a_repo_that_takes_no_task_is_named_with_what_to_do(self):
+        none_active = "No repo is active: add one, or bring one back, under Repos."
+        self.assertEqual(self.probe["repo_problems"], {
+            "active": None,
+            "gone": "widgets was retired or renamed. Pick another repo.",
+            "gone_none_active": f"widgets was retired or renamed. {none_active}",
+            "none_picked": "Pick a repo.",
+            "none_active": none_active,
+            "spelled": "a\\u202eb was retired or renamed. Pick another repo."})
+
+    def test_a_create_with_no_repo_leaves_it_out_of_its_label(self):
+        labels = self.probe["labels"]
+        second = "a task can be closed, never removed"
+        self.assertEqual(labels["create_no_repo"], {
+            "main": "create the task as proposed", "second": second, "caution": False})
+        self.assertEqual(labels["send_anyway_no_repo"], {
+            "main": "send anyway \u2014 may make a second task",
+            "second": f"as proposed \u00b7 {second}", "caution": True})
 
     def test_a_reparent_names_the_revision_and_only_another_parent(self):
         r = self.probe["reparent_requests"]
@@ -5575,10 +5604,10 @@ class TaskCreateSourceTests(unittest.TestCase):
         self.assertIn("const asSent = JSON.stringify(draft) === "
                       "JSON.stringify(write.send);", finish)
         self.assertIn('if (result === "refused") refreshRepos();', finish)
-        # The draft: opened, typed in, synced to a select, and dropped by a create that
-        # still equals it or by discard.
+        # The draft: opened, typed in, and dropped by a create that still equals it or by
+        # discard; never set from a select, so a repo retired since stays named.
         drafts = re.findall(r"\bcreateDraft(?:\[field\])? = ([^;]*);", self.TASKS)
-        self.assertEqual(drafts, ["null", "{ ...createDraft, repo }", "el.value", "null",
+        self.assertEqual(drafts, ["null", "{ ...createDraft, repo }", "null",
                                   "newCreateDraft()",
                                   "{ ...createDraft, [field]: ev.target.value }", "null"],
                          drafts)
@@ -5608,7 +5637,8 @@ class TaskCreateSourceTests(unittest.TestCase):
         self.assertIn('for (const el of createForm.querySelectorAll("[data-create-field], '
                       'button")) {\n    el.disabled = writing !== null;', create)
         self.assertIn("if (createOpen) createOpen.disabled = writing !== null;", create)
-        self.assertIn("if (!createRequest(createDraft)) send.disabled = true;", create)
+        self.assertIn("if (!createRequest(createDraft) || noRepo !== null) "
+                      "send.disabled = true;", create)
         self.assertIn("setLabel(send, createLabel(createDraft, lostCreate));", create)
         # The handlers ask the gate too.
         self.assertIn("if (writing || createDraft !== null) return;", self.TASKS)

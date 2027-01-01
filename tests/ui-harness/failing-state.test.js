@@ -1488,17 +1488,42 @@ test("a tool ask that expired, gone from the push after its deadline, closes its
 
 // The operator's own Deny once, from the Approvals view opened after the arrivals
 // (cards draw only there, and arrivals there raise nothing), with the push that drops
-// the hold following before the card is swept: task 432 is the one that comes later.
+// the hold following before the card is swept, and the sweep closing nothing more. The
+// next test is the card swept first.
 test("the operator's own Deny once, followed by the push without the hold, closes its "
      + "notice and no other", TIMEOUT, async t => {
-  const { page, helpers, act, show } = await bothRaised(t);
+  const { page, helpers, tick, act, show } = await bothRaised(t);
   await show("approvals");
   await act(() => page.locator('#pending .card[data-id="egress-1"] '
                                + 'button[data-action="deny_once"]').click());
   await act(() => helpers.push([TOOL]));
-  assert.deepEqual(await notices(page),
-                   { ...QUIET, raised: [EGRESS_NOTICE, TOOL_NOTICE],
-                     closed: ["egress-1"] });
+  const closed = { ...QUIET, raised: [EGRESS_NOTICE, TOOL_NOTICE], closed: ["egress-1"] };
+  assert.deepEqual(await notices(page), closed);
+
+  await tick(16000);
+  assert.equal(await page.locator('#pending .card[data-id="egress-1"]').count(), 0);
+  assert.deepEqual(await notices(page), closed);
+});
+
+// The stream is down from before the click, so no push says the hold left. The answered
+// card goes at 8 s (DWELL_MS.resolved), or at 15 s (STALE_MAX_MS) with the pointer left
+// on the list by the click.
+test("the operator's own Deny once with the stream down closes its notice and no other "
+     + "once the card is swept, and not before", TIMEOUT, async t => {
+  const { page, helpers, silence, tick, act, show } = await bothRaised(t);
+  const card = page.locator('#pending .card[data-id="egress-1"]');
+  const raised = [EGRESS_NOTICE, TOOL_NOTICE];
+  await show("approvals");
+  await silence(true);
+  await act(helpers.drop);
+  await act(() => card.locator('button[data-action="deny_once"]').click());
+  await tick(7000);
+  assert.equal(await card.count(), 1);
+  assert.deepEqual(await notices(page), { ...QUIET, raised });
+
+  await tick(9000);
+  assert.equal(await card.count(), 0);
+  assert.deepEqual(await notices(page), { ...QUIET, raised, closed: ["egress-1"] });
 });
 
 // The button, by permission (holds.js, notifyButton): only the default state is

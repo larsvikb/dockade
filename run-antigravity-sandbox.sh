@@ -113,7 +113,7 @@ sc_refuse_dual_homed "$SANDBOX_NET"
 sc_governed_egress "$SANDBOX_NET" --no-proxy github.com daily-cloudcode-pa.googleapis.com
 
 sc_alloc_container_name "${SANDBOX_NAME:-antigravity-sandbox}"
-sc_git_identity
+sc_git_identity "$WORKSPACE"
 sc_host_timezone
 
 echo "Sandbox:   $SC_CONTAINER_NAME (tier 1 — Antigravity)"

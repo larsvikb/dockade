@@ -3104,11 +3104,17 @@ sc_alloc_container_name() {
 # Per-person, so not baked into the image. Read from the host's git config at
 # launch and forwarded; the entrypoint materializes it. Absent -> warn, don't
 # fail: the container still starts, git only errors at commit time.
+# $1 is the workspace, read first so that its repo-local identity wins. Where host git
+# cannot follow its .git (a worktree made in a sandbox), git exits before it reads the
+# global config, so a failed read is repeated from /, where there is no repo to trip on.
 sc_git_identity() {
+    local workspace="$1"
     # shellcheck disable=SC2034  # SC_GIT_ID_ARGS is consumed by the sourcing launcher
     SC_GIT_ID_ARGS=()
-    SC_GIT_NAME="$(git config --get user.name || true)"
-    SC_GIT_EMAIL="$(git config --get user.email || true)"
+    SC_GIT_NAME="$(git -C "$workspace" config --get user.name 2>/dev/null ||
+        git -C / config --get user.name || true)"
+    SC_GIT_EMAIL="$(git -C "$workspace" config --get user.email 2>/dev/null ||
+        git -C / config --get user.email || true)"
     if [[ -n "$SC_GIT_NAME" && -n "$SC_GIT_EMAIL" ]]; then
         # shellcheck disable=SC2034  # consumed by the sourcing launcher, not here
         SC_GIT_ID_ARGS=(-e "GIT_USER_NAME=$SC_GIT_NAME" -e "GIT_USER_EMAIL=$SC_GIT_EMAIL")

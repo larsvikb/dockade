@@ -41,9 +41,10 @@ reaches the container and its Tools line says what Claude's tool surface is.
 ``ClaudePluginLauncherWiringTests`` runs the launchers with legacy and new
 ``~/.config/dockade/claude/{plugins,marketplaces}`` layouts through ``_launch``
 to verify early refusal, ``--build-only`` bypass, ``/marketplaces:ro`` wiring, and
-overlay exclusion. ``AntigravityLauncherTests`` runs ``run-antigravity-sandbox.sh`` the same way, and
-also to the refusals of a tier with no standalone fallback. Two
-other classes run the launchers themselves, but only as far as a refusal:
+overlay exclusion. ``LauncherGitIdentityTests`` runs every launcher to show whose git
+identity reaches the container. ``AntigravityLauncherTests`` runs
+``run-antigravity-sandbox.sh`` the same way, and also to the refusals of a tier with no
+standalone fallback. Two other classes run the launchers themselves, but only as far as a refusal:
 ``LauncherCdpathTests``, the workspace guard's, and ``LauncherMountNameTests``,
 ``sc_workspace_mount``'s. Before them the launchers run at most ``sc_jdk_variant``
 and ``sc_clamp_cpus`` (``nproc``), a ``docker`` stub that fails every call comes first
@@ -839,6 +840,7 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
             config_files: dict[str, str] | None = None,
             extra_args: tuple[str, ...] = (),
             bin_tar: bytes | None = None,
+            cwd: Path | None = None,
             ) -> tuple[subprocess.CompletedProcess, list[str] | None, list[str]]:
     """Run ``launcher`` with every ``docker`` call answered by _EGRESS_STUB on
     ``sandbox-net``: the run, ``docker run``'s argv (or None), and stub calls."""
@@ -887,7 +889,7 @@ def _launch(launcher: str, *, ips: dict[str, str], internal: bool,
             args.append(str(root / "ws"))
         args.extend(extra_args)
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
-            args, capture_output=True, text=True, env=env, timeout=60)
+            args, capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
         argv = argv_file.read_text().splitlines() if argv_file.exists() else None
         calls = log_file.read_text().splitlines() if log_file.exists() else []
         return proc, argv, calls
@@ -1246,6 +1248,67 @@ class ClaudePluginLauncherWiringTests(unittest.TestCase):
                      "STUB_OVERLAY_GUARD": "1"})
             self.assertEqual(reused.returncode, 0, reused.stderr)
             self.assertIn("-> claude-sandbox-operator (reused)", reused.stdout)
+
+
+@unittest.skipUnless((_BASH and _GIT) or _STRICT, "bash or git is not installed")
+class LauncherGitIdentityTests(unittest.TestCase):
+    """Each launcher forwards the workspace's git identity, or the global one where git
+    cannot read the workspace."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.workspace = root / "app"
+        self.workspace.mkdir()
+        self.config = root / "gitconfig"
+        self.config.write_text("[user]\n\tname = Global Example\n"
+                               "\temail = global@example.invalid\n")
+        # _launch passes on GIT_*: a GIT_DIR or a system config here could answer instead.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_GLOBAL=str(self.config), GIT_CONFIG_NOSYSTEM="1")
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _assert_forwarded(self, name: str, email: str, *, cwd: Path | None = None) -> None:
+        for path in launchers(ROOT):
+            with self.subTest(launcher=path.name):
+                proc, argv, _ = _launch(path.name, ips=LauncherOverlayTests.STACK,
+                                        internal=True, extra_args=(str(self.workspace),),
+                                        cwd=cwd)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIsNotNone(argv, "the launcher never reached docker run")
+                passed = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
+                self.assertEqual([p for p in passed if p.startswith("GIT_USER_")],
+                                 [f"GIT_USER_NAME={name}", f"GIT_USER_EMAIL={email}"])
+                self.assertNotIn("fatal:", proc.stderr)
+                self.assertNotIn("no host git identity", proc.stderr)
+
+    def test_a_workspace_git_cannot_read_gets_the_global_identity(self):
+        # Launched from inside it, so a second read from $PWD would fail as the first does.
+        (self.workspace / ".git").write_text(
+            f"gitdir: {self.workspace.parent}/missing/.git/worktrees/app\n")
+        self._assert_forwarded("Global Example", "global@example.invalid",
+                               cwd=self.workspace)
+
+    def test_the_workspaces_own_identity_wins_from_another_directory(self):
+        for args in (("init", "-q"), ("config", "user.name", "Local Example"),
+                     ("config", "user.email", "local@example.invalid")):
+            subprocess.run([_GIT, "-C", str(self.workspace), *args],  # noqa: S603
+                           check=True, capture_output=True, timeout=60)
+        self._assert_forwarded("Local Example", "local@example.invalid")
+
+    def test_an_error_in_the_global_config_is_shown_and_does_not_stop_the_launch(self):
+        self.config.write_text("[user\n")
+        for path in launchers(ROOT):
+            with self.subTest(launcher=path.name):
+                proc, argv, _ = _launch(path.name, ips=LauncherOverlayTests.STACK,
+                                        internal=True, extra_args=(str(self.workspace),))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIsNotNone(argv, "the launcher never reached docker run")
+                # Git names the file once for each value it was asked for.
+                self.assertEqual(proc.stderr.count(str(self.config)), 2, proc.stderr)
 
 
 # After `source`: _sc_real_dir fails for $FAIL_DIR, a directory whose earlier checks

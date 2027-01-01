@@ -1151,9 +1151,10 @@ def _resume_wait(arguments: object) -> float:
 #: Resume tokens, each with its client, whose claim was delivered and got no usable
 #: answer, in this process. Wording, and whether a poll records the loss again: a later
 #: "already claimed" for one of these may be that lost claim, and the agent should hear
-#: so rather than assume its call ran. "May", because a concurrent resumption of the same
-#: token could have been the one that won. Each token leaves on its next settled claim;
-#: a restart forgets them and costs only the sentence and one more record.
+#: so rather than assume its call ran, or a run-first call's result was delivered. "May",
+#: because a concurrent resumption of the same token could have been the one that won.
+#: Each token leaves on its next settled claim; a restart forgets them and costs only the
+#: sentence and one more record.
 _UNSETTLED: set[tuple[str, str | None]] = set()
 
 
@@ -1218,8 +1219,10 @@ def _closed_result(resume_token: str, client: str | None, answer: dict,
     detail = ((by_policy and answer.get("detail")) or _closed_text(answer)
               or answer.get("detail") or "not claimable")
     spent = answer.get("spent") is True and answer.get("status") == "allowed"
+    ran_first = answer.get("run_first") is True or held.holds(resume_token, client)
+    undone = "its held result being released" if ran_first else "its call running"
     lost = (" An earlier claim of it got no usable answer, so it may have been "
-            "spent by that claim without its call running."
+            f"spent by that claim without {undone}."
             if spent and (resume_token, client) in _UNSETTLED else "")
     _UNSETTLED.discard((resume_token, client))
     if spent:

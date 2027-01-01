@@ -148,6 +148,17 @@ sc_governed_egress "$SANDBOX_NET"
 sc_alloc_container_name "${SANDBOX_NAME:-claude-sandbox}"
 sc_git_identity "$WORKSPACE"
 sc_upstream_dns
+# sc_governed_egress leaves SC_PROXY_ENV_ARGS empty only in standalone mode, which is
+# also what decides whether init-firewall.sh sees a proxy and allows UPSTREAM_DNS.
+# --dns stays in every mode: without it, on a host with a loopback stub resolver,
+# Docker's embedded resolver forwards from the host's network namespace, where the
+# firewall does not apply; current engines refuse that on an internal network,
+# engines before the CVE-2024-29018 fix did not, and this launcher accepts a proxy
+# on a non-internal network where the engine refuses nothing.
+UPSTREAM_DNS_ARGS=()
+if [[ ${#SC_PROXY_ENV_ARGS[@]} -eq 0 ]]; then
+    UPSTREAM_DNS_ARGS=(-e "UPSTREAM_DNS=$SC_UPSTREAM_DNS")
+fi
 sc_host_timezone
 
 # Plugin marketplaces and the enabled-plugin allowlist: Claude's tier only, because
@@ -169,7 +180,9 @@ for _mkt_line in ${SC_MARKETPLACE_LINES[@]+"${SC_MARKETPLACE_LINES[@]}"}; do
 done
 echo "Plugins:   $SC_PLUGINS_DESC"
 echo "Git ident: ${SC_GIT_NAME:-<none>} <${SC_GIT_EMAIL:-none}>"
-echo "DNS upstreams: $SC_UPSTREAM_DNS (pinned via --dns; whitelisted on :53 in standalone mode only)"
+if [[ ${#UPSTREAM_DNS_ARGS[@]} -gt 0 ]]; then
+    echo "DNS upstreams: $SC_UPSTREAM_DNS (pinned via --dns; IPv4 entries whitelisted on :53)"
+fi
 echo "Egress:    $SC_EGRESS_DESC"
 # With no gateway the sandbox still launches. `--strict-mcp-config` goes on
 # unconditionally in the wrapper, so "no gateway" yields a provably empty tool
@@ -267,7 +280,7 @@ docker run "${RUN_MODE_ARGS[@]}" \
     \
     -e "TERM=${TERM:-xterm-256color}" \
     -e "TZ=$SC_TZ" \
-    -e "UPSTREAM_DNS=$SC_UPSTREAM_DNS" \
+    ${UPSTREAM_DNS_ARGS[@]+"${UPSTREAM_DNS_ARGS[@]}"} \
     ${SC_PLUGIN_ARGS[@]+"${SC_PLUGIN_ARGS[@]}"} \
     ${SC_PROXY_ENV_ARGS[@]+"${SC_PROXY_ENV_ARGS[@]}"} \
     ${SC_GIT_ID_ARGS[@]+"${SC_GIT_ID_ARGS[@]}"} \

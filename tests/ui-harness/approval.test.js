@@ -3,12 +3,13 @@
 // shows and sends, how an egress card shows its URL, what a confirm panel says it will
 // write and what the click then sends, the countdowns, and what a card says once its
 // resolve is answered; and the Tools view's tool rules table, which shows the rules of
-// the server picked in its form, and how the Tools tab's three tables fit a 390 px
-// window; and the notice a saved egress rule edit leaves; and the server edit sent when a
-// newer read overtakes the one made for it; and what an add says when its answer was
-// lost. ui-diff's oracle is the previous version of the page; this one's is the fixture
-// in backend.js and the spec in the page's comments, so every expected value below is
-// worked out from those by hand and none is copied from a run.
+// the server picked in its form, and how the tables on the Approvals, Audit, Egress
+// policy and Tools tabs fit a 390 px window; and the notice a saved egress rule edit
+// leaves; and the server edit sent when a newer read overtakes the one made for it; and
+// what an add says when its answer was lost. ui-diff's oracle is the previous version
+// of the page; this one's is the fixture in backend.js and the spec in the page's
+// comments, so every expected value below is worked out from those by hand and none is
+// copied from a run.
 //
 //   node approval.test.js <served dir>
 //
@@ -812,9 +813,9 @@ test("on a 390 px window held JSON result cards fit the window", TIMEOUT, async 
     backend.RUN_FIRST_JSON_NOTE, backend.RUN_FIRST_JSON_CUT,
   ]);
   await helpers.settle();
-  // Assert on `#pending` and every card/descendant inside it: the pre-existing
-  // `#leases-table` below `#pending` is not wrapped in `.tablewrap` and overflows
-  // 390 px on its own.
+  // Assert on `#pending` and every card/descendant inside it, not the whole view:
+  // `#leases-table` below it is wider than the window by design, and scrolls in its
+  // `.table-scroll`.
   const { client, overflows } = await page.evaluate(() => {
     const clientWidth = document.documentElement.clientWidth;
     const issues = [...document.querySelectorAll("#pending, #pending .card, #pending .card *")]
@@ -1142,39 +1143,78 @@ for (const [name, tab, button, statusEl, otherStatus] of [
   }
 }
 
-// ── the Tools tab's tables on a phone-width window ──────────────────────────
+// ── the tables on a phone-width window ──────────────────────────────────────
 
 const PHONE = { width: 390, height: 844 };
 
-test("on a 390 px window the Tools tab is no wider than the window", TIMEOUT, async t => {
-  const { page } = await toolsTab(t, { viewport: PHONE });
-  const { scroll, client } = await page.evaluate(() => ({
-    scroll: document.documentElement.scrollWidth,
-    client: document.documentElement.clientWidth }));
-  assert.ok(scroll <= client, `the document is ${scroll} px wide in a ${client} px window`);
-});
+// Each state by the tab it is on, what brings it up there, and the tables it is about,
+// by their tbodies' ids.
+for (const [state, tab, tbodies, show] of [
+  ["the Approvals tab", "#tab-approvals", ["#leases"]],
+  ["the Approvals tab with a lease group opened", "#tab-approvals", ["#leases"],
+   async ({ page, helpers }) => {
+     await page.click("#leases button.group-toggle");
+     await helpers.settle();
+     // The closed group's table is wider than the window too, so the width alone would
+     // not say the group opened. backend.js's group holds two leases.
+     assert.equal(await page.locator("#leases tr.lease-member:visible").count(), 2);
+   }],
+  ["the Audit tab", "#tab-audit", ["#audit"]],
+  // The switch to every event waits on a zero-delay timer, and the clock is frozen.
+  ["the Audit tab showing every event", "#tab-audit", ["#audit-events"],
+   async ({ page, helpers }) => { await page.check("#audit-every"); await helpers.clock(1); }],
+  ["the Egress policy tab", "#tab-policy", ["#rules"]],
+  ["the Tools tab", "#tab-tools", ["#servers", "#toolrules", "#toolpins"]],
+]) {
+  test(`on a 390 px window ${state} is no wider than the window`, TIMEOUT, async t => {
+    const { page, helpers } = await openTab(t, tab, { viewport: PHONE });
+    if (show) {
+      await show({ page, helpers });
+      await helpers.settle();
+    }
+    const { scroll, client, tables } = await page.evaluate(ids => ({
+      scroll: document.documentElement.scrollWidth,
+      client: document.documentElement.clientWidth,
+      tables: ids.map(id => ({
+        id, width: document.querySelector(id).closest("table").getBoundingClientRect().width,
+      })) }), tbodies);
+    // A hidden table is 0 px wide, and one that fits would pass with no box round it.
+    assert.deepEqual(tables.filter(table => table.width <= client), [],
+                     `a table this is about is hidden or fits the ${client} px window`);
+    assert.ok(scroll <= client, `the document is ${scroll} px wide in a ${client} px window`);
+  });
+}
 
-// Each table by its tbody's id, with the buttons backend.js's fixture gives it: per
-// server edit, disable or enable, and revoke; per rule its two moves and revoke, and on
-// the ask rule run first; per pin revoke.
-for (const [tbody, buttons] of [["#servers", 6], ["#toolrules", 7], ["#toolpins", 2]]) {
+// Each table by its tab and its tbody's id, with the buttons of `selector` backend.js's
+// fixture gives it: on the one lease outside a group, revoke; on the operator rule edit
+// and revoke, the seed rule having none; per server edit, disable or enable, and revoke;
+// per tool rule its two moves and revoke, and on the ask rule run first; per pin revoke.
+// The leases' group toggle is left out: it is in the first column, in the window until
+// the table scrolls.
+for (const [tab, tbody, buttons, selector = "button"] of [
+  ["#tab-approvals", "#leases", 1, "button.revoke"],
+  ["#tab-policy", "#rules", 2],
+  ["#tab-tools", "#servers", 6],
+  ["#tab-tools", "#toolrules", 7],
+  ["#tab-tools", "#toolpins", 2],
+]) {
   test(`on a 390 px window a sideways wheel over the table holding ${tbody} brings `
-       + "each of its buttons into the window", TIMEOUT, async t => {
-    const { page } = await toolsTab(t, { viewport: PHONE });
+       + `each ${selector} in it into the window`, TIMEOUT, async t => {
+    const { page } = await openTab(t, tab, { viewport: PHONE });
     const table = page.locator(`table:has(> ${tbody})`);
     // Whether each button with a box lies inside the window, its scrollbar left out. A
     // button with no box is hidden: nobody can reach it, so nobody is asked to.
-    const inside = () => table.evaluate(el => {
+    const inside = () => table.evaluate((el, wanted) => {
       const width = document.documentElement.clientWidth;
       const height = document.documentElement.clientHeight;
-      return [...el.querySelectorAll("tbody button")]
+      return [...el.querySelectorAll(`tbody ${wanted}`)]
         .filter(b => b.getClientRects().length)
         .map(b => {
           const r = b.getBoundingClientRect();
           return { text: b.textContent, inside: r.left >= 0 && r.right <= width
                                                 && r.top >= 0 && r.bottom <= height };
         });
-    });
+    }, selector);
     assert.equal((await inside()).length, buttons);
     // The page scrolled down until the table is on screen, as a person would, and the
     // pointer on its visible left part: over a table below the fold, or at a centre

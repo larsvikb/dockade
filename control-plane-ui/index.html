@@ -488,11 +488,13 @@
          tick, which is exactly the continuous-timer reading `#pending-live` exists to
          avoid. -->
     <h2>Live leases <span class="note" id="leasecount"></span></h2>
-    <table id="leases-table" hidden>
-      <thead><tr><th>host</th><th>client class</th><th>expires in</th>
-        <th>granted by</th><th></th></tr></thead>
-      <tbody id="leases"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table id="leases-table" hidden>
+        <thead><tr><th>host</th><th>client class</th><th>expires in</th>
+          <th>granted by</th><th></th></tr></thead>
+        <tbody id="leases"></tbody>
+      </table>
+    </div>
     <div class="empty" id="leases-empty" hidden></div>
 
     <!-- The live tool grants: allowed asks whose grant is still claimable or whose
@@ -574,20 +576,24 @@
          the case that matters is the one where nobody suspects anything — so the
          distinction has to arrive before the rows, not be discovered among them. -->
     <div class="empty" id="audit-outage" hidden></div>
-    <table id="audit-grouped-table">
-      <thead><tr><th>time</th><th>kind</th><th>target</th><th>who</th>
-        <th>detail</th></tr></thead>
-      <tbody id="audit"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table id="audit-grouped-table">
+        <thead><tr><th>time</th><th>kind</th><th>target</th><th>who</th>
+          <th>detail</th></tr></thead>
+        <tbody id="audit"></tbody>
+      </table>
+    </div>
     <!-- The record: one row per decision. Carries `request` — the method and URL, or
          an unusual tunnel port, then the approval id where the row has one — which is
          the whole reason to leave the folded view, and the field the glance
          deliberately drops as unbounded. -->
-    <table id="audit-events-table" hidden>
-      <thead><tr><th>time</th><th>kind</th><th>target</th><th>who</th>
-        <th>request</th><th>detail</th></tr></thead>
-      <tbody id="audit-events"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table id="audit-events-table" hidden>
+        <thead><tr><th>time</th><th>kind</th><th>target</th><th>who</th>
+          <th>request</th><th>detail</th></tr></thead>
+        <tbody id="audit-events"></tbody>
+      </table>
+    </div>
     <!-- Paging, for the record view only. The glance cannot page (a fold is defined
          relative to its window) and says so with the coverage line instead. -->
     <div class="pager" id="audit-pager" hidden>
@@ -663,11 +669,13 @@
          sighted operator sees it appear, and without this nobody else would. Polite,
          not assertive — it must not interrupt the field being typed into. -->
     <div class="empty" id="rule-preview" aria-live="polite" hidden></div>
-    <table>
-      <thead><tr><th>action</th><th>pattern</th><th>matches</th><th>for</th>
-        <th>source</th><th>added</th><th></th></tr></thead>
-      <tbody id="rules"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>action</th><th>pattern</th><th>matches</th><th>for</th>
+          <th>source</th><th>added</th><th></th></tr></thead>
+        <tbody id="rules"></tbody>
+      </table>
+    </div>
     <!-- Same job as `audit-empty`, and needed more here. This poll failing used to be
          swallowed outright, so the table went on showing rules that might no longer be
          in force — and an operator reads it to see what already stands before deciding

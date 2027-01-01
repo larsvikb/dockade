@@ -158,10 +158,11 @@ export function planHeading(plan) {
 // plan the ordinary case; the operator can move a task on with no plan, or past a
 // superseded one, and then nobody will hand one in. A refined task whose revision is
 // past the one its plan was written against was written to since: a spec edit, or a
-// move away and back, which changes no spec but moves the revision all the same.
-// Approving approves it as it now is, with that plan, or for a plan approved before,
-// which only a reopen opens, reopening opens it so; said only there, since every
-// approved task's revision passes its plan's.
+// move away and back, which changes no spec but moves the revision all the same. Or a
+// restore raised it, the replaced store having held other content at that revision or a
+// later one (`backup._keep_revisions_moving`). Approving approves it as it now is, with
+// that plan, or for a plan approved before, which only a reopen opens, reopening opens
+// it so; said only there, since every approved task's revision passes its plan's.
 export function planNotice(plan, task) {
   if (!task || typeof task !== "object") return null;
   const proposed = task.state === "proposed";

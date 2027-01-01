@@ -329,6 +329,10 @@ class RestoreTests(_Stores):
             data[at] = 0xFF
         self.assert_refused(bytes(data), "REFUSED")
 
+    def test_a_backup_with_damaged_schema_text_is_refused(self):
+        self.assert_refused(self.backup.replace(b"NOT NULL", b"NOT \xceULL"),
+                            "not a readable SQLite database")
+
     def test_a_store_it_cannot_replace_is_left_as_it_was(self):
         with mock.patch.object(backup.os, "replace", side_effect=PermissionError("sticky")):
             self.assert_refused(self.backup, "could not replace")
@@ -374,8 +378,20 @@ class RestoreTests(_Stores):
     def test_a_broken_store_does_not_stop_its_restore(self):
         with open(self.live, "wb") as f:
             f.write(b"garbage where a store was" * 100)
-        self.assertIn("could not read the current store's id counters",
-                      self.restore(self.backup))
+        said = self.restore(self.backup)
+        self.assertIn("could not read the current store's id counters", said)
+        self.assertIn("could not read the current store's task revisions", said)
+        self.assertEqual(reg.reads.list_tasks("widgets")["total"], 2)
+
+    def test_damaged_schema_text_does_not_stop_its_restore(self):
+        # SQLite's error quotes the text, and sqlite3 cannot decode the quote.
+        self.write(self.live, _read(self.live).replace(b"NOT NULL", b"NOT \xceULL"))
+        with contextlib.closing(sqlite3.connect(self.live)) as conn, \
+                self.assertRaises(UnicodeDecodeError):
+            conn.execute("SELECT id FROM tasks")
+        said = self.restore(self.backup)
+        self.assertIn("could not read the current store's id counters", said)
+        self.assertIn("could not read the current store's task revisions", said)
         self.assertEqual(reg.reads.list_tasks("widgets")["total"], 2)
 
     def test_a_copy_of_a_wal_store_leaves_no_sidecar_behind(self):
@@ -405,6 +421,119 @@ class RestoreTests(_Stores):
         reg.taskdb.DB_PATH = self.live
         self.restore(ahead)
         self.assertEqual(self.next_ids()[0], 9)
+
+    def test_an_unreadable_tasks_table_still_gives_up_the_id_counters(self):
+        self.fill("more", 4)
+        with contextlib.closing(sqlite3.connect(self.live)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            page = conn.execute("PRAGMA page_size").fetchone()[0]
+            root = conn.execute(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'tasks'").fetchone()[0]
+        # Damaged, not dropped: dropping the table would take its counter along.
+        with open(self.live, "r+b") as f:
+            f.seek((root - 1) * page)
+            f.write(b"\xff" * page)
+        said = self.restore(self.backup)
+        self.assertIn("could not read the current store's task revisions", said)
+        self.assertNotIn("id counters", said)
+        self.assertEqual(self.next_ids()[0], 6)
+
+    def revise(self, task: int, body: str) -> dict:
+        op.edit(task, reg.reads.get_task(task)["revision"], body=body)
+        return reg.reads.get_task(task)
+
+    def test_a_revision_read_before_a_restore_names_nothing_after_it(self):
+        self.use("old")
+        read = self.revise(1, "Read before the restore.")
+        self.assertEqual(read["revision"], 2)
+        self.restore(self.backup)
+        # The edit that takes the backup's revision 1 to the one read, were it kept.
+        now = self.revise(1, "Written after the restore.")
+        with self.assertRaises(reg.tasks.Stale):
+            op.edit(1, read["revision"], body="Based on what was read.")
+        self.assertEqual(
+            reg.reads.get_task(1, read["revision"], read["notes_mark"]), now)
+
+    def test_only_a_task_written_since_the_backup_is_raised(self):
+        self.use("old")
+        written, untouched = (reg.reads.get_task(n)["updated_at"] for n in (1, 2))
+        self.revise(1, "Second.")
+        self.revise(1, "Third.")
+        with contextlib.closing(sqlite3.connect(reg.taskdb.DB_PATH)) as conn, conn:
+            conn.execute("UPDATE tasks SET updated_at = 50.0 WHERE id = 1")
+        self.assertNotIn("could not read", self.restore(self.backup))
+        self.assertEqual([(t["revision"], t["body"], t["updated_at"])
+                          for t in map(reg.reads.get_task, (1, 2))],
+                         [(4, "Body 0", written), (1, "Body 1", untouched)])
+
+    def stamp(self, path: str, revision: int, updated_at: float) -> None:
+        """Task 1 in the store at ``path`` as some write left it, at a time of its own."""
+        with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute("UPDATE tasks SET revision = ?, updated_at = ? WHERE id = 1",
+                         (revision, updated_at))
+
+    def restored_revision(self, backup_at: tuple[int, float],
+                          live_at: tuple[int, float]) -> int:
+        self.stamp(self.use("old"), *backup_at)
+        data = self.snapshot()
+        self.stamp(self.use("live"), *live_at)
+        self.restore(data)
+        return reg.reads.get_task(1)["revision"]
+
+    def test_an_equal_revision_from_another_write_is_raised(self):
+        for live_time in (50.0, 200.0):
+            with self.subTest(live_time=live_time):
+                self.assertEqual(self.restored_revision((4, 100.0), (4, live_time)), 5)
+
+    def test_a_backup_at_a_higher_revision_keeps_it(self):
+        # Two ahead: one ahead is where raising it would put it too.
+        self.assertEqual(self.restored_revision((6, 100.0), (4, 50.0)), 6)
+
+    def damage(self, column: str, value: str) -> None:
+        """A live store of two tasks past the backup's, task 1's ``column`` holding the
+        SQL ``value`` as a damaged page can: whatever the schema, which is put back,
+        declares of it."""
+        path = self.use("live")
+        for statements in (
+                "UPDATE sqlite_master SET sql = replace(sql, ' NOT NULL', ' /*NN*/') "
+                "WHERE name = 'tasks';",
+                f"UPDATE tasks SET revision = id * id; UPDATE tasks SET {column} = {value} "  # noqa: S608 (the tests' own literals)
+                "WHERE id = 1;",
+                "UPDATE sqlite_master SET sql = replace(sql, ' /*NN*/', ' NOT NULL') "
+                "WHERE name = 'tasks';"):
+            # A connection each: one keeps the schema it opened with.
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                conn.executescript("PRAGMA writable_schema = ON; " + statements)
+
+    def revisions(self) -> list[int]:
+        return [reg.reads.get_task(n)["revision"] for n in (1, 2)]
+
+    def test_a_damaged_revision_is_passed_over_and_said(self):
+        for value in ("NULL", "'text'", "CAST(x'ff' AS TEXT)", "x'00'", "2.5", "-1", "0",
+                      str(2**31), str(2**63 - 1)):
+            with self.subTest(value=value):
+                shutil.rmtree(os.path.dirname(self.live))
+                self.use("live")
+                self.fill("gadgets", 2)
+                self.damage("revision", value)
+                said = self.restore(self.backup)
+                self.assertIn("could not read the revision of 1 of the current store's "
+                              "2 tasks", said)
+                self.assertNotIn("task revisions", said)
+                self.assertEqual(self.revisions(), [1, 5])
+
+    def test_the_highest_revision_taken_for_one_is_raised(self):
+        self.assertEqual(self.restored_revision((1, 100.0), (2**31 - 1, 50.0)), 2**31)
+
+    def test_a_damaged_time_counts_as_another_write(self):
+        for value in ("NULL", "'text'", "CAST(x'ff' AS TEXT)"):
+            with self.subTest(value=value):
+                shutil.rmtree(os.path.dirname(self.live))
+                self.use("live")
+                self.fill("gadgets", 2)
+                self.damage("updated_at", value)
+                self.assertNotIn("could not read", self.restore(self.backup))
+                self.assertEqual(self.revisions(), [2, 5])
 
 
 from test_sqlite_transaction_control import under_the_announced_default  # noqa: E402 (beside its one user)

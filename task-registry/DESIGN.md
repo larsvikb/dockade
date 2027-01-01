@@ -431,7 +431,11 @@ one-way: an image from before it refuses the migrated store, so going back takes
 image and a restore of a backup from before the step. Ids carry on from
 the store it replaces wherever that one had gone further, so an id a session or the
 gateway's audit holds never comes to name another task or plan
-(`backup._keep_ids_moving`).
+(`backup._keep_ids_moving`). A restored task the replaced store had taken
+further, or to the same revision by another write, comes back one revision past it, so
+neither a write nor a conditional read naming a revision from before the restore can
+match other content (`backup._keep_revisions_moving`). That covers a task the replaced
+store still holds with a readable revision; any other keeps the backup's.
 
 **Every backup writes a markdown export beside the `.db`,** per repo and state: each
 task's fields, body, claim, plans and notes. For reading without the server, and

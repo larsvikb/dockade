@@ -39,6 +39,14 @@ COUNTED = ("repos", "tasks", "notes")
 #: the same.
 SIDECAR_LEFT = 3
 
+#: A revision in the replaced store from here on is damage: it counts writes, from 1.
+#: Far below where one more would overflow SQLite, or lose precision in the tasks page.
+REVISION_LIMIT = 2**31
+
+#: What reading a damaged store or backup raises. The second is sqlite3 failing to
+#: decode its own error message, when that quotes damaged schema text.
+UNREADABLE = (sqlite3.DatabaseError, UnicodeDecodeError)
+
 
 def say(text: str) -> None:
     # stdout carries the store's bytes, so every line for a human goes to stderr.
@@ -100,7 +108,7 @@ def restore(inp: BinaryIO) -> None:
             conn.execute("PRAGMA journal_mode=DELETE")
         finally:
             conn.close()
-    except sqlite3.DatabaseError as e:
+    except UNREADABLE as e:
         reject(f"not a readable SQLite database ({e})")
     if integrity != "ok":
         reject(f"integrity_check says {integrity!r}")
@@ -119,6 +127,7 @@ def restore(inp: BinaryIO) -> None:
                f"{', '.join(f'v{v}' for v in taskdb.OPENS if v)} only")
 
     _keep_ids_moving(dst, tmp)
+    _keep_revisions_moving(dst, tmp)
     _, counts = _describe(tmp)
     try:
         os.replace(tmp, dst)
@@ -154,7 +163,7 @@ def _keep_ids_moving(dst: str, incoming: str) -> None:
             counters = old.execute("SELECT name, seq FROM sqlite_sequence").fetchall()
         finally:
             old.close()
-    except sqlite3.DatabaseError as e:
+    except UNREADABLE as e:
         # The store being replaced may be the broken one this restore is for.
         say(f"restore-tasks: could not read the current store's id counters ({e}); "
             f"ids continue from the backup's")
@@ -169,6 +178,52 @@ def _keep_ids_moving(dst: str, incoming: str) -> None:
                 if not updated:
                     conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)",
                                  (name, seq))
+    finally:
+        conn.close()
+
+
+def _keep_revisions_moving(dst: str, incoming: str) -> None:
+    """Take a task in the incoming store one revision past the replaced one's where a
+    reader may have seen other content there: the replaced store went further, or
+    reached the same revision by another write. ``tasks.update`` writes ``updated_at``
+    with every revision, so the two equal are the same write. A revision read before
+    the restore then never names what is written after it. Every other task keeps its
+    own: raising them all would part every refined task from the revision its plan was
+    written against. That holds for the tasks the replaced store still has and gives a
+    readable revision for; any other keeps the backup's. Apart from
+    ``_keep_ids_moving``, so a store whose tasks cannot be read still gives up its
+    counters."""
+    if not os.path.exists(dst):
+        return
+    try:
+        old = sqlite3.connect(dst, autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL)
+        try:
+            # SQLite reads a damaged row without an error, its values of any type, NULL
+            # in a NOT NULL column among them; text that is not UTF-8 would fail the
+            # whole read here.
+            rows = old.execute(
+                "SELECT id, CASE typeof(revision) WHEN 'integer' THEN revision END, "
+                "CASE typeof(updated_at) WHEN 'real' THEN updated_at END "
+                "FROM tasks").fetchall()
+        finally:
+            old.close()
+    except UNREADABLE as e:
+        say(f"restore-tasks: could not read the current store's task revisions ({e}); "
+            f"revisions continue from the backup's")
+        return
+    seen = [row for row in rows if row[1] is not None and 0 < row[1] < REVISION_LIMIT]
+    if len(seen) < len(rows):
+        say(f"restore-tasks: could not read the revision of {len(rows) - len(seen)} of "
+            f"the current store's {len(rows)} tasks; theirs continue from the backup's")
+    conn = sqlite3.connect(incoming, autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL)
+    try:
+        with conn:
+            for task, revision, updated_at in seen:
+                # IS NOT: a time that could not be read is NULL, and counts as another.
+                conn.execute(
+                    "UPDATE tasks SET revision = ? WHERE id = ? "
+                    "AND (revision < ? OR (revision = ? AND updated_at IS NOT ?))",
+                    (revision + 1, task, revision, revision, updated_at))
     finally:
         conn.close()
 

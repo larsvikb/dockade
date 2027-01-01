@@ -1026,10 +1026,11 @@ check-refusals: ## Build the service images and assert each refuses to start on 
 # directory not yet made and `make -n` stays a dry run. So `mcp-up` makes it too.
 secrets-perm-check: secrets-dir git-secrets-dir
 	@# Any group or other bit, one -perm test each: GNU find's shorthand, -perm /077, is
-	# not POSIX, and a find that refuses the test must not pass for a clean mode.
+	# not POSIX, and a find that refuses the test must not pass for a clean mode. -H, as
+	# a link's own mode says nothing about the file it points at.
 	warn_mode() {
 	  local found
-	  if ! found="$$(find "$$1" -maxdepth 0 \( -perm -040 -o -perm -020 -o -perm -010 \
+	  if ! found="$$(find -H "$$1" -maxdepth 0 \( -perm -040 -o -perm -020 -o -perm -010 \
 	      -o -perm -004 -o -perm -002 -o -perm -001 \))"; then
 	    echo "WARNING: the mode of $$1 was not checked — find failed on it."
 	  elif [ -n "$$found" ]; then

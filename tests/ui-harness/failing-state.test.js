@@ -756,6 +756,9 @@ for (const list of [DECISIONS, POLICY, LIVE_LEASES, REPO_RULES_LIST, PUSH_RULES_
 // The tool rules are read on load and after the page's own writes, of which a revoke
 // asks no confirm (mcp.js's click handler); the fake answers it ok and changes nothing.
 const revokeToolRule = page => page.locator("#toolrules button.revoke").first().click();
+// The labels over the tool picker's groups.
+const toolGroups = page => page.locator("#toolrule-tool optgroup")
+  .evaluateAll(els => els.map(el => el.label));
 
 test("the tool rules whose first read fails read as not loaded, with no rows", TIMEOUT,
      async t => {
@@ -766,6 +769,15 @@ test("the tool rules whose first read fails read as not loaded, with no rows", T
   assert.deepEqual(answers(TOOL_RULES.read), [503]);
   assert.deepEqual(await listState(page, TOOL_RULES),
                    { status: { text: TOOL_RULES.cold, warn: true }, rows: 0 });
+  // Nor does the form claim what the rules would have said: "denied", or "none".
+  const text = id => page.locator(`#${id}`).textContent();
+  assert.equal(await text("toolrulecount"), "");
+  assert.equal(await text("toolrule-note"),
+               "The tool rules have not loaded, so which of the tools mcp-github exposes "
+               + "have a rule is unknown. The gateway says: ok");
+  assert.match(await text("toolrule-preview"),
+               /^The tool rules have not loaded, so whether get_me on mcp-github already /);
+  assert.deepEqual(await toolGroups(page), ["rules not loaded"]);
 });
 
 test("the tool rules whose re-read after a revoke fails read stale and keep their rows, "
@@ -774,6 +786,7 @@ test("the tool rules whose re-read after a revoke fails read stale and keep thei
   await show("tools");
   assert.deepEqual(await listState(page, TOOL_RULES),
                    { status: null, rows: TOOL_RULES.rows });
+  assert.deepEqual(await toolGroups(page), ["no rule yet — denied", "already ruled"]);
 
   failingReads.add(TOOL_RULES.read);
   await act(() => revokeToolRule(page));

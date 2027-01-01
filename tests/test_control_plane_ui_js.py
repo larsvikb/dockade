@@ -359,7 +359,7 @@ const owner = {
              "serverExpected",
              "toolChoices", "toolRulePreview", "toolEditPreview", "toolRevokePreview",
              "pinText", "pinState", "pinReach", "pinExpiry", "pinLapsesDue",
-             "toolArgsChanged", "toolPick", "toolPreviewShown", "toolRulesShown",
+             "toolArgsChanged", "toolExposed", "toolPick", "toolPreviewShown", "toolRulesShown",
              "runFirstState", "runFirstPreview"],
   "policy-export.js": ["exportFileName"],
   "leases.js": ["leaseLabel", "leaseRemaining", "leaseCountdown", "leaseDomain",
@@ -507,6 +507,13 @@ console.log(JSON.stringify({
       many_omitted: m.toolChoices("mcp-many", inventory, rules),
       unreported: m.toolChoices("mcp-new", inventory, rules),
       none_picked: m.toolChoices("", inventory, rules),
+      // Rules null: not loaded, which is not the same as none.
+      unloaded: m.toolChoices("mcp-github", inventory, null).note,
+      no_rules: m.toolChoices("mcp-github", inventory, []).note,
+      unloaded_quiet: m.toolChoices("mcp-quiet", inventory, null).note,
+      previews: Object.fromEntries(["deny", "ask", "allow"].map(a => [a, {
+        unloaded: m.toolRulePreview("mcp-github", "issue_write", a, null),
+        no_rules: m.toolRulePreview("mcp-github", "issue_write", a, []) }])),
       // A rule on a server nobody has enumerated must NOT be reported absent: the
       // server has not said it lacks the tool, nobody has been able to ask.
       absent_while_cold: m.toolChoices("mcp-cold", inventory,
@@ -553,6 +560,7 @@ console.log(JSON.stringify({
       only_server: ids(m.toolRulesShown(rules.slice(0, 2), "mcp-acme")),
       one_only: ids(m.toolRulesShown(rules.slice(2), "mcp-widgets")),
       none_loaded: ids(m.toolRulesShown([], "mcp-acme")),
+      not_loaded: ids(m.toolRulesShown(null, "mcp-acme")),
       status_elsewhere: m.toolRulesStatus(0, false, true, "mcp-gone", 3),
       status_nowhere: m.toolRulesStatus(0, false, true, "mcp-acme", 0),
       status_waiting: m.toolRulesStatus(0, false, true, "", 3),
@@ -565,7 +573,7 @@ console.log(JSON.stringify({
   })(),
   // The tool picker's value folded through renders the way `renderToolPicker` draws
   // them: each event re-renders, the server select keeps its value while it is offered
-  // and otherwise falls to the first server, and the rules read as [] until they load.
+  // and otherwise falls to the first server, and the rules are null until they load.
   // The harness's mcp-github (get_me allowed, create_pull_request on ask, list_commits
   // and list_issues unruled) plus mcp-other, which has ruled list_commits.
   toolpick: (() => {
@@ -584,7 +592,7 @@ console.log(JSON.stringify({
     ];
     const rule = (id, server, tool) => ({ id, server, tool, action: "deny" });
     const fold = events => {
-      const s = { servers: [], server: "", inventory: {}, rules: [], rulesKnown: false,
+      const s = { servers: [], server: "", inventory: {}, rules: null, rulesKnown: false,
                   tool: "", origin: "provisional" };
       for (const [kind, arg] of events) {
         if (kind === "servers") s.servers = arg;
@@ -2166,6 +2174,39 @@ class PageScriptTests(unittest.TestCase):
         github = self.probe["toolpolicy"]["github"]
         self.assertEqual(github["absent"], ["ghost"])
         self.assertIn("ghost", github["note"])
+        self.assertIn("1 rule below names a tool mcp-quiet did not offer: issue_read.",
+                      self.probe["toolpolicy"]["quiet"]["note"])
+
+    def test_a_ruled_tool_missing_from_a_cut_list_is_not_called_absent(self):
+        # mcp-github left a tool out of its list, and it may be the ruled one: an
+        # operator told the server did not offer it could revoke a working rule.
+        note = self.probe["toolpolicy"]["github"]["note"]
+        self.assertIn("1 rule below names a tool that is not in this list, which is "
+                      "incomplete, so whether mcp-github offers it is unknown: ghost.",
+                      note)
+        self.assertNotIn("did not offer", note)
+
+    def test_the_note_does_not_call_a_tool_denied_before_the_rules_load(self):
+        tp = self.probe["toolpolicy"]
+        self.assertIn("The tool rules have not loaded, so which of the tools mcp-github "
+                      "exposes have a rule is unknown.", tp["unloaded"])
+        self.assertNotIn("denied", tp["unloaded"])
+        self.assertIn("2 of the 2 tools mcp-github exposes have no rule, so they are "
+                      "denied.", tp["no_rules"])
+        # True whatever the rules say, so it stands.
+        self.assertEqual(tp["unloaded_quiet"], "mcp-quiet answered, and offers no tools.")
+
+    def test_the_preview_says_a_rule_may_exist_before_the_rules_load(self):
+        for action, got in self.probe["toolpolicy"]["previews"].items():
+            with self.subTest(action=action):
+                plain = got["no_rules"]
+                self.assertNotIn("unknown", plain["text"])
+                self.assertIn("issue_write on mcp-github", plain["text"])
+                # Only the text differs: the button and the warning do not.
+                self.assertEqual(got["unloaded"], {**plain, "text": (
+                    "The tool rules have not loaded, so whether issue_write on "
+                    "mcp-github already has a rule is unknown. If it has one, nothing "
+                    f"added here replaces it. If it has none: {plain['text']}")})
 
     def test_never_enumerated_is_not_the_same_as_exposing_nothing(self):
         """Two empty tool lists that mean opposite things. `inventory.py` takes
@@ -2400,6 +2441,7 @@ class PageScriptTests(unittest.TestCase):
             "only_server": {"ids": [7, 3], "total": 2, "label": "· 2 rules"},
             "one_only": {"ids": [5], "total": 1, "label": "· 1 rule"},
             "none_loaded": {"ids": [], "total": 0, "label": "· none"},
+            "not_loaded": {"ids": [], "total": 0, "label": ""},
         }
         for key, want in expected.items():
             with self.subTest(case=key):
@@ -4396,6 +4438,15 @@ console.log(JSON.stringify({
   inherited: m.toolArgsChanged(entry, "constructor"),
   no_map: m.toolArgsChanged({ tools: ["issue_read"] }, "issue_read"),
   no_entry: m.toolArgsChanged(undefined, "issue_read"),
+  exposed: {
+    no_entry: m.toolExposed(undefined, "get_me"),
+    never_enumerated: m.toolExposed({ ...entry, enumerated: false }, "get_me"),
+    listed: m.toolExposed(entry, "get_me"),
+    listed_changed: m.toolExposed(entry, "issue_read"),
+    unlisted: m.toolExposed(entry, "late"),
+    unlisted_cut: m.toolExposed({ ...entry, unnameable: 1 }, "late"),
+    listed_cut: m.toolExposed({ ...entry, unnameable: 1 }, "get_me"),
+  },
   ruled: choices.ruled,
   unruled: choices.unruled,
   note: choices.note,
@@ -4449,12 +4500,17 @@ class ToolArgsChangedTests(unittest.TestCase):
                       "started", note)
         self.assertNotIn("issue_write changed", note)
 
+    def test_the_exposed_cell_says_no_only_of_a_complete_list(self):
+        self.assertEqual(self.probe["exposed"], {
+            "no_entry": "unknown", "never_enumerated": "unknown",
+            "listed": "yes", "listed_changed": f"yes — {self.probe['changed']}",
+            "unlisted": "no", "unlisted_cut": "unknown", "listed_cut": "yes"})
+
     def test_the_rules_table_and_the_picker_both_show_it(self):
         src = MCP_JS.read_text()
         rows = _fn_body(src, "renderToolRules()", "")
         picker = _fn_body(src, "renderToolPicker()", "")
-        self.assertIn("const reshaped = toolArgsChanged(entry, row.tool);", rows)
-        self.assertIn(": reshaped ? `yes — ${reshaped}` : \"yes\"", rows)
+        self.assertIn('cell(toolExposed(inventory[row.server], row.tool), "ts");', rows)
         self.assertIn("+ `${item.argsChanged ? `, ${item.argsChanged}` : \"\"}`", picker)
 
 

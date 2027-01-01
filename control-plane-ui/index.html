@@ -878,9 +878,10 @@
       <table>
         <thead>
           <!-- `exposed` is the rule read back against the server's current surface:
-               yes, no, or unknown when nobody has been able to ask. A rule for a tool
-               that is not there decides nothing while reading exactly like one that
-               does, which is the whole reason the column is here.
+               yes, no, or unknown when nobody has been able to ask or the tool is
+               missing from a list that left some out. A rule for a tool that is not
+               there decides nothing while reading exactly like one that does, which
+               is the whole reason the column is here.
 
                No `source` column, unlike the egress table: no file seeds
                `tool_rules`, so every row in it is an operator's and the column would

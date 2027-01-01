@@ -1660,8 +1660,9 @@ spans all three components:
   durable store of the same events. It is size-rotated so a long-lived volume cannot
   fill (the proxy's `RotatingFileHandler`); the ingest follows a file across the
   rename by inode and drains rotated siblings oldest-first, so rotation does not
-  strand the un-ingested tail — and warns loudly in the one case it could, a backup
-  deleted before it was read (`_drain`).
+  strand the un-ingested tail, short of a rotation in each of two consecutive scans —
+  and warns loudly in the one other case it could, a backup deleted before it was read
+  (`_drain`).
 - **Pulling makes the ingest exactly-once for free.** The cursor lives in the same
   SQLite as the audit table, so rows and cursor advance in one transaction. Every
   push design delivers at-least-once, which imports an idempotency key, a unique

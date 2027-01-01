@@ -68,8 +68,8 @@ TOOL_AUDIT_LOG = os.environ.get("TOOL_AUDIT_LOG",
 # (`proxies/git/app.py`) and to both compose mounts, for the same reason.
 GIT_PUSH_AUDIT_LOG = os.environ.get("GIT_PUSH_AUDIT_LOG",
                                     "/var/log/git-service/audit.jsonl")
-# Seconds between drains; 0 disables ingest entirely. An idle pass is a short scan of
-# the audit dir and a stat per file (rotation, below), so frequency is nearly free —
+# Seconds between drains; 0 disables ingest entirely. An idle pass is two short scans
+# of the audit dir, a stat per file each (rotation, below), so frequency is nearly free —
 # what bounds it from ABOVE is that the UI polls /api/audit every 4s, so anything
 # under that keeps the drain out of the critical path and total event-to-screen lag
 # stays dominated by a poll the operator already lives with. Above it, this interval
@@ -515,9 +515,9 @@ def _audit_log_files(base: str) -> list[tuple[str, os.stat_result]]:
     """A stream's audit files, OLDEST CONTENT FIRST: the size-rotated siblings
     (``audit.jsonl.N``; higher N is older) followed by the active file last.
 
-    This only fixes the order to drain in; ``_drain`` follows a file by inode. A
-    sibling missing because a rotation raced this scan is skipped and reappears next
-    pass."""
+    This only fixes the order to drain in; ``_drain`` follows a file by inode. One scan
+    is not a snapshot: a rotation during it can leave out a file that still exists, so
+    ``_drain`` compares two."""
     rotated = []
     for path in glob.glob(glob.escape(base) + ".*"):
         suffix = path[len(base) + 1:]
@@ -549,7 +549,15 @@ def _drain(stream: _Stream) -> int:
     Reads only up to the LAST NEWLINE, so a line the writer is mid-append on is left
     for the next pass. Rows and the cursor advance in ONE transaction (see the module
     docstring) — do not split them."""
-    files = _audit_log_files(stream.path)
+    before, files = _audit_log_files(stream.path), _audit_log_files(stream.path)
+    # A rotation during a scan can rename a file from a name not yet looked at to one
+    # already passed, and a cursor moved past a file that was missed never returns to
+    # it. So act only on two scans that found the same files, and leave a disturbed pair
+    # to the next pass. Inodes only: the active file's size changes with every append.
+    # The gap left is a rotation in each of the two scans, with a whole file written in
+    # between; missing that file is silent unless the cursor was in it.
+    if [st.st_ino for _, st in before] != [st.st_ino for _, st in files]:
+        return 0
     if not files:
         # No file at all — the writer may not have started, or the volume is absent.
         # Raise (not swallow): _drain_stream reports it once on the transition, so
@@ -587,12 +595,6 @@ def _drain_block(conn, stream: _Stream,
         found = next((i for i, (_, st) in enumerate(files)
                       if st.st_ino == row["inode"]), None)
         if found is None:
-            # The scan is not a snapshot: a rotation during it can rename the file from
-            # a name not yet looked at to one already passed. So look again, and leave
-            # a file that turns up to the next pass. Missing it twice takes a rotation
-            # in each of two scans on end, so a whole file written in between.
-            if any(st.st_ino == row["inode"] for _, st in _audit_log_files(stream.path)):
-                return 0, None
             lost = row["inode"]
         else:
             idx, offset = found, row["offset"]

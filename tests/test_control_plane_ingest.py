@@ -35,6 +35,7 @@ import asyncio
 import atexit
 import contextlib
 import gc
+import glob
 import io
 import json
 import os
@@ -615,6 +616,89 @@ class DrainTests(IngestTestCase):
                                  ["ingested.example", "tail.example", "new.example"])
                 self.assertEqual(self.ingest_rows(), [])
                 os.remove(f"{self.path}.1")
+
+    @contextlib.contextmanager
+    def _at_stat(self, target, nth, act):
+        """Run ``act`` just before the ``nth`` stat of ``target``. Each scan stats a file
+        once, the active one last: 1 is inside a pass's first scan, 2 its second."""
+        real_stat, seen = os.stat, 0
+
+        def stat(path, *args, **kw):
+            nonlocal seen
+            if path == target:
+                seen += 1
+                if seen == nth:
+                    act()
+            return real_stat(path, *args, **kw)
+
+        with mock.patch.object(cp.ingest.os, "stat", stat):
+            yield
+        self.assertGreaterEqual(seen, nth, "the pass never reached that stat")
+
+    def test_a_rotation_during_either_scan_skips_no_file(self):
+        """The file missed is not the cursor's, so nothing would report it: the unread
+        active file, renamed to `.1` once the scan is past that name."""
+        def rotated():
+            self.rotate()
+            self.write(_line(host="new.example"))
+
+        for drained in (["drained.example"], []):
+            for nth in (1, 2):
+                with self.subTest(drained=drained, scan=nth):
+                    self._forget()
+                    for old in glob.glob(glob.escape(self.path) + "*"):
+                        os.remove(old)
+                    for host in drained:
+                        self.write(_line(host=host))
+                        cp.ingest._drain(self.stream)
+                        self.rotate()
+                    self.write(_line(host="unread.example"))
+                    with self._at_stat(self.path, nth, rotated):
+                        cp.ingest._drain(self.stream)
+                    for _ in range(4):
+                        cp.ingest._drain(self.stream)
+                    self.assertEqual(self.hosts(),
+                                     [*drained, "unread.example", "new.example"])
+                    self.assertEqual(self.ingest_rows(), [])
+
+    def test_a_half_finished_rotation_during_a_scan_skips_no_file(self):
+        """The backups renamed and the active file not yet: the second scan misses the
+        unread backup, and still ends on the same active file as the first."""
+        def backups_shifted():
+            os.replace(f"{self.path}.2", f"{self.path}.3")
+            os.replace(f"{self.path}.1", f"{self.path}.2")
+
+        self.write(_line(host="drained.example"))
+        cp.ingest._drain(self.stream)
+        self.rotate()
+        self.write(_line(host="unread.example"))
+        self.rotate()
+        self.write(_line(host="active.example"))
+        with self._at_stat(f"{self.path}.1", 2, backups_shifted):
+            cp.ingest._drain(self.stream)
+        for _ in range(4):
+            cp.ingest._drain(self.stream)
+        self.assertEqual(self.hosts(),
+                         ["drained.example", "unread.example", "active.example"])
+        self.assertEqual(self.ingest_rows(), [])
+
+    def test_a_stream_rotated_out_of_a_scan_is_not_a_missing_one(self):
+        """The only file renamed after the second scan's listing, its successor not yet
+        created: that scan is empty, and the stream must not be reported as absent."""
+        self.write(_line(host="unread.example"))
+        with self._at_stat(self.path, 2, self.rotate):
+            self.assertEqual(cp.ingest._drain(self.stream), 0)
+        cp.ingest._drain(self.stream)
+        self.assertEqual(self.hosts(), ["unread.example"])
+
+    def test_a_line_appended_between_the_scans_is_taken_by_that_pass(self):
+        """Growth is not a rotation, and the size acted on is the later scan's."""
+        self.write(_line(host="drained.example"))
+        cp.ingest._drain(self.stream)
+        line = _line(host="appended.example")
+        with self._at_stat(self.path, 2, lambda: self.write(line)):
+            self.assertEqual(cp.ingest._drain(self.stream), len(line))
+        self.assertEqual(self.hosts(), ["drained.example", "appended.example"])
 
     def test_a_first_run_reports_no_lost_file(self):
         """No cursor yet is not a lost one, and nothing consumed leaves none."""

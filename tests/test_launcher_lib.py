@@ -1253,6 +1253,11 @@ class ClaudePluginLauncherWiringTests(unittest.TestCase):
 _FAIL_REAL_DIR = (
     'eval "_real$(declare -f _sc_real_dir)"; _sc_real_dir() { '
     'if [[ "$2" == "$FAIL_DIR" ]]; then _SC_REAL_DIR=""; return 1; fi; _real_sc_real_dir "$@"; }; ')
+# After `source`: _sc_runtime_dir_reason reads $STAND_IN wherever it names $FIXED_DIR, a
+# path no test can create or relink.
+_STAND_IN_DIR = (
+    'eval "$(f="$(declare -f _sc_runtime_dir_reason)"; '
+    'printf "%s" "${f//"$FIXED_DIR"/"$STAND_IN"}")"; ')
 _WALK_HARNESS = 'set -euo pipefail; source "$1"; _sc_walk_path "$2"'
 _GUARD_HARNESS = ('set -euo pipefail; source "$1"; sc_guard_workspace "$2"; '
                   'printf "%s\\n" "$SC_WORKSPACE"')
@@ -1358,14 +1363,15 @@ class WorkspaceGuardTests(unittest.TestCase):
         self.project.mkdir(parents=True)
         (self.profile / "NTUSER.DAT").touch()
 
-    def guard(self, workspace, cwd=None, **env_over):
+    def guard(self, workspace, cwd=None, after_source="", **env_over):
         env = {k: v for k, v in os.environ.items()
                if k not in ("ALLOW_UNSAFE_WORKSPACE", "XDG_RUNTIME_DIR",
                             "DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME")}
         env.update(HOME=str(self.home))
         env.update(env_over)
         return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
-            [_BASH, "-c", _GUARD_HARNESS, "sc_guard_workspace", str(LIB),
+            [_BASH, "-c", _GUARD_HARNESS.replace('source "$1"; ', 'source "$1"; ' + after_source),
+             "sc_guard_workspace", str(LIB),
              str(workspace)], capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
 
     def assertRefused(self, proc, why):
@@ -1458,6 +1464,117 @@ class WorkspaceGuardTests(unittest.TestCase):
         proc = self.guard(scratch)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip(), str(scratch.resolve()))
+
+    def test_the_wslg_directory_is_refused(self):
+        wslg = self.root / "wslg"
+        (wslg / "runtime-dir").mkdir(parents=True)
+        for workspace in (wslg, wslg / "runtime-dir"):
+            with self.subTest(workspace=workspace):
+                self.assertRefused(
+                    self.guard(workspace, after_source=_STAND_IN_DIR,
+                               FIXED_DIR="/mnt/wslg", STAND_IN=str(wslg)),
+                    f"that is {wslg}, where host processes keep their sockets.")
+
+    def test_a_symlinked_tmp_still_allows_scratch_and_refuses_itself(self):
+        # macOS's /tmp -> /private/tmp.
+        target = self.root / "private" / "tmp"
+        scratch = target / "scratch"
+        scratch.mkdir(parents=True)
+        link = self.root / "tmp-link"
+        link.symlink_to(target)
+        stand_in = {"after_source": _STAND_IN_DIR,
+                    "FIXED_DIR": "/tmp", "STAND_IN": str(link)}  # noqa: S108 (the rule under test)
+        proc = self.guard(scratch, **stand_in)
+        self.assertAllowed(proc)
+        self.assertEqual(proc.stdout.strip(), str(scratch))
+        self.assertRefused(self.guard(target, **stand_in),
+                           f"that is {target}, where host processes keep their sockets.")
+
+    def test_a_tmp_that_cannot_be_resolved_refuses_every_workspace(self):
+        plain = self.root / "work" / "app"
+        plain.mkdir(parents=True)
+        self.assertRefused(
+            self.guard(plain, after_source=_FAIL_REAL_DIR, FAIL_DIR="/tmp"),  # noqa: S108 (the rule under test)
+            "that is , where host processes keep their sockets.")
+
+    def test_a_runtime_dir_spelling_tmp_another_way_still_allows_scratch(self):
+        scratch = Path(tempfile.mkdtemp(prefix="dockade-workspace-test-", dir="/tmp"))
+        self.addCleanup(scratch.rmdir)
+        self.assertAllowed(self.guard(scratch, XDG_RUNTIME_DIR="/tmp/"))  # noqa: S108 (the rule under test)
+
+    def _socket_warning(self, path):
+        return (f"WARNING: workspace contains a socket or FIFO ({path}) — "
+                "the sandbox agent can use it.\n")
+
+    def _find_shim(self, script):
+        """A PATH whose ``find`` runs ``script`` ahead of the real one."""
+        stub = self.root / "stub-bin"
+        stub.mkdir(exist_ok=True)
+        (stub / "find").write_text(f"#!/bin/sh\n{script}")
+        (stub / "find").chmod(0o755)
+        return f"{stub}{os.pathsep}{os.environ['PATH']}"
+
+    def test_a_socket_or_fifo_near_the_top_warns_without_refusing(self):
+        held = self.root / "work" / "app" / "one" / "two"
+        held.mkdir(parents=True)
+        plain = self.root / "work" / "app"
+        sock, fifo = plain / "db.sock", held / "pipe"
+
+        def bind():
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(sock))
+
+        for path, make in ((sock, bind), (fifo, lambda: os.mkfifo(fifo))):
+            make()
+            for env in ({}, {"ALLOW_UNSAFE_WORKSPACE": "1"}):
+                with self.subTest(path=path.name, env=env):
+                    proc = self.guard(plain, **env)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stderr, self._socket_warning(path))
+                    self.assertEqual(proc.stdout.strip(), str(plain))
+            path.unlink()
+
+    def test_several_sockets_give_one_warning_naming_one(self):
+        plain = self.root / "work" / "app"
+        plain.mkdir(parents=True)
+        fifos = [plain / name for name in ("one", "two", "three")]
+        for fifo in fifos:
+            os.mkfifo(fifo)
+        proc = self.guard(plain)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(proc.stderr, [self._socket_warning(fifo) for fifo in fifos])
+
+    def test_control_characters_in_a_socket_name_do_not_reach_the_terminal(self):
+        plain = self.root / "work" / "app"
+        plain.mkdir(parents=True)
+        os.mkfifo(plain / "caf\u00e9\x1b[2K\r\x1b]0;t\x07")
+        for locale in ("C", "C.UTF-8"):
+            with self.subTest(locale=locale):
+                proc = self.guard(plain, LC_ALL=locale)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, self._socket_warning(plain / "caf\u00e9?[2K??]0;t?"))
+
+    def test_no_socket_or_only_one_below_three_levels_gives_no_warning(self):
+        plain = self.root / "work" / "app"
+        deep = plain / "one" / "two" / "three"
+        deep.mkdir(parents=True)
+        self.assertEqual(self.guard(plain).stderr, "")
+        os.mkfifo(deep / "pipe")
+        proc = self.guard(plain)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_a_failing_socket_scan_warns_only_of_what_it_found(self):
+        plain = self.root / "work" / "app"
+        plain.mkdir(parents=True)
+        for hit, expected in (("", ""), ("/acme/s", self._socket_warning("/acme/s"))):
+            with self.subTest(hit=hit):
+                path = self._find_shim(
+                    f'[ -z "{hit}" ] || echo "{hit}"\necho "find: broken" >&2\nexit 2\n')
+                proc = self.guard(plain, PATH=path)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, expected)
+                self.assertEqual(proc.stdout.strip(), str(plain))
 
     # dockade's config home. A "holds" case is either the fixture's ~/.config, which
     # does not hold $HOME, or sits in self.root / "cfgs", apart from it, so the home

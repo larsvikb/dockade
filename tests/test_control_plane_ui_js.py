@@ -3867,8 +3867,7 @@ class PageScriptTests(unittest.TestCase):
         """The backend spends a 400 and a sentence saying which filter it refused and
         why (`_bad_filter`); this is the only place that sentence can reach the person
         who typed it. Reporting it as "could not refresh" sends them to look at the
-        control plane for something the filter bar did — and the rows below are the
-        PREVIOUS question's answer, which is the part silence gets wrong."""
+        control plane for something the filter bar did."""
         s = self.probe["saturation"]["audit_filtered_status"]
         # Verbatim, not paraphrased: the parameter and the value are the useful part.
         self.assertIn("since (5) must be before until (2)", s["refused"]["text"])
@@ -4726,6 +4725,10 @@ class AuditTableSourceTests(unittest.TestCase):
         self.assertNotIn("setHtml(", failure, "a failed poll must not touch the table")
         for call in ("renderEvents(", "renderGrouped("):
             self.assertNotIn(call, failure)
+        # The one thing that clears does nothing once this question has loaded.
+        self.assertIn("clearPreviousQuestion(events)", failure)
+        clearing = _code(_fn_body(self.src, "clearPreviousQuestion(events)", "")).strip()
+        self.assertTrue(clearing.startswith("if (auditLoaded) return;"), clearing)
 
     def test_the_render_is_inside_the_try_ahead_of_the_success_path(self):
         """A render that throws (`html` refusing a value) has to land in the catch, so
@@ -4738,7 +4741,7 @@ class AuditTableSourceTests(unittest.TestCase):
         for call in ("renderEvents(", "renderGrouped("):
             with self.subTest(call=call):
                 self.assertNotIn(call, success)
-        for name in ("auditFailed = false", "auditLoaded = true", "auditGroupedTable"):
+        for name in ("auditFailed = false", "auditLoaded = true", "showMode("):
             with self.subTest(name=name):
                 self.assertNotIn(name, attempt.split("if (!res.ok)", 1)[1])
 
@@ -6126,7 +6129,8 @@ class OvertakenAnswerSourceTests(unittest.TestCase):
 
     #: Reads without the check, each with its reason.
     EXEMPT: ClassVar[dict[str, str]] = {
-        "refreshAudit": "its reads change with the filter and the page too: task 561",
+        "refreshAudit": "two literal paths and a 400 branch do not fit ASK_TO_CHECK; the "
+                        "drop is held by failing-state.test.js's decisions tests",
     }
 
     #: From the top of the function to the check, comments and layout aside: nothing is

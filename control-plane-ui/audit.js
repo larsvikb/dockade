@@ -11,7 +11,7 @@
  */
 
 import { html, setHtml } from "./dom.js";
-import { renderListStatus } from "./list-status.js";
+import { answerOrder, renderListStatus } from "./list-status.js";
 import { shortActor } from "./provenance.js";
 import { auditStatus, AUDIT_REFUSED_FALLBACK } from "./status.js";
 import { fmtInstant, fmtStamp, tsSeconds } from "./time.js";
@@ -470,9 +470,10 @@ export function outageSummary(rows) {
 let auditEmpty, auditOutage, auditCoverage, auditQEl, auditKindEl, auditWindowEl,
     auditEveryEl, auditClearEl, auditModeNote, auditGroupedTable, auditEventsTable,
     auditPagerEl, auditOlderEl, auditNewerEl, auditPageEl;
-// Whether a successful load has EVER completed, and whether the most recent one
-// failed. Two facts rather than one, because "never loaded" and "loaded once, now
-// failing" want different sentences — see auditStatus.
+// Whether a load has succeeded for the filters and mode now chosen, and whether the
+// most recent one failed. Two facts rather than one, because "not loaded" and "loaded,
+// now failing" want different sentences — see auditStatus. A change of filter or mode
+// starts the first again (filtersChanged): the rows on screen answer another question.
 let auditLoaded = false;
 let auditFailed = false;
 // The refusal sentence from the last 400, or null. A third fact rather than a flavour
@@ -516,6 +517,11 @@ const AUDIT_FILTER_DEBOUNCE_MS = 250;
 // "previous" cursor to compute, only one already seen.
 let auditCursors = [];
 let auditPage = 0;
+// The page last drawn. It is not `auditPage` while a click's read is out or has failed,
+// and then the cursors and the buttons on screen are not about the page asked for.
+let drawnPage = 0;
+// The order of the decisions' reads, which a change of question takes a place in too.
+const askAudit = answerOrder();
 
 const readFilter = () => ({ q: auditQEl.value, kind: auditKindEl.value,
                             preset: auditWindowEl.value });
@@ -523,9 +529,49 @@ const everyEvent = () => auditEveryEl.checked;
 const auditRowCount = () =>
   document.getElementById(everyEvent() ? "audit-events" : "audit").rows.length;
 
+// The only place `auditPage` is set. It takes the next number in the order of reads and
+// uses it at once, so every read already out is overtaken: an answer about the old page
+// or filter is dropped even when it arrives before the new read's.
+function openPage(page) {
+  auditPage = page;
+  askAudit()();
+}
+
 function resetPaging() {
   auditCursors = [];
-  auditPage = 0;
+  openPage(0);
+}
+
+// One page on or back, and nothing while the page asked for is not the one drawn: a
+// click repeated after a failure would otherwise skip a page. The next good poll opens
+// the page already asked for.
+function turnPage(step) {
+  if (drawnPage !== auditPage) return;
+  openPage(auditPage + step);
+  refreshAudit();
+}
+
+const NO_LINE = { show: false, level: "none", text: "" };
+
+function showMode(events) {
+  auditGroupedTable.hidden = events;
+  auditEventsTable.hidden = !events;
+  auditModeNote.textContent = events
+    ? "· every event, newest first" : "· identical events folded";
+}
+
+// For a read that failed or was refused. With nothing loaded for the filters and mode
+// now chosen, what is on screen answers the previous ones, so it goes; rows that do
+// answer these stay. Not done as the filter changes, which would flash an empty table at
+// every keystroke.
+function clearPreviousQuestion(events) {
+  if (auditLoaded) return;
+  renderGrouped([]);
+  renderEvents([]);
+  renderOutage(NO_LINE);
+  renderCoverage(NO_LINE);
+  auditPagerEl.hidden = true;
+  showMode(events);
 }
 
 function renderGrouped(rows) {
@@ -576,6 +622,7 @@ function renderEvents(rows) {
 }
 
 export async function refreshAudit() {
+  const overtaken = askAudit();
   const f = readFilter();
   const events = everyEvent();
   const qs = auditQuery(f, {
@@ -599,16 +646,20 @@ export async function refreshAudit() {
     // best-effort list (see `_bad_filter`). Throwing it into the catch below would
     // discard the sentence and render "could not refresh", which is both wrong about
     // the cause and unactionable. `.catch` on the parse because a refusal that
-    // arrives without a readable body must still surface AS a refusal.
+    // arrives without a readable body must still surface AS a refusal. Rows from before
+    // a filter change go, since the query never ran.
     if (res.status === 400) {
       const refusal = await res.json().catch(() => null);
+      if (overtaken()) return;
       auditFailed = false;
       auditRefused = (refusal && refusal.detail) || AUDIT_REFUSED_FALLBACK;
+      clearPreviousQuestion(events);
       renderAuditStatus(auditRowCount(), filterActive(f));
       return;
     }
     if (!res.ok) throw new Error(String(res.status));
     const body = await res.json();
+    if (overtaken()) return;
     // {rows, total, filtered, next}. Tolerates a bare array from an older backend, in
     // which case `total` is undefined and coverageSummary stays silent rather than
     // guessing — and `filtered` is false, because a backend that ignored the
@@ -628,32 +679,31 @@ export async function refreshAudit() {
       return refreshAudit();
     }
     // Inside the try, and before anything below the catch: a render that throws
-    // (`html` refusing a value) is a failed refresh, which keeps the old rows and says
-    // so, rather than an unhandled rejection under rows still shown as current.
+    // (`html` refusing a value) is a failed refresh, which the catch handles and
+    // says, rather than an unhandled rejection under rows still shown as current.
     if (events) renderEvents(rows); else renderGrouped(rows);
   } catch (e) {
-    // A failed refresh leaves the previous rows in place and SAYS SO. Silently
+    if (overtaken()) return;
+    // A failed refresh leaves this question's rows in place and SAYS SO. Silently
     // swallowing this is what let the list sit indefinitely stale while the header
     // read "live" — the stream and this poll are different transports.
     auditFailed = true;
     auditRefused = null;
+    clearPreviousQuestion(events);
     renderAuditStatus(auditRowCount(), filterActive(f));
     return;
   }
   auditFailed = false;
   auditRefused = null;
   auditLoaded = true;
-  auditGroupedTable.hidden = events;
-  auditEventsTable.hidden = !events;
-  auditModeNote.textContent = events
-    ? "· every event, newest first" : "· identical events folded";
+  drawnPage = auditPage;
+  showMode(events);
 
   renderOutage(outageSummary(rows));
   // The two views answer "was there more?" differently, so only one of them speaks:
   // the glance has a coverage line because it silently truncates, the record has a
   // pager because it does not.
-  renderCoverage(events ? { show: false, level: "none", text: "" }
-                        : coverageSummary(rows, total, filtered));
+  renderCoverage(events ? NO_LINE : coverageSummary(rows, total, filtered));
   if (events) {
     // Remember the cursor that opens the NEXT page, and forget any beyond it — the
     // record can shrink under `make audit-prune`, and stale cursors would offer an
@@ -673,11 +723,13 @@ export async function refreshAudit() {
 // A filter change RESETS paging, always. Keeping the cursor would apply a position
 // derived from one query to the results of another — the rows at that cursor may not
 // match the new filter at all, so the operator would land on an arbitrary page of a
-// list they just narrowed.
+// list they just narrowed. And nothing has loaded for the new question yet, so a read of
+// it that fails must not present the old rows as its own.
 let auditFilterTimer = null;
 function filtersChanged(immediate) {
   clearTimeout(auditFilterTimer);
   resetPaging();
+  auditLoaded = false;
   auditFilterTimer = setTimeout(refreshAudit,
                                 immediate ? 0 : AUDIT_FILTER_DEBOUNCE_MS);
 }
@@ -713,12 +765,10 @@ export function mountAudit() {
   });
   auditOlderEl.addEventListener("click", () => {
     if (auditCursors[auditPage] === undefined) return;   // no next page to open
-    auditPage += 1;
-    refreshAudit();
+    turnPage(1);
   });
   auditNewerEl.addEventListener("click", () => {
     if (auditPage === 0) return;
-    auditPage -= 1;
-    refreshAudit();
+    turnPage(-1);
   });
 }

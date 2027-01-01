@@ -257,19 +257,28 @@ guard live in `time.js`; `NOTES.md` has what six locales produce.
 failed" must not render identically — and the header cannot disambiguate them, because
 `conn` reports the SSE *stream* while the decisions and policy tables are filled by a
 *separate poll* that can be failing while the stream is healthy. So each list tracks two
-facts (has a load ever succeeded; did the last one fail), keeps its rows on a failed
+facts (has a load succeeded; did the last one fail), keeps its rows on a failed
 refresh while saying they may be stale, and stays silent before the first response. The
 three-state logic is shared (`pollStatus`, in `ui-common/`) with per-view wording a test
 keeps distinct — a stale **policy** table is worse than a stale decisions one, since it
 misstates what is currently allowed before an operator decides a hold. Details in
 `audit.js` and `egress-rules.js`, the two polls.
 
+Rows are kept only while they answer the question the controls now ask. After a filter
+or mode change in the decisions view, a read that fails or is refused clears the old
+rows, with their outage line, coverage line and pager, and reads as a list not yet
+loaded (a refusal shows the backend's sentence). A failed Older or Newer click keeps the
+drawn page, since the question is the same; the next good poll opens the page asked for,
+and until then the two buttons do nothing.
+
 Two reads of one table can be out at once, a poll and the re-read after a revoke say, and
-the older can answer last. Every table but the decisions drops such an answer, success or
-failure, or a rule just revoked would come back on screen (`answerOrder`, in
+the older can answer last. Every table drops such an answer, success or failure, or a
+rule just revoked would come back on screen (`answerOrder`, in
 `ui-common/list-status.js`). It drops by order of answers, only once a later-asked read
 has been answered: keeping only the latest asked would freeze a table, with no stale
-line, whenever answers took longer than the poll interval.
+line, whenever answers took longer than the poll interval. The decisions' reads also
+change with the filter, the mode and the page, so a change of any of them counts as a
+later read already answered: what was asked before it is dropped whenever it arrives.
 
 **The frontend's own tests.** `tests/test_control_plane_ui_js.py` runs the pure helpers
 under `node` (skipped when node is absent, the way `make lint` skips a missing linter)
@@ -359,11 +368,11 @@ clock, and what Dismiss sends and shows when the acknowledgement is recorded, re
 short or refused; and each list's stale vs failed views, for the decisions, policy,
 repo rules, push rules, live leases, live repo leases, tool rules and pins: a failed
 first read, a failed refresh that keeps its rows, and the good read that clears the
-warning; an answer a later read overtook,
-dropped, for those lists but the decisions and for the servers and the inventory;
-and the decisions' outage line and
-rows: the fail-closed denial's row marked in the folded view and in the record, and the
-line counting its requests, gone on a record page that has none. For tool rules the
+warning; the decisions after a failed or refused filter or mode change and after a failed
+page turn; an answer a later read overtook, dropped, for those lists and for the servers
+and the inventory; and the decisions' outage line and rows: the fail-closed denial's
+row marked in the folded view and in the record, and the line counting its requests,
+gone on a record page that has none. For tool rules the
 good read is tested only after a failed refresh, as with nothing loaded there is no
 revoke to trigger one. The same file drives the desktop notification against a faked
 `Notification`: none for the holds the first push delivers or while the Approvals view

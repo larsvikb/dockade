@@ -417,6 +417,8 @@ embedded credentials — while the exact figure is already local and free.
 
 Per-machine settings that outlive a launch — MCP client credentials
 (`MCP_SECRETS`, or `~/.config/dockade/secrets-store` when encrypted at rest), the
+git service's per-owner tokens (`git-secrets/`, `GIT_SECRETS`, or
+`secrets-store/git/` when encrypted at rest), the
 compose files of MCP servers outside the catalogue (`mcp-local/`), and a
 folder per tier (`claude/`, `opencode/`, `agy/`) for the operator's own additions
 to it (see "Operator customization"; `claude/` also holds Claude's plugin
@@ -1251,7 +1253,8 @@ growing without anyone noticing.
 **The proxy and the compose split** (`docker-compose.yml` + `proxies/egress/`). A
 deliberate split the topology relies on: `docker-compose.yml` owns the **shared,
 long-lived infrastructure** — the egress proxy, the control plane and its UI
-frontend, the MCP gateway, the profile-gated inference service, with the MCP servers
+frontend, the MCP gateway, the profile-gated inference service and task registry
+(`tasks`, `tasks-ui`), with the MCP servers
 beside it in `mcp-servers.yml` and any outside that catalogue in projects of their own
 — and the `run-*-sandbox.sh` launchers launch the **ephemeral sandbox(es)** that attach to it (`docker run -it --rm`, one or many,
 each per-workspace with its own firewall/DNS/git wiring). Sandboxes are
@@ -2245,9 +2248,13 @@ one tar keeps rotation passphrase-free (`make secrets-set`) and avoids a lock st
 that could overwrite the store with a stale tmpfs copy; `make tasks-up` writes
 `tasks.json.age` too when a store exists. What encrypted-at-rest buys is protection
 for home-directory backups, dotfile syncs, and offline disk copies while locked; it
-does not protect against a compromise of the operator's account while unlocked (0600
-under the same uid, and the `docker` group can exec into `tool-gateway`), and on
-WSL2 Windows processes under the user can read the distro and its swap. A random
+does not protect against a compromise of the operator's account. While unlocked, the
+files are 0600 under the same uid, and the `docker` group can exec into `tool-gateway`,
+`tasks` (for `tasks.json`) and `git-service` (for `GIT_SECRETS`). A locked store only
+delays such a compromise: a process under that uid can wait for, or alter, the next
+`make secrets-unlock`, which runs `./secrets-store.sh` from the checkout (see "The
+ceiling on host-local forgery"). On WSL2, Windows processes under the user can also read
+the distro and its swap. A random
 epoch written into both tmpfs directories and carried on `tool-gateway`, `tasks` and
 `git-service` (`dockade.secrets-epoch`) lets a re-unlock leave running containers with
 the current epoch untouched while recreating stopped or stale-bound ones after a reboot
@@ -2270,9 +2277,11 @@ locked). `make up`, `make mcp-up` and
 `make tasks-up` warn on the mode of anything under `MCP_SECRETS` and the store (`secrets-perm-check`
 in the `Makefile`), each gating on `secrets-dir` first (`secrets/` at 0700 as the
 user, or an unlocked tmpfs when a store is present). Compose never does. The only
-host targets that write files in it are `make tasks-up` (the task registry's secret,
-which no one issues, made once and never overwritten), `make secrets-set`, and
-`make credential-expiry` (the non-secret `<server>.expiry` record).
+host targets that write files in it are `make secrets-unlock` (the store's MCP secrets
+decrypted, their `<server>.expiry` files and the epoch), `make tasks-up` (the task
+registry's secret, which no one issues, made once and never overwritten),
+`make secrets-set`, and `make credential-expiry` (which writes or clears the non-secret
+`<server>.expiry` record).
 
 **What the UI can say without ever seeing a value:** whether the secret *resolves*,
 per server, and its recorded expiry (valid, expired, unusable record, none recorded,

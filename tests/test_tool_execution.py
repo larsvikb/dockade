@@ -941,6 +941,19 @@ class ResumeTests(ExecutionTestCase):
                 self.assertIn("before anyone answered", text)
                 self.assertNotIn("not releasable", text)
 
+    def test_only_a_true_ok_flag_grants_a_claim(self):
+        grant = {"status": "allowed", "approval_id": DECOY_ID,
+                 "server": "mcp-github", "tool": "create_pr",
+                 "args_json": '{"title":"approved"}'}
+        for ok in (1, "true", "false"):
+            with self.subTest(ok=ok):
+                self.called.clear()
+                self.answer = {**grant, "ok": ok}
+                result = self.resume()
+                self.assertEqual(self.called, [])
+                self.assertTrue(result["isError"])
+                self.assertIn("no usable answer", self.text(result))
+
 
 class ResumeTokenTests(ExecutionTestCase):
     """The native tools take the agent's resume token and nothing else of the ask's,
@@ -3682,6 +3695,29 @@ class TaskTests(HeldTestCase):
         self.assertIsNone(self.execute.call_tasks.begin(TOKEN, CLIENT))
         self.assertIn("A human refused this request.", self.text(self.resume()))
 
+    def test_a_resume_during_a_poll_only_follows_an_allowed_true_spent_reply(self):
+        cases = (
+            ({"ok": False, "status": "denied", "detail": "not claimable (denied)",
+              "lapsed": False, "spent": True, "terminal": True, "run_first": False},
+             "A human refused this request."),
+            ({"ok": False, "status": "allowed", "detail": CLAIMED,
+              "lapsed": False, "spent": 1, "terminal": True, "run_first": False},
+             f"{CLAIMED}. This is final — {TOKEN}"),
+        )
+        for reply, expected in cases:
+            with self.subTest(status=reply["status"], spent=reply["spent"]):
+                self.held_call()
+                self.failures = [reply]
+                self.assertIsNone(self.execute.call_tasks.begin(TOKEN, CLIENT))
+                try:
+                    result = self.resume()
+                finally:
+                    self.execute.call_tasks.end(TOKEN, CLIENT)
+                self.assertTrue(result["isError"])
+                text = self.text(result)
+                self.assertIn(expected, text)
+                self.assertNotIn(self.FOLLOWED, text)
+
     def test_a_resume_of_a_closed_or_waiting_task_answers_as_ever(self):
         self.held_call()
         self.assertIn("Still waiting on a human", self.text(self.resume()))
@@ -3823,6 +3859,26 @@ class TaskTests(HeldTestCase):
         self.assertEqual(self.rows, [])
         self.poll()
         self.assertEqual(self.said(self.poll()), "opened")
+
+    def test_a_poll_only_accepts_a_true_ok_flag_as_a_grant(self):
+        grant = {"status": "allowed", "server": "mcp-github",
+                 "tool": "create_pr", "args_json": '{"id":"1a"}',
+                 "run_first": False, "result_sha256": None}
+        for ok in (1, "true", "false"):
+            with self.subTest(ok=ok):
+                self.rows.clear()
+                self.called.clear()
+                self.execute.call_tasks.clear()
+                self.held_call()
+                self.failures = [{**grant, "ok": ok}]
+                self.assertEqual(self.poll().status, "working")
+                self.assertEqual(self.called, [])
+                [row] = self.rows
+                self.assertEqual((row["status"], row["resume_token"], row["client"]),
+                                 ("transport-error", TOKEN, CLIENT))
+                self.assertIn("a reply with no verdict in it", row["reason"])
+                # Pending clears the unsettled mark for the next subtest.
+                self.assertEqual(self.poll().status, "working")
 
     # -- whose
 

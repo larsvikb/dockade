@@ -805,6 +805,8 @@ export function notifyArrivals(added, total) {
 // first is one the operator already knows about. This reaches further than the
 // screen: a faded toast is still sitting in the OS notification centre, and that
 // is exactly where a stale one would be read hours later as a live question.
+// `renderPending` calls it on the push that drops the hold, and `sweep` for a card
+// removed before that push came, which the push then cannot report as gone.
 export function closeNotice(id) {
   const note = notices.get(id);
   if (!note) return;
@@ -1800,6 +1802,7 @@ export function sweep() {
     if (shouldSweep(busy, now - entry.staleAt, entry.dwell)) {
       entry.el.remove();
       cards.delete(id);
+      closeNotice(id);
     }
   }
   emptyEl.hidden = cards.size > 0;

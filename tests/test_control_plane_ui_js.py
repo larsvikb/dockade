@@ -5482,9 +5482,9 @@ class NotificationWiringSourceTests(unittest.TestCase):
         self.assertIn("pendingAnnouncement(add, list.length)", body)
 
     def test_a_departed_hold_takes_its_notice_with_it(self):
-        # In the `gone` loop, not in the resolve handler: the operator's own click is
-        # the one departure they already know about. The two that matter are a resolve
-        # from elsewhere and the expiry that default-denied.
+        # In the `gone` loop, so on the push that drops the hold, however it left. A
+        # card removed before that push is `sweep`'s to close, which
+        # failing-state.test.js holds.
         gone = re.search(r"for \(const id of gone\) \{[\s\S]*?\n  \}", self.render)
         self.assertIsNotNone(gone, "the departure loop is gone — restructured?")
         self.assertIn("closeNotice(id)", gone.group(0))

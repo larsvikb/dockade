@@ -641,11 +641,23 @@ export function reparentLabel(task, send) {
 export const CREATE_SECOND = "a task can be closed, never removed";
 export function createLabel(draft, lost) {
   if (!draft || typeof draft !== "object") return null;
-  const where = `in ${spellHidden(String(draft.repo)).text} as ${draft.state}`;
+  const repo = draft.repo ? `in ${spellHidden(String(draft.repo)).text} ` : "";
+  const where = `${repo}as ${draft.state}`;
   return lost
     ? { main: "send anyway — may make a second task",
         second: `${where} · ${CREATE_SECOND}`, caution: true }
     : { main: `create the task ${where}`, second: CREATE_SECOND, caution: false };
+}
+
+// Why the draft's repo takes no task, or null while it is active. A repo renamed from
+// another page leaves the list as a retired one does, so the line says either.
+export function repoProblem(repo, active) {
+  if (active.includes(repo)) return null;
+  const gone = repo ? `${spellHidden(String(repo)).text} was retired or renamed. ` : "";
+  if (!active.length) {
+    return `${gone}No repo is active: add one, or bring one back, under Repos.`;
+  }
+  return `${gone}Pick ${repo ? "another" : "a"} repo.`;
 }
 
 // What a new task's title or body will be stored as: the text spelled, with its count
@@ -1446,8 +1458,9 @@ function createControls() {
 }
 
 // The form, drawn from the draft, its values set as properties; or nothing while no
-// draft is open. Under the title and body what will be stored, spelled, and under the
-// parent and blockers why they do not parse (`markCreate` fills both as it is typed).
+// draft is open. Under the title and body what will be stored, spelled, under the repo
+// why it takes no task, and under the parent and blockers why they do not parse
+// (`markCreate` fills each as the draft changes).
 function renderCreate() {
   createOpen.hidden = createDraft !== null;
   createForm.replaceChildren();
@@ -1460,6 +1473,7 @@ function renderCreate() {
       picks.appendChild(line(field, createControl(field, controls[field])));
     }
     createForm.appendChild(picks);
+    createForm.appendChild(createProblem("repo"));
     for (const field of ["title", "body"]) {
       createForm.appendChild(line(field, createControl(field, controls[field])));
       const preview = document.createElement("div");
@@ -1476,9 +1490,7 @@ function renderCreate() {
     for (const field of ["parent", "blockers"]) {
       createForm.appendChild(line(field === "blockers" ? "blocked by" : field,
                                   createControl(field, controls[field])));
-      const problem = document.createElement("div");
-      problem.dataset.createProblem = field;
-      createForm.appendChild(problem);
+      createForm.appendChild(createProblem(field));
     }
     const row = document.createElement("div");
     row.className = "moves";
@@ -1501,7 +1513,16 @@ function renderCreate() {
   markCreate();
 }
 
-// One field's control, holding the draft's value.
+// Where `markCreate` says what is wrong with a field.
+function createProblem(field) {
+  const problem = document.createElement("div");
+  problem.dataset.createProblem = field;
+  return problem;
+}
+
+// One field's control, holding the draft's value. A repo its select no longer offers
+// shows as none and stays the draft's, so the form can name it and a repo brought back
+// is selected again.
 function createControl(field, control) {
   let el;
   if (Array.isArray(control)) {
@@ -1524,15 +1545,13 @@ function createControl(field, control) {
   el.dataset.createField = field;
   el.setAttribute("aria-label", `the new task's ${field}`);
   el.value = createDraft[field];
-  // A value its select no longer offers, a repo retired since, is none, as shown.
-  if (Array.isArray(control)) createDraft[field] = el.value;
   return el;
 }
 
 // What follows the draft, redrawn in place as the operator types: what title and body
-// will be stored, why the parent or blockers do not parse, and the create, its label
-// naming the repo and state, off while it has nothing to send. Every control is off
-// while any write is out.
+// will be stored, why the repo takes no task, why the parent or blockers do not parse,
+// and the create, its label naming the repo and state, off while it has nothing to send
+// or its repo takes no task. Every control is off while any write is out.
 function markCreate() {
   if (!createForm || createDraft === null) {
     if (createOpen) createOpen.disabled = writing !== null;
@@ -1553,10 +1572,13 @@ function markCreate() {
   }
   const bad = { parent: parseParent(createDraft.parent).bad,
                 blockers: parseBlockers(createDraft.blockers).bad };
+  const noRepo = repoProblem(createDraft.repo, activeRepos());
   for (const el of createForm.querySelectorAll("[data-create-problem]")) {
     const field = el.dataset.createProblem;
     el.replaceChildren();
-    if (bad[field] !== null) {
+    if (field === "repo") {
+      if (noRepo !== null) el.appendChild(noticeLine({ text: noRepo, warn: true }));
+    } else if (bad[field] !== null) {
       el.appendChild(noticeLine({ text: field === "parent" ? parentProblem(bad[field])
         : blockersProblem(bad[field]), warn: true }));
     }
@@ -1564,7 +1586,7 @@ function markCreate() {
   const send = createForm.querySelector('button[data-write="create"]');
   if (send) {
     setLabel(send, createLabel(createDraft, lostCreate));
-    if (!createRequest(createDraft)) send.disabled = true;
+    if (!createRequest(createDraft) || noRepo !== null) send.disabled = true;
   }
 }
 

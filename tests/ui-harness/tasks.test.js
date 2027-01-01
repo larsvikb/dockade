@@ -2536,3 +2536,54 @@ test("an overtaken failed inbox read does not put up the stale line", TIMEOUT, a
   });
   assert.deepEqual(p.errors, []);
 });
+
+// ── a create draft whose repo was retired ─────────────────────────────────────
+
+test("a create draft whose repo was retired names it and is off until another is picked "
+     + "or it is brought back", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  const field = name => p.page.locator(`#create-form [data-create-field="${name}"]`);
+  const send = p.page.locator('#create-form button[data-write="create"]');
+  const shown = async () => ({
+    repo: await field("repo").inputValue(),
+    title: await field("title").inputValue(),
+    problem: await p.page.locator('#create-form [data-create-problem="repo"] > *')
+      .allTextContents(),
+    off: await send.isDisabled(),
+    label: await text(send.locator(".main")),
+  });
+  // Retire or bring back, one button, in Repos; then All tasks again.
+  const toggle = async repo => {
+    await p.click("#view-repos");
+    await p.click(`#repos button[data-repo-write="retire"][data-repo="${repo}"]`);
+    await p.click("#view-all");
+  };
+  const on = { repo: "dockade", title: "Rotate keys", problem: [], off: false,
+               label: "create the task in dockade as proposed" };
+
+  await toggle("old-repo");
+  await p.click("#create-open");
+  await field("title").fill("Rotate keys");
+  assert.deepEqual(await shown(), on);
+
+  await toggle("dockade");
+  const retired = { ...on, repo: "", off: true,
+                    problem: ["dockade was retired or renamed. Pick another repo."] };
+  assert.deepEqual(await shown(), retired);
+
+  await toggle("dockade");
+  assert.deepEqual(await shown(), on);
+
+  await toggle("dockade");
+  assert.deepEqual(await shown(), retired);
+  await field("repo").selectOption("old-repo");
+  assert.deepEqual(await shown(), { ...on, repo: "old-repo",
+                                    label: "create the task in old-repo as proposed" });
+
+  // The parent's own line still says why it does not parse.
+  await field("parent").fill("x");
+  assert.deepEqual(
+    await p.page.locator('#create-form [data-create-problem="parent"] > *').allTextContents(),
+    ['"x" is not a parent: a parent is one task id, such as #7, or nothing for none.']);
+  assert.deepEqual(p.errors, []);
+});

@@ -421,7 +421,7 @@ class EmbeddedIPv4GuardTests(unittest.TestCase):
     def test_v4_mapped_control_net_is_forbidden(self):
         for spelling in ("::ffff:172.31.0.2",      # dotted embedded form
                          "::ffff:ac1f:2",          # same address, hex form
-                         "[::ffff:172.31.0.2]",    # as it arrives in an authority
+                         "[::ffff:172.31.0.2]",    # bracketed: _unbracket's defence
                          "::172.31.0.2",           # deprecated v4-compatible
                          "64:ff9b::172.31.0.2",    # NAT64
                          "2002:ac1f:2::1"):        # 6to4

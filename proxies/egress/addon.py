@@ -224,7 +224,7 @@ AUDIT_FIELD_MAX = 8192
 # Permanent lifeline — allowed locally, BEFORE the control plane is consulted,
 # so an outage of the control plane can never sever Anthropic's API/auth lifeline.
 # Mirrors the PERMANENT block of policies/egress-allowlist.txt. Same match
-# semantics as the control plane: a leading dot matches subdomains.
+# semantics as the control plane: a leading dot matches the apex and its subdomains.
 #
 # WHICH clients get it is a separate question, answered by LIFELINE_CIDRS below.
 # This list is only the host half.
@@ -406,10 +406,13 @@ _V4_COMPAT_PREFIX = ipaddress.ip_network("::/96")
 
 def _unbracket(host: str) -> str:
     """Strip the brackets an IPv6 literal wears inside an authority or Host header
-    (``[::1]``). mitmproxy splits the port off but leaves the brackets on, and a
-    bracketed address defeats EVERY check here: ``ip_address()`` rejects the form,
-    and ``getaddrinfo()`` cannot resolve it either (verified) — so without this a
-    bracketed control-net address passes the guard entirely."""
+    (``[::1]``). Kept as defence, so the guard does not depend on mitmproxy doing it.
+    The pinned 12.3.2 takes them off an authority or an absolute-form URL it can
+    parse, but ``request.pretty_host`` returns a Host header it cannot parse as sent,
+    brackets included. A bracketed address defeats EVERY check here: ``ip_address()``
+    rejects the form, and ``getaddrinfo()`` cannot resolve it either (verified) — so
+    without this a bracketed control-net address that did arrive would pass the guard
+    entirely."""
     host = host.strip()
     if host.startswith("[") and host.endswith("]"):
         return host[1:-1]
@@ -778,7 +781,8 @@ def _setup_audit_file() -> str | None:
 
 
 def _match(host: str, pattern: str) -> bool:
-    """Leading dot matches subdomains; bare entry is an exact host match."""
+    """Leading dot matches the apex and its subdomains; bare entry is an exact host
+    match."""
     if pattern.startswith("."):
         return host == pattern[1:] or host.endswith(pattern)
     return host == pattern

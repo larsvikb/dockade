@@ -148,7 +148,8 @@ def _short_duration(seconds: float) -> str:
 
 
 def _match(host: str, pattern: str) -> bool:
-    """Leading dot matches subdomains; bare entry is an exact host match."""
+    """Leading dot matches the apex and its subdomains; bare entry is an exact host
+    match."""
     if pattern.startswith("."):
         return host == pattern[1:] or host.endswith(pattern)
     return host == pattern

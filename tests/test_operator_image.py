@@ -319,10 +319,11 @@ shift 6
 sc_operator_image_prepare "$tier" "$workspace" "$base_tag" "$@"
 
 if [[ -n "${TEST_AFTER_PREPARE_SLEEP:-}" ]]; then
-    if [[ -n "${TEST_READY_MARKER:-}" ]]; then
-        printf 'ready\n' > "$TEST_READY_MARKER"
-    fi
-    sleep "$TEST_AFTER_PREPARE_SLEEP"
+    # A signal sent before the sleeping process has started can be lost to it, and bash
+    # then waits the sleep out before its trap runs. So that process writes the marker.
+    # A new sh, not a ( ) subshell: a subshell keeps bash's TERM handler until its exec.
+    sh -c 'printf "ready\n" > "$1"; exec sleep "$2"' sh \
+        "$TEST_READY_MARKER" "$TEST_AFTER_PREPARE_SLEEP"
 fi
 
 if [[ "${TEST_FAIL_BASE_BUILD:-0}" == "1" ]]; then
@@ -362,6 +363,13 @@ printf 'RUN_IMAGE=%s\n' "$SC_RUN_IMAGE"
 printf 'CUSTOM=%s\n' "${SC_CUSTOM_DESC:-}"
 printf 'SNAP_AFTER=%s\n' "${SC_OVERLAY_SNAPSHOT:-}"
 """
+
+
+def _default_signals() -> None:
+    """Undo an INT or TERM the suite was started with ignored (a script's background job
+    ignores INT): bash cannot trap a signal that was ignored when it started."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
@@ -449,7 +457,8 @@ class OperatorImageTests(unittest.TestCase):
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
             [_BASH, "-c", _HARNESS, "overlay_test", str(LIB), tier,
              str(workspace or self.workspace), base_tag, rebuild, no_cache, *left_out],
-            capture_output=True, text=True, env=self.base_env(**env_over), timeout=60)
+            capture_output=True, text=True, env=self.base_env(**env_over), timeout=60,
+            preexec_fn=_default_signals)
         # The code discards the label inspect's failures, so a label template the
         # stub does not model would show only as wrong recorded values: pin it here.
         unmodelled = self.state / "unmodelled_label_template.txt"
@@ -978,7 +987,7 @@ class OperatorImageTests(unittest.TestCase):
                      str(self.workspace), "claude-sandbox", "false", "",
                      "CLAUDE.md", "settings.json"],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    start_new_session=True,
+                    start_new_session=True, preexec_fn=_default_signals,
                     env=self.base_env(TEST_AFTER_PREPARE_SLEEP="10",
                                       TEST_READY_MARKER=str(ready_marker)),
                 )
@@ -991,7 +1000,7 @@ class OperatorImageTests(unittest.TestCase):
                     child.communicate(timeout=5)
                 finally:
                     if child.poll() is None:
-                        child.kill()
+                        os.killpg(child.pid, signal.SIGKILL)
                         child.communicate()
                 self.assertEqual(child.returncode, expected_rc)
                 snap = Path(self.snap_record.read_text(encoding="utf-8").strip())
@@ -1016,7 +1025,7 @@ class OperatorImageTests(unittest.TestCase):
                      str(self.workspace), "claude-sandbox", "true", "",
                      "CLAUDE.md", "settings.json"],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    start_new_session=True,
+                    start_new_session=True, preexec_fn=_default_signals,
                     env=self.base_env(TEST_GATE_RETURN_SNAP="0",
                                       STUB_BUILD_SLEEP="10",
                                       STUB_BUILD_READY=str(ready_marker)),
@@ -1030,7 +1039,7 @@ class OperatorImageTests(unittest.TestCase):
                     child.communicate(timeout=5)
                 finally:
                     if child.poll() is None:
-                        child.kill()
+                        os.killpg(child.pid, signal.SIGKILL)
                         child.communicate()
                 self.assertEqual(child.returncode, expected_rc)
                 snap = Path(self.snap_record.read_text(encoding="utf-8").strip())

@@ -6780,10 +6780,11 @@ class UiDiffRecipeTests(_NeedsGit, _MakeRun):
         stub = self.tmp / "bin"
         stub.mkdir()
         # node harness.js <served directory> <transcript> <page>
+        # exec: an interrupt between the marker and a forked sleep's start can be lost to it.
         (stub / "node").write_text("""#!/bin/sh
 if [ "$1" = -p ]; then echo 1.0.0; exit 0; fi
 case "$3" in */base.txt) text=$STUB_BASE;; *) text=$STUB_TREE;; esac
-if [ "${3##*/}" = "$STUB_HANG" ]; then : > "$STUB_MARKER"; sleep 30; fi
+if [ "${3##*/}" = "$STUB_HANG" ]; then : > "$STUB_MARKER"; exec sleep 30; fi
 if [ -n "$text" ]; then printf '%s\\n' "$text" > "$3"; fi
 """)
         (stub / "node").chmod(0o755)

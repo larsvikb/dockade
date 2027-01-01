@@ -281,6 +281,13 @@ def _default_scripts(*, include_tier_setup: bool = True, mtime: int = 1_700_000_
     return scripts
 
 
+def _default_signals() -> None:
+    """Undo an INT or TERM the suite was started with ignored (a script's background job
+    ignores INT): bash cannot trap a signal that was ignored when it started."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
 @unittest.skipUnless((_BASH and _TAR) or _STRICT, "bash and tar are required")
 class OverlayGuardTests(unittest.TestCase):
 
@@ -762,6 +769,7 @@ class OverlayGuardTests(unittest.TestCase):
                 proc = subprocess.Popen(  # noqa: S603 (absolute path from shutil.which, fixed args)
                     [_BASH, "-c", script, "guard", str(LIB), "b", "d"],
                     start_new_session=True,
+                    preexec_fn=_default_signals,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,

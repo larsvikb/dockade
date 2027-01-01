@@ -127,6 +127,13 @@ def _close_held(held: set[int]) -> None:
             os.close(fd)
 
 
+def _default_signals() -> None:
+    """Undo an INT, TERM or HUP the suite was started with ignored (``nohup`` ignores
+    HUP): bash cannot trap a signal that was ignored when it started."""
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 @contextlib.contextmanager
 def _pty_gate(
     argv: list[str], env: dict[str, str], stdout_pipe: bool,
@@ -143,6 +150,7 @@ def _pty_gate(
             held.update((out_r, out_w))
         proc = subprocess.Popen(  # noqa: S603 (test harness with controlled argv)
             argv, stdin=slave, stdout=out_w, stderr=slave, env=env, start_new_session=True,
+            preexec_fn=_default_signals,
         )
         for fd in {slave, out_w}:
             _close_fd(held, fd)
@@ -1032,13 +1040,14 @@ printf 'SNAP=%s\0HASH=%s\0TRAPS_OK=1\0' "$SC_OVERLAY_SNAPSHOT" "$SC_OVERLAY_HASH
         self.assertEqual(self.fix.leftover_snapshots(), [])
 
         # sha256sum exiting 0 with empty digest on stdin only (string hashing) must refuse.
+        # It reads stdin to the end: otherwise printf can die of SIGPIPE, another refusal.
         bad_sha_str_dir = self.fix.root / "bad-sha-str"
         bad_sha_str_dir.mkdir()
         cp_log.unlink(missing_ok=True)
         _make_exec(bad_sha_str_dir / "cp", f"#!/bin/bash\nprintf 'cp\\n' >> {cp_log!s}\nexec {real_cp} \"$@\"\n")
         _make_exec(
             bad_sha_str_dir / "sha256sum",
-            f"#!/bin/bash\nif [ \"$#\" -eq 0 ]; then exit 0; fi\nexec {real_sha} \"$@\"\n",
+            f"#!/bin/bash\nif [ \"$#\" -eq 0 ]; then cat >/dev/null; exit 0; fi\nexec {real_sha} \"$@\"\n",
         )
         proc_bad_sha_str = self.fix.run_gate_non_tty(
             self.bash, path_override=f"{bad_sha_str_dir}:{os.environ.get('PATH', '')}",

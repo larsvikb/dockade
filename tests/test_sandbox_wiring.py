@@ -1385,6 +1385,8 @@ class OperatorImageWiringTests(unittest.TestCase):
                 overlay_build = text.index('sc_operator_image "$REBUILD" "$CACHE_FLAG"')
                 run_pos = text.index("\ndocker run ")
                 self.assertLess(build_only_exit, prep_pos)
+                # Above the guard, WORKSPACE is still the path as typed.
+                self.assertLess(text.index(OperatorInstructionsWiringTests.GUARD), prep_pos)
                 self.assertLess(prep_pos, base_build)
                 self.assertLess(base_build, overlay_build)
                 self.assertLess(overlay_build, run_pos)

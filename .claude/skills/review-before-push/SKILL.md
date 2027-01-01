@@ -1,6 +1,6 @@
 ---
 name: review-before-push
-description: Before telling the maintainer a dockade commit is ready to push, have the `commit-reviewer` agent check it with a fresh context, then verify each finding, fix or decline it, and record the review. Use after committing, before the hand-off.
+description: Before telling the maintainer a dockade commit is ready to push, have the `commit-reviewer` agent check it with a fresh context, then verify each finding, fix or decline it, and record the review. Use after committing, before the hand-off; and again once the branch is pushed or its PR merged, to open the PR and check what landed.
 ---
 
 A review earns its time on what an author cannot see in their own work: claims that
@@ -22,6 +22,14 @@ Every agent-authored commit ends with a `Co-authored-by:` trailer for the CLI th
 helped write it (for example `Co-authored-by: Antigravity <noreply@google.com>` for
 `agy`, `Co-authored-by: Claude <noreply@anthropic.com>` for Claude Code), across every
 CLI rather than relying on a client setting.
+
+A rebase that stops on a conflict drops `## What` and `## Checked` from the commit it
+stopped on: continuing it applies git's default cleanup, which deletes every line
+starting with `#`. After such a rebase, check every commit of the branch for both
+headings, not only the tip. Where they are gone, write the pre-rebase commit's message
+(`git log -1 --format=%B <old sha>`) to a file outside the worktree and, with the
+commit at HEAD, restore it with `git commit --amend --cleanup=whitespace -F <file>`,
+before the push.
 
 ## 2. Pick the tier
 
@@ -136,6 +144,30 @@ lacks the Workflows permission. When that was seen, a rebase cleared it: rebase 
 branch onto `origin/main` first, and check that its commits' diff is unchanged. A branch
 whose own commits change a workflow is the maintainer's to push there.
 
+Once the branch is on GitHub, because the maintainer reports a push or your own landed,
+open the PR with the gateway's `create_pull_request`, without asking in chat first: the
+control plane is the gate, where the operator sets that call to allow or ask. The
+description is the commit body without its trailer. After a 5xx or a timeout the PR may
+exist all the same: before calling again, look for it with `search_pull_requests`,
+`repo:<owner>/<repo> head:<branch>`. That matches a prefix, so confirm a hit's
+`head.ref` with `pull_request_read`, method `get`. The search can lag, so an empty result
+is not proof; an "already exists" refusal on the retry means the first call worked. Then
+put the PR's number on each task, as AGENTS.md says.
+
+When the maintainer reports the merge, fetch `main` and check that what landed is what
+was reviewed. `<reviewed>` is the commit that was pushed, after any triage amend, not the
+SHA the reviewer read:
+
+- `git diff <sha>^ <sha> | git patch-id --verbatim` prints the same first id for
+  `<squash>` and for `<reviewed>`. For a branch of several commits, the second diff is
+  `git diff <squash>^...<reviewed>`. Not `--stable`, which ignores whitespace, so a
+  changed indentation would pass.
+- The ids can differ when another PR changed lines next to a hunk. Then
+  `git merge-tree --write-tree <squash>^ <reviewed>` should print the squash's tree,
+  `git rev-parse <squash>^{tree}`.
+- If that differs too, what landed is not what was reviewed: tell the maintainer, with
+  the difference.
+
 ## 7. Record it
 
 - Tell the maintainer the verdict and the findings in plain words, before the push,
@@ -174,8 +206,7 @@ whose own commits change a workflow is the maintainer's to push there.
   `tasks__task_notes` with an id plus one as `before` returns that record as the last
   of up to 20 notes. A skipped record leaves no trace; the spot check is each
   task's `submit_work` note, which `tasks__get_task` marks by its move, against its
-  record. Reviews before records are in the main checkout's `local-review-log.md`, a
-  frozen archive whose header no longer applies.
+  record.
 - When the records show a pattern that changes the commit reviewer's brief or this
   skill, the commit that changes it states the evidence in its message: the records are
   not in git, and the reason for a committed change must be. A finding about reviews that

@@ -20,10 +20,6 @@ secrets/
 # worktree's root for the maintainer to run, and a worker still amending in that
 # worktree would sweep it into its commit.
 /host-check-*.sh
-# The maintainer's log of how each pre-push review went, frozen: reviews are
-# recorded on their tasks in the registry, as .claude/skills/review-before-push/SKILL.md,
-# "Record it" says. Kept, unmigrated, as the read-only record of the reviews before.
-/local-review-log.md
 # Fallback location for `make backup` output if BACKUP_DIR is pointed back into the
 # tree by hand — the Makefile's default is under ~/.config/dockade, beside the MCP
 # secrets and for the same reason. The crown-jewel store: every host the agent has

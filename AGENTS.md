@@ -47,6 +47,10 @@ only the invariants and conventions for working in the repo.
 
 - Prefer simple, direct, auditable implementations. This is infrastructure —
   clarity over cleverness.
+- Structure before comments: the maintainer reads files, modules and names over
+  comments. Ask first if the code could show it; prefer a smaller file or better
+  name to a paragraph defending a big one. A comment earns its place for a fact
+  learned by trying, a measurement of the code beside it, or a distant relation.
 - New recurring workflow → make it a skill, or an agent, where it needs a fresh
   context and its own tools. Skills encode good practice, not just access. Agents
   named here are defined in `.claude/agents/<name>.md` and skills in

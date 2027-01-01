@@ -35,6 +35,12 @@ thread is welcome.
 — you run the whole thing yourself with `make up`, so no authorisation
 question arises and nothing you do while testing affects anyone else.
 
+**The target is a developer's own machine,** not hosted or cloud infrastructure.
+A finding's effect on a developer's machine is weighed first; one needing
+dockade itself running on a cloud host ranks below that. Cheap cloud checks are
+welcome as defense in depth; full cloud hardening is not a goal. This ranks
+findings, not scope, which [In scope](#in-scope) and [Out of scope](#out-of-scope) decide.
+
 ## In scope
 
 Anything that **crosses a boundary the design claims to hold**:

@@ -305,7 +305,7 @@ REFFILES := $(SCRIPTS) \
         print-config-home \
         mcp-up mcp-down mcp-ps mcp-tools gateway-tools tasks-up tasks-down \
         claude opencode agy boundary check-boundary split-check ui-diff ui-test \
-        instructions metrics test-egress-addon check-refusals
+        instructions metrics test-egress-addon check-refusals check-egress-tunnel
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -314,7 +314,7 @@ help: ## Show this help
 
 # ── static checks ───────────────────────────────────────────────────────────
 
-check: lint consistency test verify-build ## Run all static checks (linters + consistency guards + unit tests + build + refusal checks)
+check: lint consistency test verify-build ## Run all static checks (linters + consistency guards + unit tests + build + refusal and tunnel checks)
 	@echo "== all checks passed =="
 
 check-strict: ## Like check, but a MISSING TOOL is a failure, not a skip — what CI runs
@@ -967,7 +967,7 @@ metrics: ## Print where the code's size and complexity sit, ranked (METRICS_TOP=
 	fi
 	$(METRICS_REPORT) --tools "$$tools" --top "$(METRICS_TOP)" --component "$(METRICS_COMPONENT)"
 
-verify-build: ## Assert every default image still builds, and each service image refuses bad settings (skipped if docker unavailable)
+verify-build: ## Assert every default image still builds, each service image refuses bad settings and the egress proxy closes unchecked tunnels (skipped if docker unavailable)
 	@if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 	  if [ -n "$(REQUIRE_TOOLS)" ]; then
 	    echo "  FAIL: docker is unavailable and DOCKADE_REQUIRE_TOOLS is set —"
@@ -995,6 +995,8 @@ verify-build: ## Assert every default image still builds, and each service image
 	done
 	echo "== service images refuse bad settings =="
 	$(CHECK_REFUSALS)
+	echo "== the egress proxy closes a tunnel it cannot check =="
+	$(CHECK_EGRESS_TUNNEL)
 
 # One container per refusal in the script's table, each expected to exit with its guard's
 # message. verify-build runs the script itself, so nothing is built twice.
@@ -1009,6 +1011,21 @@ check-refusals: ## Build the service images and assert each refuses to start on 
 	fi
 	$(COMPOSE) --profile tasks build
 	$(CHECK_REFUSALS)
+
+# The egress addon under the mitmproxy and Python its image ships, which the unit tests
+# stub. One container with no network: the script brings its own clients, /authorize and
+# upstream. It goes in on stdin, so nothing is mounted and the image holds no test code.
+CHECK_EGRESS_TUNNEL ?= docker run --rm -i --network none --pull never --entrypoint python3 dockade-egress-proxy - < tests/_egress_tunnel.py
+check-egress-tunnel: ## Build the egress proxy and assert only a checked TLS handshake gets through its tunnels (skipped if docker unavailable)
+	@if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+	  if [ -n "$(REQUIRE_TOOLS)" ]; then
+	    echo "  FAIL: docker is unavailable and DOCKADE_REQUIRE_TOOLS is set"
+	    exit 1
+	  fi
+	  echo "SKIP egress tunnel check (docker unavailable)"; exit 0
+	fi
+	$(COMPOSE) build egress-proxy
+	$(CHECK_EGRESS_TUNNEL)
 
 # ── shared infrastructure (docker-compose.yml) ──────────────────────────────
 

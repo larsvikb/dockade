@@ -6,7 +6,7 @@ shared named volume, and each exists because its writer knows something this pro
 structurally cannot:
 
   egress    Not every egress decision is made by /authorize — the refused clients, the
-            relay guard, the port gate, the SNI anti-fronting check and the
+            relay guard, the port gate, the tunnel's TLS and SNI checks and the
             permanent-lifeline allow are all decided locally in the proxy, on purpose,
             and a control-plane outage produces local fail-closed denials by definition.
             Without this stream the UI's list would record round-trips rather than

@@ -8,10 +8,10 @@ rotation/cursor/partial-line machinery is shared and that is where it was writte
 is entirely in its mapper, and ``GitPushResultTests`` the git service's push results.
 
 Not every egress decision is made by ``/authorize`` — the refused clients, the
-relay guard, the port gate, the SNI anti-fronting check and the permanent-lifeline
-allow are decided locally in the proxy — so the control plane tails the proxy's audit
-file and ingests the lines marked ``central: false``. Two properties carry the design
-and are what most of this file exercises:
+relay guard, the port gate, the tunnel's TLS and SNI checks and the
+permanent-lifeline allow are decided locally in the proxy — so the control plane tails
+the proxy's audit file and ingests the lines marked ``central: false``. Two properties
+carry the design and are what most of this file exercises:
 
   1. **Exactly-once.** Rows and the cursor advance in ONE transaction, which is
      the entire reason for pulling rather than being pushed to. Nothing here has

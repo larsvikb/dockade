@@ -1280,11 +1280,15 @@ shared-CDN/fronting gap the IP firewall can't (for proxied traffic).
 CA in the sandbox; URL- or body-level policy would need full interception and a
 generated CA the sandbox trusts. The CLI supports both (`NOTES.md` → "Claude Code
 honours `HTTPS_PROXY`, and WebFetch inherits it"), so the depth is this repo's choice
-and not a tooling limit. A CA is not a pure addition: the no-CA posture is a standing
-invariant the SNI fronting guard is written against, and `tls_clienthello` in
-`proxies/egress/addon.py` says what adding one changes. Interception stays available
-per domain — stop tunnelling that one host — and is filed under "Future improvements"
-as selective MITM on credentialed hosts, where it would buy true brokering.
+and not a tooling limit. What a tunnel may carry does not rest on the sandbox having no
+CA, since a client can skip verification: `next_layer` in `proxies/egress/addon.py`
+lets only a TLS handshake start one, `tls_clienthello` checks the name in it, and
+whatever a client sends after a refused handshake is closed unread. So the name is
+checked once, at the start: a later name inside the accepted tunnel, such as an
+encrypted Host header, is not seen. Interception stays available per domain — stop
+tunnelling that one host, and let its decrypted bytes past `next_layer` — and is filed
+under "Future improvements" as selective MITM on credentialed hosts, where it would buy
+true brokering.
 
 **Anthropic traffic goes through the proxy too.** The sandbox has no direct route
 off-box, so reaching the API is a deliberate path, and it is this one: the CLI honours
@@ -1647,8 +1651,8 @@ and how the rules already written were scoped, is in `control-plane/DESIGN.md` �
 "Client classes, where the control plane applies them".
 
 **Ingesting the decisions the proxy makes alone.** The lifeline and the fail-closed
-deny, plus the refused clients, the relay guard, the port gate and the SNI anti-fronting
-check, mean a real share of egress decisions are made *in the proxy* and never travel
+deny, plus the refused clients, the relay guard, the port gate and the tunnel's TLS and SNI
+checks, mean a real share of egress decisions are made *in the proxy* and never travel
 the authorize path. They were always audited — the invariant held — but only to the
 proxy's own stream, so the UI's "Recent decisions" was a record of round-trips, and a
 **domain-fronting refusal**, the most alarming line the proxy can emit, appeared nowhere

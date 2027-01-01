@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import ClassVar
 from unittest import mock
 
+import _egress_tunnel
 from _loader import load_discovery
 from test_docs import _NeedsGit
 
@@ -6961,7 +6962,7 @@ class DefaultSandboxBuildEnvTests(_DockerCalls):
     def test_verify_build_and_rebuild_ignore_exported_jdk_and_image_vars(self):
         tags = _launcher_image_tags()
         # Its cases need images that refuse, and this docker exits 0 on everything.
-        env = {"SANDBOX_JDK": "21", "CHECK_REFUSALS": "true"}
+        env = {"SANDBOX_JDK": "21", "CHECK_REFUSALS": "true", "CHECK_EGRESS_TUNNEL": "true"}
         for var, default in tags.values():
             env[var] = f"acme-{default}"
         expected_tags = [default for _, default in tags.values()]
@@ -7009,7 +7010,8 @@ class CheckRefusalsTargetTests(_DockerCalls):
             with self.subTest(target=target):
                 self.calls.unlink(missing_ok=True)
                 run = self.make(target, path=self.path,
-                                env={"CHECK_REFUSALS": "docker the-cases"})
+                                env={"CHECK_REFUSALS": "docker the-cases",
+                                     "CHECK_EGRESS_TUNNEL": "true"})
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 calls = self.docker_calls()
                 self.assertEqual(calls[-1], ["the-cases"])
@@ -7022,7 +7024,8 @@ class CheckRefusalsTargetTests(_DockerCalls):
     def test_a_failed_case_fails_the_target(self):
         for target in self.TARGETS:
             with self.subTest(target=target):
-                run = self.make(target, path=self.path, env={"CHECK_REFUSALS": "false"})
+                run = self.make(target, path=self.path, env={
+                    "CHECK_REFUSALS": "false", "CHECK_EGRESS_TUNNEL": "true"})
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_the_default_is_the_table_of_cases(self):
@@ -7039,6 +7042,141 @@ class CheckRefusalsTargetTests(_DockerCalls):
                 self.assertEqual(run.returncode, code, run.stdout + run.stderr)
                 self.assertIn(said, run.stdout)
                 self.assertNotIn("the-cases", run.stdout)
+
+
+class CheckEgressTunnelTargetTests(_DockerCalls):
+    """``make verify-build`` and ``make check-egress-tunnel`` run the tunnel cases in the
+    egress image they have just built, and neither passes for having run none."""
+
+    TARGETS = ("verify-build", "check-egress-tunnel")
+
+    def test_the_cases_run_once_after_the_image_is_built(self):
+        for target in self.TARGETS:
+            with self.subTest(target=target):
+                self.calls.unlink(missing_ok=True)
+                run = self.make(target, path=self.path, env={
+                    "CHECK_REFUSALS": "true", "CHECK_EGRESS_TUNNEL": "docker the-tunnel"})
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                calls = self.docker_calls()
+                self.assertEqual(calls[-1], ["the-tunnel"])
+                self.assertEqual(calls.count(["the-tunnel"]), 1)
+                [build] = [call for call in calls if call[0] == "compose"]
+                self.assertEqual(build[build.index("build"):], {
+                    "verify-build": ["build"],
+                    "check-egress-tunnel": ["build", "egress-proxy"]}[target])
+
+    def test_a_failed_case_fails_the_target(self):
+        for target in self.TARGETS:
+            with self.subTest(target=target):
+                run = self.make(target, path=self.path, env={
+                    "CHECK_REFUSALS": "true", "CHECK_EGRESS_TUNNEL": "false"})
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_the_default_runs_the_script_in_the_built_image(self):
+        run = self.make("-n", "check-egress-tunnel", path=self.path,
+                        unset=("CHECK_EGRESS_TUNNEL",))
+        self.assertEqual(
+            run.stdout.splitlines()[-1],
+            "docker run --rm -i --network none --pull never --entrypoint python3 "
+            f"{_service('egress-proxy')['image']} - < tests/_egress_tunnel.py")
+
+    def test_no_docker_skips_and_strict_mode_fails(self):
+        (self.tmp / "bin" / "docker").write_text("#!/bin/sh\nexit 1\n")
+        for strict, code, said in (("", 0, "SKIP"), ("1", 2, "FAIL")):
+            with self.subTest(strict=strict):
+                run = self.make("check-egress-tunnel", path=self.path,
+                                env={"DOCKADE_REQUIRE_TOOLS": strict,
+                                     "CHECK_EGRESS_TUNNEL": "echo the-tunnel"})
+                self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+                self.assertIn(said, run.stdout)
+                self.assertNotIn("the-tunnel", run.stdout)
+
+    def test_the_cases_start_mitmdump_as_the_image_does(self):
+        dockerfile = (ROOT / "proxies" / "egress" / "Dockerfile").read_text()
+        [entrypoint] = re.findall(r"^ENTRYPOINT (\[.*?\])$", dockerfile, re.M | re.S)
+        self.assertEqual(
+            json.loads(entrypoint.replace("\\\n", "")),
+            ["mitmdump", *(flag.format(host="0.0.0.0", port="8080",  # noqa: S104 (compared)
+                                       addon=_egress_tunnel.ADDON)
+                           for flag in _egress_tunnel.FLAGS)])
+
+
+class EgressTunnelVerdictTests(unittest.TestCase):
+    """``tests/_egress_tunnel.py`` fails a case that went wrong in any one way, and the
+    run with it."""
+
+    ROWS: ClassVar = [
+        {"decision": "allow", "stage": "connect", "host": "localhost", "reason": "stub"},
+        {"decision": "deny", "stage": "sni", "host": "widgets.example", "reason": "why, in full"}]
+    REFUSED = _egress_tunnel.Refused("a case", lambda proxy: b"", "widgets.example", "why")
+    WORKS = _egress_tunnel.Works("a case", lambda proxy: b"", b"answer")
+
+    def test_a_refused_case(self):
+        wrong = functools.partial(_egress_tunnel.wrong_with, self.REFUSED)
+        allow, deny = self.ROWS
+        self.assertEqual(wrong(0, b"", self.ROWS), [])
+        for what, args, said in (
+                ("dialled", (1, b"", self.ROWS), "DIALLED the upstream 1 time"),
+                ("answered", (0, b"HTTP/1.1 403", self.ROWS), "the client got"),
+                ("no deny", (0, b"", [allow]), "audited"),
+                ("a second deny", (0, b"", [allow, deny, deny]), "audited"),
+                ("an allow", (0, b"", [allow, {**deny, "decision": "allow"}]), "audited"),
+                ("another stage", (0, b"", [allow, {**deny, "stage": "http"}]), "audited"),
+                ("another host", (0, b"", [allow, {**deny, "host": "localhost"}]), "audited"),
+                ("another reason", (0, b"", [allow, {**deny, "reason": "no"}]), "audited")):
+            with self.subTest(what):
+                [line] = wrong(*args)
+                self.assertIn(said, line)
+
+    def test_a_refused_case_with_no_row_of_its_own(self):
+        case = self.REFUSED._replace(reason=None)
+        self.assertEqual(_egress_tunnel.wrong_with(case, 0, b"", self.ROWS[:1]), [])
+        for rows in (self.ROWS, []):
+            with self.subTest(rows=rows):
+                [line] = _egress_tunnel.wrong_with(case, 0, b"", rows)
+                self.assertIn("audited", line)
+
+    def test_a_refused_case_of_several_clients(self):
+        case = self.REFUSED._replace(clients=2)
+        allow, deny = self.ROWS
+        self.assertEqual(_egress_tunnel.wrong_with(case, 0, b"", self.ROWS * 2), [])
+        for what, rows in (("one client's", self.ROWS),
+                           ("another reason for the second",
+                            [allow, deny, allow, {**deny, "reason": "no"}])):
+            with self.subTest(what):
+                [line] = _egress_tunnel.wrong_with(case, 0, b"", rows)
+                self.assertIn("audited", line)
+
+    def test_a_working_case(self):
+        for dials, got, holds in ((1, b"HTTP/1.1 200 OK\r\n\r\nanswer", True),
+                                  (0, b"answer", False), (2, b"answer", False),
+                                  (1, b"HTTP/1.1 403", False), (1, b"", False)):
+            with self.subTest(dials=dials, got=got):
+                self.assertEqual(
+                    not _egress_tunnel.wrong_with(self.WORKS, dials, got, []), holds)
+
+    def test_a_client_that_fails_fails_its_case(self):
+        # A connection left open is the client's timeout, and no refusal.
+        def times_out(_proxy):
+            raise TimeoutError("timed out")
+        proxy = mock.Mock(tunnel=mock.Mock(dials=0), plain=mock.Mock(dials=0))
+        proxy.rows.side_effect = [[], self.ROWS]
+        with mock.patch.object(_egress_tunnel, "PAUSE", 0):
+            self.assertEqual(
+                _egress_tunnel.run(proxy, self.REFUSED._replace(client=times_out)),
+                ["the client failed (TimeoutError: timed out)"])
+
+    def test_one_wrong_case_fails_the_run(self):
+        version = mock.Mock(VERSION="0")
+        for wrong, code in ((["wrong"], 1), ([], 0)):
+            results = [[] for _ in _egress_tunnel.CASES]
+            results[-1] = wrong
+            with self.subTest(wrong=wrong), \
+                 mock.patch.dict(sys.modules, {"mitmproxy": mock.Mock(version=version)}), \
+                 mock.patch.object(_egress_tunnel, "running"), \
+                 mock.patch.object(_egress_tunnel, "run", side_effect=results), \
+                 mock.patch("builtins.print"):
+                self.assertEqual(_egress_tunnel.main(), code)
 
 
 class BoundaryRecipeTests(_MakeRun):

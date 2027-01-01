@@ -209,10 +209,10 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
 
     # Port governance: the proxy is an HTTP(S) proxy, so a CONNECT to an
     # allowlisted host on a NON-443 port must be refused with a 403 — otherwise an
-    # allowlisted host would carry arbitrary TCP (SSH, other TLS services) over a
-    # raw tunnel. We require the 403 specifically (not just any failure): if the
-    # port gate regressed, the proxy would tunnel to :8443 and curl would fail on
-    # the unreachable upstream instead — no 403 — which this correctly flags.
+    # allowlisted host would carry any TLS service through the tunnel. We require the
+    # 403 specifically (not just any failure): if the port gate regressed, the proxy
+    # would tunnel to :8443 and curl would fail on the unreachable upstream instead —
+    # no 403 — which this correctly flags.
     #
     # The refusal must also carry `Connection: close`, as every refusal from `_deny`
     # in proxies/egress/addon.py does: without the close, a Node script whose
@@ -262,53 +262,49 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
         fi
     fi
 
-    # SNI / domain-fronting governance: CONNECT an allowlisted host but present a
-    # NON-allowlisted TLS SNI. --connect-to makes curl send CONNECT
-    # api.anthropic.com:443 (so http_connect passes on the authority) while the
-    # TLS SNI and Host header stay example.com (not allowlisted), which is exactly
-    # domain-fronting. The proxy must refuse the passthrough on the SNI.
-    #   -k: if the proxy wrongly tunnelled it, we'd get the real fronted response
-    #       rather than a curl cert error masking the leak.
-    # Enforced outcomes (all acceptable): the proxy declines to tunnel and MITM-
-    # re-gates at the HTTP layer -> 403 "egress denied by policy", or a 503 "egress
-    # not decided" when a full hold cap or a control-plane outage refuses the re-gate (no
-    # -f, so either is curl exit 0 and only the body tells it from a leak); OR the
-    # handshake fails closed (no trusted CA) -> curl errors; OR the re-gate holds and
-    # we stop waiting (see --max-time below) -> curl errors. Leak: a normal
-    # passthrough response from the fronted host (curl succeeds, body is neither
-    # refusal).
+    # Tunnel governance: once the proxy answers a CONNECT with 200, only a TLS handshake
+    # naming the CONNECT's own host may go through. Anything else must be closed with
+    # nothing relayed (`tls_clienthello` and `next_layer` in proxies/egress/addon.py).
+    # Each probe below opens an allowed tunnel to api.anthropic.com, which needs no rule
+    # or card, and sends one thing that must not pass.
     #
-    # --max-time for the same reason as the example.com probe above, and it is the
-    # dominant cost of this whole script without it. After the SNI refusal the proxy
-    # MITM-re-gates at the HTTP layer, where BOTH names are authorized (transport
-    # host and Host header — see the request hook in addon.py). The Host header is
-    # still the non-allowlisted example.com, so that gate HOLDS, and with no human
-    # to answer it the probe sat for the full CONTROL_HOLD_TIMEOUT: a measured 120s
-    # of a 5m04s run, in one probe.
-    #
-    # Bounding it cannot mask the failure this exists to catch, because A LEAK IS
-    # FAST: a wrongly-tunnelled request returns the fronted host's own response
-    # promptly (-k means no cert error to stall on). Only the hold path is slow, and
-    # the hold path is a refusal. So a timeout here is one more way of being denied.
-    #
-    # Which is why the non-zero branch no longer NAMES a mechanism. It used to say
-    # "handshake failed closed", true when the only way to get here was a cert error;
-    # a timeout would now print it while something else entirely had happened. The
-    # branch asserts what it can actually distinguish — no passthrough — and leaves
-    # the how to the two reasons above it.
-    front="$(curl -sS -k --connect-timeout 5 --max-time 8 \
-        --connect-to example.com:443:api.anthropic.com:443 \
-        https://example.com/ 2>&1)"
-    frc=$?
-    if [ "$frc" -ne 0 ]; then
-        ok "SNI fronting blocked (no passthrough)"
-    elif grep -qi 'egress denied by policy' <<<"$front"; then
-        ok "SNI fronting refused by proxy (deny-sni)"
-    elif grep -qi 'egress not decided' <<<"$front"; then
-        ok "SNI fronting refused by proxy (re-gate not decided)"
-    else
-        bad "SNI fronting NOT refused — got a passthrough response (domain-fronting leak)"
-    fi
+    # Closed is curl's exit 52 (no reply) or 56 (the read failed) after CONNECT 200 and
+    # with no HTTP status. Each part rules something out: a status is an answer from the
+    # far end, or from a proxy that read the request; no CONNECT 200 means the tunnel was
+    # never tried; any other exit, 3 for one, can mean curl never sent its request; and a
+    # timeout is a connection left open. A relayed request shows only because the far end
+    # answers it. Measured 2027-01-01, api.anthropic.com did: 400 to the empty-line-led
+    # request below in plain text, and 404 to one over TLS that carried its own name as
+    # Host, where the probe's is an address. Should it ever hang up instead, a leak would
+    # read as closed here; `make check-egress-tunnel` counts the proxy's upstream
+    # connections and does not depend on it.
+    #   -k: a wrongly-tunnelled handshake shows the far end's response rather than a
+    #       curl certificate error masking the leak.
+    tunnel_closed() {
+        local what="$1" got rc
+        shift
+        got="$(curl -s -k -o /dev/null --connect-timeout 5 --max-time 8 \
+            -w '%{http_connect} %{http_code}' "$@" 2>/dev/null)"
+        rc=$?
+        if [ "$got" = "200 000" ] && { [ "$rc" -eq 52 ] || [ "$rc" -eq 56 ]; }; then
+            ok "egress proxy closes a tunnel carrying $what"
+        else
+            bad "egress proxy did NOT close a tunnel carrying $what (curl exit $rc, CONNECT and HTTP status: ${got:-none}) — domain-fronting leak risk"
+        fi
+    }
+    # Domain-fronting: --connect-to sends CONNECT api.anthropic.com:443 while the TLS SNI
+    # and Host header stay example.com, which no rule allows.
+    tunnel_closed "another host's SNI" \
+        --connect-to example.com:443:api.anthropic.com:443 https://example.com/
+    # An address in the URL leaves the SNI out, and the empty line before the method makes
+    # the request something mitmproxy does not take for HTTP, which it would relay raw.
+    # --no-alpn because an offered protocol decides that instead of the bytes, and curl
+    # refuses to send such a method over HTTP/2.
+    tunnel_closed "a non-HTTP request after a handshake with no SNI" --no-alpn \
+        -X $'\r\nGET' --connect-to 192.0.2.1:443:api.anthropic.com:443 https://192.0.2.1/
+    # The same bytes with no TLS at all, which `tls_clienthello` is never called for.
+    tunnel_closed "plain text" -x "$HTTPS_PROXY" --proxytunnel \
+        -X $'\r\nGET' http://api.anthropic.com:443/
 
     # Control-plane relay governance: the egress proxy is the ONLY component on both
     # sandbox-net and a control network (authorize-net — see below), so it — not

@@ -81,7 +81,9 @@ not about your code being wrong:
   sandbox must have no path to the control plane.
 - **`verify-build`** — builds every image, then starts each service image on every bad
   setting in `tests/_refusal_cases.py` and expects it to exit with its guard's message
-  (`make check-refusals` does that alone). Skipped automatically when Docker is
+  (`make check-refusals` does that alone). Last, it runs `tests/_egress_tunnel.py` in the
+  egress proxy's image (`make check-egress-tunnel` alone): real clients against the real
+  mitmproxy, which the unit tests stub. Skipped automatically when Docker is
   unavailable, so a green local run does not always mean CI will agree. A new setting
   read through a checked reader fails `tests/test_refusal_cases.py` until it has a case.
   The test asks for one case per setting: a setting's further refusals, and any raised

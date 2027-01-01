@@ -1167,7 +1167,7 @@ the 16 MiB reply cap (`GATEWAY_REPLY_MAX`'s default):
 
 - 16 MiB of base64 text peaked at about **73 MiB**, plus the 16 MiB raw read;
 - 16 MiB of small JSON values (lists, objects, numbers) peaked at **420–440 MiB**, past
-  the default 256m cap.
+  the 256m default of the time, and not the costliest shape (below).
 
 Re-measured 2026-12-23 in the container (Python 3.13.5, `tracemalloc`, 16 MiB of base64
 text from fresh-bytes streams that keep no copy of the input) across the path as it now
@@ -1191,10 +1191,42 @@ envelope) — before and after releasing the bytes/line references and encoding 
 - end-to-end SSE (no trailing blank line): **80.08 MiB (5.01x)** before,
   **52.02 MiB (3.25x)** after.
 
+**The costliest shapes found, for one full 16 MiB reply.** Measured 2027-01-01 in the
+container (Python 3.13.5; the image runs 3.14, not measured) from `read_reply` through
+`execute._run` to the final `protocol.encode`, with the outcome row stubbed and the
+rejection text and the card's view bounded as they are built (below). Every reply held
+one emoji, which makes Python keep a string holding it at 4 bytes a character. The first
+figure is the `tracemalloc` peak plus the 47 MiB idle below; the second is the measuring
+process's own peak resident size, which began at about 40 MiB, the same within 1 MiB over
+at least three runs:
+
+| Shape | `tracemalloc` + idle | process peak |
+|---|---|---|
+| lists nested 200 deep, `[[[…]]]`, repeated | 876 MiB | 901 MiB |
+| `1e15` repeated in an array, as a non-object `structuredContent` from a server on revision 2026-07-28 | 837 MiB | 785 MiB |
+| one-key objects nested 200 deep, repeated | 763 MiB | 751 MiB |
+| empty content blocks, `{},{},…`, of a call run before its card (`execute._run_first`) | 563 MiB | 522 MiB |
+| plain text | 255 MiB | 231 MiB |
+
+The cost is linear in the reply's size: the first four measured the same within 1 MiB at
+an eighth of the cap, times eight. `1280m` is the smallest 128m step that keeps the
+highest reading under 75%. "Costliest" is of the shapes tried, not a proof.
+
+Two places once expanded a reply past what parsing it costs, by writing text for all of it
+and cutting afterwards or not at all:
+
+- `execute._view`, the card's view of a call run first, named every block before it cut
+  the text, and a 3-byte `{},` is named in 19 characters. The empty blocks above peaked
+  at **1219 MiB** with idle, 1248 MiB for the process, before it stopped at the cut.
+- `execute.parse_call` formatted a server's rejection whole, and Python's repr writes a
+  DEL byte as four characters. 16 MiB of them and one emoji peaked at **1023 MiB** with
+  idle, 934 MiB for the process, before `execute.REJECTION_SHOWN`.
+
 **`json.loads` alone, by shape,** as a multiple of the reply's size: about **2x** for
 long strings such as base64, **5–9x** for numbers in a list, **21–25x** for small
-objects or empty lists and objects. At most about 90 bytes of parse per structural
-character (`{ [ , :`).
+objects or empty lists and objects side by side, and **37–44x** for the same nested in
+chains (added 2027-01-01). At most about 90 bytes of parse per structural character
+(`{ [ , :`).
 
 **Under docker stats, one large result.** The gateway sat at **47 MiB** idle, and after
 brokering a 19.5 MB attachment result (19.5 MB left it, by docker stats' net I/O) it

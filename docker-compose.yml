@@ -429,8 +429,8 @@ services:
     # must never fire in normal operation. An OOM-killed control plane makes the
     # addon fail closed and write denials to the audit log — the same pollution the
     # health gating above exists to prevent. Three kinds of infra service have a
-    # real growth path: this proxy, through per-connection buffers, hence the larger
-    # share; the tool gateway, through the replies it holds, whose comment below
+    # real growth path: this proxy, through per-connection buffers, hence more than
+    # most get; the tool gateway, through the replies it holds, whose comment below
     # says why "sized to never fire" does not carry over (its cap is the operator's,
     # GATEWAY_MEM_LIMIT); and the catalogue MCP servers in mcp-servers.yml, through
     # the size of one call's response rather than a workload growing over time,
@@ -828,14 +828,16 @@ services:
     # See egress-proxy for the blast-radius rationale. What does not carry over is
     # "sized to never fire": the gateway holds each tool reply it brokers, up to
     # GATEWAY_REPLY_MAX (discovery.py's REPLY_MAX), and what a reply costs follows
-    # its shape, which the servers choose (NOTES.md). So the cap is the operator's:
+    # its shape, which the servers choose. The default holds one tool call's reply
+    # at REPLY_MAX's own default in the costliest shape found (NOTES.md); several large
+    # ones at once, or a listing that large, can pass it. So the cap is the operator's:
     # GATEWAY_MEM_LIMIT, from the shell's environment or the checkout's .env (compose
     # reads both, through make too), sets both keys, so swap stays off at any cap.
     # Compose reads it and the gateway never sees it; the gateway's own GATEWAY_
     # settings reach it only through `environment:` above, so .env cannot set them.
     # A value below what the gateway needs restarts it in a loop (restart: always).
-    mem_limit: ${GATEWAY_MEM_LIMIT:-256m}
-    memswap_limit: ${GATEWAY_MEM_LIMIT:-256m}
+    mem_limit: ${GATEWAY_MEM_LIMIT:-1280m}
+    memswap_limit: ${GATEWAY_MEM_LIMIT:-1280m}
     pids_limit: 128
     cap_drop:
       - ALL

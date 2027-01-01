@@ -27,6 +27,7 @@ import os
 import pathlib
 import re
 import socket
+import socketserver
 import struct
 import sys
 import tempfile
@@ -36,6 +37,7 @@ import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
+from typing import ClassVar
 from unittest import mock
 
 from _loader import load_control_plane, load_discovery, load_inventory
@@ -1162,6 +1164,15 @@ class ServerRequestTests(unittest.TestCase):
         self.assertEqual(lines, [self.UNDELIVERED + "no connection to mcp-github "
                                  "within 3s; nothing was sent"])
 
+    def test_why_an_answer_failed_is_logged_with_the_credential_hidden(self):
+        # The one the call carried, which the answer carries too.
+        upstream = _Upstream(self, self._ping_then_result, answer_status=401,
+                             answer_reason="no Bearer token-1")
+        response, lines = self.post(upstream)
+        self.assertEqual(response["result"], _result("done"))
+        self.assertEqual(lines, [self.UNDELIVERED + "HTTP 401 from mcp-github "
+                                 "\N{EM DASH} 'no [redacted]'"])
+
     def test_why_an_answer_failed_is_logged_capped(self):
         # A long server name takes a redirect's message past _FAILURE_SHOWN.
         server = "mcp-" + "w" * 40
@@ -2258,12 +2269,14 @@ class AuthHeaderTests(unittest.TestCase):
         # indistinguishable in a log from a revoked token. "Secret missing" is a
         # different operator action and has to stay a different message.
         with self.assertRaises(self.discovery.DiscoveryError) as caught:
-            self.discovery.auth_header(ENTRY["auth"], None)
-        said = str(caught.exception)
-        self.assertIn("no file", said)
-        # Names the header it wanted, so the message distinguishes "this server needs a
-        # credential" from "this server's credential is wrong".
-        self.assertIn("Authorization", said)
+            # The header's name, where a pasted credential is the credential, is not
+            # quoted.
+            self.discovery.auth_header({**ENTRY["auth"], "header": "pasted-marker"},
+                                       None, "/run/secrets/mcp-github.json")
+        self.assertEqual(
+            str(caught.exception),
+            "auth descriptor wants a header but there is no file at "
+            "/run/secrets/mcp-github.json")
 
     def test_a_template_http_client_would_send_as_is_is_refused_quoting_nothing(self):
         # http.client refuses only a bare CR or LF and non-latin-1, and sends these
@@ -2275,11 +2288,11 @@ class AuthHeaderTests(unittest.TestCase):
             with self.subTest(char=f"U+{ord(char):04X}"):
                 with self.assertRaises(self.discovery.DiscoveryError) as caught:
                     self.discovery.auth_header(
-                        {"type": "header", "header": "Authorization",
+                        {"type": "header", "header": "pasted-marker",
                          "template": template},
                         secret, "/run/secrets/mcp-github.json")
                 said = str(caught.exception)
-                self.assertIn("'Authorization'", said)
+                self.assertNotIn("pasted-marker", said)
                 self.assertIn("cannot be sent", said)
                 self.assertIn("/run/secrets/mcp-github.json", said)
                 self.assertNotIn(secret, said)
@@ -2305,6 +2318,221 @@ class AuthHeaderTests(unittest.TestCase):
                         {"type": "header", "header": "Authorization",
                          "template": template}, "abc123"),
                     {"Authorization": template.replace("{secret}", "abc123")})
+
+
+class HideTests(unittest.TestCase):
+    """``_hide``, and the forms ``_credential_forms`` has it look for."""
+
+    CREDENTIAL = 's3"cr\\et'
+
+    def setUp(self):
+        self.discovery = load_discovery()
+
+    def forms(self, template: str = "Bearer {secret}", secret: str = CREDENTIAL):
+        return self.discovery._credential_forms(
+            {"Authorization": template.replace("{secret}", secret)}, secret)
+
+    def test_each_form_is_replaced_whole_and_everywhere(self):
+        full = f"Bearer {self.CREDENTIAL}"
+        for form in (full, self.CREDENTIAL, json.dumps(full)[1:-1],
+                     json.dumps(self.CREDENTIAL)[1:-1]):
+            with self.subTest(form=form):
+                self.assertEqual(self.discovery._hide(f"<{form}> {form}", self.forms()),
+                                 "<[redacted]> [redacted]")
+
+    def test_the_longer_of_two_forms_that_start_together_is_replaced(self):
+        # Else the template's tail, or half of an escaped backslash, stays in view.
+        for template, secret in (("{secret}.v1", "abc"), ("{secret}", "abc\\")):
+            whole = template.replace("{secret}", secret)
+            for form in (whole, json.dumps(whole)[1:-1]):
+                with self.subTest(form=form):
+                    self.assertEqual(
+                        self.discovery._hide(f"<{form}>", self.forms(template, secret)),
+                        "<[redacted]>")
+
+    def test_decoded_json_has_its_keys_and_strings_replaced_and_the_rest_kept(self):
+        secret = self.CREDENTIAL
+        error = {"code": -32001, "message": f"bad {secret}",
+                 "data": {secret: [1, 2.5, True, None, secret, {"k": secret}], "n": 7}}
+        hidden = self.discovery._hide(error, self.forms())
+        self.assertEqual(json.dumps(hidden), json.dumps(
+            {"code": -32001, "message": "bad [redacted]",
+             "data": {"[redacted]": [1, 2.5, True, None, "[redacted]",
+                                     {"k": "[redacted]"}], "n": 7}}))
+        for other in (7, True, None):
+            self.assertIs(self.discovery._hide(other, self.forms()), other)
+
+    def test_one_nested_past_the_recursion_limit_is_replaced_at_the_bottom(self):
+        depth = sys.getrecursionlimit() + 100
+        error: object = self.CREDENTIAL
+        for level in range(depth):
+            error = [error] if level % 2 else {"d": error}
+        error = self.discovery._hide(error, self.forms())
+        for level in reversed(range(depth)):
+            error = error[0] if level % 2 else error["d"]
+        self.assertEqual(error, "[redacted]")
+
+    def test_with_no_credential_sent_nothing_is_replaced(self):
+        self.assertIsNone(self.discovery._credential_forms({}, self.CREDENTIAL))
+        error = {self.CREDENTIAL: [self.CREDENTIAL]}
+        self.assertIs(self.discovery._hide(error, None), error)
+        self.assertEqual(error, {self.CREDENTIAL: [self.CREDENTIAL]})
+
+
+class CredentialInErrorsTests(_LoopbackCase):
+    """A server that sends its own credential back, through the real ``post`` and
+    urllib: hidden in every error that quotes the server, whole messages compared so
+    that a header left as ``Bearer [redacted]`` fails too. Results are left as sent."""
+
+    #: Its raw and JSON-escaped forms differ, and it is long enough that a cut made
+    #: before it is hidden leaves part of it in each message below.
+    SECRET = 's3"cr\\et-' + "k" * 40
+    FULL = f"Bearer {SECRET}"
+    NOT_HTTP = ("not an HTTP reply from mcp-github; the request was sent and may have "
+                "run: ")
+    NOT_JSON = "not an MCP reply \N{EM DASH} the server said: "
+
+    def setUp(self):
+        super().setUp()
+        self.discovery.read_secret = lambda server: self.SECRET
+
+    def serving(self, reply) -> int:
+        """The port of a server answering each request with the bytes ``reply`` makes of
+        the message it carried (None for a DELETE's empty body), and then closing."""
+        class Answer(socketserver.StreamRequestHandler):
+            def handle(self):
+                length = 0
+                while (line := self.rfile.readline()).strip():
+                    name, _, value = line.partition(b":")
+                    if name.lower() == b"content-length":
+                        length = int(value)
+                body = self.rfile.read(length)
+                self.wfile.write(reply(json.loads(body) if body else None))
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Answer)
+        self.addCleanup(server.server_close)
+        # Many servers, so each shutdown waits little.
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    @staticmethod
+    def http(body: str = "", status: str = "200 OK", headers: str = "",
+             content_type: str = "application/json") -> bytes:
+        return (f"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n"
+                f"Content-Length: {len(body)}\r\n{headers}\r\n{body}").encode("latin-1")
+
+    def erring(self, text: str, status: str = "200 OK"):
+        """A reply carrying a JSON-RPC error that quotes ``text``."""
+        return lambda message: self.http(json.dumps(
+            {"jsonrpc": "2.0", "id": message["id"],
+             "error": {"code": -32001, "message": f"bad {text}", "data": {text: text}}}),
+            status)
+
+    HIDDEN: ClassVar[dict] = {"code": -32001, "message": "bad [redacted]",
+                              "data": {"[redacted]": "[redacted]"}}
+
+    def said(self, reply) -> str:
+        return str(self.refused(self.serving(reply))[0])
+
+    def test_text_of_the_reply_line_and_headers(self):
+        for sent in (self.FULL, self.SECRET):
+            with self.subTest("reason phrase", sent=sent):
+                self.assertEqual(
+                    self.said(lambda _m, s=sent: self.http(status=f"401 no {s} here")),
+                    "HTTP 401 from mcp-github \N{EM DASH} 'no [redacted] here'")
+            with self.subTest("Location", sent=sent):
+                self.assertEqual(
+                    self.said(lambda _m, s=sent: self.http(
+                        status="302 Found", headers=f"Location: http://a/?k={s}&z\r\n")),
+                    "HTTP 302 from mcp-github, a redirect, not followed: its credential "
+                    "goes only to the address it was dialled on; it pointed to "
+                    "'http://a/?k=[redacted]&z'")
+            with self.subTest("malformed status line", sent=sent):
+                self.assertEqual(
+                    self.said(lambda _m, s=sent: f"oops {s} here\r\n\r\n".encode()),
+                    self.NOT_HTTP + "BadStatusLine('oops [redacted] here\\r\\n')")
+
+    def test_a_body_quoted_as_text(self):
+        # Each way a body reaches the quote: read as a stream, whole, and whole but
+        # framed as SSE.
+        framings = (("text/event-stream", "data: {}\n\n"), ("application/json", "{}"),
+                    ("application/json", "data: {}\n\n"))
+        for sent, (content_type, frame) in itertools.product(
+                (self.FULL, self.SECRET, json.dumps(self.FULL)[1:-1],
+                 json.dumps(self.SECRET)[1:-1]), framings):
+            with self.subTest("not JSON", sent=sent, type=content_type, frame=frame):
+                self.assertEqual(
+                    self.said(lambda _m, b=frame.format(f"no {sent} here"),
+                              t=content_type: self.http(b, content_type=t)),
+                    self.NOT_JSON + "'no [redacted] here'")
+        for sent, (content_type, frame) in itertools.product(
+                (self.FULL, self.SECRET), framings):
+            with self.subTest("no object", sent=sent, type=content_type, frame=frame):
+                self.assertEqual(
+                    self.said(lambda _m, b=frame.format(json.dumps([sent])),
+                              t=content_type: self.http(b, content_type=t)),
+                    "not an MCP reply \N{EM DASH} expected a JSON object, the server sent "
+                    "list: '[\"[redacted]\"]'")
+
+    def test_one_that_a_cut_would_split_leaves_no_fragment(self):
+        def cut(pad: str, shown: int, end: str = "") -> str:
+            return f"{pad}[redacted]{end}"[:shown]
+
+        short, middle, long = "x" * 55, "x" * 95, "x" * 195
+        self.assertEqual(
+            self.said(lambda _m: self.http(status=f"401 {short}{self.SECRET}")),
+            f"HTTP 401 from mcp-github \N{EM DASH} {repr(cut(short, 60))[:60]}")
+        self.assertEqual(
+            self.said(lambda _m: f"{middle}{self.SECRET}\r\n\r\n".encode()),
+            self.NOT_HTTP
+            + repr(http.client.BadStatusLine(cut(middle, 120, "\r\n")))[:120])
+        self.assertEqual(self.said(lambda _m: self.http(long + self.SECRET)),
+                         self.NOT_JSON + repr(cut(long, 200)))
+
+    def test_the_json_rpc_error_of_a_200(self):
+        for sent in (self.FULL, self.SECRET):
+            with self.subTest(sent=sent):
+                port = self.serving(self.erring(sent))
+                self.assertEqual(self.post(port)["error"], self.HIDDEN)
+                with self.assertRaises(self.discovery.DiscoveryError) as caught:
+                    self.discovery.list_tools(self.entry(port))
+                self.assertEqual(str(caught.exception),
+                                 f"server returned an error: {self.HIDDEN}")
+
+    def test_the_json_rpc_error_of_a_4xx_in_the_message_and_the_refusal(self):
+        for sent in (self.FULL, self.SECRET):
+            with self.subTest(sent=sent):
+                port = self.serving(self.erring(sent, "400 Bad Request"))
+                with self.assertRaises(self.discovery.DiscoveryError) as caught:
+                    self.discovery.post(self.entry(port), {"method": "tools/call"},
+                                        envelope={"Mcp-Method": "tools/call"})
+                self.assertEqual(
+                    str(caught.exception), "HTTP 400 from mcp-github \N{EM DASH} "
+                    f"'Bad Request': {self.HIDDEN}")
+                self.assertEqual(caught.exception.refusal, self.HIDDEN)
+
+    def test_a_refused_delete(self):
+        port = self.serving(lambda _m: self.http(status=f"401 no {self.FULL}"))
+        with self.assertRaises(self.discovery.DiscoveryError) as caught:
+            self.discovery.end_session(self.entry(port), {"Mcp-Session-Id": "sid-1"})
+        self.assertEqual(str(caught.exception),
+                         "HTTP 401 from mcp-github \N{EM DASH} 'no [redacted]'")
+
+    def test_a_tool_description_is_returned_as_sent(self):
+        port = self.serving(lambda message: self.http(json.dumps(
+            {"jsonrpc": "2.0", "id": message["id"], "result": {
+                "tools": [{"name": "t", "description": self.FULL}]}})))
+        [tool], _malformed = self.discovery.list_tools(self.entry(port))
+        self.assertEqual(tool["description"], self.FULL)
+
+    def test_a_server_sent_no_credential_has_nothing_replaced(self):
+        # A secret file is there, and its value went nowhere.
+        entry = {**self.entry(self.serving(self.erring(self.SECRET))),
+                 "auth": {"type": "none"}}
+        self.assertEqual(self.discovery.post(entry, {"method": "tools/call"})["error"],
+                         {"code": -32001, "message": f"bad {self.SECRET}",
+                          "data": {self.SECRET: self.SECRET}})
 
 
 class SecretPathTests(unittest.TestCase):

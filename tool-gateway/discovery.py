@@ -227,9 +227,9 @@ class DiscoveryError(Exception):
     ``credential_changed``, which marks a dial stopped before sending because the
     credential built for it did not match the session's.
 
-    ``refusal`` is the JSON-RPC error a 4xx carried, as the server sent it, and None for
-    every other failure. Read only for a request in revision 2026-07-28, which sends its
-    protocol errors so (``_exchange``)."""
+    ``refusal`` is the JSON-RPC error a 4xx carried, its server's credential hidden
+    (``_hide``), and None for every other failure. Read only for a request in revision
+    2026-07-28, which sends its protocol errors so (``_exchange``)."""
 
     def __init__(self, message: str, kind: str = "transport-error",
                  status: int | None = None, credential_changed: bool = False,
@@ -477,8 +477,11 @@ def auth_header(auth: dict, secret: str | None, where: str = "") -> dict[str, st
     if secret is None:
         # Names the actual path. The placeholder this used to print was unresolvable by
         # the person reading it, which is the one thing an error message must not be.
+        # Neither this message nor the one below quotes the header's name: a credential
+        # pasted into that field is the credential, and both reach the inventory, the
+        # audit and the agent.
         raise DiscoveryError(
-            f"auth descriptor wants {auth.get('header')!r} but there is no file at "
+            "auth descriptor wants a header but there is no file at "
             f"{where or SECRETS_DIR}")
     name = auth.get("header") or "Authorization"
     template = auth.get("template") or "{secret}"
@@ -488,13 +491,13 @@ def auth_header(auth: dict, secret: str | None, where: str = "") -> dict[str, st
     # would reach the inventory, the audit and the agent. NUL, tab, DEL and C1 it
     # sends as they are, and a CR or LF before a space or tab as a folded line, so a
     # row stored before registration refused them would reach the upstream as a
-    # malformed header and come back as an opaque error. This message quotes neither
-    # the template, the secret, nor the character.
+    # malformed header and come back as an opaque error. This message quotes none of
+    # the header's name, the template, the secret and the character.
     if _unsendable_char(value) is not None:
         raise DiscoveryError(
-            f"auth descriptor's template for {name!r} builds a header value that cannot "
-            f"be sent (a control character, or a character outside printable latin-1) "
-            f"for the credential at {where or SECRETS_DIR}")
+            "auth descriptor's template builds a header value that cannot be sent (a "
+            "control character, or a character outside printable latin-1) for the "
+            f"credential at {where or SECRETS_DIR}")
     return {name: value}
 
 
@@ -509,6 +512,51 @@ def _unsendable_char(value: str) -> tuple[int, str] | None:
         if ch > "\u00ff" or not ch.isprintable():
             return i, ch
     return None
+
+
+def _credential_forms(auth: dict[str, str], secret: str | None) -> re.Pattern | None:
+    """What ``_hide`` replaces for a request sent with ``auth``, the header
+    ``auth_header`` built from ``secret``: the header's whole value and the bare secret,
+    each as sent and as JSON escapes it. None when no credential is sent.
+
+    Longest first: a pattern takes its first alternative that matches, and the bare
+    secret can start the whole value, leaving the rest of it in view."""
+    if not auth:
+        return None
+    sent = [*auth.values(), secret]
+    forms = {*sent, *(json.dumps(form)[1:-1] for form in sent)}
+    return re.compile("|".join(map(re.escape, sorted(forms, key=len, reverse=True))))
+
+
+def _hide(value, credential: re.Pattern | None):
+    """``value``, text or decoded JSON a server sent, with every match of ``credential``
+    (``_credential_forms``) replaced by ``[redacted]``. For error text only, and before
+    anything cuts or escapes it, which could leave part of a credential behind.
+
+    Not a hash, as a session id gets: one of a weak secret can be guessed against
+    offline. An object or array is changed in place, keys included, by a loop: the
+    decoder accepts nesting a recursive walk does not survive."""
+    if credential is None:
+        return value
+
+    def shown(item):
+        if isinstance(item, str):
+            return credential.sub("[redacted]", item)
+        if isinstance(item, (dict, list)):
+            pending.append(item)
+        return item
+
+    pending: list[dict | list] = []
+    value = shown(value)
+    while pending:
+        held = pending.pop()
+        if isinstance(held, dict):
+            members = [(shown(key), shown(item)) for key, item in held.items()]
+            held.clear()
+            held.update(members)
+        else:
+            held[:] = map(shown, held)
+    return value
 
 
 #: An SSE line end: CRLF, CR or LF.
@@ -591,7 +639,8 @@ def _is_request_id(value) -> bool:
 
 
 def _response(bodies: Iterable[str], request_id: int, on_request,
-              session_id: str | None = None) -> dict:
+              session_id: str | None = None,
+              credential: re.Pattern | None = None) -> dict:
     """The JSON-RPC response to request ``request_id`` among ``bodies``, one message
     each, handing each request a server sends to ``on_request`` as it comes, before the
     next body is read. It returns at the response and reads no further.
@@ -605,7 +654,8 @@ def _response(bodies: Iterable[str], request_id: int, on_request,
     another id included, is passed over.
 
     A body that is no message is quoted in the error, with ``session_id``, if given, as
-    its hash (``_redact_session``)."""
+    its hash and ``credential`` hidden (``_redact_session``). A JSON-RPC error is returned
+    as the server sent it: ``_exchange`` hides the credential in that."""
     problem = None
     for body in bodies:
         if not body.strip():
@@ -617,7 +667,7 @@ def _response(bodies: Iterable[str], request_id: int, on_request,
             # prose with no JSON at all, so the parse error is the symptom and the
             # prose is the diagnosis. Carry the prose.
             problem = problem or (f"not an MCP reply — the server said: "
-                                  f"{_redact_session(body, session_id, 200)!r}")
+                                  f"{_redact_session(body, session_id, 200, credential)!r}")
             continue
         if not isinstance(message, dict):
             # Valid JSON, wrong shape — a bare string, a list, null. Everything
@@ -627,7 +677,7 @@ def _response(bodies: Iterable[str], request_id: int, on_request,
             # outcome record, so an approved call that answered oddly left no row.
             problem = problem or (f"not an MCP reply — expected a JSON object, the "
                                   f"server sent {type(message).__name__}: "
-                                  f"{_redact_session(body, session_id, 200)!r}")
+                                  f"{_redact_session(body, session_id, 200, credential)!r}")
             continue
         ident = message.get("id")
         if "method" not in message:
@@ -645,7 +695,8 @@ def _unanswered(_request: dict) -> None:
 
 
 def read_reply(stream, content_type: str | None, request_id: int, on_request, *,
-               session_id: str | None = None) -> dict:
+               session_id: str | None = None,
+               credential: re.Pattern | None = None) -> dict:
     """The JSON-RPC response to request ``request_id`` out of a server's reply, given
     as a binary stream and its Content-Type. No network of its own: ``on_request`` is
     handed each request the server sends ahead of the response, to answer or, as
@@ -657,22 +708,26 @@ def read_reply(stream, content_type: str | None, request_id: int, on_request, *,
     stream open after the response (NOTES.md, "A stateful MCP server talks back on a
     call's stream"). Any other type is read whole (``response_message``).
 
-    ``session_id`` is the session the reply belongs to: an error quoting the reply
-    shows its hash instead (``_response``).
+    ``session_id`` is the session the reply belongs to, and ``credential`` the pattern of
+    the credential its request carried: an error quoting the reply shows the one's hash
+    and hides the other (``_response``).
 
     Bounds are the stream's, not this reader's: ``_exchange`` hands it a ``_Reply``,
     whose reads stop at ``REPLY_MAX`` bytes and at the request's deadline, so each
     event before the cap is still parsed as it arrives."""
     media = (content_type or "").partition(";")[0].strip().lower()
     if media == "text/event-stream":
-        return _response(_events(stream), request_id, on_request, session_id)
-    return response_message(stream.read(), request_id, session_id=session_id)
+        return _response(_events(stream), request_id, on_request, session_id, credential)
+    return response_message(stream.read(), request_id, session_id=session_id,
+                            credential=credential)
 
 
 def response_message(raw: bytes, request_id: int, *,
-                     session_id: str | None = None) -> dict:
+                     session_id: str | None = None,
+                     credential: re.Pattern | None = None) -> dict:
     """The JSON-RPC response to request ``request_id`` out of a reply read whole, SSE
-    or plain JSON, by ``_response``'s rules, ``session_id`` among them.
+    or plain JSON, by ``_response``'s rules, ``session_id`` and ``credential`` among
+    them.
 
     Both shapes are accepted because a reply not labelled `text/event-stream` may still
     be framed as SSE, and a bare JSON body is legal for this transport: a reader that
@@ -683,13 +738,14 @@ def response_message(raw: bytes, request_id: int, *,
     after decoding and before ``strip`` and parsing, so only the decoded text and the
     parsed message overlap (``read_reply`` keeps no reference of its own)."""
     if _SSE_DATA_LINE.search(raw):
-        return _response(_events(io.BytesIO(raw)), request_id, _unanswered, session_id)
+        return _response(_events(io.BytesIO(raw)), request_id, _unanswered, session_id,
+                         credential)
     body = raw.decode("utf-8", "replace")
     del raw
     body = body.strip()
     if not body:
         raise DiscoveryError("empty reply — not an MCP response")
-    return _response([body], request_id, _unanswered, session_id)
+    return _response([body], request_id, _unanswered, session_id, credential)
 
 
 def _refusal(reply) -> dict | None:
@@ -1015,9 +1071,13 @@ def post(entry: dict, message: dict, deadline: Deadline | None = None,
 
 
 def _prepare(entry: dict, expected_tag: str | None = None
-             ) -> tuple[str, tuple[str, int, str], dict[str, str], str]:
+             ) -> tuple[str, tuple[str, int, str], dict[str, str], str,
+                        re.Pattern | None]:
     """Check ``entry``'s name, endpoint and placement, then read its secret and build
-    its ``Host`` and auth headers. Returns ``(server, target, headers, auth_tag)``.
+    its ``Host`` and auth headers. Returns ``(server, target, headers, auth_tag,
+    credential)``, the last what to hide in an error quoting the server
+    (``_credential_forms``): built from the values this dial sends, so a secret rotated
+    meanwhile cannot make it miss.
 
     THE ONE PLACE placement is checked and a credential is read before a dial, shared
     by ``_exchange`` and ``end_session`` so a DELETE makes every check a POST does and
@@ -1027,8 +1087,8 @@ def _prepare(entry: dict, expected_tag: str | None = None
     server = entry.get("server")
     port, path = check_endpoint(entry.get("endpoint"))
     address = _placed(server, port)
-    auth = auth_header(entry.get("auth") or {}, read_secret(server),
-                       secret_path(server))
+    secret = read_secret(server)
+    auth = auth_header(entry.get("auth") or {}, secret, secret_path(server))
     tag = _auth_tag(auth)
     if expected_tag is not None and not hmac.compare_digest(tag, expected_tag):
         raise DiscoveryError(
@@ -1037,7 +1097,7 @@ def _prepare(entry: dict, expected_tag: str | None = None
     # What urllib would have sent for the name, so the server sees the request it
     # always saw.
     headers = {"Host": f"{server}:{port}", **auth}
-    return server, (address, port, path), headers, tag
+    return server, (address, port, path), headers, tag, _credential_forms(auth, secret)
 
 
 def end_session(entry: dict, headers: dict[str, str],
@@ -1048,9 +1108,10 @@ def end_session(entry: dict, headers: dict[str, str],
     ``DiscoveryError``."""
     if deadline is None:
         deadline = Deadline(TIMEOUT)
-    server, target, auth_headers, _tag = _prepare(entry, None)
+    server, target, auth_headers, _tag, credential = _prepare(entry, None)
     merged = {**auth_headers, **headers}
-    with _dial(server, target, None, merged, deadline, method="DELETE"):
+    with _dial(server, target, None, merged, deadline, method="DELETE",
+               credential=credential):
         pass
 
 
@@ -1092,9 +1153,11 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
     (``_IDS``), so no caller can send a constant or a reused one; the response is the
     one that carries it (``read_reply``). An error quoting the reply, and a line logged
     of a request the server sends on it, show the hash of the session id sent, or of the
-    one the reply issues if none was. A ``notification`` is sent without it and has no
-    response: any 2xx accepts it, its body unread. Unless ``enveloped``, a request the
-    server sends on the call's stream is answered as it arrives (``_answer``), at the
+    one the reply issues if none was. The credential sent is hidden in such an error and
+    in the response's own ``error`` (``_hide``), so every caller quotes that one hidden
+    already; a ``result`` is never searched. A ``notification`` is sent without an id and
+    has no response: any 2xx accepts it, its body unread. Unless ``enveloped``, a request
+    the server sends on the call's stream is answered as it arrives (``_answer``), at the
     address and with the headers the call went with, ``extra`` included, and at most
     ``_REFUSALS_LOGGED`` lines are logged of them (``_capped_log``).
 
@@ -1110,7 +1173,7 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
         deadline = Deadline(TIMEOUT)
     request_id = _next_id()
     data = _body(message if notification else {**message, "id": request_id})
-    server, target, auth_headers, tag = _prepare(entry, expected_tag)
+    server, target, auth_headers, tag, credential = _prepare(entry, expected_tag)
     headers = {"Content-Type": "application/json",
                "Accept": "application/json, text/event-stream",
                **auth_headers}
@@ -1122,9 +1185,10 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
     log = _capped_log(server)
 
     def answer(request: dict) -> None:
-        _answer(server, target, headers, request, deadline, log, session_id)
+        _answer(server, target, headers, request, deadline, log, session_id,
+                credential)
 
-    with _dial(server, target, data, headers, deadline,
+    with _dial(server, target, data, headers, deadline, credential=credential,
                read_refusal=enveloped) as response:
         reply_session_id = response.headers.get("Mcp-Session-Id")
         if issued is not None and reply_session_id is not None:
@@ -1132,10 +1196,13 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
         if notification:
             return None, reply_session_id, tag
         session_id = headers.get("Mcp-Session-Id") or reply_session_id
-        return read_reply(
+        reply = read_reply(
             response, response.headers.get("Content-Type"), request_id,
             _unanswered if enveloped else answer,
-            session_id=session_id), reply_session_id, tag
+            session_id=session_id, credential=credential)
+        if "error" in reply:
+            reply["error"] = _hide(reply["error"], credential)
+        return reply, reply_session_id, tag
 
 
 def _capped_log(server: str):
@@ -1169,7 +1236,8 @@ def _answer_to(request: dict) -> dict:
 
 
 def _answer(server: str, target: tuple, headers: dict, request: dict,
-            deadline: Deadline, log, session_id: str | None) -> None:
+            deadline: Deadline, log, session_id: str | None,
+            credential: re.Pattern | None) -> None:
     """Answer a server's request while its call waits on the answer: a server holds a
     call open until a request it sent on the call's stream is answered (NOTES.md, "A
     stateful MCP server talks back on a call's stream").
@@ -1181,9 +1249,11 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
     and a failure's that quotes the server, shows ``session_id``, the session the call
     was sent under or its reply issues, as its hash wherever a string holds it (not a
     method that is a bare number); an answer to a reply that issues one is still sent
-    without it, as the call was. A failed answer is a line as well and does not end the
-    call: the call was sent, so its reply is still what the record needs, and a server
-    left waiting ends as a timeout, the honest status for a call that may have run.
+    without it, as the call was. The failure's text hides ``credential`` too, the pattern
+    of the one the call carried; the method does not. A failed answer is a line as well
+    and does not end the call: the call was sent, so its reply is still what the record
+    needs, and a server left waiting ends as a timeout, the honest status for a call that
+    may have run.
 
     Inside the call's ``deadline``: the answer gets the lesser of ``TIMEOUT`` and what
     the call has left, so no answer extends the call. Once the call's time is up the
@@ -1203,23 +1273,26 @@ def _answer(server: str, target: tuple, headers: dict, request: dict,
     try:
         with _dial(server, target, _body(reply), headers,
                    Deadline(min(TIMEOUT, deadline.remaining())),
-                   session_id=session_id):
+                   credential=credential, session_id=session_id):
             pass
     except DiscoveryError as exc:
         log(f"the answer to its {method} request was not delivered — "
             f"{outcomes.printable(exc)[:_FAILURE_SHOWN]}")
 
 
-def _redact_session(text: str, session_id: str | None, shown: int) -> str:
-    """The first ``shown`` characters of ``text`` with ``session_id`` as its short hash,
-    replaced and cut in one step and before any ``repr``, so neither escaping nor
-    truncation leaves a fragment or escaped copy behind (``sessions._redact_text``)."""
-    return sessions._redact_text(text, session_id, shown)
+def _redact_session(text: str, session_id: str | None, shown: int,
+                    credential: re.Pattern | None = None) -> str:
+    """The first ``shown`` characters of ``text`` with ``credential`` hidden (``_hide``)
+    and then ``session_id`` as its short hash, both before the cut and any ``repr``, so
+    neither escaping nor truncation leaves a fragment or escaped copy behind
+    (``sessions._redact_text``)."""
+    return sessions._redact_text(_hide(text, credential), session_id, shown)
 
 
 @contextlib.contextmanager
 def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers: dict,
-          deadline: Deadline, method: str = "POST", *, session_id: str | None = None,
+          deadline: Deadline, method: str = "POST", *,
+          credential: re.Pattern | None, session_id: str | None = None,
           read_refusal: bool = False):
     """``method`` (default POST) of ``data`` (or no body when None) to ``target``, an
     address, port and path ``_prepare`` checked, through ``_OPENER``, the response
@@ -1229,6 +1302,9 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
 
     A failure the caller's own ``with``-body raises (other than a deadline overrun or
     ``_Reply``'s reads) passes through as it is rather than becoming a dial failure.
+
+    ``credential`` is ``_prepare``'s pattern of what ``headers`` authenticate with, hidden
+    wherever an error quotes the server. Required, so a new caller has to say.
 
     ``session_id`` is a session the caller knows of, which ``headers`` may not carry: an
     error quoting the server shows its hash. Used only when ``headers`` carry none, and
@@ -1268,7 +1344,8 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
                         refused = exc.code
                         with contextlib.closing(exc):
                             try:
-                                refusal = _refusal(_Reply(exc, server, watch))
+                                refusal = _hide(_refusal(_Reply(exc, server, watch)),
+                                                credential)
                             except DiscoveryError as over:
                                 over.status = refused
                                 raise
@@ -1319,13 +1396,13 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
                 finally:
                     exc.close()
                 if 300 <= code < 400:
-                    where = (f"to {_redact_session(location, quoted, 60)!r:.60}"
+                    where = (f"to {_redact_session(location, quoted, 60, credential)!r:.60}"
                              if location is not None else "with no Location")
                     raise DiscoveryError(
                         f"HTTP {code} from {server}, a redirect, not followed: its "
                         f"credential goes only to the address it was dialled on; it "
                         f"pointed {where}", status=code) from exc
-                reason = _redact_session(reason, quoted, 60)
+                reason = _redact_session(reason, quoted, 60, credential)
                 said = ("" if refusal is None
                         else f": {sessions.quoted_error(refusal, quoted)}")
                 raise DiscoveryError(f"HTTP {code} from {server} — {reason!r:.60}{said}",
@@ -1350,7 +1427,7 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
             # above. The server's text is last and capped. It is redacted in `args`, not
             # in a repr rebuilt from them: `IncompleteRead`'s own repr leaves out the
             # partial body its `args` hold.
-            exc.args = tuple(_redact_session(arg, known, 120)
+            exc.args = tuple(_redact_session(arg, known, 120, credential)
                              if isinstance(arg, str) else arg for arg in exc.args)
             raise DiscoveryError(
                 f"not an HTTP reply from {server}; the request was sent and may have "

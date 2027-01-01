@@ -95,7 +95,9 @@ Anything that **crosses a boundary the design claims to hold**:
   receives, a route from a sandbox to
   the gateway's bridge (`tool-authorize-net`) or to an MCP server container on
   `mcp-net`, and any way a server credential reaches the sandbox — through a tool
-  result, an error message or a tool description.
+  result, an error message or a tool description. What a server sends back of its own
+  credential is partly accepted: see "A server sending its own credential back" under
+  [Out of scope](#out-of-scope).
 - **A fetch or push that evades the git service's decision.** The git service is the only
   git path from a sandbox, and holds the read and write tokens so the sandbox
   never does. In scope: a request served upstream without an allow from the control
@@ -357,6 +359,14 @@ report.
   server's hint; the hint guards against an operator setting the flag on a tool that
   writes, not against a server that flags a writing tool read-only. The operator's flag
   is the decision. See "Run then ask" in `DESIGN.md`.
+- **A server sending its own credential back.** The gateway hides the credential it sent
+  in the error text it quotes from that server, as the whole header value and as the bare
+  secret, each raw and JSON-escaped. It does not look for it in anything out of a result:
+  a tool's result (one flagged `isError` included), a tool's name, description or schema,
+  or the protocol version or result type that two discovery errors quote to the operator.
+  Nor does it look in an error for any other form of it: a server that means to leak it
+  can encode it. An error that reaches the sandbox with the credential in one of the
+  hidden forms is still in scope. See "What a call returned" in `tool-gateway/DESIGN.md`.
 - **The standalone (proxy-less) fallback being weaker than governed mode.** It
   keeps a narrow, allowlisted, *unaudited* direct path by design, for hosts that
   cannot run the infrastructure. Governed mode is the default and the one the

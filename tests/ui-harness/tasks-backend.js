@@ -483,6 +483,16 @@ export function editElsewhere(id) {
   HISTORIES[id].push(entry("operator", "edit", NOW, { revision: t.revision,
                                                       body: t.body, actor: null }));
 }
+// A step gives a task's flagged note every mark `noteMarks` can give, and its plan an
+// author with nowhere to break past its kind: the part after it is 64 characters, the
+// most the registry takes there.
+export function widenElsewhere(id) {
+  const t = WRITTEN[id];
+  const note = NOTES.get(t.notes.find(n => n.for_operator).id);
+  Object.assign(note, { handled: true, hidden: true, move: "submit_plan", reply_to: 10 });
+  t.plan = { ...t.plan, author: `claude-${"3f2a9c1e".repeat(8)}` };
+  return note.id;
+}
 // A step defers a task behind the page's back, as another tab would.
 export function deferElsewhere(id) {
   const t = WRITTEN[id];

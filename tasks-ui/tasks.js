@@ -3020,6 +3020,7 @@ function pagerButton(label, kind, before) {
 // Timeline entries as rows: when, who, the action with the marks of the note it posted,
 // then that note, the note a hide or a handle acts on, and the rest of the write folded.
 function renderTimeline(tbody, history) {
+  tbody.className = "timeline";
   for (const h of history) {
     const entry = timelineEntry(h);
     if (!entry) continue;

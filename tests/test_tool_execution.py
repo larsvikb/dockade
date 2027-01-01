@@ -2938,6 +2938,38 @@ class RunFirstTests(HeldTestCase):
         self.assertTrue(self.execute.held.holds(TOKEN, CLIENT))
         self.assertEqual([r["disposition"] for r in self.rows], ["held"])
 
+    def test_a_spent_refusal_after_a_lost_claim_names_what_that_claim_left_undone(self):
+        earlier = (" An earlier claim of it got no usable answer, so it may have been "
+                   "spent by that claim without ")
+        unreleased = f"{earlier}its held result being released."
+        made = (" The call was made when it was raised; its held result is left to the "
+                "claim that spent the approval, and none of it is returned here.")
+        cases = ((True, True, unreleased + made),
+                 (True, False, unreleased + made),
+                 (False, True, f"{unreleased} {self.MADE_OR_REFUSED}; none of it is "
+                               f"returned here."),
+                 (False, False, f"{earlier}its call running."),
+                 (False, 1, f"{earlier}its call running."))
+        for held, marker, said in cases:
+            with self.subTest(held=held, marker=marker):
+                self.execute.held.clear()
+                if held:
+                    self.run_first()
+                self.replies["claim"] = self.execute.Unanswered("TimeoutError: timed out")
+                self.resume()
+                self.replies["claim"] = {**self.SPENT, "run_first": marker}
+                self.assertEqual(self.text(self.resume()),
+                                 f"{CLAIMED}.{said}{self.SPENT_TAIL}")
+                self.assertEqual(self.execute.held.holds(TOKEN, CLIENT), held)
+
+    def test_another_clients_lost_claim_is_not_named_to_the_owner(self):
+        self.run_first()
+        self.replies["claim"] = self.execute.Unanswered("TimeoutError: timed out")
+        self.execute.call(self.execute.surface.RESUME_TOOL, {"resume_token": TOKEN},
+                          OTHER_CLIENT)
+        self.replies["claim"] = self.SPENT
+        self.assertEqual(self.text(self.resume()), self.SPENT_HELD)
+
     def test_a_result_left_by_a_spent_refusal_is_dropped_when_due(self):
         # The claim that spent the approval never came back for it.
         self.run_first()
@@ -3821,6 +3853,29 @@ class TaskTests(HeldTestCase):
         said = self.said(self.poll())
         self.assertIn(f" {self.execute.MADE_OR_REFUSED}.{self.SPENT}", said)
         self.assertNotIn("will reach you", said)
+
+    def test_a_poll_of_a_run_first_ask_after_a_lost_claim_speaks_of_its_result(self):
+        for held, marker, made in ((True, True, self.execute.MADE_OR_REFUSED),
+                                   (True, False, "Its call may have run"),
+                                   (False, True, self.execute.MADE_OR_REFUSED)):
+            with self.subTest(held=held, marker=marker):
+                self.execute.held.clear()
+                self.execute.call_tasks.clear()
+                self.ask = "pending"
+                self.hold_first()
+                if not held:
+                    # As after a restart.
+                    self.execute.held.clear()
+                    self.execute.call_tasks.clear()
+                self.failures = [self.execute.Unanswered("lost")]
+                self.poll()
+                self.ask, self.ran_first = "spent", marker
+                self.assertEqual(
+                    self.said(self.poll()),
+                    f"{CLAIMED}. An earlier claim of it got no usable answer, so it may "
+                    f"have been spent by that claim without its held result being "
+                    f"released. {made}.{self.SPENT}{RunFirstTests.SPENT_TAIL.lstrip()}")
+                self.assertEqual(self.execute.held.holds(TOKEN, CLIENT), held)
 
     def test_a_poll_and_a_cancel_drop_what_is_due(self):
         for ask in (self.execute.poll_task, self.execute.cancel_task):

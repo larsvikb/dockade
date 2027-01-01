@@ -1646,8 +1646,10 @@ class WorkspaceGuardTests(unittest.TestCase):
     def test_the_marketplaces_mount_is_held_to_the_same_rule(self):
         # Its guard says it refuses what this one refuses; read-only stops the agent
         # writing a profile, not reading one.
-        env = dict(os.environ, HOME=str(self.home),
-                   SANDBOX_MARKETPLACES_DIR=str(self.profile))
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+                            "SANDBOX_MARKETPLACE_STALE_DAYS")}
+        env.update(HOME=str(self.home), SANDBOX_MARKETPLACES_DIR=str(self.profile))
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
             [_BASH, "-c", _MARKETPLACE_HARNESS, "sc_marketplaces", str(LIB),
              str(self.project)],
@@ -1999,7 +2001,9 @@ class MarketplaceWorkspaceOverlapTests(unittest.TestCase):
               *, cwd: Path | None = None, **overrides: str):
         """Runs ``sc_marketplaces``; ``marketplaces=None`` leaves the default path."""
         env = {k: v for k, v in os.environ.items()
-               if k not in ("XDG_RUNTIME_DIR", "SANDBOX_MARKETPLACES_DIR", "CDPATH")}
+               if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+                            "SANDBOX_MARKETPLACES_DIR", "SANDBOX_MARKETPLACE_STALE_DAYS",
+                            "CDPATH")}
         env.update(HOME="/nonexistent-home", **overrides)
         if marketplaces is not None:
             env["SANDBOX_MARKETPLACES_DIR"] = str(marketplaces)
@@ -2352,8 +2356,9 @@ class MarketplaceFreshnessTests(unittest.TestCase):
     def _run(self, markets: Path | None = None, *, extra_env: dict[str, str] | None = None,
              timeout: int = 30) -> tuple[subprocess.CompletedProcess, list[str], list[str], str]:
         env = {k: v for k, v in os.environ.items()
-               if k not in ("SANDBOX_MARKETPLACES_DIR", "SANDBOX_MARKETPLACE_STALE_DAYS",
-                            "SANDBOX_MARKETPLACE_STATUS", "XDG_RUNTIME_DIR", "CDPATH")
+               if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+                            "SANDBOX_MARKETPLACES_DIR", "SANDBOX_MARKETPLACE_STALE_DAYS",
+                            "SANDBOX_MARKETPLACE_STATUS", "CDPATH")
                and not k.startswith("GIT_")}
         env["HOME"] = "/nonexistent-home"
         if markets is not None:
@@ -2935,8 +2940,9 @@ class OldClaudePluginPathsTests(unittest.TestCase):
 
     def _env(self, **env_over: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items()
-               if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME",
-                            "SANDBOX_PLUGINS", "SANDBOX_MARKETPLACES_DIR")}
+               if k not in ("DOCKADE_CONFIG_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR",
+                            "SANDBOX_PLUGINS", "SANDBOX_MARKETPLACES_DIR",
+                            "SANDBOX_MARKETPLACE_STALE_DAYS")}
         env.update(HOME=str(self.home))
         env.update(env_over)
         return env
@@ -3426,6 +3432,11 @@ class RefsTests(unittest.TestCase):
         deep.mkdir(parents=True)
         os.mkfifo(deep / "pipe")
         self.assertEqual(len(self.mounts(f"{self.src}/b/docs")), 1)
+        # Made only now: at depth 3 it would hide a scan that reaches depth 4.
+        fifo = deep.parent / "pipe"
+        os.mkfifo(fifo)
+        self.assertRefused(f"{self.src}/b/docs",
+                           f"holds a socket or FIFO ({fifo}), which read-only does not stop the agent using.")
 
     def _shim(self, name: str, script: str) -> str:
         """A PATH whose ``name`` runs ``script`` ahead of the real one."""

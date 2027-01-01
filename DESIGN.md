@@ -2010,7 +2010,7 @@ every catalogue server, and one holding its own credential answers it with no ga
 the path: no per-tool policy and no gateway audit row. Only a server that checks auth
 refuses it, as `mcp-github` in http mode and the task registry's agent listener do. It
 gets no egress class of its own and shares `mcp` with the catalogue (the bound under
-"Egress classes stay per-network until a second server exists"). The topology tests
+"Egress classes stay per-network until the catalogue has a second server"). The topology tests
 cannot see it, so the launch gate above is what checks it, at each launch and for a
 `sandbox-net` leg only. Nothing checks its address. A copy that forgets its pin lands in
 `mcp-net`'s dynamic pool, not on a stopped server's address, and still shares the
@@ -2100,13 +2100,18 @@ it, since an unpinned server does not fail loudly — it quietly stops being sep
 A server outside the catalogue pins too, in the block the allocation header reserves
 for it, so its address never collides with a catalogue server's.
 
-**Egress classes stay per-network until a second server exists.** With addresses
-pinned, splitting `mcp` into one class per server is a one-line change to
-`policy.CLIENT_CLASSES` and an `UPDATE` on the rules table — the column is free-form
-text, so no schema change and no migration. That cheapness is the argument for
-waiting: today one server shares a class with nobody, and what a second server's host
-needs look like is not yet known. What is *not* deferrable is the pin, because it has
-to be true before any of it is sound.
+**Egress classes stay per-network until the catalogue has a second server.**
+`mcp-servers.yml` holds one server, the task registry gets no egress at all, and
+servers outside the catalogue get no class of their own by the operator's decision
+(below). Splitting `mcp` into one class per server is not a one-line change: it needs
+an entry per server listed before `mcp`'s in `policy.CLIENT_CLASSES_DEFAULT`, the
+rules re-scoped to the new class (the column is free-form text, so no schema change
+and no migration), and changes to the two checks in `tests/test_topology.py` that hold
+the classes to whole, disjoint compose ranges
+(`test_every_client_class_range_is_a_real_compose_range` and
+`test_the_class_ranges_do_not_overlap`). What a second catalogue server's host needs
+look like is not yet known, which is the reason for waiting. What is *not* deferrable
+is the pin, because it has to be true before any of it is sound.
 
 The bound while it waits, stated so it is known rather than rediscovered: the MCP
 servers on `mcp-net` share one egress class, so a second one inherits the first's

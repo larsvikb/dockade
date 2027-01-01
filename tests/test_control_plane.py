@@ -1230,8 +1230,44 @@ class ClientClassMappingTests(unittest.TestCase):
         self.assertEqual(self._classify("10.9.4.5", spec), "sandbox")
 
     def test_the_first_listed_match_wins(self):
-        spec = "first=10.0.0.0/8,second=10.0.0.0/8"
-        self.assertEqual(self._classify("10.1.1.1", spec), "first")
+        spec = "github=172.28.0.10/32,mcp=172.28.0.0/24"
+        self.assertEqual(self._classify("172.28.0.10", spec), "github")
+        self.assertEqual(self._classify("172.28.0.11", spec), "mcp")
+
+    def test_a_shadowed_client_class_refuses_to_start(self):
+        cases = (
+            ("mcp=172.28.0.0/24,github=172.28.0.10/32",
+             "github=172.28.0.10/32", "mcp=172.28.0.0/24", True),
+            ("first=10.0.0.0/8,second=10.0.0.0/8",
+             "second=10.0.0.0/8", "first=10.0.0.0/8", False),
+            ("sandbox=172.30.0.0/24,mcp=172.28.0.0/24,git=172.22.0.0/24,"
+             "github=172.28.0.10/32",
+             "github=172.28.0.10/32", "mcp=172.28.0.0/24", True),
+            ("v6=fd00::/8,sub=fd00:1::/32",
+             "sub=fd00:1::/32", "v6=fd00::/8", True),
+        )
+        for spec, refused, earlier, reorder in cases:
+            with self.subTest(spec=spec):
+                with self.assertRaises(SystemExit) as caught:
+                    cp.policy._parse_client_classes(spec)
+                msg = str(caught.exception)
+                self.assertIn("CONTROL_CLIENT_CLASSES", msg)
+                self.assertIn(repr(refused), msg)
+                self.assertIn(earlier, msg)
+                self.assertIn("listed first", msg)
+                self.assertIn("first match wins", msg)
+                if reorder:
+                    self.assertIn("list the narrower range first", msg)
+                else:
+                    self.assertNotIn("list the narrower range first", msg)
+
+    def test_a_same_name_nested_range_and_mixed_ip_versions_are_accepted(self):
+        same = "mcp=172.28.0.0/24,mcp=172.28.0.10/32"
+        self.assertEqual(len(cp.policy._parse_client_classes(same)), 2)
+        self.assertEqual(self._classify("172.28.0.10", same), "mcp")
+        mixed = "mcp=172.28.0.0/24,v6=fd00::/8"
+        self.assertEqual(self._classify("172.28.0.11", mixed), "mcp")
+        self.assertEqual(self._classify("fd00::2", mixed), "v6")
 
     def test_an_entry_that_does_not_parse_refuses_to_start(self):
         # Dropped, `ci`'s typo would make its clients `sandbox`, with sandbox's
@@ -1253,8 +1289,9 @@ class ClientClassMappingTests(unittest.TestCase):
     def test_unclassified_cannot_be_claimed_as_a_class_name(self):
         # Otherwise a config could name a real network `unclassified` and rules
         # written for genuinely-unplaceable clients would start deciding for it.
-        with self.assertRaises(SystemExit):
-            cp.policy._parse_client_classes(f"{cp.policy.UNCLASSIFIED}=10.0.0.0/8")
+        for name in (cp.policy.UNCLASSIFIED, "Unclassified"):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                cp.policy._parse_client_classes(f"{name}=10.0.0.0/8")
 
     def test_the_setting_refuses_a_typo_at_import(self):
         # The parser is only half of it: the module-level setting has to go through

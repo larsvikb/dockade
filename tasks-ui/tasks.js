@@ -457,14 +457,14 @@ export function holderText(claim) {
 }
 
 // The one move drawn accent-filled, or null: approve on a refined task the operator can
-// approve, reopen on a refined task whose plan was answered, and closing a landing task.
+// approve, reopen on a refined task whose plan was approved, and closing a landing task.
 // Proposed, open, deferred and closed have none: leaving a parked or finished task is a
 // choice among several, and a deferred plan nobody approved must draw nothing that
 // reads as approving it. "approve", or the state the move reaches.
 export function primaryMove(task) {
   if (!task || typeof task !== "object") return null;
   if (approvable(task)) return "approve";
-  if (task.state === "refined" && planAnswered(task)) return "open";
+  if (task.state === "refined" && (planAnswered(task) || planApproved(task))) return "open";
   if (task.state === "landing") return "closed";
   return null;
 }

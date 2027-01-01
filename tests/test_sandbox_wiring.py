@@ -1261,6 +1261,36 @@ class OperatorInstructionsWiringTests(unittest.TestCase):
                 self.assertNotIn(">>", "\n".join(code))
 
 
+class MarketplacesWiringTests(unittest.TestCase):
+    """The workspace each launcher hands ``sc_marketplaces``.
+
+    The function compares the marketplaces directory with the path it is given, and
+    tests/test_launcher_lib.py runs it with whatever it is handed: a launcher passing
+    the path as typed, which may be a symlink, would pass there and could mount a
+    directory that lies in the workspace."""
+
+    LINE = re.compile(r"^(?!\s*#).*\bsc_marketplaces\b.*$", re.M)
+
+    def test_each_launcher_calling_it_passes_its_workspace_after_the_guard_set_it(self):
+        guard = OperatorInstructionsWiringTests.GUARD
+        callers = []
+        for path in launchers(ROOT):
+            text = path.read_text()
+            lines = list(self.LINE.finditer(text))
+            if not lines:
+                continue
+            callers.append(path.name)
+            with self.subTest(launcher=path.name):
+                self.assertEqual([line.group() for line in lines],
+                                 ['sc_marketplaces "$WORKSPACE"'])
+                guarded = text.index(guard) + len(guard)
+                call = lines[0].start()
+                self.assertLessEqual(guarded, call)
+                # Nothing reassigns WORKSPACE between the guard and the call.
+                self.assertNotRegex(text[guarded:call], r"(?m)^\s*WORKSPACE=")
+        self.assertTrue(callers, "no launcher calls sc_marketplaces")
+
+
 class OperatorSettingsWiringTests(unittest.TestCase):
     """The operator's settings file, from each launcher's mount to its tier's merge.
 
@@ -1355,6 +1385,8 @@ class OperatorImageWiringTests(unittest.TestCase):
                 overlay_build = text.index('sc_operator_image "$REBUILD" "$CACHE_FLAG"')
                 run_pos = text.index("\ndocker run ")
                 self.assertLess(build_only_exit, prep_pos)
+                # Above the guard, WORKSPACE is still the path as typed.
+                self.assertLess(text.index(OperatorInstructionsWiringTests.GUARD), prep_pos)
                 self.assertLess(prep_pos, base_build)
                 self.assertLess(base_build, overlay_build)
                 self.assertLess(overlay_build, run_pos)

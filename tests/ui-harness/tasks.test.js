@@ -709,7 +709,7 @@ test("a plan approved and moved back to refined offers reopen, not approve", TIM
   assert.deepEqual(await controls(p.page), {
     holder: "", incomplete: "", buttons: [
       ["send back for a new plan", SUPERSEDES(2), "caution"],
-      ["reopen", "plan 2 as approved · revision 4", ""],
+      ["reopen", "plan 2 as approved · revision 4", "primary"],
       TO.landing, TO.deferred, TO.closed] });
   assert.equal(await p.page.locator("#task-detail [data-approve-row]").count(), 0);
   assert.match(await text(p.page.locator("#task-detail div.plan > div.qual")),

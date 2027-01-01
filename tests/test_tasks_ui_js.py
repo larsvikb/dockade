@@ -615,6 +615,7 @@ const primaries = Object.fromEntries(m.TASK_STATES.flatMap(state => [
   [`${state}/none`, t.primaryMove(task(state))],
   [`${state}/plan`, t.primaryMove(task(state, {plan}))],
   [`${state}/answered`, t.primaryMove(task(state, {plan: decided, answers: answered}))],
+  [`${state}/approved`, t.primaryMove(task(state, {plan: approved}))],
 ]));
 console.log(JSON.stringify({
   matrix, primaries, primary_none: t.primaryMove(null),
@@ -1089,12 +1090,13 @@ class MoveTests(unittest.TestCase):
 
     def test_one_primary_at_most_and_none_on_a_parked_or_finished_task(self):
         # Approve on a refined task the operator can approve, reopen on one whose plan
-        # was answered, and closing on landing; nothing elsewhere.
+        # was approved, and closing on landing; nothing elsewhere.
         p = self.probe["primaries"]
         expected = dict.fromkeys(p)
         expected |= {"refined/plan": "approve", "refined/answered": "open",
-                     "landing/none": "closed", "landing/plan": "closed",
-                     "landing/answered": "closed"}
+                     "refined/approved": "open", "landing/none": "closed",
+                     "landing/plan": "closed", "landing/answered": "closed",
+                     "landing/approved": "closed"}
         self.assertEqual(p, expected)
         self.assertIsNone(self.probe["primary_none"])
 

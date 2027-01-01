@@ -159,7 +159,7 @@ that adds a record that stays is told by its words instead, since the record is 
 point: approve's outcome is its main line, and a note's add says it can be hidden, never
 removed. A claimed task's moves open with one line naming the holder. At most one
 control is filled as primary (`primaryMove`): approve where the operator can approve,
-reopen on a refined task whose plan was answered, and closing a landing task. Proposed,
+reopen on a refined task whose plan was approved, and closing a landing task. Proposed,
 open, deferred and closed tasks have none, since leaving them is a choice among several.
 A move to open names the plan it opens, and reads "reopen" only for one approved, by
 its answers or by the `approved_at` the registry derives from its approve

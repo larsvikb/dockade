@@ -146,7 +146,7 @@ SETTINGS = {
     "GATEWAY_DECIDE_TIMEOUT": Setting(
         load_execute, "DECIDE_TIMEOUT", 10.0, *ABOVE_ZERO, "governance decision"),
     "GATEWAY_CALL_TIMEOUT": Setting(
-        load_execute, "CALL_TIMEOUT", 60.0, *ABOVE_ZERO, "whole tool call"),
+        load_execute, "CALL_TIMEOUT", 45.0, *ABOVE_ZERO, "whole tool call"),
     "GATEWAY_RESUME_POLL_INTERVAL": Setting(
         load_execute, "RESUME_POLL_INTERVAL", 1.0, *ABOVE_ZERO, "a resume's checks"),
     "GATEWAY_MAX_RESUME_WAIT": Setting(

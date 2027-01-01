@@ -2777,12 +2777,12 @@ identifier is left unresolved — is the page's own code, and is designed in
 is under the hold window, so the call whose request raises the card ends as the
 gateway's `timeout` if nobody answers while it waits, unless the server gives up sooner
 and reports an error of its own. A repeat while the card is up joins it and waits out
-only what is left of its window, usually less than one call timeout, so if nobody
-answers that either it usually ends the other way: the server gets the proxy's 503, and
-the agent the server's own error. The gateway is not in the server's egress path and
-cannot know which happened, so its `timeout` says what it may mean
-(`execute.TIMEOUT_ADVICE`), to the agent and on the outcome row, and nothing more
-connects the two:
+only what is left of its window. If nobody answers that either, what is left decides
+how it ends. With more than one call timeout left, it ends as the gateway's `timeout`
+too; with less, the server gets the proxy's 503, and the agent the server's own error.
+The gateway is not in the server's egress path and cannot know which happened, so its
+`timeout` says what it may mean (`execute.TIMEOUT_ADVICE`), to the agent and on the
+outcome row, and nothing more connects the two:
 
 - **The call does not outlast the hold.** A client nobody can configure gives up at
   about 60 s (NOTES.md's timer table), each waiting call pins a gateway worker, and a

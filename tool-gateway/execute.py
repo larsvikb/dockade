@@ -130,8 +130,14 @@ _LAPSED_TEXT = "A human approved this request, but the approval lapsed before it
 #: a real internet request through the egress proxy — which may itself be holding the
 #: request for a human, for longer than this (DESIGN.md, "A server's own egress can be
 #: held while a tool call waits on it").
+#:
+#: Under the client timer ``MAX_RESUME_WAIT`` below is sized for, so that the gateway's
+#: own words for a timeout arrive before the client gives up. That timer starts with the
+#: request and this one only after the governance decision, so the default leaves room
+#: for the decision as well as the round trip. A value raised near the client's loses
+#: that, unless the client's timer is raised too.
 CALL_TIMEOUT = gateway_settings.seconds(
-    "GATEWAY_CALL_TIMEOUT", 60,
+    "GATEWAY_CALL_TIMEOUT", 45,
     "It bounds a whole tool call; at 0 the time is up before the call is sent, and an "
     "approval already claimed for it is spent.")
 

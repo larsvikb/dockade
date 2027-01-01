@@ -101,12 +101,12 @@ DRAIN_BLOCK = env_numbers.count(
 # for a slow disk and the drain interval. A tool line is written when the CALL ends,
 # so its grace is the gateway's GATEWAY_CALL_TIMEOUT plus the same slack. That timeout
 # bounds the whole call (``discovery.Deadline``), so no server, however it trickles
-# its reply, keeps a call open past it. The 60 is the gateway's default
+# its reply, keeps a call open past it. The 45 is the gateway's default
 # (`tool-gateway/execute.py`), restated because that module is in another image;
 # tests/test_topology.py holds this at or above the effective timeout, compose's
 # included.
 STALL_GRACE = 30.0
-TOOL_STALL_GRACE = 60.0 + STALL_GRACE
+TOOL_STALL_GRACE = 45.0 + STALL_GRACE
 # A push result is written when the push upstream ENDS, so its grace is the longest one
 # may run, 600 s, plus the same slack. The git service holds a whole push to that bound
 # (`proxies/git/app.py`, PUSH_TIMEOUT); tests/test_topology.py holds this above it.

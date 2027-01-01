@@ -1588,7 +1588,7 @@ class ToolStalledStreamTests(IngestTestCase):
 
     #: The gateway's default call timeout (`tool-gateway/execute.py`), which
     #: tests/test_topology.py holds ``TOOL_STALL_GRACE`` above.
-    CALL_TIMEOUT = 60.0
+    CALL_TIMEOUT = 45.0
 
     def setUp(self):
         super().setUp()

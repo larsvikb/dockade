@@ -58,7 +58,7 @@ only the invariants and conventions for working in the repo.
   file and follows it, and starts each named agent as a fresh subagent told to do the
   same.
 - Committed text names roles, not people, so the repo does not assume one person
-  works in it: the maintainer reviews, pushes and runs the host-only checks; the
+  works in it: the maintainer reviews, merges and runs the host-only checks; the
   operator, DESIGN.md's word, answers approvals; a host detail is described as "the
   reference machine" in NOTES.md. A test fixture takes an invented name (`acme`,
   `widgets`), never a real person's handle or another real project. The two
@@ -121,9 +121,9 @@ only the invariants and conventions for working in the repo.
   - once the review passes, `tasks__submit_work`;
   - once a review's triage and host checks are done, its record with `tasks__add_note`
     (`.claude/skills/review-before-push/SKILL.md`, "Record it");
-  - once the PR for a commit it handed over exists, the PR's number on each task the
-    commit lands, with `tasks__add_note`: the claim ended at `submit_work`, before
-    the push.
+  - once the PR for a commit it pushed or handed over exists, the PR's number on each
+    task the commit lands, with `tasks__add_note`: the claim ended at `submit_work`,
+    before the push.
 
   A session that briefs a worker claims the task itself, then launches the
   `implementer` agent with the task id, the token and the branch the claim names; the
@@ -139,11 +139,13 @@ only the invariants and conventions for working in the repo.
   does not replace the body's `Registry task N.` line
   (`.claude/skills/review-before-push/SKILL.md`, "Commit first"): a squash merge drops
   the branch.
-- Don't commit or push unless asked.
+- Don't commit or push unless asked. One exception: the session that ran the review
+  pushes a finished registry task's new branch and opens its PR without asking, once the
+  conditions in `.claude/skills/review-before-push/SKILL.md`, "The push", hold.
 - Every agent-authored commit carries a `Co-authored-by:` trailer for the CLI that
   helped write it, regardless of the CLI (`.claude/skills/review-before-push/SKILL.md`,
   "Commit first"; `CONTRIBUTING.md`, "AI-assisted contributions").
-- In the main session, before handing a commit over for push, run the
+- In the main session, before pushing a commit or handing it over for push, run the
   `review-before-push` skill.
 - Test what the container can, and let the commit body say what ran and what did not —
   never what the maintainer should run. `make lint`, `make consistency` and `make test`

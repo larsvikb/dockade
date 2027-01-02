@@ -215,6 +215,49 @@ class RestoreProgramTests(unittest.TestCase):
         incoming[page:] = b"\xa5" * (len(incoming) - page)
         self.assert_refused(bytes(incoming), "not a readable SQLite database")
 
+    def test_a_backup_with_damaged_schema_text_is_refused(self):
+        # SQLite's error quotes the text, and sqlite3 cannot decode the quote.
+        path = os.path.join(self.dir, "damaged.db")
+        _store(path, TABLES)
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE extra (x NOT NULL)")
+        conn.close()
+        incoming = _read(path).replace(b"NOT NULL", b"NOT \xceULL")
+        os.unlink(path)
+        self.assert_refused(incoming, "not a readable SQLite database")
+
+    def test_an_earlier_restores_sidecars_are_not_applied_to_the_backup(self):
+        # Committed frames of another store, so a removal after SQLite has opened the
+        # incoming file is too late. The backup's header says rollback mode: with a
+        # WAL one SQLite removes a stale -shm itself.
+        self.assertEqual(self.backup[18:20], b"\x01\x01")
+        with tempfile.TemporaryDirectory() as d:
+            other = os.path.join(d, "other.db")
+            _store(other, TABLES)
+            conn = sqlite3.connect(other)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("INSERT INTO rules(x) VALUES ('another store''s')")
+            conn.commit()
+            # Before the close, which takes them away.
+            for side in ("-wal", "-shm"):
+                with open(self.db + ".restore-incoming" + side, "wb") as f:
+                    f.write(_read(other + side))
+            conn.close()
+        done = _run(self.db, "restore", stdin=self.backup)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(_read(self.db), self.backup)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["backup.db", "control.db"])
+
+    def test_an_earlier_restores_sidecar_it_cannot_remove_stops_it_before_it_writes(self):
+        _store(self.db, TABLES, rows=1)
+        before = _read(self.db)
+        os.mkdir(self.db + ".restore-incoming-wal")
+        done = _run(self.db, "restore", stdin=self.backup)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn(b"control.db.restore-incoming-wal", done.stderr)
+        self.assertEqual(_read(self.db), before)
+        self.assertFalse(os.path.exists(self.db + ".restore-incoming"))
+
     def test_the_old_stores_sidecars_are_removed(self):
         _store(self.db, TABLES)
         for side in ("-wal", "-shm"):

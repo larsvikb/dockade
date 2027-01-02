@@ -14,6 +14,7 @@ differs.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -89,6 +90,11 @@ def restore(inp: BinaryIO) -> None:
     dst = taskdb.DB_PATH
     tmp = dst + ".restore-incoming"
     os.makedirs(os.path.dirname(dst), exist_ok=True)
+    # Left by an earlier restore: SQLite would take each for the new file's own. A
+    # -journal too, unlike store_backup.py: this restore writes to the incoming file.
+    for side in ("-wal", "-shm", "-journal"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp + side)
     with open(tmp, "wb") as f:
         shutil.copyfileobj(inp, f)
 

@@ -221,6 +221,61 @@ class RestoreTests(_Stores):
         for side in ("-wal", "-shm"):
             self.assertFalse(os.path.exists(live + side), side)
 
+    def leave_incoming(self, sides: tuple[str, ...]) -> None:
+        """The sidecars ``sides`` of another version of the backup, its tasks' bodies
+        ``Another``, beside the incoming file as a restore killed partway leaves them: a
+        -wal with that version committed in it, a -journal that undoes a later write."""
+        other = self.write("other.db", self.backup)
+        with contextlib.closing(sqlite3.connect(other)) as conn:
+            if "-wal" in sides:
+                conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("UPDATE tasks SET body = 'Another'")
+            conn.commit()
+            if "-journal" in sides:
+                # The second write outgrows the cache and is spilled, which syncs the
+                # journal as it stands: with the page the first one changed in it.
+                conn.execute("PRAGMA cache_size = 1")
+                conn.execute("UPDATE tasks SET body = 'Later'")
+                conn.execute("UPDATE tasks SET body = ?", ("later" * 50000,))
+            for side in sides:
+                self.write(self.live + ".restore-incoming" + side, _read(other + side))
+            conn.rollback()
+
+    def assert_only_the_backup(self) -> None:
+        self.assertEqual([reg.reads.get_task(n)["body"] for n in (1, 2)],
+                         ["Body 0", "Body 1"])
+        self.assertEqual([name for name in os.listdir(os.path.dirname(self.live))
+                          if "incoming" in name], [])
+
+    def test_an_earlier_restores_sidecars_are_not_applied_to_the_backup(self):
+        # The backup's header says rollback mode: with a WAL one SQLite removes a stale
+        # -shm itself.
+        self.assertEqual(self.backup[18:20], b"\x01\x01")
+        self.leave_incoming(("-wal", "-shm"))
+        self.restore(self.backup)
+        self.assert_only_the_backup()
+
+    def test_an_earlier_restores_journal_is_not_rolled_back_into_the_backup(self):
+        self.leave_incoming(("-journal",))
+        # It is one SQLite rolls back: a journal never synced is ignored, and one synced
+        # without the tasks' page changes no task.
+        copy = self.write("copy.db", self.backup)
+        self.write("copy.db-journal", _read(self.live + ".restore-incoming-journal"))
+        with contextlib.closing(sqlite3.connect(copy)) as conn:
+            self.assertEqual(conn.execute("SELECT body FROM tasks").fetchall(),
+                             [("Another",)] * 2)
+        self.restore(self.backup)
+        self.assert_only_the_backup()
+
+    def test_an_earlier_restores_sidecar_it_cannot_remove_stops_it_before_it_writes(self):
+        before = _read(self.live)
+        os.mkdir(self.live + ".restore-incoming-wal")
+        with self.assertRaises(OSError) as caught:
+            self.restore(self.backup)
+        self.assertEqual(caught.exception.filename, self.live + ".restore-incoming-wal")
+        self.assertEqual(_read(self.live), before)
+        self.assertFalse(os.path.exists(self.live + ".restore-incoming"))
+
     def test_the_registry_opens_what_it_restored(self):
         self.restore(self.backup)
         reg.taskdb.init()

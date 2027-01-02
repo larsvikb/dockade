@@ -19,6 +19,7 @@ file never has to be copied into a container that may not be running.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -96,6 +97,10 @@ def restore(inp: BinaryIO) -> None:
     tmp = dst + ".restore-incoming"
 
     os.makedirs(os.path.dirname(dst), exist_ok=True)
+    # Left by an earlier restore: SQLite would apply a -wal of this name to the new file.
+    for side in ("-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp + side)
     with open(tmp, "wb") as f:
         shutil.copyfileobj(inp, f)
 
@@ -119,7 +124,9 @@ def restore(inp: BinaryIO) -> None:
                       for t in COUNTED if t in tables}
         finally:
             conn.close()
-    except sqlite3.DatabaseError as e:
+    # The second is sqlite3 failing to decode its own message, which quotes damaged
+    # schema text.
+    except (sqlite3.DatabaseError, UnicodeDecodeError) as e:
         reject(f"not a readable SQLite database ({e})")
 
     if integrity != "ok":

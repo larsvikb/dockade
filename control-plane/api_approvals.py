@@ -128,6 +128,12 @@ _STREAM_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="approvals-stream")
 
 
+def _lease_words(client_class: str) -> str:
+    """What the ``create`` row of a lease written from a card says."""
+    return (f"lease created from this card for client class {client_class}, "
+            f"{policy._short_duration(policy.LEASE_SECONDS)}")
+
+
 @router.post("/approvals/{approval_id}/resolve")
 def resolve(approval_id: str, req: ResolveRequest, request: Request) -> JSONResponse:
     """One endpoint, four surfaces, dispatched on which table holds the id.
@@ -293,11 +299,17 @@ def resolve(approval_id: str, req: ResolveRequest, request: Request) -> JSONResp
             lease_expires_at = now + policy.LEASE_SECONDS
             # The durable row's host, normalized as `_decide` compares hosts: a lease is
             # matched by equality, so any other shape is a grant no request can equal.
+            leased_host = policy._normalize_host(row["host"])
             conn.execute(
                 "INSERT INTO leases(host, client_class, approval_id, created_at, "
                 "expires_at, granted_by) VALUES (?,?,?,?,?,?)",
-                (policy._normalize_host(row["host"]), client_class, approval_id,
-                 now, lease_expires_at, actor))
+                (leased_host, client_class, approval_id, now, lease_expires_at, actor))
+            # A lease's own row here, and a rule's below: the answer is recorded by each
+            # waiter it releases, on another thread and after this commit, so a crash in
+            # between would otherwise leave a grant nothing records.
+            store._audit("create", conn=conn, stage="policy", host=leased_host,
+                         actor=actor, approval_id=approval_id,
+                         reason=_lease_words(client_class))
         if updated and wrote_rule:
             # A plain INSERT: under the lock no rule can have appeared since the check.
             # Were one there anyway, the UNIQUE raises and the whole transaction rolls
@@ -306,6 +318,11 @@ def resolve(approval_id: str, req: ResolveRequest, request: Request) -> JSONResp
                 "INSERT INTO rules(pattern, action, source, created_at, "
                 "client_class) VALUES (?,?, 'operator', ?, ?)",
                 (pattern, wanted, time.time(), client_class))
+            store._audit("create", conn=conn, stage="policy", host=pattern, actor=actor,
+                         approval_id=approval_id,
+                         reason=f"{wanted} rule created from this card; {pattern} "
+                                f"({policy._pattern_scope(pattern)}) for client class "
+                                f"{client_class}")
         conn.commit()
 
     if not updated:
@@ -345,7 +362,7 @@ def _resolve_repo_request(approval_id: str, req: ResolveRequest,
                           request: Request) -> JSONResponse:
     """Answer a repo card: the repo half of ``resolve``, and the egress half's shape
     over the repo tables. A held fetch is blocked as a held request is, so this writes
-    the durable row and wakes the waiter, and the waiter writes the audit row
+    the durable row and wakes the waiter, and the waiter writes the answer's audit row
     (``holds._authorize_repo``).
 
     Every refusal comes before the row is written, so the card stays pending and the
@@ -441,11 +458,19 @@ def _resolve_repo_request(approval_id: str, req: ResolveRequest,
                 "INSERT INTO repo_leases(repo, client_class, approval_id, created_at, "
                 "expires_at, granted_by) VALUES (?,?,?,?,?,?)",
                 (row["repo"], client_class, approval_id, now, lease_expires_at, actor))
+            store._audit("create", conn=conn, stage="git-policy", host=policy.REPO_HOST,
+                         repo=row["repo"], actor=actor, approval_id=approval_id,
+                         reason=_lease_words(client_class))
         if updated and wrote_rule:
             conn.execute(
                 "INSERT INTO repo_rules(pattern, action, source, created_at, "
                 "client_class) VALUES (?,?, 'operator', ?, ?)",
                 (pattern, wanted, now, client_class))
+            store._audit("create", conn=conn, stage="git-policy", host=policy.REPO_HOST,
+                         repo=pattern, actor=actor, approval_id=approval_id,
+                         reason=f"{wanted} repo rule created from this card; {pattern} "
+                                f"({policy._repo_scope(pattern)}) for client class "
+                                f"{client_class}")
         conn.commit()
 
     if not updated:
@@ -524,7 +549,7 @@ def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,
     the call only when the agent comes back and claims it (``api_tool.tool_claim``),
     or, for a call it ran first, releases the result it holds then.
 
-    Unlike the egress half, this writes its own audit row. There, the released
+    Unlike the egress half, this writes the answer's audit row. There, the released
     waiter writes it; here there is no waiter, so without this row a human would
     grant capability with nothing in the trail."""
     action = (getattr(req, "action", "") or "").strip().lower()
@@ -554,8 +579,22 @@ def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,
     if action in PIN_ACTIONS:
         return _allow_pinned(approval_id, holds._get_tool_ask(approval_id), fields,
                              actor, leased=action == "allow_pinned_lease")
+
+    def answered(conn, ask):
+        store._audit("allow" if action == "allow" else "deny", conn=conn,
+                     stage="tool-ask", client=ask["client"],
+                     client_class=policy._client_class(ask["client"]),
+                     actor=actor, server=ask["server"], tool=ask["tool"],
+                     approval_id=approval_id, **_held_facts(ask),
+                     reason=f"tool ask {action}ed; {ask['tool']} on "
+                            f"{ask['server']} — {_after_allow(ask)}"
+                            if action == "allow" else
+                            f"tool ask denied; {ask['tool']} on {ask['server']} "
+                            + ("ran first, and its held result is discarded"
+                               if ask["result_sha256"] is not None else "will not run"))
+
     ask = holds._resolve_tool_ask(
-        approval_id, "allowed" if action == "allow" else "denied", actor)
+        approval_id, "allowed" if action == "allow" else "denied", actor, answered)
     if ask is None:
         # Lost a race, or the window elapsed before the click. The status says which,
         # since expired and already-decided ask different things of the operator.
@@ -564,18 +603,6 @@ def _resolve_tool_ask_request(approval_id: str, req: ResolveRequest,
             {"ok": False,
              "detail": f"not pending ({current['status'] if current else 'unknown'})",
              "status": current["status"] if current else None}, status_code=409)
-
-    store._audit("allow" if action == "allow" else "deny", stage="tool-ask",
-                 client=ask["client"],
-                 client_class=policy._client_class(ask["client"]),
-                 actor=actor, server=ask["server"], tool=ask["tool"],
-                 approval_id=approval_id, **_held_facts(ask),
-                 reason=f"tool ask {action}ed; {ask['tool']} on "
-                        f"{ask['server']} — {_after_allow(ask)}"
-                        if action == "allow" else
-                        f"tool ask denied; {ask['tool']} on {ask['server']} "
-                        + ("ran first, and its held result is discarded"
-                           if ask["result_sha256"] is not None else "will not run"))
     return JSONResponse({"ok": True, "kind": "tool", "outcome": action,
                          "status": ask["status"], "server": ask["server"],
                          "tool": ask["tool"]})
@@ -596,6 +623,76 @@ def _after_allow(ask: dict) -> str:
         return ("the call ran first, and its held result is released only if the agent "
                 "returns for it")
     return "the call runs only if the agent returns for it"
+
+
+def _audit_pinned(conn, answer: holds.PinnedAnswer, actor: str, chosen: list[str],
+                  leased: bool) -> None:
+    """The rows of a pinned allow, in its transaction: the answer's, then one for what
+    the click did to standing policy. ``chosen`` is the fields pinned, and ``leased``
+    whether a timed pin was asked for."""
+    ask = answer.ask
+    named = ", ".join(sorted(chosen))
+    now = time.time()
+    # Which sandboxes the pin answers now, by prefix, never the whole id.
+    reach = policy._sandbox_words(answer.sandbox)
+    # From the configured duration, as the egress lease's reason is
+    # (``api_authorize._decision_scope``). Read only where this click wrote the
+    # deadline.
+    lasting = ("" if answer.expires_at is None else
+               f" for {policy._short_duration(policy.PIN_LEASE_SECONDS)}")
+    # A click that changed nothing says what is in place, and what was asked for when
+    # that differs: a timed pin on values pinned for good is a permanent grant.
+    if answer.change:
+        in_place = ""
+    elif answer.expires_at is None:
+        in_place = (", already in place for good; a timed pin was asked for" if leased
+                    else ", already in place")
+    else:
+        in_place = (f", already in place with "
+                    f"{policy._short_duration(answer.expires_at - now)} left")
+    where = dict(client=ask["client"], client_class=policy._client_class(ask["client"]),
+                 actor=actor, server=ask["server"], tool=ask["tool"],
+                 approval_id=ask["id"])
+    store._audit("allow", conn=conn, stage="tool-ask", **where, **_held_facts(ask),
+                 reason=f"tool ask allowed and pinned on {named} (pin "
+                        f"{answer.pin_id}{in_place}); {ask['tool']} on {ask['server']} "
+                        f"— {_after_allow(ask)}")
+    # Standing policy, recorded as policy is: a new pin gets the word a rule's creation
+    # gets, a pin that now lasts longer the word a rule's edit gets, and the pin's
+    # revoke is the counterpart of both. Each says which sandboxes the pin answers.
+    answers = (f"{ask['tool']} on {ask['server']} pinned on {named} runs without a "
+               f"card{lasting or ', with no expiry,'} in {reach} while its rule asks")
+    # A timed pin made permanent says so: it answered one sandbox, and now every one.
+    promoted = (", and now answers every sandbox where it answered one"
+                if answer.promoted else "")
+    if answer.change == "created":
+        store._audit("create", conn=conn, stage="tool-policy", **where,
+                     reason=f"pin {answer.pin_id} created from this ask; {answers}")
+    elif answer.change == "extended":
+        had = policy._short_duration(answer.replaced - now)
+        store._audit("edit", conn=conn, stage="tool-policy", **where,
+                     reason=f"pin {answer.pin_id} extended from this ask ({had} left "
+                            f"before it{promoted}); {answers}")
+    elif answer.change == "rebound":
+        had = ("no expiry" if answer.replaced is None
+               else f"{policy._short_duration(answer.replaced - now)} left")
+        store._audit("edit", conn=conn, stage="tool-policy", **where,
+                     reason=f"pin {answer.pin_id} rebound to the tool's current "
+                            f"arguments from this ask ({had} before it{promoted}); "
+                            f"{answers}")
+    revoked = answer.revoked
+    if revoked is not None:
+        # Naming the revoked pin's own card, as ``api_mcp.revoke_mcp_pin`` does. The
+        # operator chose a timed pin, not this delete, so the reason says why the
+        # click made it.
+        store._audit("revoke", conn=conn, stage="tool-policy", server=ask["server"],
+                     tool=ask["tool"], actor=actor, approval_id=revoked["approval_id"],
+                     reason=f"pin {revoked['id']} revoked by a timed pin from card "
+                            f"{ask['id']}: it answered every sandbox, under older "
+                            f"arguments of the tool than that card's, so it answered "
+                            f"none now; {ask['tool']} on {ask['server']} pinned on "
+                            f"{named} answers {reach} through pin {answer.pin_id} "
+                            f"instead")
 
 
 def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
@@ -638,7 +735,8 @@ def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
     pins_json = policy._canonical_pins({field: args[field] for field in chosen})
 
     answer = holds._resolve_tool_ask_pinned(
-        approval_id, actor, pins_json, policy.PIN_LEASE_SECONDS if leased else None)
+        approval_id, actor, pins_json, policy.PIN_LEASE_SECONDS if leased else None,
+        lambda conn, answer: _audit_pinned(conn, answer, actor, chosen, leased))
     if answer.refused:
         # The rule moved while the card was pending, or a later card has rebound the
         # pin. Not stale: the card can still be allowed without a pin, or denied.
@@ -651,70 +749,8 @@ def _allow_pinned(approval_id: str, ask: dict | None, fields: object,
              "detail": f"not pending ({current['status'] if current else 'unknown'})",
              "status": current["status"] if current else None}, status_code=409)
 
-    # Audit and answer from the row the write resolved, not the early read above.
-    ask = answer.ask
-    named = ", ".join(sorted(chosen))
-    now = time.time()
-    # Which sandboxes the pin answers now, by prefix, never the whole id.
-    reach = policy._sandbox_words(answer.sandbox)
-    # From the configured duration, as the egress lease's reason is
-    # (``api_authorize._decision_scope``). Read only where this click wrote the
-    # deadline.
-    lasting = ("" if answer.expires_at is None else
-               f" for {policy._short_duration(policy.PIN_LEASE_SECONDS)}")
-    # A click that changed nothing says what is in place, and what was asked for when
-    # that differs: a timed pin on values pinned for good is a permanent grant.
-    if answer.change:
-        in_place = ""
-    elif answer.expires_at is None:
-        in_place = (", already in place for good; a timed pin was asked for" if leased
-                    else ", already in place")
-    else:
-        in_place = (f", already in place with "
-                    f"{policy._short_duration(answer.expires_at - now)} left")
-    where = dict(client=ask["client"], client_class=policy._client_class(ask["client"]),
-                 actor=actor, server=ask["server"], tool=ask["tool"],
-                 approval_id=approval_id)
-    store._audit("allow", stage="tool-ask", **where, **_held_facts(ask),
-                 reason=f"tool ask allowed and pinned on {named} (pin "
-                        f"{answer.pin_id}{in_place}); {ask['tool']} on {ask['server']} "
-                        f"— {_after_allow(ask)}")
-    # Standing policy, recorded as policy is: a new pin gets the word a rule's creation
-    # gets, a pin that now lasts longer the word a rule's edit gets, and the pin's
-    # revoke is the counterpart of both. Each says which sandboxes the pin answers.
-    answers = (f"{ask['tool']} on {ask['server']} pinned on {named} runs without a "
-               f"card{lasting or ', with no expiry,'} in {reach} while its rule asks")
-    # A timed pin made permanent says so: it answered one sandbox, and now every one.
-    promoted = (", and now answers every sandbox where it answered one"
-                if answer.promoted else "")
-    if answer.change == "created":
-        store._audit("create", stage="tool-policy", **where,
-                     reason=f"pin {answer.pin_id} created from this ask; {answers}")
-    elif answer.change == "extended":
-        had = policy._short_duration(answer.replaced - now)
-        store._audit("edit", stage="tool-policy", **where,
-                     reason=f"pin {answer.pin_id} extended from this ask ({had} left "
-                            f"before it{promoted}); {answers}")
-    elif answer.change == "rebound":
-        had = ("no expiry" if answer.replaced is None
-               else f"{policy._short_duration(answer.replaced - now)} left")
-        store._audit("edit", stage="tool-policy", **where,
-                     reason=f"pin {answer.pin_id} rebound to the tool's current "
-                            f"arguments from this ask ({had} before it{promoted}); "
-                            f"{answers}")
-    revoked = answer.revoked
-    if revoked is not None:
-        # Once the write has landed, as ``api_mcp.revoke_mcp_pin`` audits, and naming
-        # the revoked pin's own card as that does. The operator chose a timed pin, not
-        # this delete, so the reason says why the click made it.
-        store._audit("revoke", stage="tool-policy", server=ask["server"],
-                     tool=ask["tool"], actor=actor, approval_id=revoked["approval_id"],
-                     reason=f"pin {revoked['id']} revoked by a timed pin from card "
-                            f"{approval_id}: it answered every sandbox, under older "
-                            f"arguments of the tool than that card's, so it answered "
-                            f"none now; {ask['tool']} on {ask['server']} pinned on "
-                            f"{named} answers {reach} through pin {answer.pin_id} "
-                            f"instead")
+    # Answered from the row the write resolved, not the early read above.
+    ask, revoked = answer.ask, answer.revoked
     return JSONResponse({"ok": True, "kind": "tool", "outcome": "allow",
                          "status": ask["status"], "server": ask["server"],
                          "tool": ask["tool"],

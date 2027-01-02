@@ -190,12 +190,11 @@ def create_mcp_server(req: ServerCreateRequest, request: Request) -> JSONRespons
             "auth_template, created_at, port, path) VALUES (?, 0, ?, ?, ?, ?, ?, ?)",
             (server, auth_type, header or None, template or None, time.time(),
              port, path))
+        store._audit("create", conn=conn, stage="mcp-server", server=server, actor=actor,
+                     reason=f"MCP server {server} registered; disabled, "
+                            f"auth {auth_type}, dialled on :{port}{path}, no tools "
+                            f"permitted until rules are written")
         conn.commit()
-
-    store._audit("create", stage="mcp-server", server=server, actor=actor,
-                 reason=f"MCP server {server} registered; disabled, "
-                        f"auth {auth_type}, dialled on :{port}{path}, no tools "
-                        f"permitted until rules are written")
     return JSONResponse({"ok": True, "created": True, "server": server,
                          "enabled": False,
                          "auth": {"type": auth_type, "header": header or None,
@@ -286,23 +285,23 @@ def edit_mcp_server(server: str, req: ServerEditRequest,
             "SELECT server, enabled, auth_type, auth_header, auth_template, "
             "created_at, port, path FROM mcp_servers WHERE server=?",
             (server,)).fetchone())
+        # ONE row carrying both states, as ``api_egress.edit_rule`` writes. The header
+        # name and template are recorded as changed or not, never as text: a token
+        # pasted into either before the check refused it would otherwise land in the
+        # append-only audit. Their values are in `mcp_servers`.
+        header_moved = ("changed" if (row["auth_header"] or "") != header
+                        else "unchanged")
+        template_moved = ("changed" if (row["auth_template"] or "") != template
+                          else "unchanged")
+        store._audit("edit", conn=conn, stage="mcp-server", server=server, actor=actor,
+                     reason=f"MCP server {server} edited; "
+                            f"enabled {before['enabled']} -> {after['enabled']}, "
+                            f"auth {before['auth']['type']} -> {after['auth']['type']} "
+                            f"(header {header_moved}, template {template_moved}), "
+                            f"endpoint :{before['endpoint']['port']}"
+                            f"{before['endpoint']['path']} -> :{after['endpoint']['port']}"
+                            f"{after['endpoint']['path']}")
         conn.commit()
-
-    # ONE row carrying both states, as ``api_egress.edit_rule`` writes. The header
-    # name and template are recorded as changed or not, never as text: a token pasted
-    # into either before the check refused it would otherwise land in the append-only
-    # audit. Their values are in `mcp_servers`.
-    header_moved = "changed" if (row["auth_header"] or "") != header else "unchanged"
-    template_moved = ("changed" if (row["auth_template"] or "") != template
-                      else "unchanged")
-    store._audit("edit", stage="mcp-server", server=server, actor=actor,
-                 reason=f"MCP server {server} edited; "
-                        f"enabled {before['enabled']} -> {after['enabled']}, "
-                        f"auth {before['auth']['type']} -> {after['auth']['type']} "
-                        f"(header {header_moved}, template {template_moved}), "
-                        f"endpoint :{before['endpoint']['port']}"
-                        f"{before['endpoint']['path']} -> :{after['endpoint']['port']}"
-                        f"{after['endpoint']['path']}")
     return JSONResponse({"ok": True, "changed": True, **after,
                          "previous": before})
 
@@ -341,11 +340,10 @@ def revoke_mcp_server(server: str, request: Request) -> JSONResponse:
                  "tool_rules": rules},
                 status_code=409)
         conn.execute("DELETE FROM mcp_servers WHERE server=?", (server,))
+        store._audit("revoke", conn=conn, stage="mcp-server", server=server, actor=actor,
+                     reason=f"MCP server {server} registration revoked; the "
+                            f"gateway will no longer dial it")
         conn.commit()
-
-    store._audit("revoke", stage="mcp-server", server=server, actor=actor,
-                 reason=f"MCP server {server} registration revoked; the "
-                        f"gateway will no longer dial it")
     return JSONResponse({"ok": True, "server": server})
 
 
@@ -452,12 +450,11 @@ def create_mcp_rule(req: ToolRuleCreateRequest, request: Request) -> JSONRespons
             "INSERT INTO tool_rules(server, tool, action, source, created_at, "
             "run_first) VALUES (?,?,?, 'operator', ?, ?)",
             (server, tool, action, time.time(), 1 if run_first else 0)).lastrowid
+        store._audit("create", conn=conn, stage="tool-policy", server=server, tool=tool,
+                     actor=actor,
+                     reason=f"tool rule created; {tool} on {server} now "
+                            f"{_rule_words(action, run_first)}")
         conn.commit()
-
-    store._audit("create", stage="tool-policy", server=server, tool=tool,
-                 actor=actor,
-                 reason=f"tool rule created; {tool} on {server} now "
-                        f"{_rule_words(action, run_first)}")
     return JSONResponse({"ok": True, "created": True, "already_present": False,
                          "id": rule_id, "server": server, "tool": tool,
                          "action": action, "run_first": run_first,
@@ -534,13 +531,12 @@ def edit_mcp_rule(rule_id: int, req: ToolRuleEditRequest,
                 return JSONResponse({"ok": False, "detail": "unknown rule"},
                                     status_code=404)
             return _tool_rule_changed(rule_id, moved)
+        store._audit("edit", conn=conn, stage="tool-policy", server=row["server"],
+                     tool=row["tool"], actor=actor,
+                     reason=f"tool rule edited; {row['tool']} on "
+                            f"{row['server']} was {_rule_words(row['action'], was_first)}, "
+                            f"now {_rule_words(action, run_first)}")
         conn.commit()
-
-    store._audit("edit", stage="tool-policy", server=row["server"], tool=row["tool"],
-                 actor=actor,
-                 reason=f"tool rule edited; {row['tool']} on "
-                        f"{row['server']} was {_rule_words(row['action'], was_first)}, "
-                        f"now {_rule_words(action, run_first)}")
     return JSONResponse({"ok": True, "changed": True, "id": rule_id,
                          "server": row["server"], "tool": row["tool"],
                          "action": action, "run_first": run_first,
@@ -598,15 +594,14 @@ def revoke_mcp_rule(rule_id: int, request: Request) -> JSONResponse:
         lapsed = conn.execute(
             "DELETE FROM tool_pins WHERE server=? AND tool=? AND expires_at <= ?",
             (row["server"], row["tool"], now)).rowcount
+        store._audit("revoke", conn=conn, stage="tool-policy", server=row["server"],
+                     tool=row["tool"], actor=actor,
+                     reason=f"tool rule revoked; {row['tool']} on "
+                            f"{row['server']} was {row['action']}, now unconfigured and "
+                            f"therefore denied"
+                            + (f"; {lapsed} expired pin(s) removed with it" if lapsed
+                               else ""))
         conn.commit()
-
-    store._audit("revoke", stage="tool-policy", server=row["server"], tool=row["tool"],
-                 actor=actor,
-                 reason=f"tool rule revoked; {row['tool']} on "
-                        f"{row['server']} was {row['action']}, now unconfigured and "
-                        f"therefore denied"
-                        + (f"; {lapsed} expired pin(s) removed with it" if lapsed
-                           else ""))
     return JSONResponse({"ok": True, "id": rule_id, "server": row["server"],
                          "tool": row["tool"], "action": row["action"]})
 
@@ -701,23 +696,22 @@ def revoke_mcp_pin(pin_id: int, request: Request) -> JSONResponse:
             return JSONResponse({"ok": False, "detail": "unknown pin"},
                                 status_code=404)
         conn.execute("DELETE FROM tool_pins WHERE id=?", (pin_id,))
+        pins = policy._parse_pins(row["pins_json"])
+        fields = ", ".join(sorted(pins)) if pins else "an unreadable pin set"
+        expires_at = row["expires_at"]
+        was_live = expires_at is None or expires_at > now
+        # Which sandboxes it answered, by prefix, as its create, extend and rebind say.
+        left = ("" if expires_at is None or not was_live
+                else f" with {policy._short_duration(expires_at - now)} left, "
+                     f"{policy._sandbox_words(row['sandbox'])}")
+        store._audit("revoke", conn=conn, stage="tool-policy", server=row["server"],
+                     tool=row["tool"], actor=actor, approval_id=row["approval_id"],
+                     reason=(f"pin {pin_id} revoked{left}; {row['tool']} on "
+                             f"{row['server']} pinned on {fields} is decided by its rule "
+                             f"again" if was_live else
+                             f"expired pin {pin_id} removed; it had already stopped "
+                             f"answering {row['tool']} on {row['server']} pinned on "
+                             f"{fields}"))
         conn.commit()
-
-    pins = policy._parse_pins(row["pins_json"])
-    fields = ", ".join(sorted(pins)) if pins else "an unreadable pin set"
-    expires_at = row["expires_at"]
-    was_live = expires_at is None or expires_at > now
-    # Which sandboxes it answered, by prefix, as its create, extend and rebind say.
-    left = ("" if expires_at is None or not was_live
-            else f" with {policy._short_duration(expires_at - now)} left, "
-                 f"{policy._sandbox_words(row['sandbox'])}")
-    store._audit("revoke", stage="tool-policy", server=row["server"], tool=row["tool"],
-                 actor=actor, approval_id=row["approval_id"],
-                 reason=(f"pin {pin_id} revoked{left}; {row['tool']} on "
-                         f"{row['server']} pinned on {fields} is decided by its rule "
-                         f"again" if was_live else
-                         f"expired pin {pin_id} removed; it had already stopped "
-                         f"answering {row['tool']} on {row['server']} pinned on "
-                         f"{fields}"))
     return JSONResponse({"ok": True, "id": pin_id, "server": row["server"],
                          "tool": row["tool"], "was_live": was_live})

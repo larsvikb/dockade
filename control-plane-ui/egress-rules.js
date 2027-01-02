@@ -266,8 +266,9 @@ export function allowDecidesNothing(body) {
 
 // Whether the answer to an add leaves open that the rule landed, for the egress, tool,
 // repo and push forms alike, and for a push rule's revoke. A 504 is the relay's word
-// for a write it sent and got no answer to; a 500 can follow the commit, which comes
-// before the audit row; and a 2xx that does not say `ok` was cut off in the body.
+// for a write it sent and got no answer to. A 500 should mean nothing landed, since the
+// audit row commits with the change, but it carries no verdict, so it is read as
+// unclear too. A 2xx that does not say `ok` was cut off in the body.
 export function addAnswerLost(res, body) {
   return res.status === 504 || res.status === 500 || (res.ok && !body.ok);
 }

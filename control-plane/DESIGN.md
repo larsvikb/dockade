@@ -104,7 +104,9 @@ saying `standing rule written`), from the durable `mode` and `pattern` columns; 
 resolver sits in the `actor` column with no `[peer=…]` suffix (`_decision_scope`,
 `control-plane/api_authorize.py`). The rule itself is recorded with its pattern and
 `source='operator'` in the rules table, and every later use of it is audited as
-`allowed by rule (…)`.
+`allowed by rule (…)`. The answer's row is the released waiter's, written after the click
+has committed, so the rule or lease also gets a `create` row in the click's own
+transaction, naming the card.
 
 **A lease is the third grant duration.** The resolve vocabulary had two rungs — this
 request, or a standing rule forever — and nothing between them, so the answer for a
@@ -712,9 +714,10 @@ files is what does *not* carry over from the persist path:
 
 This is also a **third way to grant egress**, and the first that does not begin with a
 request. It sits on the management listener with `resolve` for that reason, and the
-audit vocabulary (`audit.KINDS`) gains `create` beside `revoke` so a rule that
-appeared without a card is distinguishable in the record from one a human approved at
-one — which, once it is sitting in the table, it otherwise is not.
+audit vocabulary (`audit.KINDS`) gains `create` beside `revoke`. A rule written from a
+card has a `create` row too, and that row names its card; one written here has no approval
+id. So the record tells the two apart, which, once the rule is sitting in the table, the
+table does not.
 
 **Changing a rule is one operation, not two (`POST /api/egress/rules/{id}/edit`).**
 Create and revoke could already express every end state; what they could not express is
@@ -1151,10 +1154,21 @@ cursor (root `DESIGN.md`, "Pulling makes the ingest exactly-once for free"), and
 does not keep a transaction over two attached WAL files atomic across a host crash. Nor
 can the wait simply grow, because other bounds count on it: the gateway's
 `GATEWAY_DECIDE_TIMEOUT` over a pinned call's two writes, the proxies' control timeouts
-over an expiring hold's two, and the page's `STREAM_SILENT_MS` over two waits in one
+over an expiring hold's one, and the page's `STREAM_SILENT_MS` over two waits in one
 tick. So `audit_prune.py` deletes and reclaims in small batches with a pause after each,
 and never runs `VACUUM`. That needs the store in incremental auto-vacuum, which
 `_init_db` sets; an existing store takes one `VACUUM` for it, before any listener binds.
+
+**A change and its audit row are one transaction.** A route, an expiry or the boot sweep
+that changes policy, a card or a tool ask writes its row on the same connection before it
+commits (`store._audit`'s `conn`), so a failed row undoes the change: the operator's click
+answers 500 with the card or rule as it was, and a claim keeps its approval. A row written
+alone records something that changed nothing: a decision, a refusal, a request joining a
+blocking card. Not every write has a row in its own transaction, though. A click on a
+blocking card is recorded in the card's own row, and its audit row is each released
+waiter's. A pinned call's token commits before its `allow` row; if the row fails, the call
+is refused and the token is never handed out. And a grant's sweep of lapsed leases or pins
+writes no row, since they had stopped deciding.
 
 Standing egress policy has all three verbs — create, revoke, and change as one atomic
 operation rather than revoke-then-create (see "Changing a rule is one operation, not

@@ -280,6 +280,7 @@ docker run "${RUN_MODE_ARGS[@]}" \
     \
     -e "TERM=${TERM:-xterm-256color}" \
     -e "TZ=$SC_TZ" \
+    -e "SANDBOX_TIER=claude" \
     ${UPSTREAM_DNS_ARGS[@]+"${UPSTREAM_DNS_ARGS[@]}"} \
     ${SC_PLUGIN_ARGS[@]+"${SC_PLUGIN_ARGS[@]}"} \
     ${SC_PROXY_ENV_ARGS[@]+"${SC_PROXY_ENV_ARGS[@]}"} \

@@ -168,6 +168,7 @@ docker run "${RUN_MODE_ARGS[@]}" \
     \
     -e "TERM=${TERM:-xterm-256color}" \
     -e "TZ=$SC_TZ" \
+    -e "SANDBOX_TIER=agy" \
     ${SC_PROXY_ENV_ARGS[@]+"${SC_PROXY_ENV_ARGS[@]}"} \
     ${SC_GIT_ID_ARGS[@]+"${SC_GIT_ID_ARGS[@]}"} \
     \

@@ -97,5 +97,22 @@ for cap in $agent_caps; do
     fi
 done
 
+# Set the initial terminal title to `<tier>@.<last-octet>` on interactive starts,
+# matching statusline.sh's suffix (see its header for why the last octet identifies
+# a sandbox on sandbox-net). One place serves every tier; a boot that refuses above
+# never runs this, and a failed lookup or write must not abort one that passed.
+set_initial_title() {
+    [ -t 1 ] || return 0
+    local tier="${SANDBOX_TIER:-}"
+    [[ "$tier" =~ ^[a-z]+$ ]] || return 0
+    local addr="" out=""
+    if out="$(hostname -I)"; then
+        read -r addr _ <<< "$out"
+    fi
+    [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || addr=""
+    printf '\033]0;%s\007' "${tier}${addr:+@.${addr##*.}}"
+}
+set_initial_title 2>/dev/null || true
+
 # Drop privileges and run the requested command as the sandbox user.
 exec gosu "$USERNAME" "$@"

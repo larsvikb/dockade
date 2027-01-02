@@ -277,19 +277,23 @@ flagged note's box or its cell, or a drag that selected text; the `#id` button i
 keyboard's way. Back is a control in a strip kept atop the task at any scroll, Esc
 outside a text field, or the browser's back, and the list comes back as it was left: it
 stays in the DOM, hidden, with its filters, search and page, and its row last read
-marked. Opening a task, going back or changing view sets the URL's hash (`parseHash`,
-`hashFor`), and the page follows the hash, so a reload, a link and the browser's back
-agree with what was clicked. A task's parent, children and blockers open through the
-hash too, so the browser's back returns to the task they were opened from. The task it
-names is read once the registry answers, never before. The page places every scroll
-itself (`enterTask` in `tasks.js` says how, and `goToMoves` for the way to the moves),
-since a browser restoring the list's offset on back would apply it to a task first; so a
-reload of a scrolled list opens at its top, the price of placing scroll by hand. A hash
-naming no task the registry could have, or one it has not got, shows the list with a
-line saying so, under the list's URL, so back and a reload pass over it. The back
-control sets the list's hash rather than going back in history, since the entry before a
-linked or reloaded task is not the list; so the browser's back after it reopens the
-task, as after following any link.
+marked. Focus follows, scrolling nothing: to the task's heading on opening, so the next
+Tab is on the task's first control, and back to the `#id` button of the task left, in
+the list it was opened from, or to the pressed view button when no row names it
+(`focusRow` in `tasks.js`). A redraw of a list gives the focus back only to a row's
+`#id` button that had it. Opening a task, going back or changing view sets the URL's
+hash (`parseHash`, `hashFor`), and the page follows the hash, so a reload, a link and
+the browser's back agree with what was clicked. A task's parent, children and blockers
+open through the hash too, so the browser's back returns to the task they were opened
+from. The task it names is read once the registry answers, never before. The page places
+every scroll itself (`enterTask` in `tasks.js` says how, and `goToMoves` for the way to
+the moves), since a browser restoring the list's offset on back would apply it to a task
+first; so a reload of a scrolled list opens at its top, the price of placing scroll by
+hand. A hash naming no task the registry could have, or one it has not got, shows the
+list with a line saying so, under the list's URL, so back and a reload pass over it. The
+back control sets the list's hash rather than going back in history, since the entry
+before a linked or reloaded task is not the list; so the browser's back after it reopens
+the task, as after following any link.
 
 **The count is in the title, and quiet.** The page's title carries the number of tasks
 waiting on the operator, the inbox's first section, ahead of its name, as the approval
@@ -460,17 +464,16 @@ sends its writes, draws agent text and decisions, and fills the line atop the de
 `tests/test_task_registry_inbox.py` holds what the inbox counts, and
 `tests/test_task_registry_operator.py` that each note is on the history row that
 posted it. `make ui-test` runs `tests/ui-harness/tasks.test.js` in a browser against
-expected values, beside the approval page's: opening a task, each way back, a task URL
-loaded or reloaded, a hash naming no task, leaving with an edit open, agent
-markdown drawn and shown as typed, a search under a state filter, a failed All tasks
-read after a change of selection, overtaken answers and Older paging in the All tasks
-list, overtaken inbox answers, the Claims view at a desktop width and a phone's, and
-the spec editor:
-its field's height against its mirror's, the mirror drawn as text, the caret kept out
-from under the bands atop the page, and the save row; and the way to the moves: every
-move in the window from any scroll, focus on their heading, no control under the pointer
-that went there, a double-click's second click dropped, and no focused control behind
-the bands. Unlike the approval page's, these read layout boxes and scroll offsets, since
-where the list and the task are is what they hold; still never pixels.
-`make ui-diff UI_DIFF_PAGE=tasks` runs `tests/ui-harness/tasks-scenario.js` on the base
-and on the branch.
+expected values, beside the approval page's: opening a task, each way back, where focus
+goes on both and over a poll, a task URL loaded or reloaded, a hash naming no task,
+leaving with an edit open, agent markdown drawn and shown as typed, a search under a
+state filter, a failed All tasks read after a change of selection, overtaken answers and
+Older paging in the All tasks list, overtaken inbox answers, the Claims view at a
+desktop width and a phone's, and the spec editor: its field's height against its
+mirror's, the mirror drawn as text, the caret kept out from under the bands atop the
+page, and the save row; and the way to the moves: every move in the window from any
+scroll, focus on their heading, no control under the pointer that went there, a
+double-click's second click dropped, and no focused control behind the bands. Unlike the
+approval page's, these read layout boxes and scroll offsets, since where the list and
+the task are is what they hold; still never pixels. `make ui-diff UI_DIFF_PAGE=tasks`
+runs `tests/ui-harness/tasks-scenario.js` on the base and on the branch.

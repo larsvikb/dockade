@@ -52,15 +52,18 @@ after(async () => { await browser?.close(); });
 // task read it sent (`GET /api/tasks/<id>`), `writes` the path of every write it sent,
 // `dialogs` the type of every dialog it raised, `errors` every uncaught error, all in
 // order. Dialogs are dismissed unless
-// `helpers.accept()` was called (page.js).
+// `helpers.accept()` was called (page.js). A task whose id is added to `failing` has its
+// read answered with an error.
 async function tasksPage(t, { viewport = DESKTOP, hash = "", last = () => false } = {}) {
   backend.reset();
   const reads = [];
   const writes = [];
+  const failing = new Set();
   const run = await openPage(browser, uiDir, {
     respond: (method, path, body, query) => {
       const read = method === "GET" && path.match(/^\/api\/tasks\/(\d+)$/);
       if (read) reads.push(read[1]);
+      if (read && failing.has(read[1])) return INTERNAL_ERROR;
       if (method === "POST") writes.push(path);
       return backend.respond(method, path, body, query);
     },
@@ -110,8 +113,8 @@ async function tasksPage(t, { viewport = DESKTOP, hash = "", last = () => false 
   }));
   // A task's row in a list, by the cell named: a cell with no control in it.
   const row = (list, id) => `${list} tr:has(button[data-task="${id}"])`;
-  return { page, queue: run.queue, helpers, reads, writes, dialogs, errors, settle, click,
-           press, go, poll, setHash, scrollTo, state, row };
+  return { page, queue: run.queue, helpers, reads, writes, failing, dialogs, errors, settle,
+           click, press, go, poll, setHash, scrollTo, state, row };
 }
 
 const text = async locator => (await locator.textContent()).trim();
@@ -126,6 +129,18 @@ async function boxes(page) {
     };
     return { list: box("list-view"), task: box("task-view"),
              window: document.documentElement.clientWidth };
+  });
+}
+
+// Where the focus is: a row's `#id` button by its list, the task's heading by its words
+// before its controls, else the element by its id, its `data-` names or its tag.
+async function focus(page) {
+  return page.evaluate(() => {
+    const el = document.activeElement;
+    const list = el.closest("#flagged-notes, #inbox, #claims, #tasks");
+    if (list && el.dataset.task) return `${list.id} ${el.textContent}`;
+    if (el.tagName === "H3") return `heading ${el.firstChild.textContent}`;
+    return el.id || Object.keys(el.dataset).join(" ") || el.tagName.toLowerCase();
   });
 }
 
@@ -258,9 +273,20 @@ for (const [how, back] of Object.entries(BACK)) {
     const marked = () => p.page.locator("#list-view tr[aria-current]").evaluateAll(
       rows => rows.map(r => r.querySelector("button[data-task]").dataset.task));
     assert.deepEqual(await marked(), ["2"]);
-    // A poll redraws the inbox, and the mark with it.
+    assert.equal(await focus(p.page), "inbox #2");
+    // A poll redraws the inbox, and the mark and the focus with it.
     await p.poll();
     assert.deepEqual(await marked(), ["2"]);
+    assert.equal(await focus(p.page), "inbox #2");
+    assert.equal((await p.state()).y, y);
+    // And scrolls nothing to a focused row out of the window.
+    await p.scrollTo(0);
+    const top = await p.page.evaluate(
+      () => document.activeElement.getBoundingClientRect().top - window.innerHeight);
+    assert.ok(top > 0, "the focused row is below the window");
+    await p.poll();
+    assert.equal(await focus(p.page), "inbox #2");
+    assert.equal((await p.state()).y, 0);
     assert.deepEqual(p.dialogs, []);
   });
 
@@ -328,6 +354,199 @@ test("a reload on a task's URL shows that task alone", TIMEOUT, async t => {
   await assertTaskAlone(p.page);
   assert.equal((await p.state()).hash, "#task=3");
   assert.equal(await text(p.page.locator("#task-back")), "← Inbox");
+});
+
+// ── where the focus goes ────────────────────────────────────────────────────
+
+test("a task opened by the keyboard has the focus on its heading, with no ring, and the "
+     + "next Tab on its first control", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.page.focus('#inbox button[data-task="6"]');
+  await p.press("Enter");
+  assert.equal(await focus(p.page), "heading #6 Refined one");
+  assert.equal(await p.page.evaluate(
+    () => getComputedStyle(document.activeElement).outlineStyle), "none");
+  await p.press("Tab");
+  assert.equal(await focus(p.page), "sourceToggle");
+  // The heading is no stop of the Tab key's: before its control comes the strip's.
+  await p.press("Shift+Tab");
+  assert.equal(await focus(p.page), "task-moves");
+});
+
+test("a task loaded by its URL, or gone back to from another, has the focus on its heading",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t, { hash: "#task=6" });
+  assert.equal(await focus(p.page), "heading #6 Refined one");
+  await p.setHash("#task=2");
+  assert.equal(await focus(p.page), "heading #2 Back up the store");
+  await p.go("back");
+  assert.equal(await focus(p.page), "heading #6 Refined one");
+});
+
+test("the back control keeps the focus while another task opens", TIMEOUT, async t => {
+  const p = await tasksPage(t, { hash: "#task=6" });
+  await p.page.focus("#task-back");
+  await p.setHash("#task=2");
+  assert.equal(await text(p.page.locator("#task-detail h3").first()),
+               "#2 Back up the store show source edit spec");
+  assert.equal(await focus(p.page), "task-back");
+});
+
+test("the open task read again does not move the focus to its heading", TIMEOUT, async t => {
+  const p = await tasksPage(t, { hash: "#task=3" });
+  backend.editElsewhere(3);
+  await p.poll();
+  await p.click("#task-detail button[data-show]");
+  assert.deepEqual(p.reads, ["3", "3", "3"]);
+  assert.equal(await focus(p.page), "body");
+});
+
+test("a task asked for twice while it loads has the focus on its heading", TIMEOUT,
+     async t => {
+  const p = await tasksPage(t, { hash: "#task=3" });
+  const parent = parentLine(p).locator("button[data-task]");
+  const id = await parent.getAttribute("data-task");
+  await parent.focus();
+  // No read is answered until both presses have sent theirs.
+  await p.queue.navigate(async () => {
+    for (let i = 0; i < 2; i++) {
+      await p.page.keyboard.press("Enter");
+      await p.queue.allHeld();
+    }
+  });
+  await p.settle();
+  assert.deepEqual(p.reads, ["3", id, id]);
+  assert.match(await focus(p.page), new RegExp(`^heading #${id} `));
+});
+
+test("a scroll made while a task loads is kept when its heading gets the focus", TIMEOUT,
+     async t => {
+  const p = await tasksPage(t, { viewport: SHORT, hash: "#task=3" });
+  // After the page's own listener, which starts the task at the top and reads it.
+  await p.page.evaluate(() => window.addEventListener(
+    "hashchange", () => window.scrollTo(0, 300), { once: true }));
+  await p.setHash("#task=6");
+  assert.equal(await focus(p.page), "heading #6 Refined one");
+  assert.equal((await p.state()).y, 300);
+});
+
+// Task 6 has a flagged note, so a row in Notes for you above its row in the inbox.
+for (const list of ["inbox", "flagged-notes"]) {
+  test(`back from a task with two rows returns the focus to the one in ${list}, where it `
+       + "was opened", TIMEOUT, async t => {
+    const p = await tasksPage(t);
+    await p.click(`#${list} button[data-task="6"]`);
+    await p.click("#task-back");
+    assert.equal(await focus(p.page), `${list} #6`);
+    await p.poll();
+    assert.equal(await focus(p.page), `${list} #6`);
+  });
+}
+
+test("back from a task whose read failed returns the focus to its row", TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click(`${p.row("#inbox", 2)} td:nth-child(2)`);
+  await p.click("#task-back");
+  p.failing.add("6");
+  await p.click(`${p.row("#inbox", 6)} td:nth-child(2)`);
+  assert.equal(await text(p.page.locator("#task-detail")), "Could not load task #6.");
+  await p.click("#task-back");
+  assert.equal(await focus(p.page), "inbox #6");
+});
+
+test("back from a read the stopped registry failed returns the focus to the row last read",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click(`${p.row("#inbox", 2)} td:nth-child(2)`);
+  await p.click("#task-back");
+  backend.stopRegistry();
+  await p.click(`${p.row("#inbox", 6)} td:nth-child(2)`);
+  await p.go("back");
+  backend.startRegistry();
+  await p.poll();
+  assert.equal((await p.state()).list, true);
+  assert.equal(await focus(p.page), "inbox #2");
+});
+
+test("back to All tasks and to Claims returns the focus to the row, over a poll too",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "dockade");
+  await p.settle();
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  for (const [list, id] of [["tasks", 2], ["claims", 1]]) {
+    if (list === "claims") await p.click("#view-claims");
+    await p.click(`${p.row(`#${list}`, id)} td:nth-child(2)`);
+    await p.click("#task-back");
+    assert.equal(await focus(p.page), `${list} #${id}`);
+    await p.poll();
+    assert.equal(await focus(p.page), `${list} #${id}`);
+  }
+});
+
+test("a note's row keeps the focus when coming back to the inbox draws the notes again",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click('#flagged-notes button[data-task="8"]');
+  await p.click("#task-back");
+  await p.setHash("#view=all&task=8");
+  await p.go("back");
+  assert.equal((await p.state()).hash, "");
+  assert.equal(await focus(p.page), "flagged-notes #8");
+});
+
+test("the focus goes to a row on screen, not to one in the view it was last opened from",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click("#view-claims");
+  await p.click('#claims button[data-task="1"]');
+  await p.click("#task-back");
+  await p.click("#view-inbox");
+  await p.setHash("#task=1");
+  await p.click("#task-back");
+  assert.equal(await focus(p.page), "inbox #1");
+});
+
+test("back from a task opened by its URL returns the focus to its first row", TIMEOUT,
+     async t => {
+  const p = await tasksPage(t, { hash: "#task=6" });
+  await p.press("Escape");
+  assert.equal(await focus(p.page), "flagged-notes #6");
+});
+
+test("back from a task with no row puts the focus on the pressed view button, and the list "
+     + "where it was", TIMEOUT, async t => {
+  const p = await tasksPage(t, { viewport: SHORT });
+  const y = await p.scrollTo(10000);
+  assert.ok(y > 200, `the inbox scrolls only ${y} px`);
+  await p.setHash("#task=12");
+  await p.click("#task-back");
+  assert.equal(await focus(p.page), "view-inbox");
+  assert.equal((await p.state()).y, y);
+  await p.setHash("#view=all&task=12");
+  await p.click("#task-back");
+  assert.equal(await focus(p.page), "view-all");
+});
+
+test("the pressed view button, clicked, and the search field over a poll keep the focus",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t);
+  await p.click(`${p.row("#inbox", 2)} td:nth-child(2)`);
+  await p.click("#task-back");
+  await p.click("#view-inbox");
+  assert.equal(await focus(p.page), "view-inbox");
+  await p.click("#view-all");
+  await p.page.selectOption("#tasks-repo", "dockade");
+  await p.settle();
+  await p.page.selectOption("#tasks-state", "open");
+  await p.settle();
+  await p.click(`${p.row("#tasks", 2)} td:nth-child(2)`);
+  await p.click("#task-back");
+  await p.page.focus("#tasks-search");
+  await p.poll();
+  assert.equal(await focus(p.page), "tasks-search");
 });
 
 // ── a task the page cannot open ─────────────────────────────────────────────

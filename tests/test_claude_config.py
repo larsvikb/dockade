@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""No committed Claude Code or agy config acts, or grants itself permission, on its own;
-and committed agents and skills ask git for absolute repo paths.
+"""No committed Claude Code, agy or opencode config acts, or grants itself permission,
+on its own; and committed agents and skills ask git for absolute repo paths.
 
 Skills and agents are committed and reviewed like ``AGENTS.md``; what would take effect
 in a session without anyone being asked is refused, and this file is the one place that
 says what. Why the line sits there: DESIGN.md "Durable host config lives outside the
 repo".
 
-Every rule on config that acts on its own is an allowed list, because these CLIs keep
-adding files and keys that act on their own and a list of bad ones is out of date the
-day after:
+A rule on config that acts on its own is an allowed list wherever it can be, because
+these CLIs keep adding files and keys that act on their own and a list of bad ones is
+out of date the day after. Three things are looked for by name instead, and what is not
+named passes: a file that loads by its name from any folder, the markers opencode
+replaces in its config's text, and the one key under ``provider`` known to load code,
+``npm``. The rules:
 
 - under any ``.claude/`` directory, only skills and agents may be committed;
 - their frontmatter may hold only plain ``key:`` lines with listed keys, between lines
@@ -19,12 +22,17 @@ day after:
   there can run commands in any agy session started in this repo, in the sandbox and on
   the host: at most agy asks whether to trust the folder, not about the file itself.
   ``tests/test_shared_skills.py`` holds what ``skills.json`` may say;
+- no file opencode loads as project config by its name, and nothing under any
+  ``.opencode/``, may be committed, except ``opencode-sandbox/opencode.json``, the
+  tier's baked settings. A session started in that folder loads it as project config
+  too, so what in it could act is held to what the tier needs: here, and for what
+  ``permission`` may say, in ``tests/test_refs_note.py``;
 - no symlink or submodule may be committed anywhere, since what it points at is never
   read here.
 
 Paths compare case-insensitively: the host checkout sits on a case-insensitive
 filesystem, where ``.Claude/Settings.json`` is ``.claude/settings.json``. The one
-allowed agy path compares exactly.
+allowed agy path and the one allowed opencode path compare exactly.
 
 A separate rule refuses one command form for correctness: any ``git rev-parse`` under a
 ``.claude/`` directory that asks for ``--git-common-dir`` or ``--git-dir`` without
@@ -39,6 +47,7 @@ between runs; SECURITY.md accepts that channel under the read-write workspace mo
 """
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import unittest
@@ -71,6 +80,23 @@ ALLOWED_KEYS = frozenset({
 #: 2026-12-30; only the first was measured in a session).
 AGY_FOLDERS = frozenset({".agents", ".agent", "_agents", "_agent"})
 AGY_ALLOWED_PATH = ".agents/skills.json"
+
+#: What opencode loads from a project, in the folder it starts in and each parent up to
+#: the repo root. In 1.19.6 a local MCP server in `opencode.json(c)` and a `plugin` in
+#: `tui.json(c)` each ran with no question asked, as did a file in `.opencode/plugins/`;
+#: `.opencode/` is also searched for tools, commands, agents, modes, skills and themes.
+OPENCODE_FILES = frozenset({"opencode.json", "opencode.jsonc", "tui.json", "tui.jsonc"})
+OPENCODE_FOLDER = ".opencode"
+OPENCODE_ALLOWED_PATH = "opencode-sandbox/opencode.json"
+
+#: What the allowed file may hold; `tests/test_refs_note.py` holds `permission`. `npm`
+#: names the package a provider or a model is loaded from, and a `file://` value there
+#: ran local code.
+OPENCODE_KEYS = frozenset({"$schema", "provider", "model", "permission", "tools"})
+OPENCODE_NPM = "@ai-sdk/openai-compatible"
+#: opencode replaces these in the raw text before it parses, in keys too, so a key
+#: spelled `n{env:UNSET}pm` is an `npm` the parsed JSON does not show.
+OPENCODE_MARKERS = ("{env:", "{file:")
 
 _KEY_LINE = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]|$)")
 _SYMLINK, _GITLINK = "120000", "160000"
@@ -108,6 +134,11 @@ def _under_agy_folder(path: str) -> bool:
     return not AGY_FOLDERS.isdisjoint(path.casefold().split("/")[:-1])
 
 
+def _opencode_loads(path: str) -> bool:
+    *folders, name = path.casefold().split("/")
+    return name in OPENCODE_FILES or OPENCODE_FOLDER in folders
+
+
 def path_problem(mode: str, path: str) -> str | None:
     """Why this index entry must not be committed, or None."""
     if mode == _SYMLINK:
@@ -120,6 +151,8 @@ def path_problem(mode: str, path: str) -> str | None:
         return "under .claude/, only skills/<name>/… and agents/<name>.md are allowed"
     if _under_agy_folder(path) and path != AGY_ALLOWED_PATH:
         return f"in a folder agy reads config from, only {AGY_ALLOWED_PATH} is allowed"
+    if _opencode_loads(path) and path != OPENCODE_ALLOWED_PATH:
+        return f"opencode loads it as config; only {OPENCODE_ALLOWED_PATH} is allowed"
     return None
 
 
@@ -163,6 +196,39 @@ def frontmatter_problems(text: str) -> list[str]:
         elif key not in ALLOWED_KEYS:
             problems.append(f"line {n}: `{key}` is not on the allowed list")
     return [*problems, "the frontmatter never closes"]
+
+
+def _npm_values(node: object) -> list[object]:
+    """The value of every ``npm`` key in parsed JSON, at any depth."""
+    if isinstance(node, dict):
+        own = [node["npm"]] if "npm" in node else []
+        return own + [v for child in node.values() for v in _npm_values(child)]
+    if isinstance(node, list):
+        return [v for child in node for v in _npm_values(child)]
+    return []
+
+
+def opencode_config_problems(text: str) -> list[str]:
+    """Why the allowed opencode config must not be committed; empty if it may."""
+    problems = [f"`{marker}`, which opencode replaces before it parses"
+                for marker in OPENCODE_MARKERS if marker in text]
+    try:
+        config = json.loads(text)
+    except ValueError as exc:
+        return [*problems, f"not JSON: {exc}"]
+    if not isinstance(config, dict):
+        return [*problems, "not a JSON object"]
+    problems += [f"`{key}` is not on the allowed list"
+                 for key in config if key not in OPENCODE_KEYS]
+    tools = config.get("tools", {})
+    if not isinstance(tools, dict):
+        problems.append("`tools` is not an object")
+    else:
+        problems += [f"tool `{name}` is not false, which can grant it"
+                     for name, value in tools.items() if value is not False]
+    problems += [f"`npm` is {value!r}, not {OPENCODE_NPM}, and is loaded as code"
+                 for value in _npm_values(config) if value != OPENCODE_NPM]
+    return problems
 
 
 def git_dir_requests(text: str) -> list[tuple[str, bool]]:
@@ -221,15 +287,19 @@ class CommittedConfigTests(_NeedsGit):
             if reason:
                 problems.append(f"{path}: {reason}")
                 continue
-            if not has_frontmatter_to_check(path):
+            if path == OPENCODE_ALLOWED_PATH:
+                content_problems = opencode_config_problems
+            elif has_frontmatter_to_check(path):
+                content_problems = frontmatter_problems
+            else:
                 continue
             for raw in _versions(blob, path):
                 try:
                     text = raw.decode("utf-8")
                 except UnicodeDecodeError:
-                    problems.append(f"{path}: not UTF-8, so its frontmatter is unread")
+                    problems.append(f"{path}: not UTF-8, so its content is unread")
                     continue
-                problems += [f"{path}: {p}" for p in frontmatter_problems(text)]
+                problems += [f"{path}: {p}" for p in content_problems(text)]
         self.assertEqual(problems, [],
                          "committed agent config that would act by itself")
 
@@ -418,6 +488,75 @@ class FrontmatterTests(unittest.TestCase):
                 self.assertNotEqual(frontmatter_problems(text), [])
 
 
+class OpencodeConfigTests(unittest.TestCase):
+
+    @staticmethod
+    def _config(**changes):
+        """A minimal config of the allowed file's shape, with top-level changes."""
+        return json.dumps({
+            "$schema": "https://opencode.ai/config.json",
+            "provider": {"local": {"npm": OPENCODE_NPM, "models": {"m": {}}}},
+            "model": "local/m",
+            "permission": {"external_directory": {"/refs/**": "allow"}},
+            "tools": {"webfetch": False},
+            **changes,
+        })
+
+    def test_what_may_be_committed(self):
+        for label, text in {
+            "the file's shape": self._config(),
+            "the allowed npm on a model": self._config(
+                provider={"p": {"models": {"m": {"provider": {"npm": OPENCODE_NPM}}}}}),
+            "no tools": "{}",
+        }.items():
+            with self.subTest(label):
+                self.assertEqual(opencode_config_problems(text), [])
+
+    def test_what_is_refused(self):
+        other = "file:///tmp/x.js"
+        npm = f"`npm` is {other!r}, not {OPENCODE_NPM}, and is loaded as code"
+        for label, text, problem in [
+            ("mcp", self._config(mcp={}), "`mcp` is not on the allowed list"),
+            ("a key nobody has listed", self._config(zebra=1),
+             "`zebra` is not on the allowed list"),
+            ("every tool on", self._config(tools={"webfetch": False, "*": True}),
+             "tool `*` is not false, which can grant it"),
+            ("a tool set to 0", self._config(tools={"webfetch": 0}),
+             "tool `webfetch` is not false, which can grant it"),
+            ("tools not an object", self._config(tools=["bash"]),
+             "`tools` is not an object"),
+            ("npm on a provider", self._config(provider={"p": {"npm": other}}), npm),
+            ("npm on a model", self._config(provider={"p": {
+                "npm": OPENCODE_NPM, "models": {"m": {"provider": {"npm": other}}}}}), npm),
+            ("npm that only starts as the allowed one",
+             self._config(provider={"p": {"npm": OPENCODE_NPM + "-other"}}),
+             f"`npm` is {OPENCODE_NPM + '-other'!r}, not {OPENCODE_NPM}, "
+             "and is loaded as code"),
+            ("npm that only ends as the allowed one",
+             self._config(provider={"p": {"npm": "file:///tmp/" + OPENCODE_NPM}}),
+             f"`npm` is {'file:///tmp/' + OPENCODE_NPM!r}, not {OPENCODE_NPM}, "
+             "and is loaded as code"),
+            ("npm inside a list", self._config(provider=[{"npm": other}]), npm),
+            ("{env: in a key", self._config(provider={"p": {"n{env:UNSET}pm": other}}),
+             "`{env:`, which opencode replaces before it parses"),
+            ("{file: in a key", self._config(provider={"p": {"n{file:empty}pm": other}}),
+             "`{file:`, which opencode replaces before it parses"),
+            ("not an object", "[]", "not a JSON object"),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(opencode_config_problems(text), [problem])
+
+    def test_text_that_is_not_json_is_refused_with_its_markers(self):
+        problems = opencode_config_problems("// {env:X}\n{}")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("{env:", problems[0])
+        self.assertTrue(problems[1].startswith("not JSON: "), problems)
+
+    def test_a_marker_in_json_that_is_not_an_object_is_still_named(self):
+        self.assertEqual(opencode_config_problems('["{file:x}"]'), [
+            "`{file:`, which opencode replaces before it parses", "not a JSON object"])
+
+
 class PathTests(unittest.TestCase):
 
     def test_what_is_refused(self):
@@ -451,6 +590,19 @@ class PathTests(unittest.TestCase):
             ("100644", ".Agents/skills.json"),
             ("100644", ".agents/skills.json.bak"),
             ("100644", "control-plane/.agents/skills.json"),
+            ("100644", "opencode.json"),
+            ("100644", "opencode.jsonc"),
+            ("100644", "tui.json"),
+            ("100644", "tui.jsonc"),
+            ("100644", "control-plane/opencode.json"),
+            ("100644", "OpenCode.JSON"),
+            ("100644", ".opencode/opencode.json"),
+            ("100644", ".opencode/plugins/x.js"),
+            ("100644", ".OpenCode/plugins/x.js"),
+            ("100644", "control-plane/.opencode/plugins/x.js"),
+            ("100644", "opencode-sandbox/OpenCode.json"),
+            ("100644", "docs/opencode-sandbox/opencode.json"),
+            ("100644", "opencode-sandbox/opencode.jsonc"),
             (_SYMLINK, ".claude"),
             (_SYMLINK, "docs/link"),
             (_GITLINK, ".claude/skills/sub"),
@@ -470,6 +622,11 @@ class PathTests(unittest.TestCase):
             ".agents/skills.json",
             "docs/_agent",
             "docs/_agents_notes/x.json",
+            "opencode-sandbox/opencode.json",
+            "docs/opencode.json.md",
+            "docs/my-opencode.json",
+            ".opencode-notes/x.js",
+            "docs/.opencode",
         ]:
             with self.subTest(path=path):
                 self.assertIsNone(path_problem("100644", path))

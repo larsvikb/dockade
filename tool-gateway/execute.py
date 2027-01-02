@@ -153,11 +153,13 @@ TIMEOUT_ADVICE = (
 #: leg may be spoken to.
 CONTROL_URL = discovery.CONTROL_URL
 
-#: How long the control plane gets to answer a decision. SHORT, and deliberately not
-#: ``CALL_TIMEOUT``: this is one sibling answering two indexed selects, and a governance
-#: answer that is slow is a governance answer that is broken. A call whose decision
-#: cannot be obtained is refused, so this bound is the one that keeps a wedged control
-#: plane from wedging the agent instead of failing it closed.
+#: How long the control plane may stay silent over a decision. SHORT, and deliberately
+#: not ``CALL_TIMEOUT``: this is one sibling answering two indexed selects, and a
+#: governance answer that is slow is a governance answer that is broken. A call whose
+#: decision cannot be obtained is refused, so this bound is the one that keeps a wedged
+#: control plane from wedging the agent instead of failing it closed. That holds for a
+#: silent one only: it bounds each wait on the socket, not the whole request
+#: (``_ask_control`` says why that is accepted).
 DECIDE_TIMEOUT = gateway_settings.seconds(
     "GATEWAY_DECIDE_TIMEOUT", 10,
     "It bounds the wait for a governance decision; a value no socket can wait would "
@@ -339,16 +341,22 @@ def _ask_control(path: str, payload: dict) -> dict:
     request = urllib.request.Request(  # noqa: S310 - fixed http:// scheme, not user input
         f"{CONTROL_URL}{path}", data=data,
         headers={"Content-Type": "application/json"})
+    # The timeout bounds each wait on the socket, not the whole request, so a peer that
+    # kept sending could hold this worker longer. Accepted for the control plane: it is
+    # the trusted authority, its answers are small, and it has easier ways to stop the
+    # gateway than trickling.
     try:
         with discovery.CONTROL_OPENER.open(request, timeout=DECIDE_TIMEOUT) as response:
-            answer = json.loads(response.read() or b"{}")
+            answer = json.loads(discovery.read_control_reply(response) or b"{}")
     except urllib.error.HTTPError as exc:
         try:
-            answer = json.loads(exc.read() or b"{}")
+            answer = json.loads(discovery.read_control_reply(exc) or b"{}")
         # RecursionError: a body too deep to parse, a RuntimeError, not a ValueError.
         except (OSError, http.client.HTTPException, ValueError,
                 RecursionError) as parse_failure:
             raise Unanswered(f"HTTP {exc.code} with no readable body") from parse_failure
+        finally:
+            exc.close()
     except urllib.error.URLError as exc:
         raise discovery.DiscoveryError(
             f"the control plane could not be reached ({exc.reason})") from exc

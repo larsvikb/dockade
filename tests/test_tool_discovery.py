@@ -139,12 +139,10 @@ def control_plane_answering(discovery, *, reply=b"{}", on_open=None, on_read=Non
     def urlopen(_request, *_args, **_kwargs):
         if on_open is not None:
             raise on_open
-
-        def read():
-            if on_read is not None:
-                raise on_read
-            return reply
-        yield mock.Mock(read=read)
+        stream = io.BytesIO(reply)
+        if on_read is not None:
+            stream.read = mock.Mock(side_effect=on_read)
+        yield stream
 
     with mock.patch.object(discovery.CONTROL_OPENER, "open", urlopen), \
             mock.patch.object(discovery.json, "loads", _loads_recursing_on_marker()):
@@ -168,16 +166,17 @@ def inherited_proxy(port: int):
         yield
 
 
-def answering_on_loopback(test: unittest.TestCase, reply: bytes) -> tuple[int, list]:
-    """An HTTP server on loopback answering every request 200 with ``reply``, and the
-    list it records each request line in."""
+def answering_on_loopback(test: unittest.TestCase, reply: bytes,
+                          status: int = 200) -> tuple[int, list]:
+    """An HTTP server on loopback answering every request ``status`` with ``reply``, and
+    the list it records each request line in."""
     seen: list[str] = []
 
     class Answer(http.server.BaseHTTPRequestHandler):
         def _answer(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             seen.append(self.requestline)
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Length", str(len(reply)))
             self.end_headers()
             self.wfile.write(reply)
@@ -3146,7 +3145,7 @@ class DeepSchemaPushTests(unittest.TestCase):
         @contextlib.contextmanager
         def urlopen(request, *_args, **_kwargs):
             sent.append(json.loads(request.data))
-            yield mock.Mock(read=lambda: b'{"ok": true}')
+            yield io.BytesIO(b'{"ok": true}')
 
         with mock.patch.object(self.discovery.CONTROL_OPENER, "open", urlopen):
             self.assertEqual(self.discovery.push_inventory(results), "")
@@ -3381,6 +3380,145 @@ class PushInventoryReplyTests(unittest.TestCase):
         with control_plane_answering(discovery, on_open=TypeError("a bug")), \
                 self.assertRaises(TypeError):
             discovery.push_inventory(RESULTS)
+
+
+class ControlPlaneReadTests(unittest.TestCase):
+    """What ``poll`` and ``push_inventory`` read of a control plane's reply, and what they
+    leave open, against the real opener over loopback."""
+
+    CAP = 64
+
+    def _answered(self, reply: bytes, status: int = 200):
+        """The module, its control plane answering ``status`` with ``reply``."""
+        port, _ = answering_on_loopback(self, reply, status)
+        discovery = load_discovery({"GATEWAY_CONTROL_URL": f"http://127.0.0.1:{port}"})
+        patcher = mock.patch.object(discovery, "CONTROL_REPLY_MAX", self.CAP)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return discovery
+
+    def _refusal(self, discovery, call):
+        """What ``call()`` returned, and the HTTPError its dial raised, held here so that
+        garbage collection cannot be what closed it."""
+        raised = []
+        dial = discovery.CONTROL_OPENER.open
+
+        def opened(*args, **kwargs):
+            try:
+                return dial(*args, **kwargs)
+            except urllib.error.HTTPError as exc:
+                self.addCleanup(exc.close)
+                raised.append(exc)
+                raise
+        with mock.patch.object(discovery.CONTROL_OPENER, "open", opened):
+            result = call()
+        self.assertEqual(len(raised), 1)
+        return result, raised[0]
+
+    def test_poll_closes_a_refusal(self):
+        discovery = self._answered(b"Internal Server Error", 500)
+        result, error = self._refusal(discovery, discovery.poll)
+        self.assertEqual(result, (None, f"tool-gateway: roster unavailable from "
+                                        f"{discovery.CONTROL_URL} — HTTP Error 500: "
+                                        f"Internal Server Error"))
+        self.assertTrue(error.closed)
+
+    def test_push_inventory_closes_a_refusal(self):
+        for body in (b'{"detail": "x"}', b"Internal Server Error"):
+            with self.subTest(body):
+                discovery = self._answered(body, 500)
+                failure, error = self._refusal(
+                    discovery, lambda d=discovery: d.push_inventory(RESULTS))
+                self.assertIn("tool-gateway: inventory ", failure)
+                self.assertTrue(error.closed)
+
+    def test_poll_reads_a_roster_to_the_cap_and_no_further(self):
+        # Valid JSON at both sizes, so only its size can refuse it.
+        self.assertEqual(self._answered(b"[]".ljust(self.CAP)).poll(), ([], ""))
+        discovery = self._answered(b"[]".ljust(self.CAP + 1))
+        self.assertEqual(discovery.poll(), (
+            None, f"tool-gateway: roster unavailable from {discovery.CONTROL_URL} — the "
+                  f"reply passed {self.CAP} bytes and was not read further"))
+
+    def test_push_inventory_reads_an_answer_to_the_cap_and_no_further(self):
+        body = b'{"ok": true}'
+        self.assertEqual(
+            self._answered(body.ljust(self.CAP)).push_inventory(RESULTS), "")
+        discovery = self._answered(body.ljust(self.CAP + 1))
+        self.assertEqual(
+            discovery.push_inventory(RESULTS),
+            f"tool-gateway: inventory not accepted by {discovery.CONTROL_URL} — the reply "
+            f"passed {self.CAP} bytes and was not read further")
+
+    def test_push_inventory_reads_a_refusal_to_the_cap_and_no_further(self):
+        body = b'{"detail": "x"}'
+        self.assertEqual(
+            self._answered(body.ljust(self.CAP), 400).push_inventory(RESULTS),
+            "tool-gateway: inventory refused — x")
+        discovery = self._answered(body.ljust(self.CAP + 1), 400)
+        self.assertEqual(
+            discovery.push_inventory(RESULTS),
+            f"tool-gateway: inventory not accepted by {discovery.CONTROL_URL} — HTTP "
+            f"Error 400: Bad Request")
+
+    def test_a_reply_past_the_cap_is_not_read_whole(self):
+        discovery = load_discovery()
+        stream = io.BytesIO(b" " * (self.CAP * 10))
+        stream.length = self.CAP * 10  # past the cap, rather than short of its length
+        with mock.patch.object(discovery, "CONTROL_REPLY_MAX", self.CAP), \
+                self.assertRaises(ValueError):
+            discovery.read_control_reply(stream)
+        self.assertEqual(stream.tell(), self.CAP + 1)
+
+    def test_a_reply_short_of_its_length_is_refused(self):
+        discovery = load_discovery()
+        stream = io.BytesIO(b"{}")
+        stream.length = 10
+        with self.assertRaises(http.client.IncompleteRead) as caught:
+            discovery.read_control_reply(stream)
+        self.assertEqual((caught.exception.partial, caught.exception.expected), (b"{}", 8))
+
+    def test_a_roster_at_the_default_cap_holds_twenty_thousand_rules(self):
+        rule = {"tool": "x" * 128, "action": "allow"}
+        roster = json.dumps([{**ENTRY, "tools": [rule] * 20_000}]).encode()
+        discovery = load_discovery()
+        self.assertEqual(discovery.CONTROL_REPLY_MAX, 4 << 20)
+        self.assertEqual(discovery.read_control_reply(io.BytesIO(roster)), roster)
+
+    def _silent(self):
+        """The module, its control plane taking a request and saying nothing, then closing
+        well after the module's timeout: a dial with none fails its test on the close
+        rather than hanging it."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        done = threading.Event()
+
+        def serve():
+            with contextlib.suppress(OSError):
+                conn, _ = listener.accept()
+                with conn:
+                    conn.recv(65536)
+                    done.wait(2)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(done.set)
+        return load_discovery({
+            "GATEWAY_CONTROL_URL": f"http://127.0.0.1:{listener.getsockname()[1]}",
+            "GATEWAY_DISCOVERY_TIMEOUT": "0.3"})
+
+    def test_poll_gives_up_on_a_silent_control_plane(self):
+        discovery = self._silent()
+        self.assertEqual(discovery.poll(), (
+            None, f"tool-gateway: roster unavailable from {discovery.CONTROL_URL} — "
+                  f"timed out"))
+
+    def test_push_inventory_gives_up_on_a_silent_control_plane(self):
+        discovery = self._silent()
+        self.assertEqual(
+            discovery.push_inventory(RESULTS),
+            f"tool-gateway: inventory not accepted by {discovery.CONTROL_URL} — timed out")
 
 
 class ControlPlaneProxyTests(unittest.TestCase):

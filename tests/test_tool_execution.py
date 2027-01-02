@@ -33,6 +33,7 @@ import threading
 import time
 import tracemalloc
 import unittest
+import urllib.error
 import urllib.request
 from typing import ClassVar
 from unittest import mock
@@ -4786,8 +4787,10 @@ class ControlAnswerTests(unittest.TestCase):
 
     def test_a_timeout_after_the_request_is_unanswered(self):
         # The S22 shape: the control plane has the claim and is slow to answer it.
+        # The message tells the timeout from the close that follows it, which is
+        # `Unanswered` too.
         self._serve(lambda conn: time.sleep(1))
-        with self.assertRaises(self.execute.Unanswered):
+        with self.assertRaisesRegex(self.execute.Unanswered, "^TimeoutError: timed out$"):
             self.ask()
         self.assertEqual(self.received, [{"client": "c"}])
 
@@ -4816,6 +4819,88 @@ class ControlAnswerTests(unittest.TestCase):
             b"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\n"
             b"Content-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body)))
         self.assertEqual(self.ask()["status"], "pending")
+
+    def _reply(self, status: bytes, body: bytes):
+        self._serve(lambda conn: conn.sendall(
+            b"HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
+            b"Content-Length: %d\r\nConnection: close\r\n\r\n%s"
+            % (status, len(body), body)))
+
+    @contextlib.contextmanager
+    def _refusals(self):
+        """The HTTPErrors the dials inside raise, held so that garbage collection cannot
+        be what closed one."""
+        dial = self.execute.discovery.CONTROL_OPENER.open
+        raised = []
+
+        def opened(*args, **kwargs):
+            try:
+                return dial(*args, **kwargs)
+            except urllib.error.HTTPError as exc:
+                self.addCleanup(exc.close)
+                raised.append(exc)
+                raise
+        with mock.patch.object(self.execute.discovery.CONTROL_OPENER, "open", opened):
+            yield raised
+
+    def test_a_refusal_is_closed(self):
+        for body, readable in ((b'{"ok": false}', True), (b"not json", False)):
+            with self.subTest(body), self._refusals() as raised:
+                self._reply(b"409 Conflict", body)
+                if readable:
+                    self.assertEqual(self.ask(), {"ok": False})
+                else:
+                    with self.assertRaises(self.execute.Unanswered):
+                        self.ask()
+                self.assertTrue(raised.pop().closed)
+
+    def test_a_refusal_whose_body_stalls_is_unanswered_and_closed(self):
+        def stall(conn):
+            conn.sendall(b"HTTP/1.1 409 Conflict\r\nContent-Length: 20\r\n"
+                         b"Connection: close\r\n\r\n{")
+            time.sleep(1)
+        self._serve(stall)
+        with self._refusals() as raised, \
+                self.assertRaises(self.execute.Unanswered) as caught:
+            self.ask()
+        self.assertEqual(str(caught.exception), "HTTP 409 with no readable body")
+        # The timeout, not the close that follows it.
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+        self.assertTrue(raised.pop().closed)
+
+    def test_an_answer_is_read_to_the_cap_and_no_further(self):
+        # Valid JSON at both sizes, so only its size can refuse it.
+        cap, body = 64, b'{"ok": true}'
+        for status, failure in (
+                (b"200 OK", "ValueError: the reply passed 64 bytes and was not read further"),
+                (b"409 Conflict", "HTTP 409 with no readable body")):
+            with self.subTest(status), \
+                    mock.patch.object(self.execute.discovery, "CONTROL_REPLY_MAX", cap):
+                self._reply(status, body.ljust(cap))
+                self.assertEqual(self.ask(), {"ok": True})
+                self._reply(status, body.ljust(cap + 1))
+                with self.assertRaises(self.execute.Unanswered) as caught:
+                    self.ask()
+                self.assertEqual(str(caught.exception), failure)
+
+    def test_an_empty_answer_is_an_empty_object(self):
+        for status in (b"200 OK", b"409 Conflict"):
+            with self.subTest(status):
+                self._reply(status, b"")
+                self.assertEqual(self.ask(), {})
+
+    def test_an_answer_cut_short_is_unanswered(self):
+        # Cut before its first byte it is not `{}`, and cut past its middle what did
+        # arrive is no answer, though it parses: http.client counts `length` down as it
+        # reads, so the length left is then the smaller number.
+        for status in (b"200 OK", b"409 Conflict"):
+            for sent in (b"", b'{"ok": true}'):
+                with self.subTest(status=status, sent=sent):
+                    self._serve(lambda conn, status=status, sent=sent: conn.sendall(
+                        b"HTTP/1.1 %s\r\nContent-Length: 15\r\n"
+                        b"Connection: close\r\n\r\n%s" % (status, sent)))
+                    with self.assertRaises(self.execute.Unanswered):
+                        self.ask()
 
     def test_an_answer_too_deep_to_parse_is_unanswered(self):
         # RecursionError is a RuntimeError, not a ValueError; escaped, it was a 500,

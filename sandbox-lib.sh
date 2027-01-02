@@ -689,6 +689,8 @@ _sc_ro_workspace_reason() {
 # SANDBOX_MARKETPLACE_STALE_DAYS (default 14, 0 turns off the age NOTE) is
 # validated whenever sc_marketplaces runs; a malformed value refuses the launch.
 _sc_marketplace_freshness() {
+    # name_re's ranges: in another locale `=~` may let A-Z match an accented letter.
+    local LC_ALL=C
     local real="$1" stale_days="$2"
     local num_re='^(0|[1-9][0-9]{0,11})$'
     local name_re='^[A-Za-z0-9._-]+$'
@@ -986,6 +988,8 @@ sc_marketplaces() {
 # at ~/.ssh dangles rather than leaks; what else inside a ref matters is
 # _sc_ro_mount_reason's to find.
 sc_refs() {
+    # Both name matches: in another locale `=~` may let A-Z match an accented letter.
+    local LC_ALL=C
     SC_REFS_ARGS=()
     SC_REFS_DESC="none"
     [[ -n "${SANDBOX_REFS:-}" ]] || return 0

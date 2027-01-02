@@ -2288,6 +2288,7 @@ async function showTask(id) {
     failed.className = "empty warn";
     failed.textContent = `Could not load task #${id}.`;
     taskDetail.replaceChildren(failed);
+    taskDetail.style.minHeight = "";   // as `drawTask` does
     taskMoves.hidden = true;
     return;
   }
@@ -2314,6 +2315,7 @@ function drawTask(task, held) {
   noteSpecDrawn(task);
   const editing = specEditOn(task);
   taskDetail.replaceChildren();
+  taskDetail.style.minHeight = "";   // `keepPressed`'s, for the drawing it was set on
   // Its space is kept whether or not it says anything, so filling it moves nothing.
   if (!kept) {
     noticeSlot = document.createElement("div");
@@ -2920,6 +2922,31 @@ function endRepoWrite() {
   markWriting();
 }
 
+// The writes whose control stays where it was pressed through the redraw after them, so
+// a second click there asks for the same again. Not approve: after a refusal, the one
+// drawn is of a revision nobody has read, so nothing is done to keep it there.
+const KEPT_KINDS = ["move", "break", "reparent"];
+
+// How far down the window the control that asks for `write` is, or null with none drawn.
+function pressedTop(write) {
+  if (!KEPT_KINDS.includes(write.kind) || !drawnIsOpen()) return null;
+  const btn = taskDetail.querySelector(
+    `button[data-write="${write.kind}"][data-value="${write.state ?? ""}"]`);
+  return btn && btn.getBoundingClientRect().top;
+}
+
+// The page scrolled by what a redraw moved that control, whatever was added above it. A
+// write that landed takes its control away once the task is read again, and then scrolls
+// nothing. The detail reaches the window's bottom once scrolled, since a page that ends
+// sooner could not scroll so far.
+function keepPressed(write, was) {
+  const now = pressedTop(write);
+  if (was === null || now === null || now === was) return;
+  const { top } = taskDetail.getBoundingClientRect();
+  taskDetail.style.minHeight = `${window.innerHeight - top + now - was}px`;
+  window.scrollBy(0, now - was);
+}
+
 // One write, then the page as the registry has it after: the task read again, or for
 // a stale one drawn from the task the refusal carries, which is not read again
 // (task-registry/DESIGN.md, "The operator API"); the inbox and the list refreshed. A
@@ -2995,8 +3022,10 @@ async function runWrite(write) {
     : null;
   if (write.task !== null && openTask === write.task) {
     outcome = said;
+    const was = pressedTop(write);
     if (drawn) drawTask(drawn.task, drawn.held);
     else if (shownTask) drawTask(shownTask, shownHeld);
+    keepPressed(write, was);
   } else {
     markWriting();
   }
@@ -3238,7 +3267,8 @@ function closeTask() {
 // filters, search and page are as they were; the page places every scroll itself
 // (`history.scrollRestoration` is "manual"): a task opened starts at the top, and the
 // list comes back at the offset it had when it was left. Left for a task only: going
-// from one task to another keeps the list's.
+// from one task to another keeps the list's. Within a task, `goToMoves` and `keepPressed`
+// place it.
 function enterTask() {
   if (!listView.hidden) listScroll = window.scrollY;
   listView.hidden = true;

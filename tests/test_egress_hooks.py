@@ -468,6 +468,16 @@ class HttpConnectTests(unittest.TestCase):
         self.assertIsNone(flow.response)                     # allowed anyway
         self.assertEqual(addon._conn_authority.get("c6"), "api.anthropic.com")
 
+    def test_the_allow_row_says_why(self):
+        flow = _connect_flow("api.anthropic.com")
+        with mock.patch.object(addon.socket, "getaddrinfo",
+                               return_value=[(2, 1, 6, "", ("160.79.104.10", 0))]), \
+             mock.patch.object(addon, "_audit") as audited:
+            run(addon.http_connect(flow))
+        audited.assert_called_once_with(
+            "allow", stage="connect", proto="connect", host="api.anthropic.com",
+            port=443, client=SANDBOX_PEER, reason="permanent lifeline (local)", central=False)
+
 
 def _client_hello(sni, *, cid="c1", peer=SANDBOX_PEER, extensions=None):
     """What mitmproxy hands ``tls_clienthello``. Its ``extensions`` agree with ``sni``
@@ -632,6 +642,58 @@ class TlsClientHelloTests(unittest.TestCase):
             addon.tls_clienthello(_client_hello("example.com"))
             addon.tls_clienthello(_client_hello(None, cid="c2"))
         audited.assert_not_called()
+
+
+class TrailingDotTests(unittest.TestCase):
+    """``example.com.`` and ``example.com`` are one DNS name, and a client may send the
+    dot in the CONNECT, in the SNI, in both or in neither."""
+
+    def setUp(self):
+        addon._conn_authority.clear()
+
+    def _tunnelled(self, connect, sni):
+        """Whether a CONNECT to ``connect``, then a handshake naming ``sni``, is passed
+        through, and the audit rows the handshake wrote."""
+        flow = _connect_flow(connect, cid="c1")
+        with mock.patch.object(addon.socket, "getaddrinfo",
+                               return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]), \
+             mock.patch.object(addon, "_post_authorize", return_value={
+                 "decision": "allow", "reason": "ok"}) as posted, \
+             mock.patch.object(addon, "_audit") as audited:
+            run(addon.http_connect(flow))
+        # Only the copy the handshake is compared with loses the dot: the question and
+        # the row have the name as the client sent it.
+        self.assertEqual(posted.call_args.args[0]["host"], connect)
+        audited.assert_called_once_with(
+            "allow", stage="connect", proto="connect", host=connect, port=443,
+            client=SANDBOX_PEER, reason="ok", central=True)
+        data = _client_hello(sni)
+        with mock.patch.object(addon, "_audit") as audited:
+            addon.tls_clienthello(data)
+        return data.ignore_connection, audited.call_args_list
+
+    def test_a_trailing_dot_on_either_side_is_the_same_name(self):
+        for connect in ("example.com", "example.com.", "Example.com."):
+            for sni in ("example.com", "example.com.", "Example.com."):
+                with self.subTest(connect=connect, sni=sni):
+                    self.assertEqual(self._tunnelled(connect, sni), (True, []))
+                    self.assertEqual(addon._conn_authority["c1"], "example.com")
+
+    def test_an_address_with_a_trailing_dot_needs_no_sni(self):
+        self.assertEqual(self._tunnelled("93.184.215.14.", None), (True, []))
+
+    def test_any_other_handshake_is_still_refused(self):
+        for connect in ("example.com", "example.com."):
+            for sni in ("evil.com", "evil.com.", "example.com..", ".", None):
+                with self.subTest(connect=connect, sni=sni):
+                    tunnelled, rows = self._tunnelled(connect, sni)
+                    self.assertFalse(tunnelled)
+                    [row] = rows
+                    # The SNI as sent, beside the authority it was compared with.
+                    self.assertEqual(
+                        (row.args, row.kwargs["host"], row.kwargs["sni"],
+                         row.kwargs["authority"]),
+                        (("deny",), sni or "example.com", sni, "example.com"))
 
 
 def _next_layer(data=b"", *, above=("proxy", "http", "stream"), cid="c1",
@@ -1041,6 +1103,31 @@ class RequestTests(unittest.TestCase):
             run(addon.request(flow))
         self.assertIsNone(flow.response)                    # both names cleared
         self.assertFalse(audited.call_args[1]["central"])
+
+    def test_the_allow_row_has_the_asserted_host_s_reason(self):
+        """The row's ``host`` is the Host header's, so its ``reason`` is too. The names are
+        decided in alphabetical order, so the lifeline comes first in one fronted case
+        and last in the other: neither the first verdict nor the last is right in both."""
+        lifeline = "api.anthropic.com"
+        for dialled, asserted, reason in (
+                (lifeline, lifeline, "permanent lifeline (local)"),
+                (lifeline, "other.example", "ok"),
+                ("other.example", lifeline, "permanent lifeline (local)"),
+                (lifeline, "aaa.example", "ok"),
+                ("aaa.example", lifeline, "permanent lifeline (local)")):
+            with self.subTest(dialled=dialled, asserted=asserted):
+                flow = _http_flow(dialled, asserted, scheme="http", port=80)
+                with mock.patch.object(
+                        addon.socket, "getaddrinfo",
+                        return_value=[(2, 1, 6, "", ("93.184.216.34", 0))]), \
+                     mock.patch.object(addon, "_post_authorize", return_value={
+                         "decision": "allow", "reason": "ok"}), \
+                     mock.patch.object(addon, "_audit") as audited:
+                    run(addon.request(flow))
+                audited.assert_called_once_with(
+                    "allow", stage="http", proto="http", host=asserted, port=80,
+                    method="GET", client=SANDBOX_PEER, url=f"http://{asserted}/",
+                    reason=reason, central=False)
 
     def test_a_fully_central_decision_is_not_ingested_twice(self):
         # The other side of the fold: nothing local, so /authorize already wrote it.

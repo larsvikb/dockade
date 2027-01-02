@@ -41,7 +41,7 @@ import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import * as backend from "./backend.js";
-import { BROWSER, ORIGIN, heartbeats, launch, openPage } from "./page.js";
+import { BROWSER, ORIGIN, heartbeats, launch, openPage, servedPolicy } from "./page.js";
 
 const uiDir = process.argv[2];
 if (!uiDir) {
@@ -198,6 +198,7 @@ test("the favicon the page carries before any script runs is amber", TIMEOUT,
     const url = new URL(route.request().url());
     if (url.origin !== ORIGIN || url.pathname !== "/") return route.abort();
     return route.fulfill({ contentType: "text/html",
+                           headers: { "content-security-policy": await servedPolicy(uiDir) },
                            body: await readFile(path.join(uiDir, "index.html")) });
   });
   await page.goto(ORIGIN + "/");

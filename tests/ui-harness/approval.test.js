@@ -6,10 +6,10 @@
 // the server picked in its form, and how the tables on the Approvals, Audit, Egress
 // policy and Tools tabs fit a 390 px window; and the notice a saved egress rule edit
 // leaves; and the server edit sent when a newer read overtakes the one made for it; and
-// what an add says when its answer was lost. ui-diff's oracle is the previous version
-// of the page; this one's is the fixture in backend.js and the spec in the page's
-// comments, so every expected value below is worked out from those by hand and none is
-// copied from a run.
+// what an add says when its answer was lost; and, of the harness itself, that a page is
+// served under its CSP. ui-diff's oracle is the previous version of the page; this one's
+// is the fixture in backend.js and the spec in the page's comments, so every expected
+// value below is worked out from those by hand and none is copied from a run.
 //
 //   node approval.test.js <served dir>
 //
@@ -20,8 +20,10 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import * as backend from "./backend.js";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { BROWSER, heartbeats, launch, openPage } from "./page.js";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { BROWSER, heartbeats, launch, openPage, servedPolicy } from "./page.js";
 
 const uiDir = process.argv[2];
 if (!uiDir) {
@@ -2608,3 +2610,68 @@ for (const f of ADD_FORMS) {
     assert.ok(!said.includes("may have been added"), said);
   });
 }
+
+// ── the harness: the CSP each page is served under ──────────────────────────
+
+// The served dir copied, with `edit` made to `file` in the copy.
+async function servedCopy(t, file, edit) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "dockade-served-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await cp(uiDir, dir, { recursive: true });
+  const target = path.join(dir, file);
+  const before = await readFile(target, "utf8");
+  const after = edit(before);
+  assert.notEqual(after, before);
+  await (after === null ? rm(target) : writeFile(target, after));
+  return dir;
+}
+
+// The first is refused in a console line, the second in an error nothing catches; `kind`
+// is how the log ui-diff writes its transcript from names each.
+for (const [what, kind, file, edit] of [
+  ["an inline script", "console.error", "index.html",
+   html => html.replace("</body>", "<script>window.planted = true;</script></body>")],
+  ["a string run as code", "pageerror", "app.js",
+   js => js + '\nqueueMicrotask(() => { new Function("window.planted = true")(); });\n'],
+]) {
+  test(`${what} in the page is refused by the CSP, and closing the page fails with the `
+       + "browser's message", TIMEOUT, async t => {
+    backend.reset();
+    const dir = await servedCopy(t, file, edit);
+    const { page, helpers, queue, take, close } = await openPage(browser, dir, backend);
+    // Not `close` again, which throws: a queue left running would hang a failed run.
+    t.after(() => queue.stop());
+    await helpers.load();
+    await helpers.settle();
+    assert.equal(await page.evaluate(() => window.planted), undefined);
+    const logged = take().log.filter(line => line.includes("Content Security Policy"));
+    assert.deepEqual(logged.map(line => line.split(": ")[0]), [kind]);
+    await assert.rejects(close(), /Content Security Policy.*script-src 'self'/);
+    assert.ok(page.isClosed());
+  });
+}
+
+// A policy is read or the page does not open: none of these is served with no policy, or
+// with part of one, or with one its server does not send.
+for (const [what, edit] of [
+  ["no guards.py", () => null],
+  ["a CSP that is not a literal", () => "CSP = build_policy()\n"],
+  ["a literal with more added to it", () => 'CSP = ("default-src *; ") + REST\n'],
+  ["a literal with an escape in it", () => 'CSP = ("default-src \\x2a")\n'],
+  ["a literal under another name", () => 'OLD_CSP = ("default-src *")\n'],
+  ["a literal a later line adds to", source => source + '\nCSP += "; img-src *"\n'],
+  ["a second literal", source => source + '\nCSP = ("default-src *")\n'],
+]) {
+  test(`${what} beside the page: it does not open, and the error names the file`, TIMEOUT,
+       async t => {
+    const dir = await servedCopy(t, "guards.py", edit);
+    const opening = openPage(browser, dir, backend);
+    t.after(async () => (await opening.catch(() => null))?.queue.stop());
+    await assert.rejects(opening, e => e.message.includes(path.join(dir, "guards.py")));
+  });
+}
+
+test("a name that only starts as the policy's does leaves it readable", async t => {
+  const dir = await servedCopy(t, "guards.py", source => source + "\nCSP_NOTE = 1\n");
+  assert.equal(await servedPolicy(dir), await servedPolicy(uiDir));
+});

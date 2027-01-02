@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // A page of the UI in a headless browser, set up so that what it does can be read the
 // same way every time: its API requests answered by a fake backend one at a time in
-// the order it made them, its clock frozen until a step moves it, and its approvals
-// feed faked inside the page, with the heartbeats a run can install over it.
-// harness.js runs a scenario on it and writes a transcript; approval.test.js,
-// failing-state.test.js and tasks.test.js assert on it. None repeats any of this.
+// the order it made them, its clock frozen until a step moves it, its approvals feed
+// faked inside the page, with the heartbeats a run can install over it, and its files
+// served under the CSP its own version's server sends. harness.js runs a scenario on it
+// and writes a transcript; approval.test.js, failing-state.test.js and tasks.test.js
+// assert on it. None repeats any of this.
 //
 //   const browser = await launch();
 //   const p = await openPage(browser, servedDir, { respond, answeredLast });
 //   await p.helpers.load(); ...; await p.close();
+//
+// The served dir holds the page as its image does, and the guards.py its server takes
+// the CSP from (the Makefile's `serve_page`).
 
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -343,6 +347,21 @@ export async function launch() {
   });
 }
 
+// The CSP the page's server sends, out of the guards.py beside the page. Read as text:
+// importing it needs FastAPI, and the tests on the fake run without python3. It throws
+// unless exactly one line starts with the name and holds plain string pieces in one pair
+// of brackets, so a policy this cannot read, or one assigned again at the top level,
+// never becomes a page served with none or with another.
+export async function servedPolicy(uiDir) {
+  const file = path.join(uiDir, "guards.py");
+  const source = await readFile(file, "utf8");
+  const literal = source.match(/^CSP = \(((?:\s*"[^"\\]*")+)\)$/m);
+  if (!literal || source.match(/^CSP\b/gm).length !== 1) {
+    throw new Error(`no single CSP string literal this can read in ${file}`);
+  }
+  return [...literal[1].matchAll(/"([^"]*)"/g)].map(piece => piece[1]).join("");
+}
+
 // A new context on `browser` with the page in it, served from `uiDir` and answered by
 // `backend`: `respond(method, path, body, query)` and optionally `answeredLast(method,
 // path)`, as backend.js exports them. `beforeNavigate` runs on every navigation but the
@@ -355,10 +374,16 @@ export async function launch() {
 // What the page did, since the last `take()`: `log` the events in order, `files` what
 // it loaded outside the queue and `unanswered` what it asked for and never got, both in
 // the network's order.
+//
+// `close()` throws with each CSP violation the browser reported, if any, so a test that
+// closes the page fails on one whether or not it reads the console. Most are console
+// lines; a refused `eval` is an error thrown into the page, so it is reported only when
+// the page does not catch it.
 export async function openPage(browser, uiDir, { respond, answeredLast = () => false },
                                { beforeNavigate = async () => {},
                                  viewport = { width: 1280, height: 900 },
                                  hash = "", boundMs } = {}) {
+  const policy = await servedPolicy(uiDir);
   // A zone with an offset, and a half-hour one with no DST: in UTC, local time and UTC
   // read the same, so a move that mixed them up would diff clean (NOTES.md,
   // "`toLocaleString()` renders one instant six ways").
@@ -377,8 +402,13 @@ export async function openPage(browser, uiDir, { respond, answeredLast = () => f
   // What the page asked for and never got, because it navigated away first. When the
   // queue learns of it depends on the network too, so it is listed sorted as well.
   let unanswered = [];
-  page.on("console", m => log.push(`console.${m.type()}: ${m.text()}`));
-  page.on("pageerror", e => log.push(`pageerror: ${e.message}`));
+  const violations = [];
+  const report = (kind, text) => {
+    log.push(`${kind}: ${text}`);
+    if (text.includes("Content Security Policy")) violations.push(text);
+  };
+  page.on("console", m => report(`console.${m.type()}`, m.text()));
+  page.on("pageerror", e => report("pageerror", e.message));
   // Dismissed unless the step running has called `accept()`, so no confirm-guarded
   // write happens by accident, and a step's answer never carries into the next.
   let accepting = false;
@@ -432,6 +462,7 @@ export async function openPage(browser, uiDir, { respond, answeredLast = () => f
     await jitter();
     if (url.origin !== ORIGIN) return await route.abort();
     await route.fulfill({
+      headers: { "content-security-policy": policy },
       contentType: file.endsWith(".js") ? "text/javascript" : "text/html",
       body: await readFile(path.join(uiDir, file)),
     });
@@ -495,6 +526,9 @@ export async function openPage(browser, uiDir, { respond, answeredLast = () => f
     close: async () => {
       await queue.stop();
       await context.close();
+      if (violations.length) {
+        throw new Error(`the page's CSP refused something:\n${violations.join("\n")}`);
+      }
     },
   };
 }

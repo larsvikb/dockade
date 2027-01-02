@@ -17,7 +17,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { BROWSER, launch } from "./page.js";
+import { BROWSER, launch, servedPolicy } from "./page.js";
 import { HOLD_TIMEOUT_S, SANDBOX_CLIENT, startStack } from "./real-stack.js";
 
 const [uiDir, depsDir] = process.argv.slice(2);
@@ -55,8 +55,8 @@ async function open(t) {
   const complaints = [];
   page.on("console", m => complaints.push(`console.${m.type()}: ${m.text()}`));
   page.on("pageerror", e => complaints.push(`pageerror: ${e.message}`));
-  await page.goto(stack.origin + "/");
-  return { stack, page, finish: () => assert.deepEqual(complaints, []) };
+  const served = await page.goto(stack.origin + "/");
+  return { stack, page, served, finish: () => assert.deepEqual(complaints, []) };
 }
 
 const text = async locator => (await locator.textContent()).trim();
@@ -86,6 +86,13 @@ const cells = async row => (await row.locator("td").allTextContents()).map(c => 
 
 const operatorRules = async stack =>
   (await stack.relay("GET", "/api/egress/rules")).filter(r => r.source === "operator");
+
+test("the CSP the server sends with the page is the one the harness serves it under",
+     TIMEOUT, async t => {
+  const { served, finish } = await open(t);
+  assert.equal(served.headers()["content-security-policy"], await servedPolicy(uiDir));
+  finish();
+});
 
 test("approve + persist: the card, the waiting request and the Policy view agree on the "
      + "pattern stored", TIMEOUT, async t => {

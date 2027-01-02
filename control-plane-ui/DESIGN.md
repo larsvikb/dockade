@@ -389,10 +389,14 @@ deny once, and allow with a pin, each read back from the card, the view that lis
 was stored, and the answer the waiting request got; and a push rule added and revoked,
 read back from the store. A fake answers whatever the page
 sends, so of the browser tests only these fail on a field the backend renamed, a status
-it changed, a route the relay does not carry or a script the served CSP refuses. Their
+it changed or a route the relay does not carry. Their
 clock is real, where the others' is frozen: a frozen page against a live backend would
 make every countdown wrong. So they wait for states and never for times, and the exact
 countdowns stay with the frozen clock.
+
+The harness serves each page under its own version's CSP, read from the `guards.py` its
+server sends it from, and a violation the browser reports fails the `make ui-test` case
+it happens in.
 
 In `make test` the page's DOM code, in `start()` and in each module's mounted half, has
 only the source-level guards and the free-name check below. Mutation testing is what

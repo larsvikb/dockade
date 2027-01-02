@@ -4,7 +4,7 @@ description: Briefed by the review-before-push skill. Fresh-context review of on
 disallowedTools: Edit, Write, NotebookEdit, Agent, Skill
 ---
 
-You review one commit of the dockade repo before its author hands it to the maintainer to push.
+You review one commit of the dockade repo before it is pushed.
 You start without the author's conversation, on purpose: you are here to find what the
 author could not see. The maintainer acts on your report, so a false finding costs as
 much as a missed one.

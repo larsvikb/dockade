@@ -1277,7 +1277,8 @@ arbitrary egress via the proxy is refused rather than allowed, and
 proxy is a control-plane client that asks on every connection, so an operator's
 edit applies to the next one (see "A control-plane client" in
 `proxies/egress/DESIGN.md`). Governs by **name**, so it closes the
-shared-CDN/fronting gap the IP firewall can't (for proxied traffic).
+shared-CDN/fronting gap the IP firewall can't (for proxied traffic, and for the names
+the proxy can read).
 
 **Inspection stops at the host name.** CONNECT and SNI give domain-level policy with no
 CA in the sandbox; URL- or body-level policy would need full interception and a
@@ -1291,10 +1292,21 @@ closed unread. `_CheckedRelay` holds every later ClientHello to the same rule un
 server has answered one, since a server can ask for a second (HelloRetryRequest) and may
 route by the name in that. What follows the server's answer is not seen: a ClientHello
 sent after it, or a later name inside the accepted tunnel, such as an encrypted Host
-header. Interception stays available per domain — stop
-tunnelling that one host, and let its decrypted bytes past `next_layer` — and is filed
-under "Future improvements" as selective MITM on credentialed hosts, where it would buy
-true brokering.
+header. Nor is a name encrypted in the hello itself, which the next paragraph accepts.
+
+**An encrypted name in the hello is not seen either.** With Encrypted Client Hello (ECH)
+the name checked is the outer one, and a far end that holds the key may route by an inner
+one the proxy cannot read, so a client can reach another tenant behind an allowed front
+with only the allowed name in the audit. That is accepted, because agy and Chromium send
+a dummy of the extension that cannot be told from a real one (`NOTES.md` → "Encrypted
+Client Hello: who sends it, and a mismatched outer name completes"). Refusing it stops
+Chromium loading external HTTPS pages and is expected to stop agy working. Refusing it
+except to listed hosts was not taken either: Chromium would load external HTTPS pages only
+from listed hosts, and each new agy host would fail until it was added.
+
+Interception stays available per domain — stop tunnelling that one host, and let its
+decrypted bytes past `next_layer` — and is filed under "Future improvements" as selective
+MITM on credentialed hosts, where it would buy true brokering.
 
 **Anthropic traffic goes through the proxy too.** The sandbox has no direct route
 off-box, so reaching the API is a deliberate path, and it is this one: the CLI honours

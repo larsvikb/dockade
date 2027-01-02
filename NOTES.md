@@ -2267,6 +2267,47 @@ handshake, 52 in plain text, `%{http_connect}` 200 and `%{http_code}` 000. With 
 on, a method that starts with an empty line is exit 3 and never sent, since curl then
 speaks HTTP/2.
 
+## Encrypted Client Hello: who sends it, and a mismatched outer name completes
+
+Measured 2027-01-01, on loopback only. With Encrypted Client Hello (ECH), a ClientHello
+has a readable outer SNI and, in the extension of type `0xfe0d`, an encrypted inner hello
+with a name of its own.
+
+**A mismatched outer name completes.** Through this repo's addon on mitmproxy 12.3.2 from
+PyPI, Python 3.13.5, a client CONNECTed to the allowed name, put that name outside and
+another inside. Three servers that held the ECH key took the inner name and answered 200,
+and the audit showed only the CONNECT's `allow`: OpenSSL 4.1.1, Go 1.27.5 and AWS-LC
+5.19.0 (a BoringSSL fork). None requires the outer name to be the one its ECH
+configuration publishes; Go's source says the specification makes that check optional. An
+ordinary ECH client puts the published name outside, so where that is not the CONNECT's
+name the proxy refuses it as a mismatch.
+
+**Who sends the extension,** read from the ClientHello at a loopback listener:
+
+| Client | Extension `0xfe0d` |
+|---|---|
+| agy 1.6.7 | in every hello seen: its model host, `www.googleapis.com`, telemetry, updater |
+| chromium-headless-shell 156.0.8078.159 | in every hello |
+| Claude Code 2.1.358, opencode 1.19.6 | no |
+| curl 8.14.1, git 2.47.3, wget, OpenSSL 3.5.10, Node 24.24.0 (`https`, `fetch`), npm, Python 3.13.5, pip, a Go 1.27.5 program | no |
+
+What agy and Chromium send is a dummy (GREASE), built to look like a real one. agy was not
+signed in: it ran with a made-up token against the listener, reached its model host's
+first call, `loadCodeAssist`, and gave up when that connection closed.
+
+**Refusing it.** With a trial check for the extension in the addon, the fronted hello was
+refused, and so was Chromium's page load. agy was not run against the trial check: that it
+would stop is inferred from the extension being in its hello to its model host.
+
+**Turning it off in Chromium.** `--disable-features=EncryptedClientHello` appears to do
+nothing in this build: the extension was still sent. The policy name
+`EncryptedClientHelloEnabled` is absent from the headless shell's binary. Full Chromium is
+reported to drop the extension under that policy, which was not tried; it is a route if
+refusing is ever wanted.
+
+**Not measured:** a signed-in agy session, its sign-in host, Chromium's enterprise policy,
+and any real CDN.
+
 ## mitmproxy decodes a raw path byte to a lone surrogate
 
 Measured against `mitmproxy 12.2.3`, the version then pinned in

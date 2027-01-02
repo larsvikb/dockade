@@ -629,7 +629,10 @@ class TlsClientHelloTests(unittest.TestCase):
 
     def test_other_extensions_beside_the_sni_are_not_counted(self):
         addon._conn_authority["c1"] = "example.com"
-        data = _client_hello("example.com", extensions=[(10, b""), (0, b""), (16, b"")])
+        # 0xfe0d is Encrypted Client Hello, let through on purpose: DESIGN.md,
+        # "Inspection stops at the host name".
+        data = _client_hello("example.com", extensions=[
+            (10, b""), (0, b""), (16, b""), (0xfe0d, b"")])
         addon.tls_clienthello(data)
         self.assertTrue(data.ignore_connection)
 

@@ -56,7 +56,9 @@ Anything that **crosses a boundary the design claims to hold**:
 - **Making the proxy allow a host that policy blocks or holds** — SNI or Host-header
   fronting, a CONNECT-authority mismatch, a hostname-normalisation difference between
   the proxy's guard and the control plane's `_decide`, or anything else that turns a
-  deny/hold into an allow.
+  deny/hold into an allow. A name the proxy cannot read because it is encrypted is
+  accepted: see "An encrypted name inside an allowed tunnel" under
+  [Out of scope](#out-of-scope).
 - **Infra getting egress through the proxy.** The proxy accepts on the networks it
   shares with the tool gateway, the git service, the llm, the task registry and the
   control plane, and refuses each of them whatever policy says. In scope: a request
@@ -277,6 +279,12 @@ report.
     whose token it was never handed.
 
   See `DESIGN.md`, "An enforcer is trusted for its own surface and nothing past it".
+- **An encrypted name inside an allowed tunnel.** The proxy does not decrypt TLS, so it
+  cannot compare an Encrypted Client Hello's inner name, or a Host header sent inside an
+  accepted tunnel, with the name policy allowed. Behind a front that serves several
+  tenants, either can reach another tenant, and the audit shows only the authorized name.
+  A name the proxy can read that differs from the authorized one stays in scope. See
+  "Inspection stops at the host name" in `DESIGN.md`.
 - **The read-write workspace bind mount as a delayed path to host execution.**
   Anything the agent writes there — a git hook, a build script, `.envrc`, an editor
   task file, Claude Code project config such as a skill or `settings.local.json` —

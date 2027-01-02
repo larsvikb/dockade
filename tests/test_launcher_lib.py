@@ -3023,14 +3023,14 @@ class MarketplaceFreshnessTests(unittest.TestCase):
         _, repo, head = self._make_remote_and_clone("good", commit_ts=self.RECENT_TS)
         self._git(repo, "fetch", "-q")
         os.utime(repo / ".git" / "FETCH_HEAD", (self.RECENT_TS, self.RECENT_TS))
-        for bad in ("a`b", "a b", "a;b", "a\nb", "abc\n"):
+        for bad in ("a`b", "a b", "a;b", "a\nb", "abc\n", "caf\u00e9"):
             self._manifest(self.markets / bad, "bad")
 
         proc, _, lines, status = self._run()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "")
-        self.assertEqual(lines.count("  (skipped: directory name is outside [A-Za-z0-9._-])"), 5)
-        for bad in ("a`b", "a b", "a;b", "a\nb", "abc\n"):
+        self.assertEqual(lines.count("  (skipped: directory name is outside [A-Za-z0-9._-])"), 6)
+        for bad in ("a`b", "a b", "a;b", "a\nb", "abc\n", "caf\u00e9"):
             self.assertNotIn(bad, proc.stdout)
             self.assertNotIn(bad, proc.stderr)
         self.assertTrue(status.startswith(f"good/{head[:7]}/"), status)
@@ -3766,6 +3766,12 @@ class RefsTests(unittest.TestCase):
         odd.mkdir()
         self.assertRefused(str(odd), "not a usable name under /refs")
         self.assertEqual(self.mounts(f"spaced={odd}"), [f"{odd}:/refs/spaced:ro"])
+        accented = self.src / "caf\u00e9"
+        accented.mkdir()
+        self.assertRefused(str(accented), "not a usable name under /refs")
+        self.assertEqual(self.mounts(f"cafe={accented}"), [f"{accented}:/refs/cafe:ro"])
+        # Not a name, so the whole entry is taken for a path.
+        self.assertRefused(f"\u00e9={accented}", f"'\u00e9={accented}' is not a directory")
         colon = self.src / "a:b"
         colon.mkdir()
         self.assertRefused(f"ab={colon}", "contains ':'")

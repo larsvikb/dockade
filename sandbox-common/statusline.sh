@@ -30,7 +30,8 @@
 #     card to its terminal by eye. The last octet is unique only because
 #     `sandbox-net` is one /24 (`docker-compose.yml`, guarded in
 #     `tests/test_topology.py`); if sandboxes ever span networks, show the whole
-#     address. `$DOCKADE_SANDBOX_ADDR` is set by no image and is only a test seam,
+#     address here and in `sandbox-common/entrypoint.sh`'s initial terminal title.
+#     `$DOCKADE_SANDBOX_ADDR` is set by no image and is only a test seam,
 #     checked for set-ness so tests can pass empty for "no address"
 #   - used context window (tokens + %)
 #   - subscription rate-limit usage: Claude's rolling 5-hour and 7-day windows,

@@ -72,7 +72,7 @@ from pathlib import Path
 from typing import ClassVar, NamedTuple
 from unittest import mock
 
-from test_launcher_run_flags import launchers
+from test_launcher_run_flags import _options, launchers
 from test_topology import _top
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1286,6 +1286,54 @@ class LauncherOverlayTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIsNone(argv)
                 self.assertIn(f"Built {base_tag}; not launching (--build-only).", proc.stdout)
+
+
+def _allocates_tty(options: list[tuple[str, str | None]]) -> bool:
+    return any(
+        (flag == "--tty" and value != "false")
+        or (not flag.startswith("--") and flag.startswith("-") and "t" in flag[1:])
+        for flag, value in options
+    )
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class LauncherTitleEnvTests(unittest.TestCase):
+    """Every launcher passes its own SANDBOX_TIER and allocates a terminal in default
+    mode; --boundary-check allocates none."""
+
+    STACK = LauncherOverlayTests.STACK
+    TIERS: ClassVar[dict[str, str]] = {
+        "run-claude-sandbox.sh": "claude",
+        "run-antigravity-sandbox.sh": "agy",
+        "run-opencode-sandbox.sh": "opencode",
+    }
+
+    def test_each_launcher_passes_its_tier_and_allocates_a_terminal(self):
+        found = [p.name for p in launchers(ROOT)]
+        self.assertEqual(sorted(found), sorted(self.TIERS))
+        for launcher in found:
+            with self.subTest(launcher=launcher):
+                proc, argv, _ = _launch(launcher, ips=self.STACK, internal=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIsNotNone(argv, "the launcher never reached docker run")
+                options = _options(["docker", *argv])
+                tier_vars = [
+                    v for f, v in options
+                    if f in ("-e", "--env") and v is not None
+                    and (v == "SANDBOX_TIER" or v.startswith("SANDBOX_TIER="))
+                ]
+                self.assertEqual(tier_vars, [f"SANDBOX_TIER={self.TIERS[launcher]}"])
+                self.assertTrue(_allocates_tty(options), argv)
+
+    def test_boundary_check_allocates_no_terminal(self):
+        for launcher in ("run-claude-sandbox.sh", "run-antigravity-sandbox.sh"):
+            with self.subTest(launcher=launcher):
+                proc, argv, _ = _launch(
+                    launcher, ips=self.STACK, internal=True,
+                    extra_args=("--boundary-check",))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIsNotNone(argv, "the launcher never reached docker run")
+                self.assertFalse(_allocates_tty(_options(["docker", *argv])), argv)
 
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")

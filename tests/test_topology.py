@@ -1033,9 +1033,10 @@ class AddressAllocationTests(unittest.TestCase):
 
 
 class StatusLineAddressAssumptionTests(unittest.TestCase):
-    """``sandbox-common/statusline.sh`` shows only the last IPv4 octet beside the
-    session id, which maps an egress card's IP back to a terminal only while every
-    sandbox shares a single /24 (or smaller) IPv4 subnet."""
+    """``sandbox-common/statusline.sh`` and ``sandbox-common/entrypoint.sh``'s
+    initial terminal title show only the last IPv4 octet (beside the session id, or
+    the tier name), which maps an egress card's IP back to a terminal only while
+    every sandbox shares a single /24 (or smaller) IPv4 subnet."""
 
     def test_the_agent_network_fits_in_one_last_octet(self):
         ipam = _mapping(_network("sandbox-net").get("ipam", {}), "sandbox-net's ipam")
@@ -1043,16 +1044,18 @@ class StatusLineAddressAssumptionTests(unittest.TestCase):
         self.assertEqual(
             len(config), 1,
             f"sandbox-net declares {len(config)} ipam.config entries — "
-            "sandbox-common/statusline.sh assumes a single /24 (or smaller) IPv4 subnet")
+            "sandbox-common/statusline.sh and sandbox-common/entrypoint.sh assume "
+            "a single /24 (or smaller) IPv4 subnet")
         subnet = ipaddress.ip_network(_subnet_of("sandbox-net"))
         self.assertEqual(
             subnet.version, 4,
             f"sandbox-net ({subnet}) is not IPv4 — sandbox-common/statusline.sh "
-            "shows only the last IPv4 octet")
+            "and sandbox-common/entrypoint.sh show only the last IPv4 octet")
         self.assertGreaterEqual(
             subnet.prefixlen, 24,
             f"sandbox-net ({subnet}) is wider than /24 — sandbox-common/statusline.sh "
-            "assumes one last octet uniquely identifies a sandbox")
+            "and sandbox-common/entrypoint.sh assume one last octet uniquely "
+            "identifies a sandbox")
 
 
 def _boundary_loop_source(var: str) -> str:

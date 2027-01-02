@@ -186,6 +186,7 @@ docker run -it --rm \
     \
     -e "TERM=${TERM:-xterm-256color}" \
     -e "TZ=$SC_TZ" \
+    -e "SANDBOX_TIER=opencode" \
     -e "SANDBOX_MODE=local" \
     -e "LLM_IP=$LLM_IP" \
     -e "LLM_PORT=$LLM_PORT" \

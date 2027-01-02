@@ -7,6 +7,7 @@ import path, and a program whose ``import store`` fails writes nothing for a tes
 find left behind."""
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import re
@@ -47,6 +48,11 @@ def _store(path: str, tables: tuple[str, ...], rows: int = 0) -> None:
 def _read(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
+
+
+def _write(path: str, data: bytes) -> None:
+    with open(path, "wb") as f:
+        f.write(data)
 
 
 def _counts(path: str) -> dict[str, int]:
@@ -267,6 +273,38 @@ class RestoreProgramTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(sorted(os.listdir(self.dir)), ["backup.db", "control.db"])
 
+    def test_the_old_stores_journal_is_not_rolled_back_into_the_backup(self):
+        def rules(path: str) -> list[tuple]:
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                return conn.execute("SELECT x FROM rules").fetchall()
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "backup.db")
+            _store(path, TABLES, rows=1)
+            backup = _read(path)
+            old = os.path.join(d, "old.db")
+            _store(old, TABLES, rows=1)
+            with contextlib.closing(sqlite3.connect(old)) as conn:
+                conn.execute("UPDATE rules SET x = 'the old store''s'")
+                conn.commit()
+                # The second write outgrows the cache and is spilled, which syncs the
+                # journal as it stands: with the page the first one changed in it.
+                conn.execute("PRAGMA cache_size = 1")
+                conn.execute("UPDATE rules SET x = 'later'")
+                conn.execute("UPDATE rules SET x = ?", ("later" * 50000,))
+                journal = _read(old + "-journal")
+                store = _read(old)
+                conn.rollback()
+            # It is one SQLite rolls back: a journal never synced is ignored.
+            _write(path + "-journal", journal)
+            self.assertEqual(rules(path), [("the old store's",)])
+        _write(self.db, store)
+        _write(self.db + "-journal", journal)
+        done = _run(self.db, "restore", stdin=backup)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(rules(self.db), [(0,)])
+        self.assertEqual(sorted(os.listdir(self.dir)), ["backup.db", "control.db"])
+
     def test_a_sidecar_it_cannot_remove_is_its_own_status(self):
         _store(self.db, TABLES)
         os.makedirs(os.path.join(self.db + "-wal", "inside"))
@@ -284,12 +322,15 @@ class RestoreProgramTests(unittest.TestCase):
         cp.store.DB_PATH = self.db
         _store(self.db, TABLES, rows=1)
         before = _read(self.db)
+        # The store still there needs its journal to recover.
+        _write(self.db + "-journal", b"the store's own")
         with mock.patch.object(os, "replace", side_effect=PermissionError(13, "denied")), \
                 self.assertRaises(SystemExit) as caught:
             cp.store_backup.restore(io.BytesIO(self.backup))
         self.assertTrue(str(caught.exception.code).startswith(
             f"{REFUSED}could not replace {self.db} ("), caught.exception.code)
         self.assertEqual(_read(self.db), before)
+        self.assertEqual(_read(self.db + "-journal"), b"the store's own")
         self.assertFalse(os.path.exists(self.db + ".restore-incoming"))
 
 

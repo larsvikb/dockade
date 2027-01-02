@@ -149,8 +149,11 @@ def restore(inp: BinaryIO) -> None:
     # Stale sidecars from the store just replaced. A -wal left behind belongs to a
     # DIFFERENT database file and applying it over the restored one is how a good
     # backup becomes a corrupt store, so failing to remove it is fatal, not a warning.
+    # A -journal, which a start killed in its rebuild can leave, would be rolled back into
+    # the restored store. The task registry's loop has none: where that restore can open
+    # the old store, doing so first uses its journal up.
     # Safe here because `restore` stops the stack first: nothing has the file open.
-    for side in ("-wal", "-shm"):
+    for side in ("-wal", "-shm", "-journal"):
         try:
             os.unlink(dst + side)
         except FileNotFoundError:

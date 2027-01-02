@@ -32,14 +32,22 @@ b. **Settle a failed last round first.** Where the plan was handed in at the rou
      decision that text replaces the option, so it also says which option is wanted;
    - it excludes the fix and files none: send back; a note cannot win over the plan.
 c. **Check the plan against local `main`**, never the working tree, often a task branch,
-   and say what was checked at which commit. First, what landed since:
+   and say what was checked at which commit. Where `git log main..origin/main` in the
+   checkout lists commits, `origin/main` takes `main`'s place in all of this skill's
+   checks and their commands. A scratch clone, whose own `origin/main` is local `main`,
+   then also needs `git -C D/repo fetch -q origin refs/remotes/origin/main`: check out
+   `FETCH_HEAD` and use `HEAD` for git reads there. First, what landed since:
    `git log <base>..main -- <footprint>`, read against the plan. The base is the commit
-   the plan or its hand-in note names, else `main` as of the plan's `at`. For a
-   send-back over drift, offer a note naming the commit, the lines and what of the plan
-   still fits: information, not step 4's direction. Then one or two load-bearing claims
-   (a cited line still reads as quoted, `git show main:<path>`, or a cheap measurement
-   reproduces) and, for a defect, that its trigger can happen on `main`. Run anything in
-   a scratch clone set up as `.claude/agents/plan-reviewer.md` does, never in the
+   the plan or its hand-in note names, else always local `main` as of the plan's `at`.
+   For a send-back over drift, offer a note naming the commit, the lines and what of the
+   plan still fits: information, not step 4's direction. Then one or two load-bearing
+   claims (a cited line still reads as quoted, `git show main:<path>`, or a cheap
+   measurement reproduces) and, for a defect, that its trigger can happen on `main`.
+   Where a task about how sessions work rests on counts from reviews or transcripts some
+   weeks old, sample recent review records (`Review record: YYYY-MM`, searched as
+   `.claude/skills/review-before-push/SKILL.md`, "Record it", says) and say whether the
+   problem still occurs and the plan would catch the recent cases. Run anything in a
+   scratch clone set up as `.claude/agents/plan-reviewer.md` does, never in the
    checkout, deleted with `command rm -rf` (the `rm -I` alias skips a non-interactive
    recursive delete). Test runs keep the bounds in CONTRIBUTING.md, "Tests".
 d. **Read the notes against the spec** (`tasks__task_notes` for those before the latest
@@ -74,8 +82,10 @@ T stays as announced even if tasks drop out. The last task's line says there is 
 ## 4. After the operator's move
 
 A move is known only from the registry. Before the next task or the final recap, re-read
-the one just decided with `tasks__get_task`, say its state, and name any answer that
-differs from your suggestion. For any deferral, offer a note giving its reason.
+the one just decided with `tasks__get_task` (where its plan files a decision, without
+`known_revision` and `known_notes_mark`, since a reply marked `unchanged` leaves the
+answers out), say its state, and name any answer that differs from your suggestion. For
+any deferral, offer a note giving its reason.
 
 A sent-back task is `proposed` again. While it is unclaimed, append its direction to the
 body with `tasks__edit_proposal` (the revision just read) as a dated

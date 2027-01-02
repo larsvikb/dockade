@@ -490,28 +490,34 @@ class AntigravityWiringTests(unittest.TestCase):
         ("/config/antigravity", "/home/$USERNAME/.config/antigravity"),
     ]
 
+    def _dockerfile_commands(self, dockerfile: str) -> list[str]:
+        """Every shell command across ``_dockerfile_instructions``, split on shell
+        separators with whitespace normalised."""
+        return [" ".join(command.split())
+                for _, instruction in _dockerfile_instructions(dockerfile)
+                for command in re.split(r"&&|\|\||[;|&()]", instruction)]
+
     def links_in(self, dockerfile: str) -> list[tuple[str, ...]]:
         """Each ``ln`` command's operands after its options across every instruction
         ``_dockerfile_instructions`` returns, whatever its flags or path. Any further
         ``ln`` (hard link included) or a form read oddly (``-t DIR``, three operands)
         changes the list."""
         found: list[tuple[str, ...]] = []
-        for _, instruction in _dockerfile_instructions(dockerfile):
-            for command in re.split(r"&&|\|\||[;|&()]", instruction):
-                words = command.split()
-                for idx, word in enumerate(words):
-                    if word == "ln" or word.endswith("/ln"):
-                        operands: list[str] = []
-                        rest = iter(words[idx + 1:])
-                        for arg in rest:
-                            if arg == "--":
-                                operands.extend(rest)
-                                break
-                            if arg.startswith("-") and arg != "-":
-                                continue
-                            operands.append(arg)
-                        found.append(tuple(operands))
-                        break
+        for command in self._dockerfile_commands(dockerfile):
+            words = command.split()
+            for idx, word in enumerate(words):
+                if word == "ln" or word.endswith("/ln"):
+                    operands: list[str] = []
+                    rest = iter(words[idx + 1:])
+                    for arg in rest:
+                        if arg == "--":
+                            operands.extend(rest)
+                            break
+                        if arg.startswith("-") and arg != "-":
+                            continue
+                        operands.append(arg)
+                    found.append(tuple(operands))
+                    break
         return found
 
     def test_the_state_links_lead_into_the_config_volume(self):
@@ -541,6 +547,8 @@ class AntigravityWiringTests(unittest.TestCase):
             ("dash-operand", "    && ln - /b \\\n", ("-", "/b")),
             ("target-dir", "    && ln -t /dir /a \\\n", ("/dir", "/a")),
             ("three-operands", "    && ln -s /a /b /c \\\n", ("/a", "/b", "/c")),
+            ("semicolon", "    && ln -s /a /b; true \\\n", ("/a", "/b")),
+            ("pipe", "    && ln -s /a /b | cat \\\n", ("/a", "/b")),
         )
         for name, inserted, expected in cases:
             with self.subTest(case=name):
@@ -569,31 +577,103 @@ class AntigravityWiringTests(unittest.TestCase):
         self.assertLess(self.DOCKERFILE.index('sha="$(jq -er \'.sha512\''), check)
         self.assertLess(check, self.DOCKERFILE.index("&& tar -xzf /tmp/agy.tar.gz"))
 
+    SANDBOX_CHOWNS: ClassVar = [["/workspace", "/config", "/home/$USERNAME"]]
+
     def binary_dir(self) -> str:
         return re.search(r'^REAL="(/[^"]+)/[^/"]+"$', self.WRAPPER, re.M).group(1)
 
-    def chowns_of_the_binary_dir(self, dockerfile: str) -> list[str]:
-        """Each chown instruction, a RUN's or a COPY's --chown=, naming the binary's
-        directory or /opt anywhere in it. Read whole and joined as the builder joins
-        it, so a target continued onto a line of its own is still the chown's."""
+    def expected_binary_dir_commands(self) -> list[str]:
         directory = self.binary_dir()
-        return [instruction for _, instruction in _dockerfile_instructions(dockerfile)
-                if "chown" in instruction
-                and (directory in instruction or "/opt" in instruction)]
+        return [
+            f"install -d -m 0755 {directory}",
+            f'install -m 0755 "/tmp/agy/$AGY_TARBALL_BINARY" {directory}/agy',
+            f"AGY_CLI_DISABLE_AUTO_UPDATE=true {directory}/agy --version",
+        ]
+
+    def commands_naming_the_binary_dir(self, dockerfile: str) -> list[str]:
+        """Each shell command (a RUN's, or a COPY instruction) that names the binary's
+        directory or /opt anywhere, or has / itself, bare or quoted, as a word. Read
+        whole and joined as the builder joins it, so a target continued onto a line of
+        its own stays in the command."""
+        directory = self.binary_dir()
+        return [command for command in self._dockerfile_commands(dockerfile)
+                if directory in command or "/opt" in command
+                or any(word in ("/", '"/"', "'/'") for word in command.split())]
+
+    def recursive_chowns(self, dockerfile: str) -> list[list[str]]:
+        """Targets of every ``chown -R $USERNAME:$USERNAME`` command, so a target
+        such as ``/o*`` that reaches the directory without spelling it is caught."""
+        return [match.group(1).split()
+                for command in self._dockerfile_commands(dockerfile)
+                if (match := re.search(r"chown -R \$USERNAME:\$USERNAME (.*)", command))]
 
     def test_the_binary_dir_stays_root_owned(self):
-        # A sandbox-owned dir would let the agent, or agy's updater, replace the binary.
+        # A sandbox-writable dir would let the agent, or agy's updater, replace the
+        # binary. Holding the exact command list covers install -o, chmod,
+        # COPY --chmod and writes after USER $USERNAME alike; checking every
+        # recursive chown catches targets such as /o* that do not spell it.
+        self.assertEqual(
+            self.commands_naming_the_binary_dir(self.DOCKERFILE),
+            self.expected_binary_dir_commands(),
+        )
+        self.assertEqual(self.recursive_chowns(self.DOCKERFILE), self.SANDBOX_CHOWNS)
+
+    def test_a_write_or_mode_change_to_the_binary_dir_is_reported(self):
+        # Each route to a sandbox-writable binary dir fails either the command list
+        # or the recursive-chown check. second-chown-root and second-chown-glob put
+        # their chown in its own RUN after the existing one so second-chown-glob
+        # proves every match is compared.
         directory = self.binary_dir()
-        self.assertTrue([instruction for _, instruction
-                         in _dockerfile_instructions(self.DOCKERFILE)
-                         if "chown" in instruction])
-        self.assertEqual(self.chowns_of_the_binary_dir(self.DOCKERFILE), [])
-        self.assertIn(f"install -d -m 0755 {directory} ", self.DOCKERFILE)
-        # The chown that follows its creation names its targets, none of them it.
-        chown = next(match for _, instruction in _dockerfile_instructions(self.DOCKERFILE)
-                     if (match := re.search(r"chown -R \$USERNAME:\$USERNAME (.*)",
-                                            instruction)))
-        self.assertEqual(chown.group(1).split(), ["/workspace", "/config", "/home/$USERNAME"])
+        base = self.expected_binary_dir_commands()
+        after_chown = "    && chown -R $USERNAME:$USERNAME /workspace /config /home/$USERNAME\n"
+        after_user = "USER $USERNAME\n"
+        binary_install = (f'    && install -m 0755 "/tmp/agy/$AGY_TARBALL_BINARY" '
+                          f'{directory}/agy \\\n')
+        for anchor in (after_chown, after_user, binary_install):
+            self.assertEqual(self.DOCKERFILE.count(anchor), 1,
+                             f"the fixture edit's anchor moved: {anchor!r}")
+        cases = (
+            ("install-dir-owner", after_chown,
+             f"{after_chown}\nRUN install -d -o $USERNAME {directory}\n",
+             [*base, f"RUN install -d -o $USERNAME {directory}"], self.SANDBOX_CHOWNS),
+            ("install-binary-owner", after_chown,
+             f"{after_chown}\nRUN install -o $USERNAME /a {directory}/agy\n",
+             [*base, f"RUN install -o $USERNAME /a {directory}/agy"], self.SANDBOX_CHOWNS),
+            ("chmod-dir-0777", after_chown,
+             f"{after_chown}\nRUN chmod 0777 {directory}\n",
+             [*base, f"RUN chmod 0777 {directory}"], self.SANDBOX_CHOWNS),
+            ("chmod-binary-o+w", after_chown,
+             f"{after_chown}\nRUN chmod o+w {directory}/agy\n",
+             [*base, f"RUN chmod o+w {directory}/agy"], self.SANDBOX_CHOWNS),
+            ("run-after-user-writes-binary", after_user,
+             f"{after_user}\nRUN echo x > {directory}/agy\n",
+             [*base, f"RUN echo x > {directory}/agy"], self.SANDBOX_CHOWNS),
+            ("copy-chmod-binary", after_chown,
+             f"{after_chown}\nCOPY --chmod=0777 antigravity-sandbox/agy-wrapper.sh "
+             f"{directory}/agy\n",
+             [*base, f"COPY --chmod=0777 antigravity-sandbox/agy-wrapper.sh {directory}/agy"],
+             self.SANDBOX_CHOWNS),
+            ("chmod-root-quoted", after_chown,
+             f'{after_chown}\nRUN chmod -R o+w "/"\n',
+             [*base, 'RUN chmod -R o+w "/"'], self.SANDBOX_CHOWNS),
+            ("chmod-root-single-quoted", after_chown,
+             f"{after_chown}\nRUN chmod -R o+w '/'\n",
+             [*base, "RUN chmod -R o+w '/'"], self.SANDBOX_CHOWNS),
+            ("install-binary-0777", binary_install,
+             binary_install.replace("0755", "0777"),
+             [base[0], base[1].replace("0755", "0777"), base[2]], self.SANDBOX_CHOWNS),
+            ("second-chown-root", after_chown,
+             f"{after_chown}\nRUN chown -R $USERNAME:$USERNAME /\n",
+             [*base, "RUN chown -R $USERNAME:$USERNAME /"], [*self.SANDBOX_CHOWNS, ["/"]]),
+            ("second-chown-glob", after_chown,
+             f"{after_chown}\nRUN chown -R $USERNAME:$USERNAME /o*\n",
+             base, [*self.SANDBOX_CHOWNS, ["/o*"]]),
+        )
+        for name, anchor, replacement, expected_cmds, expected_chowns in cases:
+            with self.subTest(case=name):
+                mutant = self.DOCKERFILE.replace(anchor, replacement)
+                self.assertEqual(self.commands_naming_the_binary_dir(mutant), expected_cmds)
+                self.assertEqual(self.recursive_chowns(mutant), expected_chowns)
 
     def test_a_continued_chown_target_is_read_as_the_chowns(self):
         # A line with no "chown" of its own, inserted inside the chmod/chown RUN's
@@ -603,12 +683,18 @@ class AntigravityWiringTests(unittest.TestCase):
         # the "/opt" clause. The first is caught by either clause.
         anchor = "/home/$USERNAME/.bashrc.tier \\\n"
         self.assertEqual(self.DOCKERFILE.count(anchor), 1, "the fixture edit's anchor moved")
-        for inserted in (f"       {self.binary_dir()} \\\n", "/op\\\nt \\\n"):
+        base = self.commands_naming_the_binary_dir(self.DOCKERFILE)
+        for inserted, target in (
+            (f"       {self.binary_dir()} \\\n", self.binary_dir()),
+            ("/op\\\nt \\\n", "/opt"),
+        ):
             with self.subTest(inserted=inserted):
                 mutant = self.DOCKERFILE.replace(anchor, anchor + inserted)
-                found = self.chowns_of_the_binary_dir(mutant)
-                self.assertEqual(len(found), 1)
-                self.assertIn("/home/$USERNAME/.bashrc.tier", found[0])
+                found = self.commands_naming_the_binary_dir(mutant)
+                self.assertEqual(found[:len(base)], base)
+                self.assertEqual(len(found), len(base) + 1)
+                self.assertIn("/home/$USERNAME/.bashrc.tier", found[-1])
+                self.assertIn(target, found[-1].split())
 
     def test_a_chown_of_the_binary_dir_outside_opt_is_reported(self):
         # The "/opt" clause catches today's directory too; this holds the other one.
@@ -617,8 +703,12 @@ class AntigravityWiringTests(unittest.TestCase):
         self.assertEqual(self.binary_dir(), "/usr/lib/widgets")
         anchor = " /home/$USERNAME/.gitconfig\n"
         self.assertEqual(self.DOCKERFILE.count(anchor), 1, "the fixture edit's anchor moved")
+        base = self.commands_naming_the_binary_dir(self.DOCKERFILE)
         mutant = self.DOCKERFILE.replace(anchor, " /home/$USERNAME/.gitconfig /usr/lib/widgets\n")
-        self.assertEqual(len(self.chowns_of_the_binary_dir(mutant)), 1)
+        found = self.commands_naming_the_binary_dir(mutant)
+        self.assertEqual(found[:len(base)], base)
+        self.assertEqual(len(found), len(base) + 1)
+        self.assertIn("/usr/lib/widgets", found[-1].split())
 
     def test_the_shared_settings_are_renamed_into_place(self):
         # The volume is every sibling's: a write in place could be read half-done.

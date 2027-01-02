@@ -331,7 +331,7 @@ def _ask_control(path: str, payload: dict) -> dict:
         data = json.dumps(payload).encode()
     except RecursionError as exc:
         # The agent's arguments ride in an authorize payload, and the depth this encode
-        # allows is this thread's, not that of the event loop that parsed them.
+        # allows need not be the depth the parse that read them did.
         # RecursionError is a RuntimeError, not a ValueError.
         raise discovery.DiscoveryError(
             f"the request was nested too deeply to encode, so it was never sent, and "
@@ -701,7 +701,7 @@ def call(name: str, arguments: object, client: str | None,
     pair = surface.split_exposed(name)
     if pair is None:
         return text_result(
-            f"{name!r} is not a tool on this gateway. Names are "
+            f"{name[:protocol.NAME_SHOWN]!r} is not a tool on this gateway. Names are "
             f"'<server>__<tool>' — call tools/list for the ones you may use.",
             is_error=True)
     server, tool = pair

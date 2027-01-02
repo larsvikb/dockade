@@ -4853,9 +4853,9 @@ class ControlPlaneProxyTests(unittest.TestCase):
 class UnencodableRequestTests(unittest.TestCase):
     """A request too deep to encode was never sent, so it is not ``Unanswered``.
 
-    Apart from ControlAnswerTests because the line is drawn before urllib: the encode
-    runs on a worker thread whose depth limit need not be the event loop's, which
-    parsed the arguments it carries."""
+    Apart from ControlAnswerTests because the line is drawn before urllib: the depth
+    the encode allows need not be the depth the parse of the arguments it carries
+    did."""
 
     def test_a_payload_too_deep_to_encode_is_not_delivered(self):
         execute = load_execute()

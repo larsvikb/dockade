@@ -34,6 +34,7 @@ from typing import ClassVar
 from unittest import mock
 
 from _loader import load_discovery, load_surface, load_tool_gateway
+from test_topology import _scalar, _service
 
 #: The configuration compose actually deploys. Written out rather than read from
 #: compose: test_topology.py already holds those two equal, and re-deriving it here
@@ -682,8 +683,27 @@ class BodyCapTests(unittest.TestCase):
         # The third chunk was never asked for: the read stops where the cap does.
         self.assertEqual(seen, [b"a" * 4, b"b" * 4])
 
-    def test_the_default_cap_is_a_megabyte_and_comes_from_the_environment(self):
-        self.assertEqual(load_tool_gateway(GOOD).BODY_MAX, 1024 * 1024)
+    def test_a_body_in_tiny_chunks_costs_about_its_size_to_read(self):
+        # Each chunk is a bytes object of its own, so a list of them costs many times
+        # the body, and no worker thread limits how many bodies are being read.
+        gateway = load_tool_gateway(GOOD)
+
+        class Trickle:
+            async def stream(self):
+                for _ in range(gateway.BODY_MAX // 2):
+                    yield bytes(bytearray(b"ab"))  # a new object each time
+
+        tracemalloc.start()
+        try:
+            body = asyncio.run(gateway.read_body(Trickle()))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(len(body), gateway.BODY_MAX)
+        self.assertLess(peak, 3 * gateway.BODY_MAX)
+
+    def test_the_default_cap_is_256_kib_and_comes_from_the_environment(self):
+        self.assertEqual(load_tool_gateway(GOOD).BODY_MAX, 256 * 1024)
         gateway = load_tool_gateway({**GOOD, "GATEWAY_BODY_MAX": "10"})
         self.assertEqual(gateway.BODY_MAX, 10)
         with self.assertRaises(gateway.BodyTooLarge):
@@ -1282,6 +1302,115 @@ class RevisionTests(unittest.TestCase):
                 self.assertEqual((response.status_code, response.body), (202, None))
 
 
+class HeldRequestTests(unittest.TestCase):
+    """What requests hold together fits the gateway's memory limit: each is parsed on a
+    worker thread, so at most ``WORKERS`` parsed ones exist, and no refusal is many
+    times the size of the request it answers."""
+
+    #: anyio's default for the pool ``run_in_threadpool`` uses. Written out because the
+    #: unit tests run without anyio.
+    WORKERS = 40
+    IDLE = 51 << 20  # resident size of the gateway under uvicorn before any request
+
+    def post(self, body: bytes, headers: dict | None = None, call=None):
+        """The reply to ``body``, from a gateway whose executor is ``call``; with none
+        given, reaching the executor fails the test."""
+        gateway = load_tool_gateway(GOOD)
+        with mock.patch.object(gateway.execute, "call", call or mock.Mock(
+                side_effect=AssertionError("the executor was reached"))):
+            return asyncio.run(gateway.mcp(ResponseBodyTests._Request(body, headers)))
+
+    def test_requests_at_the_cap_fit_the_default_memory_limit(self):
+        default = re.fullmatch(r"\$\{GATEWAY_MEM_LIMIT:-(\d+)m\}",
+                               _scalar(_service("tool-gateway"), "mem_limit"))
+        self.assertIsNotNone(default, "the default is no longer a whole number of MiB")
+        cap = load_tool_gateway(GOOD).BODY_MAX
+        # The costliest body found: lists nested in chains, and one emoji, which has
+        # Python keep the decoded text at four bytes a character.
+        head = ('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":'
+                '"resume_tool_call","arguments":{"junk":["\N{GRINNING FACE}"').encode()
+        chain, tail = b"," + b"[" * 200 + b"]" * 200, b"]}}}"
+        room = cap - len(head) - len(tail)
+        body = head + chain * (room // len(chain)) + b" " * (room % len(chain)) + tail
+        self.assertEqual(len(body), cap)
+        called = []
+
+        def call(name, *_args):
+            called.append(name)
+            return {"content": [], "isError": False}
+
+        tracemalloc.start()
+        try:
+            self.post(body, call=call)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(called, ["resume_tool_call"])
+        self.assertLess(peak * self.WORKERS + self.IDLE, int(default[1]) << 20)
+
+    def test_a_long_name_gets_a_short_refusal(self):
+        # DEL, which `repr` writes as four characters.
+        name = "\x7f" * (load_tool_gateway(GOOD).BODY_MAX - 200)
+        real = load_tool_gateway(GOOD).execute.call
+        for label, (body, headers), said in (
+                ("method", rpc(name), "is not served here"),
+                ("method, 2026-07-28", rpc(name, modern=True), "is not served here"),
+                ("tool", rpc("tools/call", {"name": name}),
+                 "is not a tool on this gateway")):
+            with self.subTest(label):
+                # One byte a character, where `json.dumps` alone escapes it to six.
+                body = body.replace(rb"\u007f", b"\x7f")
+                response = self.post(body, headers, call=real)
+                self.assertIn(said.encode(), response.body)
+                self.assertIn(b"'" + rb"\\x7f" * 200 + b"'", response.body)
+                self.assertLess(len(response.body), 4096)
+
+    def test_an_id_that_is_a_list_or_an_object_is_refused_and_not_repeated(self):
+        # A list of `1e15` would come back about four times as long.
+        for message_id in ([1e15, "mark"], {"mark": 1}, [], {}):
+            for modern in (False, True):
+                with self.subTest(id=message_id, modern=modern):
+                    response = self.post(*rpc(
+                        "tools/call", {"name": "mcp-github__get_pr"}, modern, message_id))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(json.loads(response.body), {
+                        "jsonrpc": "2.0", "id": None, "error": {
+                            "code": -32600,
+                            "message": "a JSON-RPC id is a string, a number or null"}})
+
+    def test_an_id_that_is_a_string_a_number_or_null_is_served(self):
+        for message_id in ("a", 7, 1.5, None):
+            with self.subTest(id=message_id):
+                response = self.post(*rpc("ping", message_id=message_id))
+                self.assertEqual(json.loads(response.body),
+                                 {"jsonrpc": "2.0", "id": message_id, "result": {}})
+
+    def test_nothing_is_parsed_on_the_event_loop(self):
+        gateway = load_tool_gateway(GOOD)
+        loads, parsers, loops = json.loads, [], []
+
+        def parse(body, *args, **kwargs):
+            parsers.append(threading.get_ident())
+            return loads(body, *args, **kwargs)
+
+        async def in_a_thread(fn, *args):
+            loops.append(threading.get_ident())
+            return await asyncio.to_thread(fn, *args)
+
+        for label, (body, headers) in (
+                ("handshake", rpc("ping")),
+                ("2026-07-28", rpc("server/discover", modern=True)),
+                ("not JSON", (b"{", {}))):
+            with self.subTest(label):
+                parsers.clear()
+                loops.clear()
+                with mock.patch.object(gateway.json, "loads", parse), \
+                        mock.patch.object(gateway, "run_in_threadpool", in_a_thread):
+                    asyncio.run(gateway.mcp(ResponseBodyTests._Request(body, headers)))
+                self.assertEqual((len(parsers), len(loops)), (1, 1))
+                self.assertNotEqual(parsers, loops)
+
+
 class SandboxHeaderTests(unittest.TestCase):
     """The id a sandbox sends in ``X-Dockade-Sandbox``, read by ``/mcp`` and relayed
     to ``execute.call``: in the shape claude-sandbox/tier-setup.sh mints, or None.
@@ -1361,7 +1490,7 @@ class DeepBodyTests(unittest.TestCase):
         with mock.patch.object(gateway.json, "loads", parse):
             response = self._post(gateway, marker)
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.body, gateway.protocol.parse_error())
+        self.assertEqual(json.loads(response.body), gateway.protocol.parse_error())
 
     def test_a_genuinely_deep_body_is_a_parse_error(self):
         gateway = load_tool_gateway(GOOD)
@@ -1369,7 +1498,7 @@ class DeepBodyTests(unittest.TestCase):
         self.assertLess(len(body), gateway.BODY_MAX)
         response = self._post(gateway, body)
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.body, gateway.protocol.parse_error())
+        self.assertEqual(json.loads(response.body), gateway.protocol.parse_error())
 
 
 class SessionWiringTests(unittest.TestCase):

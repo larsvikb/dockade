@@ -3256,9 +3256,9 @@ What they buy is blast radius. The host OOM killer scores by footprint and kills
 across the whole host, so an unbounded egress proxy under a connection flood could
 get the **control plane** killed instead of itself. Per-container caps turn "the
 kernel picks a victim" into "the container that misbehaved is the one contained."
-The agent cannot exhaust host RAM directly, but it can drive proxy memory through
-connection volume, and tool-gateway memory through the tool calls whose replies it
-chooses: those are the residual paths.
+The agent cannot exhaust host RAM directly, but it can drive proxy and tool-gateway
+memory through connection volume, and tool-gateway memory through the tool calls whose
+replies it chooses: those are the residual paths.
 
 Every direction of failure here is fail-safe: lose the control plane and the addon
 denies; lose the proxy and `sandbox-net` (internal) leaves no egress at all. The
@@ -3275,10 +3275,13 @@ replies, not dockade, decide what it holds, and a reply under the size cap can c
 many times its size depending on its shape. The default is sized for one tool call's
 reply at the default size cap in the costliest shape found (figures in `NOTES.md`, "What
 one tool reply costs the tool gateway in memory, by shape"), which holds only while text
-made from a reply is bounded as it is built, not cut afterwards. It can still fire when
-several large replies are held at once (registry task 801), when a server's tool listing
-is that large (registry task 812) or when the operator lowers it in `.env`, and when it
-fires during a call, the call may have run and its outcome row is lost.
+made from a reply is bounded as it is built, not cut afterwards. What parsed requests
+hold together is bounded too, by their size cap and the number of worker threads
+(`BODY_MAX` in `tool-gateway/app.py`); how many connections are open is not. So the cap
+can still fire when very many connections each hold a request, when several large replies
+are held at once (registry task 801), when a server's tool listing is that large
+(registry task 812) or when the operator lowers it in `.env`, and when it fires during a
+call, the call may have run and its outcome row is lost.
 
 A catalogue MCP server's cap is the second exception to never firing: an upstream can
 serve a response larger than the gateway will pass, so a fixed server cap may fire on

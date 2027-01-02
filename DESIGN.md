@@ -472,7 +472,10 @@ Because `agy` scans `.agents/skills.json` entries one directory level deep, ever
 skill sits at `.claude/skills/<name>/SKILL.md`, and `tests/test_shared_skills.py` holds
 `.agents/skills.json` to that single entry and forbids tracked copies under
 `<workspace>/.agents/skills/`. That manifest is the only file that may be committed in
-agy's workspace folders, which `tests/test_claude_config.py` lists.
+agy's workspace folders, which `tests/test_claude_config.py` lists. Likewise
+`opencode-sandbox/opencode.json` is the only opencode project config that may be
+committed; that test and, for `permission`, `tests/test_refs_note.py` hold what in it
+could act.
 
 **That covers commits, not the live checkout.** The host's own checkout *is* the
 sandbox's `/workspace/<folder-name>`, and a host session reads its working tree —

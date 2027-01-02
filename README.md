@@ -29,11 +29,15 @@ socket, and (by design) no route to a control plane.
 
 ## Quickstart
 
-**Prerequisites:** Docker and `bash`, plus GNU make for the `make` targets such as
-step 1's `make up` ([`CONTRIBUTING.md` → "Setting up"](CONTRIBUTING.md#setting-up)
-gives the make and bash versions, and what an operator image layer adds), and a git
-identity on the host (`git config --global user.name` / `user.email`) if you want to
-commit from inside the sandbox.
+**Prerequisites:** Docker Engine 25.0.5 or later, or 23.0.11 or later in the 23.0
+series, and `bash`, plus GNU make for the `make` targets such as step 1's `make up`
+([`CONTRIBUTING.md` → "Setting up"](CONTRIBUTING.md#setting-up) gives the make and
+bash versions, and what an operator image layer adds), and a git identity on the host
+(`git config --global user.name` / `user.email`) if you want to commit from inside
+the sandbox. Older engines, Docker's own 24.0 releases included, lack the fix for
+[CVE-2024-29018](https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx)
+and can forward DNS lookups out of an internal network; `docker version` shows yours
+under "Server".
 
 ```bash
 # 1. Bring up the shared infrastructure once (every compose service without a profile).

@@ -153,8 +153,9 @@ echo ""
 #
 # Deliberately absent versus tier 1: HTTP(S)_PROXY, EGRESS_PROXY_IP, UPSTREAM_DNS
 # and any --dns flags. This tier resolves only sibling names, which Docker's
-# embedded resolver answers locally with no upstream forward — so there is no
-# upstream to pin and no DNS-exfiltration channel to narrow.
+# embedded resolver answers locally with no upstream forward on a supported engine
+# (README.md, "Quickstart") — so there is no upstream to pin and no
+# DNS-exfiltration channel to narrow.
 #
 # Resources: --memory-swap equals --memory so the cap is hard rather than silently
 # doubled into swap (same reasoning as tier 1).

@@ -18,7 +18,8 @@ Everything else here is mechanics.
 
 ## Setting up
 
-Every launch needs **Docker** and `bash`: the launchers (`./run-claude-sandbox.sh` and
+Every launch needs **Docker** (the oldest supported engine is in README.md,
+"Quickstart") and `bash`: the launchers (`./run-claude-sandbox.sh` and
 its siblings) are bash scripts and need no make. Running the project through make
 (`make up`, `make check`) also needs **GNU make 3.82 or later**: the Makefile sets
 `.ONESHELL` and `.SHELLFLAGS`, which make 3.81, still macOS's stock make, ignores without

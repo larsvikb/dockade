@@ -2978,6 +2978,23 @@ several times a second around startup and each turn.
   fell 254 over 253 s of wall clock, so it is seconds, recomputed on each call; and
   capture time plus it was within 1 s of `reset_time` on every call.
 
+**agy 1.6.7's quota buckets.** On 2027-01-02, `/opt/antigravity-cli/agy --version`
+1.6.7 was probed in the `agy` tier-1 sandbox by running `agy` in a PTY with
+`--settings` pointing `statusLine.command` at a temporary capture script (no prompt
+sent, `settings.json` unchanged) and checking `agy usage --json`.
+
+- *Four keys.* Both `agy usage --json` and `statusLine` stdin reported four bucket
+  ids: `3p-5h`, `3p-weekly`, `gemini-5h` and `gemini-weekly`.
+- *Startup timing.* On `statusLine` stdin, the first four startup calls carried no
+  `quota`; from about 1.2 s after startup (before any turn), `.quota` carried all
+  four keys.
+- *Used vs unused shapes.* `gemini-5h` and `gemini-weekly` (`remaining_fraction`
+  below 1) had the 1.5.21 shape: `remaining_fraction` (number in `[0, 1]`),
+  `reset_time` (UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`) and `reset_in_seconds`
+  (integer seconds agreeing with `reset_time` within 1 s, ticking down by 1 across
+  a second boundary). Unused `3p-5h` and `3p-weekly` sent
+  `{"remaining_fraction": 1}` with no `reset_time` or `reset_in_seconds`.
+
 **agy 1.5.26 and Claude Code 2.1.339 skill discovery (2026-12-08).** Both CLIs were
 probed in the tier-1 sandbox to decide how repo skills are shared without duplicate
 files:

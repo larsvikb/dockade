@@ -2018,8 +2018,8 @@ cannot see it, so the launch gate above is what checks it, at each launch and fo
 `sandbox-net` leg only. Nothing checks its address. A copy that forgets its pin lands in
 `mcp-net`'s dynamic pool, not on a stopped server's address, and still shares the
 `mcp` class. Its name is checked only where it
-makes a catalogue server's name answer from two `mcp-net` addresses, which the gateway
-refuses (below, "Per-server identity has two different answers"); while that server is
+makes a registered server's name answer from two `mcp-net` addresses, which the gateway
+refuses (below, "Per-server identity has two different answers"); while the other container is
 stopped the name answers from this one alone, and the example's comments are the only
 guard.
 
@@ -3567,7 +3567,7 @@ is the copy that is dated and cannot drift. What is kept here is the resulting i
 | — | the gateway's bridge — `tool-authorize-net`, third listener, decide/roster/inventory/claim | **done** |
 | — | `tool-gateway` placement — triple-homed, agent leg only, bind guard | **done** |
 | — | launch gate — nothing but the egress proxy and the tool gateway on both `sandbox-net` and `mcp-net` | **done** — checked at launch only |
-| — | MCP servers outside the catalogue — a compose project of their own on `mcp-net`, a reserved address block, `mcp-local.example.yml` | **done** — nothing checks such a server's address or name |
+| — | MCP servers outside the catalogue — a compose project of their own on `mcp-net`, a reserved address block, `mcp-local.example.yml` | **done** — a server without a pin lands in the dynamic pool, off every pin, and the gateway refuses a registered server's name that answers from two `mcp-net` addresses; nothing checks an address the server does pin, or a name it shares with a server that is stopped |
 | — | gateway discovery — roster pull, `tools/list`, policy-vs-server report | **done** — reports to the log; writes no rule |
 | — | MCP client credentials — read-only mount, path derived from the server name | **done** — the gateway holds the directory; the task registry, its own file alone |
 | — | encrypted MCP secrets and git tokens at rest (`secrets-store.sh`) — opt-in age store unlocked to a tmpfs per consumer | **done** — per-secret `.age` files, passphrase-free `secrets-set` and `git-token-set`, epoch-bound containers |

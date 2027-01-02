@@ -203,7 +203,8 @@ the measured throughput behind those decisions.
   host's `~/.claude`). Claude Code keeps each project's memory and sessions by
   that path, so a project keeps its own, and two checkouts in folders of one name
   share them. A folder name that starts with `-` or `.`, or holds anything but
-  ASCII letters, digits, `.`, `_` and `-`, is refused; rename or clone it.
+  ASCII letters, digits, `.`, `_` and `-`, or a path holding `:` anywhere in it,
+  is refused; rename or clone it.
 - **Mounts your plugin marketplaces** at `/marketplaces` (**read-only**) when
   `~/.config/dockade/claude/marketplaces` exists, prints each checkout's commit,
   date, last successful fetch and commits behind upstream (noting stale or

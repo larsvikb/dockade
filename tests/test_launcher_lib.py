@@ -37,7 +37,9 @@ holds can show.
 
 ``LauncherProxyEnvTests`` runs ``run-claude-sandbox.sh`` through to ``docker run``,
 with every ``docker`` call answered by the stub, to show the function's output
-reaches the container and its Tools line says what Claude's tool surface is.
+reaches the container, its Tools line says what Claude's tool surface is, and
+governed mode keeps ``--dns`` while dropping ``UPSTREAM_DNS`` and its banner line.
+``UpstreamDnsTests`` runs ``sc_upstream_dns`` against fixture resolver files.
 ``ClaudePluginLauncherWiringTests`` runs the launchers with legacy and new
 ``~/.config/dockade/claude/{plugins,marketplaces}`` layouts through ``_launch``
 to verify early refusal, ``--build-only`` bypass, ``/marketplaces:ro`` wiring, and
@@ -46,7 +48,8 @@ identity reaches the container. ``AntigravityLauncherTests`` runs
 ``run-antigravity-sandbox.sh`` the same way, and also to the refusals of a tier with no
 standalone fallback. Two other classes run the launchers themselves, but only as far as a refusal:
 ``LauncherCdpathTests``, the workspace guard's, and ``LauncherMountNameTests``,
-``sc_workspace_mount``'s. Before them the launchers run at most ``sc_jdk_variant``
+``sc_workspace_mount``'s (including a ``:`` in a parent directory). Before them the
+launchers run at most ``sc_jdk_variant``
 and ``sc_clamp_cpus`` (``nproc``), a ``docker`` stub that fails every call comes first
 on ``PATH``, and its log is asserted empty, so a check that stopped refusing, or came
 after a ``docker`` call, would show as a failure rather than as a launch.
@@ -907,11 +910,17 @@ class LauncherProxyEnvTests(unittest.TestCase):
     It also holds the banner's Tools line, whole, in each of the three modes: only
     with no gateway does Claude's launcher add that the MCP surface is empty, which
     is true of it because its wrapper passes ``--strict-mcp-config``. That it reads
-    SC_NO_GATEWAY rather than matching the description no output can show."""
+    SC_NO_GATEWAY rather than matching the description no output can show.
 
-    def _launch(self, *, ips: dict[str, str], internal: bool) -> tuple[str, list[str]]:
+    It also checks ``--dns``, ``UPSTREAM_DNS`` and the DNS upstreams line across
+    governed mode (on both an internal network and a plain bridge with a proxy) and
+    standalone mode."""
+
+    def _launch(self, *, ips: dict[str, str], internal: bool,
+                env_over: dict[str, str] | None = None) -> tuple[str, list[str]]:
         """Run the launcher to ``docker run``: its stdout, and the run's argv."""
-        proc, argv, _ = _launch("run-claude-sandbox.sh", ips=ips, internal=internal)
+        proc, argv, _ = _launch("run-claude-sandbox.sh", ips=ips, internal=internal,
+                                env_over=env_over)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIsNotNone(argv, "the launcher never reached docker run")
         return proc.stdout, argv
@@ -971,6 +980,149 @@ class LauncherProxyEnvTests(unittest.TestCase):
                          [f"NO_PROXY={no_proxy}"])
         self.assertEqual([p for p in passed if p.startswith("no_proxy=")],
                          [f"no_proxy={no_proxy}"])
+
+    @staticmethod
+    def _dns_values(argv: list[str]) -> list[str]:
+        return [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--dns"]
+
+    def test_governed_mode_keeps_dns_and_drops_upstream_dns_and_its_line(self):
+        for internal in (True, False):
+            with self.subTest(internal=internal):
+                stdout, argv = self._launch(
+                    ips={"egress-proxy": _PROXY, "tool-gateway": _GATEWAY},
+                    internal=internal, env_over={"SANDBOX_DNS": "192.0.2.53"})
+                passed = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
+                self.assertIn(f"EGRESS_PROXY_IP={_PROXY}", passed)
+                self.assertEqual([p for p in passed if p.startswith("UPSTREAM_DNS=")], [])
+                self.assertEqual(self._dns_values(argv), ["192.0.2.53"])
+                self.assertNotIn("DNS upstreams", stdout)
+
+    def test_standalone_mode_passes_upstream_dns_dns_and_prints_its_line(self):
+        stdout, argv = self._launch(
+            ips={}, internal=False, env_over={"SANDBOX_DNS": "192.0.2.53"})
+        passed = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-e"]
+        self.assertEqual([p for p in passed if p.startswith("UPSTREAM_DNS=")],
+                         ["UPSTREAM_DNS=192.0.2.53"])
+        self.assertEqual(self._dns_values(argv), ["192.0.2.53"])
+        self.assertEqual(
+            [ln for ln in stdout.splitlines() if ln.startswith("DNS upstreams:")],
+            ["DNS upstreams: 192.0.2.53 (pinned via --dns; IPv4 entries whitelisted on :53)"])
+
+
+_UPSTREAM_DNS_HARNESS = r"""
+set -euo pipefail
+source "$1"
+_fn="$(declare -f sc_upstream_dns)"
+[[ "$_fn" == *"/run/systemd/resolve/resolv.conf"* ]] || { echo "missing systemd resolv path" >&2; exit 97; }
+[[ "$_fn" == *"/etc/resolv.conf"* ]] || { echo "missing /etc/resolv.conf path" >&2; exit 98; }
+_fn="${_fn//\/run\/systemd\/resolve\/resolv.conf/$2}"
+_fn="${_fn//\/etc\/resolv.conf/$3}"
+eval "$_fn"
+sc_upstream_dns
+printf 'DNS=%s\n' "$SC_UPSTREAM_DNS"
+for _a in ${SC_DNS_ARGS[@]+"${SC_DNS_ARGS[@]}"}; do
+    printf 'ARG=%s\n' "$_a"
+done
+"""
+
+
+@unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
+class UpstreamDnsTests(unittest.TestCase):
+    """``sc_upstream_dns`` filtering host resolvers and warning on ``SANDBOX_DNS``."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def run_dns(self, uplink: str | None, etc_resolv: str | None,
+                sandbox_dns: str | None = None) -> tuple[str, list[str], str]:
+        f1 = self.root / "systemd-resolv.conf"
+        f2 = self.root / "etc-resolv.conf"
+        if uplink is not None:
+            f1.write_text(uplink, encoding="utf-8")
+        if etc_resolv is not None:
+            f2.write_text(etc_resolv, encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "SANDBOX_DNS"}
+        if sandbox_dns is not None:
+            env["SANDBOX_DNS"] = sandbox_dns
+        proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [_BASH, "-c", _UPSTREAM_DNS_HARNESS, "sc_upstream_dns",
+             str(LIB), str(f1), str(f2)],
+            capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertTrue(lines and lines[0].startswith("DNS="), proc.stdout)
+        dns = lines[0][len("DNS="):]
+        args = [ln[len("ARG="):] for ln in lines[1:]]
+        return dns, args, proc.stderr
+
+    def test_ipv6_only_uplink_file_falls_through_to_ipv4_in_second_file(self):
+        dns, args, err = self.run_dns(
+            "nameserver 2001:db8::53\nnameserver ::1\n",
+            "nameserver 192.0.2.53\n")
+        self.assertEqual(dns, "192.0.2.53 ")
+        self.assertEqual(args, ["--dns", "192.0.2.53"])
+        self.assertEqual(err, "")
+
+    def test_ipv6_only_in_both_files_falls_back_to_public_resolvers(self):
+        dns, args, err = self.run_dns(
+            "nameserver fd00::53\n",
+            "nameserver ::1\nnameserver 2001:db8::53\n")
+        self.assertEqual(dns, "8.8.8.8 8.8.4.4")
+        self.assertEqual(args, ["--dns", "8.8.8.8", "--dns", "8.8.4.4"])
+        self.assertEqual(err, "")
+
+    def test_mixed_resolvers_keep_only_non_loopback_ipv4(self):
+        # `#nameserver` keeps `nameserver` off line start with an IPv4 $2;
+        # `10.127.0.1` and `1270.0.0.1` hold the anchor and literal dot of `^127\.`.
+        dns, args, err = self.run_dns(
+            "#nameserver 198.51.100.9\n"
+            "nameserver 2001:db8::53\nnameserver 127.0.0.53\n"
+            "nameserver 192.0.2.53\nnameserver 10.127.0.1\n"
+            "nameserver 1270.0.0.1\nnameserver ::1\n",
+            "nameserver 198.51.100.1\n")
+        self.assertEqual(dns, "192.0.2.53 10.127.0.1 1270.0.0.1 ")
+        self.assertEqual(
+            args, ["--dns", "192.0.2.53", "--dns", "10.127.0.1", "--dns", "1270.0.0.1"])
+        self.assertEqual(err, "")
+
+    def test_missing_uplink_file_falls_through_to_second_file(self):
+        dns, args, err = self.run_dns(None, "nameserver 192.0.2.53\n")
+        self.assertEqual(dns, "192.0.2.53 ")
+        self.assertEqual(args, ["--dns", "192.0.2.53"])
+        self.assertEqual(err, "")
+
+    def test_sandbox_dns_keeps_ipv6_and_warns_only_for_non_ipv4(self):
+        # Starts with a digit so dropping `$` from `^[0-9.]+$` stops the warning.
+        dns, args, err = self.run_dns(
+            "nameserver 198.51.100.1\n", None,
+            sandbox_dns="192.0.2.53 2001:db8::53")
+        self.assertEqual(dns, "192.0.2.53 2001:db8::53")
+        self.assertEqual(args, ["--dns", "192.0.2.53", "--dns", "2001:db8::53"])
+        self.assertEqual(
+            err,
+            "WARNING: SANDBOX_DNS entry '2001:db8::53' is not IPv4; "
+            "the sandbox firewall never allows DNS to it.\n")
+
+    def test_sandbox_dns_ipv6_only_is_kept_without_public_fallback(self):
+        dns, args, err = self.run_dns(
+            "nameserver 198.51.100.1\n", None,
+            sandbox_dns="fd00::53")
+        self.assertEqual(dns, "fd00::53")
+        self.assertEqual(args, ["--dns", "fd00::53"])
+        self.assertEqual(
+            err,
+            "WARNING: SANDBOX_DNS entry 'fd00::53' is not IPv4; "
+            "the sandbox firewall never allows DNS to it.\n")
+
+    def test_sandbox_dns_ipv4_only_does_not_warn(self):
+        dns, args, err = self.run_dns(
+            "nameserver 198.51.100.1\n", None,
+            sandbox_dns="192.0.2.53 198.51.100.53")
+        self.assertEqual(dns, "192.0.2.53 198.51.100.53")
+        self.assertEqual(args, ["--dns", "192.0.2.53", "--dns", "198.51.100.53"])
+        self.assertEqual(err, "")
 
 
 
@@ -2153,6 +2305,34 @@ class WorkspaceMountTests(unittest.TestCase):
                            workspace, ".dotfiles")
         # `/` passes the guard under the override, and has no folder name at all.
         self.assertRefused(self.mount(Path("/"), ALLOW_UNSAFE_WORKSPACE="1"), "/", "")
+
+    def assertRefusedColon(self, proc, workspace: Path):
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(
+            proc.stderr,
+            f"REFUSING to mount workspace: {workspace}\n"
+            "  Its path contains ':', which docker -v cannot mount. Rename that directory\n"
+            "  or move the repo; ALLOW_UNSAFE_WORKSPACE does not change this.\n")
+
+    def test_a_colon_in_a_parent_directory_is_refused(self):
+        workspace = self.root / "a:b" / "proj"
+        workspace.mkdir(parents=True)
+        link = self.root / "clean-link"
+        link.symlink_to(workspace)
+        for path, env_over in ((workspace, {}),
+                               (workspace, {"ALLOW_UNSAFE_WORKSPACE": "1"}),
+                               (link, {})):
+            with self.subTest(path=path, env_over=env_over):
+                self.assertRefusedColon(self.mount(path, **env_over), workspace)
+
+    def test_a_symlink_with_a_colon_to_a_clean_path_is_accepted(self):
+        clean = self.folder("proj")
+        link = self.root / "a:b"
+        link.symlink_to(clean)
+        proc = self.mount(link)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "/workspace/proj\n")
 
     def test_the_workspace_argument_is_required(self):
         proc = subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
@@ -4219,8 +4399,8 @@ class LauncherCdpathTests(unittest.TestCase):
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
 class LauncherMountNameTests(unittest.TestCase):
-    """Every launcher refuses a folder it cannot name, or cannot enter, before any
-    ``docker`` call."""
+    """Every launcher refuses a folder it cannot name, a path holding ':', or a folder
+    it cannot enter, before any ``docker`` call."""
 
     def assertEachLauncherRefuses(self, root: Path, workspace: Path, why: str):
         (root / "home").mkdir()
@@ -4263,6 +4443,14 @@ class LauncherMountNameTests(unittest.TestCase):
             workspace.mkdir()
             self.assertEachLauncherRefuses(
                 root, workspace, "Its folder name 'v\n' cannot be its path")
+
+    def test_a_colon_in_a_parent_directory_is_refused_before_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace = root / "a:b" / "proj"
+            workspace.mkdir(parents=True)
+            self.assertEachLauncherRefuses(
+                root, workspace, "Its path contains ':', which docker -v cannot mount.")
 
     def test_a_folder_that_cannot_be_entered_is_refused_before_docker(self):
         with tempfile.TemporaryDirectory() as tmp:

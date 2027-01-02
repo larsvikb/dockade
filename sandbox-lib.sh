@@ -345,7 +345,8 @@ sc_guard_workspace() {
         echo "  build scripts)." >&2
         echo "  Re-run from a dedicated project directory, or set ALLOW_UNSAFE_WORKSPACE=1" >&2
         echo "  to override this check deliberately; the folder name must still be usable" >&2
-        echo "  as /workspace/<folder-name>, which the override does not change." >&2
+        echo "  as /workspace/<folder-name> and the path must hold no ':', which the override" >&2
+        echo "  does not change." >&2
         exit 1
     }
 
@@ -408,11 +409,13 @@ sc_guard_workspace() {
 # "The sandbox image"). The name is the canonical path's basename, so a symlinked
 # checkout is named by its target, as a ref is in sc_refs.
 #
-# A name outside the rule is refused, never rewritten into one the operator did not
-# choose, and ALLOW_UNSAFE_WORKSPACE does not reach it: that override is about what
-# may be mounted, this is about where. The rule is sc_refs' less its leading '-',
-# which no workspace folder may have: no leading dot (`.`, `..`, a hidden mount),
-# no space, no ':' (docker -v splits on it), ASCII only. `/` has no name at all.
+# A name outside the rule, or a canonical path holding ':' (in a parent directory;
+# docker -v splits on it), is refused, never rewritten into one the operator did not
+# choose, and ALLOW_UNSAFE_WORKSPACE does not reach either: that override is about
+# what may be mounted, this is about where and what -v can express. The rule is
+# sc_refs' less its leading '-', which no workspace folder may have: no leading dot
+# (`.`, `..`, a hidden mount), no space, no ':' (docker -v splits on it), ASCII only.
+# `/` has no name at all.
 sc_workspace_mount() {
     # In another locale `=~` may let A-Z match an accented letter; bash restores it on
     # return.
@@ -426,6 +429,13 @@ sc_workspace_mount() {
         echo "  /workspace/<folder-name>: a usable name starts with an ASCII letter, a digit" >&2
         echo "  or '_', and holds only those, '.' and '-'. Rename the folder, or clone the" >&2
         echo "  repo into one whose name is usable; ALLOW_UNSAFE_WORKSPACE does not change this." >&2
+        exit 1
+    fi
+    # docker -v splits on ':', so a colon in a parent directory would mount something else.
+    if [[ "$workspace" == *:* ]]; then
+        echo "REFUSING to mount workspace: $workspace" >&2
+        echo "  Its path contains ':', which docker -v cannot mount. Rename that directory" >&2
+        echo "  or move the repo; ALLOW_UNSAFE_WORKSPACE does not change this." >&2
         exit 1
     fi
     # shellcheck disable=SC2034  # consumed by the sourcing launcher, not here
@@ -3143,26 +3153,42 @@ sc_git_identity() {
 #     (Governed mode blocks that forward on purpose — proxied tools hand the
 #     hostname to the proxy — and allows only the embedded resolver, which still
 #     answers sibling-container names like the proxy's.)
-# One list for both means the resolver's upstream and the firewall's DNS allowlist
-# can never drift apart. Selection order:
+# One list is computed here so the resolver's upstream and the standalone firewall's
+# DNS allowlist cannot drift apart; run-claude-sandbox.sh passes UPSTREAM_DNS only
+# in standalone mode (when SC_PROXY_ENV_ARGS is empty). --dns stays in every mode
+# because it is not ignored in governed mode: without it, on a host whose
+# /etc/resolv.conf names a loopback stub, Docker's embedded resolver forwards from
+# the host's network namespace, where the sandbox's firewall does not apply. With it,
+# the forward leaves from the container's namespace, where the firewall drops it.
+# Current engines refuse the host-namespace forward on an internal network; engines
+# before the fix for CVE-2024-29018 did not, and that advisory gives --dns as the
+# workaround. Claude's launcher also accepts a proxy on a non-internal network,
+# where the engine refuses nothing. Selection order:
 #   1. An explicit SANDBOX_DNS override, for locked-down / corporate / VPN networks
 #      where resolvers must be internal ones (and the public fallback would be
-#      blocked, or would leak internal hostnames).
+#      blocked, or would leak internal hostnames). Entries are kept verbatim so an
+#      operator's list is never emptied into the public fallback; any entry that is
+#      not IPv4 draws a warning on stderr because init-firewall.sh never allows it.
 #   2. The host's real uplink resolvers. systemd-resolved keeps these in
 #      /run/systemd/resolve/resolv.conf; /etc/resolv.conf there is only the stub
 #      127.0.0.53 (loopback, useless in the container), so prefer the uplink file
-#      and filter loopback either way.
+#      and keep only non-loopback IPv4 addresses (init-firewall.sh's ^[0-9.]+$ test,
+#      since IPv6 DNS is blocked outright).
 #   3. Docker's public fallback 8.8.8.8/8.8.4.4 — what Docker itself uses when the
-#      host has no usable non-loopback resolver (e.g. WSL2 / Docker Desktop).
+#      host has no usable non-loopback IPv4 resolver (e.g. WSL2 / Docker Desktop).
 #
-# The upstreams matter only where the firewall lets that forward out, which is
-# standalone mode: elsewhere a tier resolves only sibling names, which the embedded
-# resolver answers locally. So a tier with no standalone mode need not call this;
-# Claude's launcher calls it in every mode.
+# Tiers with no standalone mode (and an internal-only network) do not call this;
+# Claude's launcher calls it in every mode for the reasons above.
 sc_upstream_dns() {
+    local -x LC_ALL=C
     local resolv ns
     if [[ -n "${SANDBOX_DNS:-}" ]]; then
         SC_UPSTREAM_DNS="$SANDBOX_DNS"
+        for ns in $SC_UPSTREAM_DNS; do
+            if [[ ! "$ns" =~ ^[0-9.]+$ ]]; then
+                echo "WARNING: SANDBOX_DNS entry '$ns' is not IPv4; the sandbox firewall never allows DNS to it." >&2
+            fi
+        done
     else
         SC_UPSTREAM_DNS=""
         # `|| true` is load-bearing, not defensive habit. The launchers run under
@@ -3176,7 +3202,7 @@ sc_upstream_dns() {
         # hosts they exist for. Silence is the reason this went unnoticed: on a
         # host that HAS the file, nothing is wrong.
         for resolv in /run/systemd/resolve/resolv.conf /etc/resolv.conf; do
-            SC_UPSTREAM_DNS="$(awk '/^nameserver/ && $2 !~ /^127\./ {print $2}' "$resolv" 2>/dev/null | tr '\n' ' ' || true)"
+            SC_UPSTREAM_DNS="$(awk '/^nameserver/ && $2 !~ /^127\./ && $2 ~ /^[0-9.]+$/ {print $2}' "$resolv" 2>/dev/null | tr '\n' ' ' || true)"
             [[ -n "${SC_UPSTREAM_DNS// }" ]] && break
         done
         [[ -z "${SC_UPSTREAM_DNS// }" ]] && SC_UPSTREAM_DNS="8.8.8.8 8.8.4.4"

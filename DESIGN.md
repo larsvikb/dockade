@@ -295,7 +295,7 @@ and `init-firewall.sh`. The chain, so nobody has to rediscover it:
    external lookup `SERVFAIL`s, with or without the firewall.** This is generic
    Docker behavior, not a broken host (host DNS and the default bridge both work).
    Fix: the launcher (`sandbox-lib.sh`) pins the upstream explicitly with `--dns`, sourced
-   from the host's real uplink resolvers (`/run/systemd/resolve/resolv.conf`),
+   from the host's real non-loopback IPv4 uplink resolvers (`/run/systemd/resolve/resolv.conf`),
    falling back to public `8.8.8.8/8.8.4.4`, overridable via `SANDBOX_DNS` for
    locked-down networks. `resolv.conf` stays `127.0.0.11`, so service discovery is
    preserved.
@@ -315,12 +315,15 @@ and `init-firewall.sh`. The chain, so nobody has to rediscover it:
      tools hand the hostname to the proxy — and allows only the embedded resolver
      itself, which still answers sibling names.)
 
-`sandbox-lib.sh` computes the resolver list **once** and uses it for both
-`--dns` (the resolver's upstream) and `UPSTREAM_DNS` (the firewall allow-list), so
-the two can't drift apart. Containment is unaffected: `--dns` only sets an
-upstream, DNS is still pinned to *named* resolvers (no "any nameserver" hole), and
-egress remains filter-table default-deny plus the mode's allowlist (ipset in
-standalone; proxy-only in governed).
+`sandbox-lib.sh` computes the resolver list **once**, keeping non-loopback IPv4
+addresses from the host (and keeping `SANDBOX_DNS` verbatim with a warning for
+non-IPv4 entries). `run-claude-sandbox.sh` passes `UPSTREAM_DNS` only in standalone
+mode, where the firewall allows those IPv4 addresses on port 53; governed mode keeps
+`--dns`, because on a host with a loopback stub resolver it keeps Docker's embedded
+resolver forwarding from the container's namespace (where the firewall drops it)
+rather than the host's (CVE-2024-29018, and a proxy on a non-internal network where
+current engines refuse nothing). Containment remains filter-table default-deny plus
+the mode's allowlist (ipset in standalone; proxy-only in governed).
 
 ## The sandbox image (the agent's "paved road")
 

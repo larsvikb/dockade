@@ -161,7 +161,7 @@ SETTINGS = {
     "GATEWAY_DISCOVERY_INTERVAL": Setting(
         load_tool_gateway, "DISCOVERY_INTERVAL", 300.0, *FROM_ZERO, "silent about an outage"),
     "GATEWAY_BODY_MAX": Setting(
-        load_tool_gateway, "BODY_MAX", 1024 * 1024, *FROM_ONE, "bytes read of one request"),
+        load_tool_gateway, "BODY_MAX", 256 * 1024, *FROM_ONE, "bytes read of one request"),
     "GATEWAY_AGENT_PORT": Setting(
         load_tool_gateway, "AGENT_PORT", 8100,
         ("1", "65535"), ("0", "65536"), "dials this port"),

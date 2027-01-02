@@ -672,9 +672,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(answer["error"]["code"], self.protocol.INVALID_REQUEST)
 
     #: Ids as `app.py`'s `json.loads` reads them: NaN, the infinities (`1e999` among
-    #: them, from strictly valid JSON) and a lone surrogate, bare or inside a list.
+    #: them, from strictly valid JSON) and a lone surrogate.
     UNSENDABLE_IDS = ("NaN", "Infinity", "-Infinity", "1e999", '"a\\ud800"',
-                      '"\\udc00"', '["\\ud800"]', "[1, NaN]")
+                      '"\\udc00"')
 
     def test_an_id_the_reply_cannot_carry_is_refused_before_anything_runs(self):
         # Echoed, it failed the reply with a 500 after the tool had run and been

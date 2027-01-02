@@ -64,6 +64,10 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
+#: How much of a name a refusal quotes. The caller chose the name, up to a whole request
+#: body of it, and ``repr`` can write one character as ten.
+NAME_SHOWN = 200
+
 
 class EncodedResult:
     """A ``CallToolResult`` paired with its pre-encoded wire bytes.
@@ -170,7 +174,7 @@ def error(message_id, code: int, text: str, data: dict | None = None) -> dict:
 
 
 def not_served(message_id, method: str) -> dict:
-    return error(message_id, METHOD_NOT_FOUND, f"{method!r} is not served here")
+    return error(message_id, METHOD_NOT_FOUND, f"{method[:NAME_SHOWN]!r} is not served here")
 
 
 def parse_error() -> dict:
@@ -200,10 +204,17 @@ def malformed(message: object) -> dict | None:
 
     if "id" in message:
         # Checked before every branch that echoes it, the `jsonrpc` check below among
-        # them. An id `encode` refuses (NaN, an infinity, a lone surrogate, anywhere in
-        # it) would let a tool run and be recorded `ok`, then fail the reply with a 500.
-        # Any exception, so no id can 500. Only the id is checked because it is the one
-        # value echoed raw from here; a method or tool name goes back through repr.
+        # them. Only the id is checked because it is the one value echoed raw from here;
+        # a method or tool name goes back through repr, cut to `NAME_SHOWN`.
+        #
+        # JSON-RPC allows no list or object, and one can come back several times as long
+        # as it was sent: `1e15` is written out as 1000000000000000.0.
+        if isinstance(message["id"], (list, dict)):
+            return error(None, INVALID_REQUEST,
+                         "a JSON-RPC id is a string, a number or null")
+        # An id `encode` refuses (NaN, an infinity, a lone surrogate) would let a tool
+        # run and be recorded `ok`, then fail the reply with a 500. Any exception, so no
+        # id can 500.
         try:
             encode(message["id"])
         except Exception:  # noqa: BLE001 — every refusal answers

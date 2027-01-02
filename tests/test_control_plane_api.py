@@ -14662,12 +14662,12 @@ class BodyCapTests(unittest.TestCase):
     def test_the_caps_are_sized_to_their_peers(self):
         # An egress question is a host, a port and a URL; a git question is four
         # short strings; the tool bridge carries a tool call's complete arguments
-        # behind the gateway's own megabyte cap; /tool/inventory carries a full
+        # behind the gateway's own 256 KiB cap; /tool/inventory carries a full
         # bounded roster across MAX_SERVERS.
         self.assertEqual(cp.AUTHORIZE_BODY_MAX, 64 * 1024)
         self.assertEqual(cp.GIT_BODY_MAX, 64 * 1024)
         self.assertEqual(cp.TOOL_BODY_MAX, 2 * 1024 * 1024)
-        self.assertGreater(cp.TOOL_BODY_MAX, 1024 * 1024,
+        self.assertGreater(cp.TOOL_BODY_MAX, 256 * 1024,
                            "the tool bridge must accept what the gateway lets through")
         self.assertEqual(cp.inventory.MAX_BODY_BYTES, 5 * 1024 * 1024)
 

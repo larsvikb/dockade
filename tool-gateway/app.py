@@ -265,12 +265,17 @@ MCP_PATH = os.environ.get("GATEWAY_MCP_SERVE_PATH", "/mcp")
 #: then materialized by its request model. With no cap, a few hundred megabytes of
 #: `arguments` was a sandbox-reachable OOM kill of the governance authority — not a
 #: bypass (egress fails closed while it restarts), but the one lever the sandbox had
-#: to take governance down on demand. A megabyte is far beyond any tool call worth
-#: governing and far below the control plane's memory limit. Fail-closed, so an env
-#: var rather than a config surface (control-plane/DESIGN.md, "Hold bounds are
-#: fail-closed").
+#: to take governance down on demand. Fail-closed, so an env var rather than a config
+#: surface (control-plane/DESIGN.md, "Hold bounds are fail-closed").
+#:
+#: It also bounds what requests hold together, since an OOM kill here loses the outcome
+#: row of every call in flight. A body is parsed on a worker thread (``mcp``), and there
+#: are at most 40, anyio's default. The costliest body found, chained lists with one
+#: emoji, is 12.2 MiB parsed at this cap (tracemalloc, Python 3.13): 40 of them and 51
+#: MiB idle make about 540 MiB, under docker-compose.yml's default ``mem_limit``. Raising
+#: the cap, or a pin bump that raises the 40, means doing that sum again.
 BODY_MAX = gateway_settings.count(
-    "GATEWAY_BODY_MAX", 1024 * 1024,
+    "GATEWAY_BODY_MAX", 256 * 1024,
     "It caps the bytes read of one request; at 0 every request would be refused.", low=1)
 
 #: The header a sandbox names itself in, and the one shape forwarded: each cloud
@@ -292,22 +297,25 @@ class BodyTooLarge(Exception):
     can answer 413 without having held the oversized part in memory."""
 
 
-async def read_body(request: Request, cap: int | None = None) -> bytes:
+async def read_body(request: Request, cap: int | None = None) -> bytearray:
     """The request body, or ``BodyTooLarge`` the moment it exceeds ``cap``.
 
     Streamed rather than `await request.body()`, because a Content-Length check alone
     trusts a header the sender controls: a chunked request carries none, and a lying
     one is caught only after the whole body has been buffered. Reading chunk by chunk
-    and stopping at the cap bounds the memory this process spends on a request to the
-    cap itself, whatever the headers said."""
+    and stopping at the cap bounds the memory this process spends on a request to about
+    the cap, whatever the headers said.
+
+    One growing buffer rather than a list of chunks: each chunk is an object of its own,
+    so a body sent a few bytes at a time would cost many times the cap while it is read,
+    and no worker thread limits how many bodies are being read."""
     cap = BODY_MAX if cap is None else cap
-    chunks, size = [], 0
+    body = bytearray()
     async for chunk in request.stream():
-        size += len(chunk)
-        if size > cap:
-            raise BodyTooLarge(size)
-        chunks.append(chunk)
-    return b"".join(chunks)
+        if len(body) + len(chunk) > cap:
+            raise BodyTooLarge(len(body) + len(chunk))
+        body += chunk
+    return body
 
 
 @app.post(MCP_PATH)
@@ -333,7 +341,7 @@ async def mcp(request: Request) -> Response:
     agent — which needs no rebinding trick to send whatever it likes here, and is
     exactly the party this surface exists to govern."""
     try:
-        message = json.loads(await read_body(request))
+        body = await read_body(request)
     except BodyTooLarge:
         # Refused before anything downstream sees it (see ``BODY_MAX``). 413 rather
         # than a JSON-RPC error: the message was never read, so there is no id to
@@ -341,12 +349,6 @@ async def mcp(request: Request) -> Response:
         return JSONResponse(
             {"error": f"request body exceeds {BODY_MAX} bytes and was not read"},
             status_code=413)
-    except (ValueError, RecursionError):
-        # Also a non-200, in either revision: an unparseable body is a transport
-        # failure rather than a protocol answer, and there is no id to reply under. A
-        # body nested too deep to parse is one: RecursionError is a RuntimeError, not a
-        # ValueError, and the depth that raises it is the interpreter's.
-        return JSONResponse(protocol.parse_error(), status_code=400)
     # The peer this listener observed, relayed to the control plane as the calling
     # SANDBOX — the same arrangement the egress proxy has on `/authorize`, and the same
     # trust: a gateway that reported its own address instead would make one shared
@@ -381,18 +383,28 @@ async def mcp(request: Request) -> Response:
     tasks = agent_modern.Tasks(
         poll, lambda task_id: execute.cancel_task(task_id, client))
 
-    # OFF THE EVENT LOOP. A tool call is blocking stdlib HTTP to the control plane and
-    # then to a server, and a server call crosses the internet through the egress proxy
-    # — which may itself be holding it for a human. Run inline, one slow call would
-    # stall every other request this process is serving, `/healthz` included, and the
-    # symptom would be an unhealthy gateway rather than a slow tool.
-    if agent_modern.selected(request.headers, message):
-        status, answer = await run_in_threadpool(
-            agent_modern.handle, request.headers, message, surface.listing(), run,
-            tasks)
-    else:
-        status, answer = 200, await run_in_threadpool(
-            protocol.handle, message, surface.listing(), run)
+    def respond() -> tuple[int, dict | None]:
+        try:
+            message = json.loads(body)
+        except (ValueError, RecursionError):
+            # A non-200, in either revision: an unparseable body is a transport failure
+            # rather than a protocol answer, and there is no id to reply under. A body
+            # nested too deep to parse is one: RecursionError is a RuntimeError, not a
+            # ValueError, and the depth that raises it is the interpreter's.
+            return 400, protocol.parse_error()
+        if agent_modern.selected(request.headers, message):
+            return agent_modern.handle(
+                request.headers, message, surface.listing(), run, tasks)
+        return 200, protocol.handle(message, surface.listing(), run)
+
+    # OFF THE EVENT LOOP, for two reasons. A tool call is blocking stdlib HTTP to the
+    # control plane and then to a server, and a server call crosses the internet through
+    # the egress proxy — which may itself be holding it for a human. Run inline, one slow
+    # call would stall every other request this process is serving, `/healthz` included,
+    # and the symptom would be an unhealthy gateway rather than a slow tool. And the
+    # parse is in there so that the worker threads bound how many parsed bodies exist at
+    # once (``BODY_MAX``): a request waiting for a worker holds only its bytes.
+    status, answer = await run_in_threadpool(respond)
     if answer is None:
         # A notification. Accepted with no body, which is what the transport asks for
         # and what keeps a client from waiting on a reply that is not coming.

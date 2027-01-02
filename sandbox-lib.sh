@@ -3170,9 +3170,12 @@ sc_git_identity() {
 # where the engine refuses nothing. Selection order:
 #   1. An explicit SANDBOX_DNS override, for locked-down / corporate / VPN networks
 #      where resolvers must be internal ones (and the public fallback would be
-#      blocked, or would leak internal hostnames). Entries are kept verbatim so an
-#      operator's list is never emptied into the public fallback; any entry that is
-#      not IPv4 draws a warning on stderr because init-firewall.sh never allows it.
+#      blocked, or would leak internal hostnames). The list is split on whitespace and
+#      each entry kept as given, so an operator's list is never emptied into the
+#      public fallback; a blank value counts as unset. Two kinds of entry draw a
+#      warning on stderr: one that is not IPv4, because init-firewall.sh never allows
+#      it, and a loopback one, because Docker dials a --dns address from the
+#      container's network namespace, where loopback is the sandbox itself.
 #   2. The host's real uplink resolvers. systemd-resolved keeps these in
 #      /run/systemd/resolve/resolv.conf; /etc/resolv.conf there is only the stub
 #      127.0.0.53 (loopback, useless in the container), so prefer the uplink file
@@ -3186,11 +3189,16 @@ sc_git_identity() {
 sc_upstream_dns() {
     local -x LC_ALL=C
     local resolv ns
-    if [[ -n "${SANDBOX_DNS:-}" ]]; then
-        SC_UPSTREAM_DNS="$SANDBOX_DNS"
-        for ns in $SC_UPSTREAM_DNS; do
+    local -a entries
+    # `-d ''` reads past newlines, so read always ends at end of input and returns 1.
+    read -r -d '' -a entries <<< "${SANDBOX_DNS:-}" || true
+    if [[ ${#entries[@]} -gt 0 ]]; then
+        SC_UPSTREAM_DNS="${entries[*]}"
+        for ns in "${entries[@]}"; do
             if [[ ! "$ns" =~ ^[0-9.]+$ ]]; then
                 echo "WARNING: SANDBOX_DNS entry '$ns' is not IPv4; the sandbox firewall never allows DNS to it." >&2
+            elif [[ "$ns" == 127.* ]]; then
+                echo "WARNING: SANDBOX_DNS entry '$ns' is loopback; inside the sandbox that is the sandbox itself, not the host's resolver." >&2
             fi
         done
     else
@@ -3210,9 +3218,10 @@ sc_upstream_dns() {
             [[ -n "${SC_UPSTREAM_DNS// }" ]] && break
         done
         [[ -z "${SC_UPSTREAM_DNS// }" ]] && SC_UPSTREAM_DNS="8.8.8.8 8.8.4.4"
+        read -r -a entries <<< "$SC_UPSTREAM_DNS"
     fi
     SC_DNS_ARGS=()
-    for ns in $SC_UPSTREAM_DNS; do SC_DNS_ARGS+=(--dns "$ns"); done
+    for ns in "${entries[@]}"; do SC_DNS_ARGS+=(--dns "$ns"); done
 }
 
 # ---------------------------------------------------------------------------

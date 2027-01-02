@@ -221,14 +221,13 @@ def create_rule(req: RuleCreateRequest, request: Request) -> JSONResponse:
             (pattern, action, time.time(), client_class)).lastrowid
         # Not "now {action}s": an allow under a wider block is still denied.
         landing, decisions = _landing_words(conn, pattern, client_class)
+        # Once written, this rule looks exactly like one approved at a card, so the
+        # record is the only thing that says where it came from. The NORMALIZED pattern,
+        # because that is what was stored and what decides.
+        store._audit("create", conn=conn, stage="policy", host=pattern, actor=actor,
+                     reason=f"{action} rule created; {pattern} "
+                            f"({policy._pattern_scope(pattern)}); {landing}")
         conn.commit()
-
-    # Once written, this rule looks exactly like one approved at a card, so the record
-    # is the only thing that says where it came from. The NORMALIZED pattern, because
-    # that is what was stored and what decides.
-    store._audit("create", stage="policy", host=pattern, actor=actor,
-                 reason=f"{action} rule created; {pattern} "
-                        f"({policy._pattern_scope(pattern)}); {landing}")
     return JSONResponse({"ok": True, "created": True, "already_present": False,
                          "id": rule_id, "pattern": pattern, "action": action,
                          "source": "operator", "client_class": client_class,
@@ -317,14 +316,13 @@ def edit_rule(rule_id: int, req: RuleEditRequest, request: Request) -> JSONRespo
         # As in ``create_rule``. After the UPDATE, which took the write lock, so no
         # other writer comes between this read and the commit.
         landing, decisions = _landing_words(conn, pattern, row["client_class"])
+        # ONE row carrying both states. ``host`` is the NEW pattern, since that decides
+        # from now on, and the reason says what it replaced and where its hosts land.
+        store._audit("edit", conn=conn, stage="policy", host=pattern, actor=actor,
+                     reason=f"rule edited; {row['pattern']} ({row['action']}) is "
+                            f"now {pattern} ({action}, {policy._pattern_scope(pattern)}); "
+                            f"{landing}")
         conn.commit()
-
-    # ONE row carrying both states. ``host`` is the NEW pattern, since that decides
-    # from now on, and the reason says what it replaced and where its hosts land.
-    store._audit("edit", stage="policy", host=pattern, actor=actor,
-                 reason=f"rule edited; {row['pattern']} ({row['action']}) is "
-                        f"now {pattern} ({action}, {policy._pattern_scope(pattern)}); "
-                        f"{landing}")
     return JSONResponse({"ok": True, "changed": True, "id": rule_id,
                          "pattern": pattern, "action": action,
                          "client_class": row["client_class"],
@@ -376,10 +374,9 @@ def revoke_rule(rule_id: int, req: RuleRevokeRequest,
         # class is named too, since a revoke touches ONE population and two classes can
         # each have a `.github.com` allow.
         landing, _ = _landing_words(conn, row["pattern"], row["client_class"])
+        store._audit("revoke", conn=conn, stage="policy", host=row["pattern"],
+                     actor=actor, reason=f"{row['action']} rule revoked; {landing}")
         conn.commit()
-
-    store._audit("revoke", stage="policy", host=row["pattern"], actor=actor,
-                 reason=f"{row['action']} rule revoked; {landing}")
     return JSONResponse({"ok": True, "pattern": row["pattern"],
                          "action": row["action"],
                          "client_class": row["client_class"]})
@@ -450,18 +447,18 @@ def revoke_lease(lease_id: int, request: Request) -> JSONResponse:
         # decides it. A lease names one host, so it is asked about as a host, never
         # read as a pattern.
         decision = policy._decide_in(conn, row["host"], row["client_class"])
+        was_live = row["expires_at"] > now
+        store._audit(
+            "revoke", conn=conn, stage="policy", host=row["host"], actor=actor,
+            approval_id=row["approval_id"],
+            reason=(f"lease revoked with "
+                    f"{policy._short_duration(row['expires_at'] - now)} left; for client "
+                    f"class {row['client_class']}, {row['host']}: {decision[1]}"
+                    if was_live else
+                    f"expired lease removed; it had already stopped deciding "
+                    f"requests for {row['host']} from client class "
+                    f"{row['client_class']}"))
         conn.commit()
-    was_live = row["expires_at"] > now
-    store._audit(
-        "revoke", stage="policy", host=row["host"], actor=actor,
-        approval_id=row["approval_id"],
-        reason=(f"lease revoked with "
-                f"{policy._short_duration(row['expires_at'] - now)} left; for client "
-                f"class {row['client_class']}, {row['host']}: {decision[1]}"
-                if was_live else
-                f"expired lease removed; it had already stopped deciding "
-                f"requests for {row['host']} from client class "
-                f"{row['client_class']}"))
     return JSONResponse({"ok": True, "host": row["host"],
                          "client_class": row["client_class"],
                          "was_live": was_live})

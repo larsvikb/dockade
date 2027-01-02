@@ -26,6 +26,9 @@ lives rather than restating it.
 - **An audit word** (the first argument to `store._audit`): add it to `audit.KINDS`,
   which the filters and the UI share; `test_every_word_the_control_plane_writes_is_filterable`
   fails otherwise.
+- **A write that changes state:** its audit row goes in on the same connection, before
+  the commit (`store._audit`'s `conn=`) — see "A change and its audit row are one
+  transaction" in `control-plane/DESIGN.md`. A case in `AuditedTransactionTests` holds it.
 - **A store write of caller text,** or caller text held in memory and served: through
   `store._audit` or `store._escaped`, or refused before it — see "A lone surrogate is
   refused where it is decided on" in `control-plane/DESIGN.md`.

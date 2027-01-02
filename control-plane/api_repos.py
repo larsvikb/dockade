@@ -127,12 +127,11 @@ def create_repo_rule(req: RepoRuleCreateRequest, request: Request) -> JSONRespon
             "VALUES (?,?, 'operator', ?, ?)",
             (pattern, action, time.time(), client_class)).lastrowid
         landing, decisions = _landing_words(conn, pattern, client_class)
+        store._audit("create", conn=conn, stage="git-policy", host=policy.REPO_HOST,
+                     repo=pattern, actor=actor,
+                     reason=f"{action} repo rule created; {pattern} "
+                            f"({policy._repo_scope(pattern)}); {landing}")
         conn.commit()
-
-    store._audit("create", stage="git-policy", host=policy.REPO_HOST, repo=pattern,
-                 actor=actor,
-                 reason=f"{action} repo rule created; {pattern} "
-                        f"({policy._repo_scope(pattern)}); {landing}")
     return JSONResponse({"ok": True, "created": True, "already_present": False,
                          "id": rule_id, "pattern": pattern, "action": action,
                          "source": "operator", "client_class": client_class,
@@ -165,10 +164,10 @@ def revoke_repo_rule(rule_id: int, request: Request) -> JSONResponse:
                                 status_code=404)
         conn.execute("DELETE FROM repo_rules WHERE id=?", (rule_id,))
         landing, _ = _landing_words(conn, row["pattern"], row["client_class"])
+        store._audit("revoke", conn=conn, stage="git-policy", host=policy.REPO_HOST,
+                     repo=row["pattern"], actor=actor,
+                     reason=f"{row['action']} repo rule revoked; {landing}")
         conn.commit()
-    store._audit("revoke", stage="git-policy", host=policy.REPO_HOST,
-                 repo=row["pattern"], actor=actor,
-                 reason=f"{row['action']} repo rule revoked; {landing}")
     return JSONResponse({"ok": True, "pattern": row["pattern"],
                          "action": row["action"], "client_class": row["client_class"]})
 
@@ -207,17 +206,17 @@ def revoke_repo_lease(lease_id: int, request: Request) -> JSONResponse:
                                 status_code=404)
         conn.execute("DELETE FROM repo_leases WHERE id=?", (lease_id,))
         decision = policy._repo_ruling_in(conn, row["repo"], row["client_class"])
+        was_live = row["expires_at"] > now
+        store._audit(
+            "revoke", conn=conn, stage="git-policy", host=policy.REPO_HOST,
+            repo=row["repo"], actor=actor, approval_id=row["approval_id"],
+            reason=(f"repo lease revoked with "
+                    f"{policy._short_duration(row['expires_at'] - now)} left; for client "
+                    f"class {row['client_class']}, {row['repo']}: {decision[1]}"
+                    if was_live else
+                    f"expired repo lease removed; it had already stopped deciding fetches "
+                    f"of {row['repo']} for client class {row['client_class']}"))
         conn.commit()
-    was_live = row["expires_at"] > now
-    store._audit(
-        "revoke", stage="git-policy", host=policy.REPO_HOST, repo=row["repo"],
-        actor=actor, approval_id=row["approval_id"],
-        reason=(f"repo lease revoked with "
-                f"{policy._short_duration(row['expires_at'] - now)} left; for client "
-                f"class {row['client_class']}, {row['repo']}: {decision[1]}"
-                if was_live else
-                f"expired repo lease removed; it had already stopped deciding fetches "
-                f"of {row['repo']} for client class {row['client_class']}"))
     return JSONResponse({"ok": True, "repo": row["repo"],
                          "client_class": row["client_class"], "was_live": was_live})
 
@@ -254,13 +253,12 @@ def create_push_rule(req: PushRuleCreateRequest, request: Request) -> JSONRespon
             rule_id = conn.execute(
                 "INSERT INTO push_rules(repo, client_class, created_at) VALUES (?,?,?)",
                 (repo, client_class, time.time())).lastrowid
+            store._audit("create", conn=conn, stage="git-policy", host=policy.REPO_HOST,
+                         repo=repo, actor=actor,
+                         reason=f"push rule {rule_id} created; for client class "
+                                f"{client_class}, a push that creates a task branch of "
+                                f"{repo} needs no card")
         conn.commit()
-    if created:
-        store._audit("create", stage="git-policy", host=policy.REPO_HOST, repo=repo,
-                     actor=actor,
-                     reason=f"push rule {rule_id} created; for client class "
-                            f"{client_class}, a push that creates a task branch of {repo} "
-                            f"needs no card")
     return JSONResponse({"ok": True, "created": created, "already_present": not created,
                          "id": rule_id, "repo": repo, "client_class": client_class},
                         status_code=201 if created else 200)
@@ -276,15 +274,16 @@ def revoke_push_rule(rule_id: int, request: Request) -> JSONResponse:
         with store._connect() as conn:
             gone = conn.execute("DELETE FROM push_rules WHERE id=? "
                                 "RETURNING repo, client_class", (rule_id,)).fetchall()
+            for row in gone:
+                store._audit("revoke", conn=conn, stage="git-policy",
+                             host=policy.REPO_HOST, repo=row["repo"], actor=actor,
+                             reason=f"push rule {rule_id} revoked; for client class "
+                                    f"{row['client_class']}, a push that creates a task "
+                                    f"branch of {row['repo']} is held for approval")
             conn.commit()
     if not gone:
         return JSONResponse({"ok": False, "detail": "unknown push rule"},
                             status_code=404)
     [row] = gone
-    store._audit("revoke", stage="git-policy", host=policy.REPO_HOST, repo=row["repo"],
-                 actor=actor,
-                 reason=f"push rule {rule_id} revoked; for client class "
-                        f"{row['client_class']}, a push that creates a task branch of "
-                        f"{row['repo']} is held for approval")
     return JSONResponse({"ok": True, "repo": row["repo"],
                          "client_class": row["client_class"]})

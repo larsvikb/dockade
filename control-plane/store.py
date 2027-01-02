@@ -1584,26 +1584,44 @@ def _printable(value: object) -> str:
                             text)
 
 
-def _audit(kind: str, **fields) -> None:
+def _audit(kind: str, *, conn: sqlite3.Connection | None = None, **fields) -> None:
+    """Write one audit row, and mirror it to the live feed.
+
+    With ``conn`` the row goes in on the caller's open transaction and commits, or
+    rolls back, with it: a change to policy, a card or a tool ask records itself this
+    way, before its commit, so neither stands without the other. Some such calls can
+    find nothing changed, and their row is owed all the same: a joined tool ask, a
+    waiter released from a blocking card already decided, and a refusal of a claim on
+    an ask that had closed (``holds._mark_refused``).
+
+    Without ``conn`` the row is a transaction of its own, for a decision, a refusal or a
+    report that changes nothing. Never inside an open write transaction: it would wait
+    on that transaction's own lock and raise.
+
+    The feed's line is printed here, so one can show for a change that then rolls back;
+    the table is the record."""
     # String fields are escaped, so the row can always be written, then capped at
     # DRAIN_MAX_FIELD. The ingest path does both too.
     def cap(v):
         return _escaped(v)[:DRAIN_MAX_FIELD] if isinstance(v, str) else v
-    with _connect() as conn:
-        conn.execute(
-            "INSERT INTO audit(ts, kind, stage, host, port, proto, client, "
-            "client_class, actor, method, url, reason, server, tool, approval_id, "
-            "status, repo, result_bytes, result_sha256) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (time.time(), kind, cap(fields.get("stage")), cap(fields.get("host")),
-             fields.get("port"), cap(fields.get("proto")), cap(fields.get("client")),
-             cap(fields.get("client_class")), cap(fields.get("actor")),
-             cap(fields.get("method")), cap(fields.get("url")), cap(fields.get("reason")),
-             cap(fields.get("server")), cap(fields.get("tool")),
-             cap(fields.get("approval_id")), cap(fields.get("status")),
-             cap(fields.get("repo")), fields.get("result_bytes"),
-             cap(fields.get("result_sha256"))))
-        conn.commit()
+    insert = ("INSERT INTO audit(ts, kind, stage, host, port, proto, client, "
+              "client_class, actor, method, url, reason, server, tool, approval_id, "
+              "status, repo, result_bytes, result_sha256) "
+              "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    row = (time.time(), kind, cap(fields.get("stage")), cap(fields.get("host")),
+           fields.get("port"), cap(fields.get("proto")), cap(fields.get("client")),
+           cap(fields.get("client_class")), cap(fields.get("actor")),
+           cap(fields.get("method")), cap(fields.get("url")), cap(fields.get("reason")),
+           cap(fields.get("server")), cap(fields.get("tool")),
+           cap(fields.get("approval_id")), cap(fields.get("status")),
+           cap(fields.get("repo")), fields.get("result_bytes"),
+           cap(fields.get("result_sha256")))
+    if conn is not None:
+        conn.execute(insert, row)
+    else:
+        with _connect() as own:
+            own.execute(insert, row)
+            own.commit()
     # Mirror every row to stdout, so `make logs-cp` is a live feed; the table stays
     # the record. One greppable line: empty fields omitted, reason after ' :: ', and
     # the tool columns included so a grep for one approval id finds all its rows.

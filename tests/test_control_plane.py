@@ -1789,6 +1789,15 @@ class ToolAskLifecycleTests(_ToolAskTestCase):
         self.assertIn("no decision within the tool hold window", row["reason"])
         self.assertIn("will not run", row["reason"])
 
+    def test_every_ask_that_lapsed_is_counted(self):
+        for client in ("172.30.0.7", "172.30.0.8"):
+            self._ask(client=client)
+        # Past due only now: raising an ask retires the lapsed ones itself.
+        with cp.store._connect() as conn:
+            conn.execute("UPDATE tool_approvals SET deadline=0")
+            conn.commit()
+        self.assertEqual(cp.holds._expire_tool_asks(), 2)
+
     def test_a_grant_nobody_redeemed_leaves_a_deny_row_that_says_so(self):
         # The other window, and the one with more to record: a human clicked allow
         # and the agent never came back. Distinct wording, so the record can tell a
@@ -2395,7 +2404,7 @@ class OrphanedHoldSweepTests(_ToolAskTestCase):
                     injected.append(args[0])
                 return self._conn.execute(*args)
 
-        # The first connection is the sweep's; those after it are ``_audit``'s.
+        # The first connection is the sweep's, its audit rows' included.
         opened = []
 
         def first_is_raced():

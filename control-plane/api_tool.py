@@ -204,8 +204,30 @@ def tool_authorize(req: ToolCallRequest) -> dict:
     # ask from the same client and sandbox joins the pending one rather than raising a
     # second card, so a retrying agent cannot fill the queue with copies of one question.
     run_first, inert = _runs_first(server, tool)
+
+    def registered(conn, ask):
+        # `hold`, not a new word: the vocabulary (audit.KINDS) is shared with the audit
+        # filters and the page's <option> list, with no compiler between them. The
+        # reason line says what differs: nothing is blocked. It carries the policy
+        # reason as the allow and deny rows do, which names a pin the call met but that
+        # did not answer. It names the sandbox by the prefix the card shows, never the
+        # whole id. A new ask that runs first says so here, before its call is made:
+        # this row precedes the outcome line that held the result and the row that
+        # raised the card.
+        why = (f"{tool} on {server}: {reason}; registered as tool ask {ask.approval_id}"
+               + (f" from sandbox {sandbox[:policy.SANDBOX_PREFIX]}" if sandbox else "")
+               + (" (joined an identical ask already pending)" if ask.joined else "")
+               + (f"; {inert}" if inert else "")
+               + (" — the call runs first: the gateway makes it now and holds its "
+                  "result for the card, which appears once the result is reported, and "
+                  "releases it to the agent only on approval" if ask.runs_now else
+                  " — nothing is blocked; the agent resumes with its resume token"))
+        store._audit("hold", conn=conn, stage="tool-call", client=req.client,
+                     client_class=client_class, server=server or None, tool=tool or None,
+                     approval_id=ask.approval_id, reason=why)
+
     ask = holds._register_tool_ask(server, tool, req.args, req.client, digest, sandbox,
-                                   run_first)
+                                   run_first, registered)
     if ask.refused is not None:
         # Over a cap, or too large to show a human in full: a deny, audited as one.
         # ``holds._refuse_tool`` has already counted a cap refusal for the saturation
@@ -219,29 +241,10 @@ def tool_authorize(req: ToolCallRequest) -> dict:
             answer["cap"] = ask.cap
         return answer
 
-    # `hold`, not a new word: the vocabulary (audit.KINDS) is shared with the audit
-    # filters and the page's <option> list, with no compiler between them. The reason
-    # line says what differs: nothing is blocked. It carries the policy reason as the
-    # allow and deny rows do, which names a pin the call met but that did not answer.
-    # It names the sandbox by the prefix the card shows, never the whole id.
-    # A new ask that runs first says so here, before its call is made: this row
-    # precedes the outcome line that held the result and the row that raised the card.
-    runs_now = ask.run_first and not ask.joined
-    why = (f"{tool} on {server}: {reason}; registered as tool ask {ask.approval_id}"
-           + (f" from sandbox {sandbox[:policy.SANDBOX_PREFIX]}" if sandbox else "")
-           + (" (joined an identical ask already pending)" if ask.joined else "")
-           + (f"; {inert}" if inert else "")
-           + (" — the call runs first: the gateway makes it now and holds its result "
-              "for the card, which appears once the result is reported, and releases "
-              "it to the agent only on approval" if runs_now else
-              " — nothing is blocked; the agent resumes with its resume token"))
-    store._audit("hold", stage="tool-call", client=req.client,
-                 client_class=client_class, server=server or None, tool=tool or None,
-                 approval_id=ask.approval_id, reason=why)
-    if runs_now:
+    if ask.runs_now:
         # The gateway writes how the call it makes now ended, as for an allow.
         ingest._expect_line(ingest.TOOL_STREAM.name)
-    return {"decision": "run_first" if runs_now else "ask", "reason": reason,
+    return {"decision": "run_first" if ask.runs_now else "ask", "reason": reason,
             "resume_token": ask.resume_token,
             # Whether the ask's call ran first, on a join too, so the gateway never
             # tells a joined agent that nothing has run.
@@ -420,22 +423,24 @@ def tool_claim(resume_token: str, req: ToolAskRequest) -> JSONResponse:
         if ask["status"] in ("pending", "preparing"):
             return _not_claimable(approval_id, ask)
 
+    def released(conn, claimed):
+        # An ALLOW here, when capability is released, as well as the resolve row when a
+        # human decided. The gap between the two rows is an approved call that never
+        # ran, which a record with only the first could not show.
+        store._audit("allow", conn=conn, stage="tool-resume", client=claimed["client"],
+                     client_class=client_class, server=claimed["server"],
+                     tool=claimed["tool"], approval_id=approval_id,
+                     reason=f"approved tool ask {approval_id} claimed for execution; "
+                            f"{claimed['tool']} on {claimed['server']} — single-use, "
+                            f"this claim is the only one that can run it")
+
     # The claim is one conditional UPDATE (`status='allowed' AND claimed_at IS NULL`),
     # so exactly one resumption performs the side effect. Reading the status first
     # would let two concurrent resumptions both read 'allowed' and both proceed.
-    claimed = holds._claim_tool_ask(approval_id)
+    claimed = holds._claim_tool_ask(approval_id, released)
     if claimed is None:
         return _not_claimable(approval_id, holds._get_tool_ask(approval_id) or ask)
 
-    # An ALLOW here, when capability is released, as well as the resolve row when a
-    # human decided. The gap between the two rows is an approved call that never ran,
-    # which a record with only the first could not show.
-    store._audit("allow", stage="tool-resume", client=claimed["client"],
-                 client_class=client_class, server=claimed["server"],
-                 tool=claimed["tool"], approval_id=approval_id,
-                 reason=f"approved tool ask {approval_id} claimed for execution; "
-                        f"{claimed['tool']} on {claimed['server']} — single-use, this "
-                        f"claim is the only one that can run it")
     # The call this releases ends in an outcome line, as an allowed one does; a held
     # result's release writes one too.
     ingest._expect_line(ingest.TOOL_STREAM.name)
@@ -468,14 +473,22 @@ def _refused_by_policy(ask: dict, client_class: str, why: str) -> JSONResponse:
     audited = dict(client=ask["client"], client_class=client_class,
                    server=ask["server"], tool=ask["tool"], approval_id=approval_id)
     run_first = _ask_is_run_first(ask)
+
+    def retired(conn, _ask):
+        store._audit("deny", conn=conn, stage="tool-resume", **audited,
+                     reason=f"pending tool ask {approval_id} retired unanswered: "
+                            f"{why} — "
+                            + ("the result of the call it ran first will not be "
+                               "released" if run_first else
+                               "its call will not run under it"))
+
+    def kept(conn, _ask):
+        store._audit("deny", conn=conn, stage="tool-resume", **audited,
+                     reason=f"approved tool ask {approval_id} not released: {why} — "
+                            f"the approval stands, the server's state does not")
+
     if ask["status"] in ("pending", "preparing"):
-        if holds._retire_tool_ask(approval_id):
-            store._audit("deny", stage="tool-resume", **audited,
-                         reason=f"pending tool ask {approval_id} retired unanswered: "
-                                f"{why} — "
-                                + ("the result of the call it ran first will not be "
-                                   "released" if run_first else
-                                   "its call will not run under it"))
+        if holds._retire_tool_ask(approval_id, retired):
             return JSONResponse(
                 {"ok": False,
                  "detail": f"not releasable ({why}); the human is no longer asked",
@@ -490,10 +503,7 @@ def _refused_by_policy(ask: dict, client_class: str, why: str) -> JSONResponse:
             return _not_claimable(approval_id, ask)
     # For the operator's card, which would otherwise wait on a call its agent has just
     # been told will not run.
-    holds._mark_refused(approval_id)
-    store._audit("deny", stage="tool-resume", **audited,
-                 reason=f"approved tool ask {approval_id} not released: {why} — "
-                        f"the approval stands, the server's state does not")
+    holds._mark_refused(approval_id, kept)
     return JSONResponse(
         {"ok": False, "detail": f"not releasable ({why})", "status": "allowed",
          "lapsed": False, "spent": False, "terminal": True, "by_policy": True,
@@ -540,7 +550,28 @@ def tool_withdraw(resume_token: str, req: ToolAskRequest) -> JSONResponse:
     if isinstance(ask, JSONResponse):
         return ask
     approval_id = ask["id"]
-    retired = holds._withdraw_tool_ask(approval_id)
+
+    def withdrawn(conn, retired):
+        # Its own word rather than `revoke`, which takes back a standing rule: this is
+        # the agent taking back its own question. Worded from ``retired``, never from
+        # ``ask``: an approval or a held result may have landed since ``_own_ask`` read
+        # that.
+        when = ("after approval, before it was claimed"
+                if retired["status"] == "allowed" else f"while {retired['status']}")
+        store._audit("withdraw", conn=conn, stage="tool-withdraw",
+                     client=retired["client"],
+                     client_class=policy._client_class(retired["client"]),
+                     server=retired["server"], tool=retired["tool"],
+                     approval_id=approval_id, result_bytes=retired["result_bytes"],
+                     result_sha256=retired["result_sha256"],
+                     reason=f"tool ask {approval_id} withdrawn by the agent {when}; "
+                            + (f"the result of the call to {retired['tool']} on "
+                               f"{retired['server']} it ran first will not be released"
+                               if _ask_is_run_first(retired) else
+                               f"{retired['tool']} on {retired['server']} will not run "
+                               f"under it"))
+
+    retired = holds._withdraw_tool_ask(approval_id, withdrawn)
     if retired is None:
         current = holds._get_tool_ask(approval_id) or ask
         spent = current["status"] == "allowed" and current["claimed_at"] is not None
@@ -552,27 +583,11 @@ def tool_withdraw(resume_token: str, req: ToolAskRequest) -> JSONResponse:
              "spent": spent, "terminal": True,
              "run_first": _ask_is_run_first(current)},
             status_code=409)
-    # Its own word rather than `revoke`, which takes back a standing rule: this is the
-    # agent taking back its own question. Worded from ``retired``, never from ``ask``:
-    # an approval or a held result may have landed since ``_own_ask`` read that.
-    run_first = _ask_is_run_first(retired)
-    when = ("after approval, before it was claimed" if retired["status"] == "allowed"
-            else f"while {retired['status']}")
-    store._audit("withdraw", stage="tool-withdraw", client=retired["client"],
-                 client_class=policy._client_class(retired["client"]),
-                 server=retired["server"], tool=retired["tool"],
-                 approval_id=approval_id, result_bytes=retired["result_bytes"],
-                 result_sha256=retired["result_sha256"],
-                 reason=f"tool ask {approval_id} withdrawn by the agent {when}; "
-                        + (f"the result of the call to {retired['tool']} on "
-                           f"{retired['server']} it ran first will not be released"
-                           if run_first else
-                           f"{retired['tool']} on {retired['server']} will not run "
-                           f"under it"))
     # ``was`` is the status the audit row above words, so the agent and the operator
     # are told the same thing: whether a human had already approved what was dropped.
     return JSONResponse({"ok": True, "status": "withdrawn", "was": retired["status"],
-                         "spent": False, "terminal": True, "run_first": run_first})
+                         "spent": False, "terminal": True,
+                         "run_first": _ask_is_run_first(retired)})
 
 
 @router.post("/tool/asks/{resume_token}/result")
@@ -628,12 +643,13 @@ def tool_result(resume_token: str, req: ToolResultRequest) -> JSONResponse:
     else:
         refusal = None
     if refusal is not None:
-        retired = holds._retire_tool_ask(approval_id)
-        if retired:
-            store._audit("deny", stage="tool-held", **audited,
+        def no_card(conn, _ask):
+            store._audit("deny", conn=conn, stage="tool-held", **audited,
                          reason=f"tool ask {approval_id} retired with no card for its "
                                 f"call to {ask['tool']} on {ask['server']}, set to run "
                                 f"first: {refusal}; nothing will be released")
+
+        retired = holds._retire_tool_ask(approval_id, no_card)
         return JSONResponse(
             {"ok": False, "detail": f"no card raised: {refusal}", "retired": retired},
             status_code=409)
@@ -641,8 +657,18 @@ def tool_result(resume_token: str, req: ToolResultRequest) -> JSONResponse:
     view = getattr(req, "view", None)
     view = store._escaped(view if isinstance(view, str) else "")
     cut = bool(getattr(req, "cut", False)) or len(view) > holds.TOOL_VIEW_MAX
+
+    def raised(conn, _ask):
+        store._audit("hold", conn=conn, stage="tool-held", **audited, result_bytes=size,
+                     result_sha256=sha256,
+                     reason=f"tool ask {approval_id} raised its card: its call to "
+                            f"{ask['tool']} on {ask['server']} ran first, and the "
+                            f"gateway holds its {size}-byte result until a human "
+                            f"answers — Allow releases it to the agent, Deny discards "
+                            f"it")
+
     if not holds._held_result(approval_id, view[:holds.TOOL_VIEW_MAX], cut, size,
-                              sha256):
+                              sha256, raised):
         # Closed or expired between the read and the write.
         current = holds._get_tool_ask(approval_id) or ask
         store._audit("deny", stage="tool-held", **audited,
@@ -651,10 +677,4 @@ def tool_result(resume_token: str, req: ToolResultRequest) -> JSONResponse:
         return JSONResponse(
             {"ok": False, "detail": f"not waiting for a result ({current['status']})",
              "status": current["status"]}, status_code=409)
-    store._audit("hold", stage="tool-held", **audited, result_bytes=size,
-                 result_sha256=sha256,
-                 reason=f"tool ask {approval_id} raised its card: its call to "
-                        f"{ask['tool']} on {ask['server']} ran first, and the gateway "
-                        f"holds its {size}-byte result until a human answers — Allow "
-                        f"releases it to the agent, Deny discards it")
     return JSONResponse({"ok": True, "status": "pending"})

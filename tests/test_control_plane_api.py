@@ -949,12 +949,13 @@ class AbandonedEgressCardTests(_HoldAuditCase):
             {**self.request, "host": "held.example", "client_class": CLASS,
              "actor": None, "approval_id": row["id"], "reason": ABANDONED}])
 
-    def test_a_failed_hold_audit_retires_the_card(self):
-        # Another client's card, still waited on, is not this failure's to retire.
+    def test_a_failed_hold_audit_leaves_no_card(self):
+        # Another client's card, still waited on, is not this failure's to touch.
         _hold("other.example", "other")
         with _hold_audit_fails():
             self._fail()
-        self._assert_retired()
+        self.assertEqual(self._card_rows(), [])
+        self.assertEqual(self._denies(), [])
         self.assertEqual([c["id"] for c in cp.holds._list_pending()], ["other"])
         for registry in (cp.holds._PENDING_EVENTS, cp.holds._PENDING_WAITERS,
                          cp.holds._PENDING_CLIENT, cp.holds._PENDING_DEADLINE):
@@ -1042,6 +1043,7 @@ class LeaseAuditApprovalIdTests(_HoldAuditCase):
         self.assertEqual(self._found(card),
                          [("allow", "leased.example", card, "allowed by lease")] * 2
                          + [("allow", "leased.example", card, "human approval (lease"),
+                            ("create", "leased.example", card, "lease created from"),
                             ("hold", "leased.example", card, "held for approval")])
 
     def test_a_rule_allow_for_a_leased_host_names_no_card(self):
@@ -1049,17 +1051,20 @@ class LeaseAuditApprovalIdTests(_HoldAuditCase):
         self._leased("leased.example")
         _set_rules([("leased.example", "allow")])
         cp.api_authorize.authorize(_auth_req("leased.example"))
-        self.assertEqual(self._rows("leased.example"), [("allow", None)])
+        self.assertEqual(self._rows("leased.example"),
+                         [("create", self.CARD), ("allow", None)])
 
     def test_revoking_a_live_lease_names_its_card(self):
         lease_id = self._leased("leased.example")
         cp.api_authorize.authorize(_auth_req("leased.example"))
         cp.api_egress.revoke_lease(lease_id, _FakeRequest())
         self.assertEqual(self._rows("leased.example"),
-                         [("allow", self.CARD), ("revoke", self.CARD)])
+                         [("create", self.CARD), ("allow", self.CARD),
+                          ("revoke", self.CARD)])
         self.assertEqual(
             self._found(),
             [("allow", "leased.example", self.CARD, "allowed by lease"),
+             ("create", "leased.example", self.CARD, "lease created from"),
              ("revoke", "leased.example", self.CARD, "lease revoked with")])
 
     def test_removing_an_expired_lease_names_its_card(self):
@@ -5130,8 +5135,8 @@ class ResolveToolAskTests(_CPTestCase):
 
     def test_a_decision_writes_its_own_audit_row(self):
         # The asymmetry worth asserting: on the egress path the released waiter writes
-        # the audit line as it returns, so `resolve` records nothing itself. Here there
-        # is no waiter, so without this a human would grant capability with nothing in
+        # the answer's audit line as it returns, so `resolve` does not. Here there is no
+        # waiter, so without this a human would grant capability with nothing in
         # the trail.
         with mock.patch.object(cp.store, "_audit") as audited:
             _resolve(self._ask(), "allow")
@@ -6024,8 +6029,7 @@ class McpServerStaleEditTests(_CPTestCase):
                     revoked.append(other.execute("DELETE FROM mcp_servers").rowcount)
 
         def connect():
-            # The handler's own connection alone: the audit's, opened after it, commits
-            # too, and a revoke there would come too late to test the handler.
+            # The handler's own connection alone, which its audit row shares.
             opened.append(real_connect())
             return (RevokedAtTheCommit(opened[0], "no statement", "", (), [])
                     if len(opened) == 1 else opened[-1])
@@ -9945,11 +9949,11 @@ class ToolClaimTests(_ToolBridgeTestCase):
         ask, _ = self._denies("server disabled")
         retire = cp.holds._retire_tool_ask
 
-        def approved_first(approval_id):
+        def approved_first(approval_id, record):
             self.assertEqual(_resolve(approval_id, "allow").status_code, 200)
             # Policy relents too, so only the deny already read can still refuse.
             _enable()
-            return retire(approval_id)
+            return retire(approval_id, record)
 
         with mock.patch.object(cp.holds, "_retire_tool_ask",
                                side_effect=approved_first):
@@ -9966,9 +9970,9 @@ class ToolClaimTests(_ToolBridgeTestCase):
         ask, _ = self._denies("server disabled")
         retire = cp.holds._retire_tool_ask
 
-        def denied_first(approval_id):
+        def denied_first(approval_id, record):
             self.assertEqual(_resolve(approval_id, "deny").status_code, 200)
-            return retire(approval_id)
+            return retire(approval_id, record)
 
         with mock.patch.object(cp.holds, "_retire_tool_ask",
                                side_effect=denied_first), \
@@ -15717,9 +15721,13 @@ class HeldResultReportTests(_RunFirstCase):
         with mock.patch.object(cp.holds, "_held_result", return_value=False):
             response = _report(self.token)
         self.assertEqual(response.status_code, 409)
-        self.assertFalse(cp.holds._held_result(self.ask + "x", "v", False, 1, _HELD_SHA))
+        record = mock.Mock()
+        self.assertFalse(
+            cp.holds._held_result(self.ask + "x", "v", False, 1, _HELD_SHA, record))
         cp.holds._withdraw_tool_ask(self.ask)
-        self.assertFalse(cp.holds._held_result(self.ask, "v", False, 1, _HELD_SHA))
+        self.assertFalse(
+            cp.holds._held_result(self.ask, "v", False, 1, _HELD_SHA, record))
+        record.assert_not_called()
         self.assertIsNone(_ask_row(self.ask)["result_sha256"])
 
     def test_a_report_past_the_bound_changes_nothing(self):
@@ -15727,7 +15735,10 @@ class HeldResultReportTests(_RunFirstCase):
             conn.execute("UPDATE tool_approvals SET ts=? WHERE id=?",
                          (time.time() - cp.holds.TOOL_PREPARE_TIMEOUT - 3600, self.ask))
             conn.commit()
-        self.assertFalse(cp.holds._held_result(self.ask, "v", False, 1, _HELD_SHA))
+        record = mock.Mock()
+        self.assertFalse(
+            cp.holds._held_result(self.ask, "v", False, 1, _HELD_SHA, record))
+        record.assert_not_called()
 
 
 class HeldResultLifecycleTests(_RunFirstCase):
@@ -15746,6 +15757,20 @@ class HeldResultLifecycleTests(_RunFirstCase):
             leaked = conn.execute("SELECT COUNT(*) FROM audit WHERE reason LIKE ?",
                                   ("%From: acme%",)).fetchone()[0]
         self.assertEqual(leaked, 0)
+
+    def test_an_ask_retired_by_policy_says_what_becomes_of_its_call(self):
+        _tool_rule("create_pull_request", "ask")
+        plain = _ask_id(_tool_call(tool="create_pull_request", args={"title": "x"}))
+        _disable()
+        for ask, says in (
+                (self.ask, "the result of the call it ran first will not be released"),
+                (plain, "its call will not run under it")):
+            self.assertEqual(_claim(ask).status_code, 409)
+            with cp.store._connect() as conn:
+                [(reason,)] = conn.execute(
+                    "SELECT reason FROM audit WHERE approval_id=? "
+                    "AND stage='tool-resume'", (ask,)).fetchall()
+            self.assertTrue(reason.endswith(f" — {says}"), reason)
 
     def test_the_claim_returns_the_hash_and_the_marker(self):
         _resolve(self.ask, "allow")
@@ -16152,12 +16177,16 @@ class RepoHoldTests(_RepoHoldCase):
                 self.assertEqual((results[0].decision, results[0].refusal),
                                  (decision, refusal))
                 self.assertIn(scope, results[0].reason)
+                # The click's own row, for an answer that outlives this fetch.
+                granted = ([] if action == "deny_once"
+                           else [("create", "git-policy", card["id"])])
                 rows = self._audit()
                 self.assertEqual([(r["kind"], r["stage"], r["approval_id"])
                                   for r in rows],
-                                 [("hold", "git-advertise", card["id"]),
+                                 [("hold", "git-advertise", card["id"]), *granted,
                                   (decision, "git-advertise", card["id"])])
-                self.assertEqual(rows[1]["actor"], cp.provenance._actor(_FakeRequest()))
+                self.assertEqual(rows[-1]["actor"],
+                                 cp.provenance._actor(_FakeRequest()))
                 self.assertEqual(_repo_cards(), [])
 
     def test_the_waiter_that_wins_the_expiry_closes_the_card_to_joiners(self):
@@ -16195,6 +16224,18 @@ class RepoHoldTests(_RepoHoldCase):
                 self.assertEqual((row["status"], row["ts"], row["resolved_at"]),
                                  ("expired", opened, opened + passed + step))
 
+    def test_a_waiter_that_loses_the_expiry_is_unanswered_too(self):
+        # The joiner runs out first and expires the card; the other reads it expired,
+        # which is no human's rejection.
+        joined = []
+        with _clocked_holds(lambda: joined.append(self._fetch())):
+            answers = [self._fetch(), *joined]
+        self.assertEqual([(a.decision, a.refusal) for a in answers],
+                         [("deny", "unanswered")] * 2)
+        self.assertEqual([(r["kind"], r["actor"], r["reason"])
+                          for r in self._audit() if r["kind"] == "deny"],
+                         [("deny", None, answers[0].reason)] * 2)
+
     def _assert_retired(self):
         [row] = _repo_rows_by_ts()
         self.assertEqual(row["status"], "expired")
@@ -16206,10 +16247,12 @@ class RepoHoldTests(_RepoHoldCase):
         self.assertEqual(_repo_cards(), [])
         self.assertEqual(cp.holds._PENDING_EVENTS, {})
 
-    def test_a_failed_hold_audit_retires_the_card(self):
+    def test_a_failed_hold_audit_leaves_no_card(self):
         with _hold_audit_fails(), self.assertRaises(sqlite3.OperationalError):
             self._fetch()
-        self._assert_retired()
+        self.assertEqual(_repo_rows_by_ts(), [])
+        self.assertEqual(self._audit(), [])
+        self.assertEqual(cp.holds._PENDING_EVENTS, {})
 
     def test_a_failed_expiry_retires_the_card(self):
         cp.holds.HOLD_TIMEOUT = 0.05
@@ -17002,9 +17045,9 @@ class _PushCase(_CPTestCase):
 
     @contextlib.contextmanager
     def _held(self, **over):
-        """A push waiting on its card: yields (card, answers), once its hold row, which
-        follows the card, is written too; ``answers`` fills once it returns. Whatever is
-        still pending at the end is denied."""
+        """A push waiting on its card: yields (card, answers), once the card and its
+        hold row are written; ``answers`` fills once it returns. Whatever is still
+        pending at the end is denied."""
         before = {c["id"] for c in _push_cards()}
         answers = []
         thread = threading.Thread(target=lambda: answers.append(self._ask(**over)))
@@ -17156,10 +17199,13 @@ class PushHoldTests(_PushCase):
         self.assertEqual(cp.holds._GROUPS, {})
         self.assertEqual(self._owed(), 0)
 
-    def test_a_failed_hold_audit_retires_the_card(self):
+    def test_a_failed_hold_audit_leaves_no_card(self):
         with _hold_audit_fails(), self.assertRaises(sqlite3.OperationalError):
             self._ask()
-        self._assert_retired()
+        self.assertEqual(_push_rows(), [])
+        self.assertEqual(self._audit(), [])
+        self.assertEqual(cp.holds._PENDING_EVENTS, {})
+        self.assertEqual(cp.holds._GROUPS, {})
 
     def test_a_failed_expiry_retires_the_card(self):
         cp.holds.HOLD_TIMEOUT = 0.05
@@ -18400,6 +18446,738 @@ class NoClientTests(_ToolBridgeTestCase):
                     [row] = self._audit()
                     self.assertEqual({k: row[k] for k in (*sent, "port")},
                                      {**sent, "port": 443 if port == 443 else None})
+
+
+class _StateChange(typing.NamedTuple):
+    """One write of ``AuditedTransactionTests``. ``prepare`` builds the state before it
+    and returns the call that makes it; ``rows`` are the audit rows the change writes, in
+    order and whole (``_row``), and ``then`` those a later transaction of the same call
+    writes.
+
+    With ``meanwhile`` the call is a request that waits on a card, and what is under
+    test is what it writes once the wait ends: ``meanwhile`` runs while it waits, and
+    the state is read and the refusals start after that. ``changes`` is False for a call
+    whose row is owed though it changed nothing."""
+    prepare: typing.Callable
+    rows: list
+    meanwhile: typing.Callable | None = None
+    changes: bool = True
+    then: typing.Sequence = ()
+
+
+def _row(kind, stage, reason, **columns):
+    """A whole audit row as ``AuditedTransactionTests._rows`` reads it: a column left
+    out here must be NULL."""
+    return {"kind": kind, "stage": stage, "reason": reason, **columns}
+
+
+_TOOL = "create_pull_request"
+
+
+def _asked(**kw):
+    """The id of a card for a call to ``_TOOL``, whose rule asks."""
+    return _ask_id(_tool_call(tool=_TOOL, **{"args": dict(_PR_ARGS), **kw}))
+
+
+def _an_asked_tool():
+    _tool_rule(_TOOL, "ask")
+
+
+def _disable():
+    cp.api_mcp.edit_mcp_server("mcp-github", _edit_request(enabled=False),
+                               _FakeRequest())
+
+
+def _on_asked(act, **kw):
+    """The call ``act(ask)`` on a card for ``_TOOL``."""
+    def prepare():
+        _an_asked_tool()
+        ask = _asked(**kw)
+        return lambda: act(ask)
+    return prepare
+
+
+def _on_approved(act):
+    def prepare():
+        _an_asked_tool()
+        ask = _asked()
+        _resolve(ask, "allow")
+        return lambda: act(ask)
+    return prepare
+
+
+def _on_disabled(act, approved):
+    """The call ``act(ask)`` once the ask's server is off: policy denies its claim."""
+    def prepare():
+        call = (_on_approved if approved else _on_asked)(act)()
+        _disable()
+        return call
+    return prepare
+
+
+def _on_preparing(act):
+    """The call ``act(token)`` on an ask whose call runs first."""
+    def prepare():
+        _read_only("get_message")
+        _run_first_rule()
+        token = _tool_call(tool="get_message", args={"id": "1a"})["resume_token"]
+        return lambda: act(token)
+    return prepare
+
+
+def _on_held(act):
+    """The call ``act(ask)`` on the card of a result the gateway holds."""
+    def prepare():
+        _on_preparing(_report)()()
+        with cp.store._connect() as conn:
+            [(ask,)] = conn.execute("SELECT id FROM tool_approvals").fetchall()
+        return lambda: act(ask)
+    return prepare
+
+
+def _on_pinned(action, expires_at=None, schema_digest=_SCHEMA):
+    """``action`` on a card that meets a pin already there. The pin comes after the
+    card, which it would otherwise have answered."""
+    def prepare():
+        _an_asked_tool()
+        ask = _asked()
+        _pin(_PINNED, expires_at=expires_at and time.time() + expires_at,
+             schema_digest=schema_digest)
+        return lambda: _resolve(ask, action, pins=sorted(_PINNED))
+    return prepare
+
+
+def _lapsed(column, status, seconds=10 ** 6):
+    """The sweep, over an ask in ``status`` whose ``column`` is long past."""
+    def prepare():
+        if status == "preparing":
+            _on_preparing(None)()
+        elif status == "held":
+            _on_held(None)()
+        else:
+            (_on_approved if status == "allowed" else _on_asked)(None)()
+        with cp.store._connect() as conn:
+            conn.execute(f"UPDATE tool_approvals SET {column}=?",  # noqa: S608
+                         (time.time() - seconds,))
+            conn.commit()
+        return cp.holds._expire_tool_asks
+    return prepare
+
+
+def _infinite(table, columns):
+    """Insert a row by hand whose expiry is infinite, as no API writes one; its id."""
+    with cp.store._connect() as conn:
+        row_id = conn.execute(
+            f"INSERT INTO {table}({', '.join(columns)}, approval_id, created_at, "  # noqa: S608
+            f"granted_by, expires_at) VALUES ({', '.join('?' * len(columns))}, "
+            f"'by-hand', 0, 'x', 9e999)", tuple(columns.values())).lastrowid
+        conn.commit()
+    return row_id
+
+
+_INFINITE_LEASE = {"host": "held.example", "client_class": CLASS}
+_INFINITE_REPO_LEASE = {"repo": REPO, "client_class": CLASS}
+_INFINITE_PIN = {"server": "mcp-github", "tool": _TOOL, "schema_digest": _SCHEMA,
+                 "pins_json": '{"owner":"acme"}', "sandbox": _SBX}
+
+
+def _leased(seconds):
+    def prepare():
+        with cp.store._connect() as conn:
+            lease_id = conn.execute(
+                "INSERT INTO leases(host, client_class, approval_id, created_at, "
+                "expires_at, granted_by) VALUES ('held.example', ?, 'c', 0, ?, 'x')",
+                (CLASS, time.time() + seconds)).lastrowid
+            conn.commit()
+        return lambda: cp.api_egress.revoke_lease(lease_id, _FakeRequest())
+    return prepare
+
+
+def _orphans():
+    """The boot sweep, over a card of every kind it covers."""
+    _hold("held.example", client=CLASS_IP)
+    _repo_hold()
+    with cp.store._connect() as conn:
+        conn.execute("UPDATE approvals SET port=:port, proto=:proto, method=:method, "
+                     "url=:url", _REQUEST)
+        conn.execute(cp.holds._PUSH_INSERT, {
+            "id": "push-1", "ts": 0, "repo": REPO, "client": CLASS_IP,
+            "client_class": CLASS, "ref": BRANCH, "old_sha": OLD, "new_sha": NEW,
+            "force": False, "default_branch": "trunk", "commits": 1, "subjects": "[]",
+            "files": 0, "insertions": 0, "deletions": 0, "paths": "[]",
+            "status": "pending", "resolved_at": None, "result_token": None})
+        conn.commit()
+    return cp.holds._expire_orphaned_holds
+
+
+#: What an egress request says of itself, beside its client.
+_REQUEST = {"host": "held.example", "port": 8443, "proto": "https", "method": "GET",
+            "url": "https://held.example:8443/a"}
+
+
+def _ask_egress():
+    return cp.api_authorize.authorize(_auth_req(stage="http", **_REQUEST))
+
+
+def _ask_repo():
+    return cp.holds._authorize_repo(CLASS_IP, REPO, "git-upload-pack", "advertise")
+
+
+def _ask_push(**over):
+    return cp.api_git.git_push(cp.api_git.GitPushRequest(**_push(**over)))
+
+
+def _answer_the_card(action):
+    """``action`` on the one card waiting, whichever surface raised it."""
+    def meanwhile():
+        [card] = cp.holds._pending_payload()["holds"]
+        _resolve(card["id"], action)
+    return meanwhile
+
+
+def _then(setup, act):
+    """A case whose state is one write: ``act`` is called on what ``setup`` returned."""
+    def prepare():
+        made = setup()
+        return lambda: act(made)
+    return prepare
+
+
+_POLICY, _GIT, _TOOLS = "policy", "git-policy", "tool-policy"
+_REQ = _FakeRequest()
+
+#: The approval tables, and what a card of each reads as in an expected row.
+_CARDS = {"approvals": "<egress card>", "repo_approvals": "<repo card>",
+          "push_approvals": "<push card>", "tool_approvals": "<tool card>"}
+
+# The columns the rows below share: who did it, and what it was about.
+_OPERATOR = {"actor": cp.provenance._actor(_REQ)}
+_AGENT = {"client": CLASS_IP, "client_class": CLASS}
+_ON_REPO = {"host": "github.com", "repo": REPO}
+_ON_TOOL = {"server": "mcp-github", "tool": _TOOL}
+_EGRESS = {**_AGENT, **_REQUEST, "approval_id": "<egress card>"}
+_FETCH = {**_AGENT, **_ON_REPO, "approval_id": "<repo card>"}
+_PUSH = {**_AGENT, **_ON_REPO, "approval_id": "<push card>"}
+_ASK = {**_AGENT, **_ON_TOOL, "approval_id": "<tool card>"}
+_ASK_FIRST = {**_ASK, "tool": "get_message"}
+_HELD = {**_ASK_FIRST, "result_bytes": 321, "result_sha256": _HELD_SHA}
+
+# The words they share.
+_PR = f"{_TOOL} on mcp-github"
+_MESSAGE = "get_message on mcp-github"
+_UNMATCHED = f"no matching rule for client class {CLASS} — held for approval"
+_TIMED_OUT = "no decision within hold timeout — default-deny"
+_MOVE = f"{BRANCH} {OLD}..{NEW} (fast-forward)"
+_ORPHANED = ("left pending by a previous control-plane process — default-deny; nothing is "
+             "left to answer it, and its held requests went down with that process")
+_ASKED = (f"{_PR}: 'ask' by rule ({_PR}); registered as tool ask <tool card> from sandbox "
+          "a1b2c3d4{} — nothing is blocked; the agent resumes with its resume token")
+_IF_RESUMED = "the call runs only if the agent returns for it"
+_OFF = ("MCP server 'mcp-github' is registered but disabled — its tool rules do not "
+        "decide while it is switched off")
+_UNCARDED = "runs without a card, with no expiry, in every sandbox while its rule asks"
+
+#: Every change of state the control plane records, by what makes it.
+STATE_CHANGES = {
+    # The operator's writes to standing policy.
+    "create a rule": _StateChange(
+        lambda: lambda: _create("new.example"),
+        [_row("create", _POLICY, "allow rule created; new.example (exact host); for "
+              f"client class {CLASS}, new.example: allowed by rule (new.example for "
+              f"{CLASS})", host="new.example", **_OPERATOR)]),
+    "edit a rule": _StateChange(
+        _then(lambda: _create("old.example").body["id"],
+              lambda i: _edit_rule(i, "new.example", "block")),
+        [_row("edit", _POLICY, "rule edited; old.example (allow) is now new.example "
+              f"(block, exact host); for client class {CLASS}, new.example: blocked by "
+              f"rule (new.example for {CLASS})", host="new.example", **_OPERATOR)]),
+    "revoke a rule": _StateChange(
+        _then(lambda: _create("old.example").body["id"], _revoke_rule),
+        [_row("revoke", _POLICY, f"allow rule revoked; for client class {CLASS}, "
+              f"old.example: {_UNMATCHED}", host="old.example", **_OPERATOR)]),
+    "revoke a lease": _StateChange(
+        _leased(600),
+        [_row("revoke", _POLICY, "lease revoked with <left> left; for client class "
+              f"{CLASS}, held.example: {_UNMATCHED}", host="held.example",
+              approval_id="c", **_OPERATOR)]),
+    "remove a lapsed lease": _StateChange(
+        _leased(-600),
+        [_row("revoke", _POLICY, "expired lease removed; it had already stopped deciding "
+              f"requests for held.example from client class {CLASS}",
+              host="held.example", approval_id="c", **_OPERATOR)]),
+    "create a repo rule": _StateChange(
+        lambda: lambda: _create_repo_rule(REPO),
+        [_row("create", _GIT, f"allow repo rule created; {REPO} (exact repo); for client "
+              f"class {CLASS}, {REPO}: allowed by rule ({REPO} for {CLASS})",
+              **_ON_REPO, **_OPERATOR)]),
+    "revoke a repo rule": _StateChange(
+        _then(lambda: _create_repo_rule(REPO).body["id"],
+              lambda i: cp.api_repos.revoke_repo_rule(i, _REQ)),
+        [_row("revoke", _GIT, f"allow repo rule revoked; for client class {CLASS}, "
+              f"{REPO}: {_UNMATCHED}", **_ON_REPO, **_OPERATOR)]),
+    "revoke a repo lease": _StateChange(
+        _then(_set_repo_lease, lambda i: cp.api_repos.revoke_repo_lease(i, _REQ)),
+        [_row("revoke", _GIT, "repo lease revoked with <left> left; for client class "
+              f"{CLASS}, {REPO}: {_UNMATCHED}", approval_id="lease-card", **_ON_REPO,
+              **_OPERATOR)]),
+    "create a push rule": _StateChange(
+        lambda: lambda: _create_push_rule(REPO),
+        [_row("create", _GIT, f"push rule 1 created; for client class {CLASS}, a push "
+              f"that creates a task branch of {REPO} needs no card", **_ON_REPO,
+              **_OPERATOR)]),
+    "revoke a push rule": _StateChange(
+        _then(_set_push_rule, lambda i: cp.api_repos.revoke_push_rule(i, _REQ)),
+        [_row("revoke", _GIT, f"push rule 1 revoked; for client class {CLASS}, a push "
+              f"that creates a task branch of {REPO} is held for approval", **_ON_REPO,
+              **_OPERATOR)]),
+    "register a server": _StateChange(
+        lambda: lambda: _register("mcp-other"),
+        [_row("create", "mcp-server", "MCP server mcp-other registered; disabled, auth "
+              "none, dialled on :8082/mcp, no tools permitted until rules are written",
+              server="mcp-other", **_OPERATOR)]),
+    "edit a server": _StateChange(
+        lambda: _disable,
+        [_row("edit", "mcp-server", "MCP server mcp-github edited; enabled True -> False, "
+              "auth none -> none (header unchanged, template unchanged), endpoint "
+              ":8082/mcp -> :8082/mcp", server="mcp-github", **_OPERATOR)]),
+    "revoke a server": _StateChange(
+        lambda: lambda: cp.api_mcp.revoke_mcp_server("mcp-github", _REQ),
+        [_row("revoke", "mcp-server", "MCP server mcp-github registration revoked; the "
+              "gateway will no longer dial it", server="mcp-github", **_OPERATOR)]),
+    "create a tool rule": _StateChange(
+        lambda: lambda: _tool_rule("get_me"),
+        [_row("create", _TOOLS, "tool rule created; get_me on mcp-github now allows",
+              server="mcp-github", tool="get_me", **_OPERATOR)]),
+    "edit a tool rule": _StateChange(
+        _then(lambda: _tool_rule("get_me").body["id"],
+              lambda i: _edit_tool_rule(i, "deny")),
+        [_row("edit", _TOOLS, "tool rule edited; get_me on mcp-github was allows, now "
+              "denys", server="mcp-github", tool="get_me", **_OPERATOR)]),
+    "revoke a tool rule": _StateChange(
+        _then(lambda: _tool_rule("get_me").body["id"],
+              lambda i: cp.api_mcp.revoke_mcp_rule(i, _REQ)),
+        [_row("revoke", _TOOLS, "tool rule revoked; get_me on mcp-github was allow, now "
+              "unconfigured and therefore denied", server="mcp-github", tool="get_me",
+              **_OPERATOR)]),
+    "revoke a pin": _StateChange(
+        _then(lambda: _pin(_PINNED), lambda i: cp.api_mcp.revoke_mcp_pin(i, _REQ)),
+        [_row("revoke", _TOOLS, f"pin 1 revoked; {_PR} pinned on owner, repo is decided "
+              "by its rule again", approval_id="a1", **_ON_TOOL, **_OPERATOR)]),
+    # Tool asks.
+    "raise an ask": _StateChange(
+        lambda: _an_asked_tool() or _asked,
+        [_row("hold", "tool-call", _ASKED.format(""), **_ASK)]),
+    "join an ask": _StateChange(
+        _on_asked(lambda _: _asked()),
+        [_row("hold", "tool-call",
+              _ASKED.format(" (joined an identical ask already pending)"), **_ASK)],
+        changes=False),
+    "allow an ask": _StateChange(
+        _on_asked(lambda ask: _resolve(ask, "allow")),
+        [_row("allow", "tool-ask", f"tool ask allowed; {_PR} — {_IF_RESUMED}",
+              **_ASK, **_OPERATOR)]),
+    "deny an ask": _StateChange(
+        _on_asked(lambda ask: _resolve(ask, "deny")),
+        [_row("deny", "tool-ask", f"tool ask denied; {_PR} will not run",
+              **_ASK, **_OPERATOR)]),
+    "pin from an ask": _StateChange(
+        _on_asked(lambda ask: _resolve(ask, "allow_pinned", pins=["owner"])),
+        [_row("allow", "tool-ask", "tool ask allowed and pinned on owner (pin 1); "
+              f"{_PR} — {_IF_RESUMED}", **_ASK, **_OPERATOR),
+         _row("create", _TOOLS, f"pin 1 created from this ask; {_PR} pinned on owner "
+              f"{_UNCARDED}", **_ASK, **_OPERATOR)]),
+    "extend a pin": _StateChange(
+        _on_pinned("allow_pinned", expires_at=600),
+        [_row("allow", "tool-ask", "tool ask allowed and pinned on owner, repo (pin 1); "
+              f"{_PR} — {_IF_RESUMED}", **_ASK, **_OPERATOR),
+         _row("edit", _TOOLS, "pin 1 extended from this ask (<left> left before it, and "
+              f"now answers every sandbox where it answered one); {_PR} pinned on owner, "
+              f"repo {_UNCARDED}", **_ASK, **_OPERATOR)]),
+    "rebind a pin": _StateChange(
+        _on_pinned("allow_pinned", schema_digest=_MOVED),
+        [_row("allow", "tool-ask", "tool ask allowed and pinned on owner, repo (pin 1); "
+              f"{_PR} — {_IF_RESUMED}", **_ASK, **_OPERATOR),
+         _row("edit", _TOOLS, "pin 1 rebound to the tool's current arguments from this "
+              f"ask (no expiry before it); {_PR} pinned on owner, repo {_UNCARDED}",
+              **_ASK, **_OPERATOR)]),
+    "replace a pin made under older arguments": _StateChange(
+        _on_pinned("allow_pinned_lease", schema_digest=_MOVED),
+        [_row("allow", "tool-ask", "tool ask allowed and pinned on owner, repo (pin 2); "
+              f"{_PR} — {_IF_RESUMED}", **_ASK, **_OPERATOR),
+         _row("create", _TOOLS, f"pin 2 created from this ask; {_PR} pinned on owner, "
+              "repo runs without a card for 4h00m in sandbox a1b2c3d4 only while its "
+              "rule asks", **_ASK, **_OPERATOR),
+         _row("revoke", _TOOLS, "pin 1 revoked by a timed pin from card <tool card>: it "
+              "answered every sandbox, under older arguments of the tool than that "
+              f"card's, so it answered none now; {_PR} pinned on owner, repo answers "
+              "sandbox a1b2c3d4 only through pin 2 instead", approval_id="a1",
+              **_ON_TOOL, **_OPERATOR)]),
+    "claim an ask": _StateChange(
+        _on_approved(_claim),
+        [_row("allow", "tool-resume", "approved tool ask <tool card> claimed for "
+              f"execution; {_PR} — single-use, this claim is the only one that can run "
+              "it", **_ASK)]),
+    "withdraw an ask": _StateChange(
+        _on_asked(_withdraw),
+        [_row("withdraw", "tool-withdraw", "tool ask <tool card> withdrawn by the agent "
+              f"while pending; {_PR} will not run under it", **_ASK)]),
+    "retire an ask policy now denies": _StateChange(
+        _on_disabled(_claim, approved=False),
+        [_row("deny", "tool-resume", "pending tool ask <tool card> retired unanswered: "
+              f"{_OFF} — its call will not run under it", **_ASK)]),
+    "refuse a claim policy now denies": _StateChange(
+        _on_disabled(_claim, approved=True),
+        [_row("deny", "tool-resume", f"approved tool ask <tool card> not released: {_OFF} "
+              "— the approval stands, the server's state does not", **_ASK)]),
+    "expire an unanswered ask": _StateChange(
+        _lapsed("deadline", "pending"),
+        [_row("deny", "tool-ask", "no decision within the tool hold window (1h00m) — "
+              f"default-deny; {_PR} will not run", **_ASK)]),
+    "expire an unclaimed approval": _StateChange(
+        _lapsed("resolved_at", "allowed"),
+        [_row("deny", "tool-ask", "approved but never resumed within 15m00s — grant "
+              f"lapsed; {_PR} will not run", **_ASK)]),
+    # Tool asks whose call runs before the card, which holds its result.
+    "raise the card of a held result": _StateChange(
+        _on_preparing(_report),
+        [_row("hold", "tool-held", "tool ask <tool card> raised its card: its call to "
+              f"{_MESSAGE} ran first, and the gateway holds its 321-byte result until a "
+              "human answers — Allow releases it to the agent, Deny discards it",
+              **_HELD)]),
+    "retire an ask with no result": _StateChange(
+        _on_preparing(lambda token: _report(token, held=False)),
+        [_row("deny", "tool-held", "tool ask <tool card> retired with no card for its "
+              f"call to {_MESSAGE}, set to run first: the gateway holds no result of it "
+              "(no reason given); nothing will be released", **_ASK_FIRST)]),
+    "expire an ask with no report": _StateChange(
+        _lapsed("ts", "preparing"),
+        [_row("deny", "tool-ask", f"the call to {_MESSAGE} was to run first, and the "
+              "gateway reported no held result within 2m00s; no card was raised, and "
+              "nothing will be released", **_ASK_FIRST)]),
+    "allow a held result": _StateChange(
+        _on_held(lambda ask: _resolve(ask, "allow")),
+        [_row("allow", "tool-ask", f"tool ask allowed; {_MESSAGE} — the call ran first, "
+              "and its held result is released only if the agent returns for it", **_HELD,
+              **_OPERATOR)]),
+    "deny a held result": _StateChange(
+        _on_held(lambda ask: _resolve(ask, "deny")),
+        [_row("deny", "tool-ask", f"tool ask denied; {_MESSAGE} ran first, and its held "
+              "result is discarded", **_HELD, **_OPERATOR)]),
+    "withdraw a held result": _StateChange(
+        _on_held(_withdraw),
+        [_row("withdraw", "tool-withdraw", "tool ask <tool card> withdrawn by the agent "
+              f"while pending; the result of the call to {_MESSAGE} it ran first will "
+              "not be released", **_HELD)]),
+    "expire a held result": _StateChange(
+        _lapsed("deadline", "held"),
+        [_row("deny", "tool-ask", "no decision within the tool hold window (1h00m) — "
+              f"default-deny; {_MESSAGE} will not run; the result of the call it ran "
+              "first is not released", **_HELD)]),
+    # Blocking holds. A raise that is not refused also runs out its short window.
+    "raise an egress card": _StateChange(
+        lambda: _ask_egress, [_row("hold", "http", "held for approval", **_EGRESS)],
+        then=[_row("deny", "http", _TIMED_OUT, **_EGRESS)]),
+    "raise a repo card": _StateChange(
+        lambda: _ask_repo, [_row("hold", "git-advertise", "held for approval", **_FETCH)],
+        then=[_row("deny", "git-advertise", _TIMED_OUT, **_FETCH)]),
+    "raise a push card": _StateChange(
+        lambda: _ask_push,
+        [_row("hold", "git-push", f"{_MOVE}: held for approval", **_PUSH)],
+        then=[_row("deny", "git-push", f"{_MOVE}: {_TIMED_OUT}", **_PUSH)]),
+    "expire an egress card": _StateChange(
+        lambda: _ask_egress, [_row("deny", "http", _TIMED_OUT, **_EGRESS)],
+        meanwhile=lambda: None),
+    "expire a repo card": _StateChange(
+        lambda: _ask_repo, [_row("deny", "git-advertise", _TIMED_OUT, **_FETCH)],
+        meanwhile=lambda: None),
+    "expire a push card": _StateChange(
+        lambda: _ask_push, [_row("deny", "git-push", f"{_MOVE}: {_TIMED_OUT}", **_PUSH)],
+        meanwhile=lambda: None),
+    "release an egress request": _StateChange(
+        lambda: _ask_egress,
+        [_row("allow", "http", "human approval (this request only)", **_EGRESS,
+              **_OPERATOR)],
+        meanwhile=_answer_the_card("allow_once"), changes=False),
+    "release a fetch": _StateChange(
+        lambda: _ask_repo,
+        [_row("deny", "git-advertise", "human rejection (this fetch only)", **_FETCH,
+              **_OPERATOR)],
+        meanwhile=_answer_the_card("deny_once"), changes=False),
+    "release a push": _StateChange(
+        lambda: _ask_push,
+        [_row("allow", "git-push", f"{_MOVE}: human approval (this push only)", **_PUSH,
+              **_OPERATOR)],
+        meanwhile=_answer_the_card("allow_once"), changes=False),
+    "retire an abandoned card": _StateChange(
+        _then(lambda: _hold("held.example"),
+              lambda card: cp.holds._retire_abandoned_card(
+                  "approvals", card, stage="http", **_AGENT, **_REQUEST)),
+        [_row("deny", "http", "the control plane failed while this hold was open — "
+              "default-deny; no request is left waiting on its card", **_EGRESS)]),
+    "sweep the cards of the last process": _StateChange(
+        _orphans,
+        [_row("deny", "boot-sweep", _ORPHANED, **_EGRESS),
+         _row("deny", "boot-sweep", _ORPHANED, **_FETCH),
+         _row("deny", "boot-sweep", f"{_MOVE}: {_ORPHANED}", **_PUSH)]),
+    "allow a push by rule": _StateChange(
+        lambda: _set_push_rule() and (lambda: _ask_push(old=ZERO)),
+        [_row("allow", "git-push", f"{BRANCH} {ZERO}..{NEW} (new branch): allowed by push "
+              f"rule 1 (new task branch of {REPO} for {CLASS})", **_PUSH)]),
+    # Standing policy and leases written from a card.
+    "persist from an egress card": _StateChange(
+        _then(lambda: _hold("held.example"), lambda c: _resolve(c, "deny_persist")),
+        [_row("create", _POLICY, "block rule created from this card; held.example (exact "
+              f"host) for client class {CLASS}", host="held.example",
+              approval_id="<egress card>", **_OPERATOR)]),
+    "lease from an egress card": _StateChange(
+        _then(lambda: _hold("held.example"), lambda c: _resolve(c, "allow_lease")),
+        [_row("create", _POLICY, f"lease created from this card for client class {CLASS}, "
+              "30m00s", host="held.example", approval_id="<egress card>", **_OPERATOR)]),
+    "persist from a repo card": _StateChange(
+        _then(_repo_hold, lambda c: _resolve(c, "allow_persist")),
+        [_row("create", _GIT, f"allow repo rule created from this card; {REPO} (exact "
+              f"repo) for client class {CLASS}", approval_id="<repo card>", **_ON_REPO,
+              **_OPERATOR)]),
+    "lease from a repo card": _StateChange(
+        _then(_repo_hold, lambda c: _resolve(c, "allow_lease")),
+        [_row("create", _GIT, f"lease created from this card for client class {CLASS}, "
+              "30m00s", approval_id="<repo card>", **_ON_REPO, **_OPERATOR)]),
+}
+
+
+class AuditedTransactionTests(_CPTestCase):
+    """A change of state and its audit row are one transaction (``store._audit``'s
+    ``conn``). Each case of ``STATE_CHANGES`` runs with its audit inserts refused, from
+    each of its rows on in turn, where nothing of the change may land; and with none
+    refused, where it lands with its rows, every column of them held. The second catches a call that leaves
+    ``conn`` out inside the transaction: it waits on its own lock and raises, which the
+    first could take for a refusal."""
+
+    audits = True
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(cp.holds, "HOLD_TIMEOUT", 0.05)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self._accept)
+
+    @staticmethod
+    def _state():
+        """Every table but the audit, as stored."""
+        with cp.store._connect() as conn:
+            tables = [r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'audit%'")]
+            return {t: [tuple(r) for r in conn.execute(f"SELECT * FROM {t}")]  # noqa: S608
+                    for t in tables}
+
+    @staticmethod
+    def _rows():
+        """Every audit row, without its ``id``, its ``ts`` and its NULLs. A card's id
+        reads as the kind of card it names, and the time a lease or pin had left, which
+        the test's own pace decides, as ``<left>``."""
+        with cp.store._connect() as conn:
+            cards = {r[0]: name for table, name in _CARDS.items()
+                     for r in conn.execute(f"SELECT id FROM {table}")}  # noqa: S608
+            rows = [dict(r) for r in conn.execute("SELECT * FROM audit ORDER BY id")]
+        for row in rows:
+            del row["id"], row["ts"]
+            row["approval_id"] = cards.get(row["approval_id"], row["approval_id"])
+            for card, name in cards.items():
+                row["reason"] = row["reason"].replace(card, name)
+            row["reason"] = re.sub(r"\b9m\d\ds left", "<left> left", row["reason"])
+        return [{k: v for k, v in row.items() if v is not None} for row in rows]
+
+    @staticmethod
+    def _refuse_past(count):
+        """Refuse every audit insert once the table holds ``count`` rows."""
+        with cp.store._connect() as conn:
+            conn.execute("CREATE TRIGGER refuse_audit BEFORE INSERT ON audit "  # noqa: S608
+                         f"WHEN (SELECT COUNT(*) FROM audit) >= {int(count)} "
+                         "BEGIN SELECT RAISE(ABORT, 'audit refused'); END")
+
+    @staticmethod
+    def _accept():
+        with cp.store._connect() as conn:
+            conn.execute("DROP TRIGGER IF EXISTS refuse_audit")
+
+    def _run(self, case, written=None):
+        """Make ``case``'s change, its audit inserts refused after ``written`` of them
+        if that is given; the state before and after it, and its rows."""
+        self._accept()
+        _clear_all()
+        with cp.store._connect() as conn:
+            # So each case's rule or pin is number 1, whatever ran before it.
+            conn.execute("DELETE FROM sqlite_sequence")
+        _register()
+        _enable()
+        call = case.prepare()
+        before = []
+
+        def start():
+            if case.meanwhile is not None:
+                case.meanwhile()
+            before.extend((self._state(), len(self._rows())))
+            if written is not None:
+                self._refuse_past(before[1] + written)
+
+        with contextlib.ExitStack() as contexts:
+            if case.meanwhile is None:
+                start()
+            else:
+                contexts.enter_context(_clocked_holds(start))
+            if written is not None:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "audit refused"):
+                    call()
+            else:
+                call()
+        state, count = before
+        return state, self._state(), self._rows()[count:]
+
+    def test_a_refused_audit_row_leaves_the_change_undone(self):
+        for name, case in STATE_CHANGES.items():
+            for written in range(len(case.rows)):
+                with self.subTest(change=name, written=written):
+                    before, after, rows = self._run(case, written)
+                    self.assertEqual(after, before)
+                    self.assertEqual(rows, [])
+
+    def test_a_change_lands_with_its_rows(self):
+        for name, case in STATE_CHANGES.items():
+            with self.subTest(change=name):
+                before, after, rows = self._run(case)
+                self.assertEqual(rows, [*case.rows, *case.then])
+                (self.assertNotEqual if case.changes else self.assertEqual)(
+                    after, before)
+
+    def test_a_refused_claim_on_an_ask_since_closed_is_still_recorded(self):
+        # The approval lapses between the claim's read and the mark, which then changes
+        # no row. The agent was refused all the same, and the row says so.
+        _register()
+        _enable()
+        ask = _on_disabled(lambda ask: ask, approved=True)()()
+        with _after_the_ask_is_read(lambda: _lapse(ask)) as lapsed:
+            self.assertEqual(_claim(ask).status_code, 409)
+        self.assertEqual(lapsed, [None])
+        self.assertEqual(self._rows()[-1:],
+                         STATE_CHANGES["refuse a claim policy now denies"].rows)
+
+    def test_only_a_joined_asks_row_says_it_joined(self):
+        _register()
+        _enable()
+        _an_asked_tool()
+        ask = _asked()
+        self.assertEqual(_asked(), ask)
+        with cp.store._connect() as conn:
+            reasons = [r[0] for r in conn.execute(
+                "SELECT reason FROM audit WHERE approval_id=? ORDER BY id", (ask,))]
+        self.assertEqual(["joined an identical ask" in r for r in reasons],
+                         [False, True])
+
+    def test_the_sweep_records_no_ask_answered_since_it_read_the_queue(self):
+        _register()
+        _enable()
+        sweep = _lapsed("deadline", "pending")()
+        rows = self._rows()
+        with _write_after_the_read("SELECT id, server, tool, client, status",
+                                   "UPDATE tool_approvals SET status='denied'") as landed:
+            self.assertEqual(sweep(), 0)
+        self.assertEqual(landed, [True])
+        self.assertEqual(self._rows(), rows)
+
+    def test_an_infinite_expiry_grants_nothing_and_its_revoke_is_never_unrecorded(self):
+        # Only a hand edit writes one. Wording the revoke raises, so the delete must not
+        # have been committed; and the row's own decision raises, so it grants nothing.
+        cases = (
+            ("leases", _INFINITE_LEASE, cp.api_egress.revoke_lease, _ask_egress),
+            ("repo_leases", _INFINITE_REPO_LEASE, cp.api_repos.revoke_repo_lease,
+             _ask_repo),
+            ("tool_pins", _INFINITE_PIN, cp.api_mcp.revoke_mcp_pin, _asked))
+        for table, columns, revoke, decide in cases:
+            with self.subTest(table=table):
+                _clear_all()
+                _register()
+                _enable()
+                _an_asked_tool()
+                row_id = _infinite(table, columns)
+                before, rows = self._state(), self._rows()
+                with self.assertRaises(OverflowError):
+                    decide()
+                with self.assertRaises(OverflowError):
+                    revoke(row_id, _REQ)
+                self.assertEqual(self._state(), before)
+                self.assertEqual(self._rows(), rows)
+
+
+def _lapse(approval_id):
+    with cp.store._connect() as conn:
+        conn.execute("UPDATE tool_approvals SET status='expired' WHERE id=?",
+                     (approval_id,))
+        conn.commit()
+
+
+class GrantFromACardAuditTests(_CPTestCase):
+    """A rule or a lease written from an egress or repo card gets a `create` row in the
+    click's transaction, beside the row each released waiter writes of the answer."""
+
+    audits = True
+
+    @staticmethod
+    def _created():
+        with cp.store._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT stage, host, repo, actor, approval_id, reason FROM audit "
+                "WHERE kind='create'")]
+
+    def _resolved(self, raised, action, **fields):
+        self.assertEqual(_resolve(raised, action, **fields).status_code, 200)
+        return self._created()
+
+    def test_each_grant_names_the_card_the_class_and_the_actor(self):
+        lease = (f"lease created from this card for client class {CLASS}, "
+                 f"{cp.policy._short_duration(cp.policy.LEASE_SECONDS)}")
+        egress = {"stage": "policy", "repo": None, "approval_id": "hold-1"}
+        repo = {"stage": "git-policy", "host": "github.com", "approval_id": "repo-1"}
+        cases = (
+            (lambda: _hold("a.held.example"), "allow_persist", ".held.example",
+             {**egress, "host": ".held.example",
+              "reason": f"allow rule created from this card; .held.example "
+                        f"({cp.policy._pattern_scope('.held.example')}) for client "
+                        f"class {CLASS}"}),
+            (lambda: _hold("a.held.example"), "deny_persist", None,
+             {**egress, "host": "a.held.example",
+              "reason": f"block rule created from this card; a.held.example "
+                        f"({cp.policy._pattern_scope('a.held.example')}) for client "
+                        f"class {CLASS}"}),
+            # The host as the lease row holds it, which is what a request is matched to.
+            (lambda: _hold("A.Held.example."), "allow_lease", None,
+             {**egress, "host": "a.held.example", "reason": lease}),
+            (_repo_hold, "deny_persist", "github.com/acme/*",
+             {**repo, "repo": "github.com/acme/*",
+              "reason": f"block repo rule created from this card; github.com/acme/* "
+                        f"({cp.policy._repo_scope('github.com/acme/*')}) for client "
+                        f"class {CLASS}"}),
+            (_repo_hold, "allow_lease", None, {**repo, "repo": REPO, "reason": lease}))
+        for raise_card, action, pattern, row in cases:
+            with self.subTest(action=action, stage=row["stage"]):
+                _clear_all()
+                self.assertEqual(
+                    self._resolved(raise_card(), action, pattern=pattern),
+                    [{**row, "actor": cp.provenance._actor(_FakeRequest())}])
+
+    def test_a_click_that_wrote_no_grant_writes_no_create_row(self):
+        for name, prepare, raise_card, action in (
+                ("rule in place", lambda: _set_rules([("held.example", "allow")]),
+                 lambda: _hold("held.example"), "allow_persist"),
+                ("once", lambda: None, lambda: _hold("held.example"), "allow_once"),
+                ("repo rule in place", lambda: _set_repo_rules([(REPO, "allow")]),
+                 _repo_hold, "allow_persist"),
+                ("repo once", lambda: None, _repo_hold, "deny_once")):
+            with self.subTest(click=name):
+                _clear_all()
+                prepare()
+                self.assertEqual(self._resolved(raise_card(), action), [])
 
 
 if __name__ == "__main__":

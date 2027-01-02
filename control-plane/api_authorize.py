@@ -78,6 +78,24 @@ def _decision_scope(status_row) -> str:
     return "this request only"
 
 
+def _outcome(status_row) -> AuthorizeResponse:
+    """What a waiter answers, from its card's row; None for a card this waiter expired.
+
+    The STATUS, not "did I win the expiry UPDATE": grouped waiters wake together and
+    only one wins it. Testing that alone would tell the losers that a human rejected
+    their request."""
+    scope = _decision_scope(status_row)
+    if status_row is None or status_row["status"] == "expired":
+        return AuthorizeResponse(decision="deny", refusal="unanswered",
+                                 reason="no decision within hold timeout — default-deny")
+    if status_row["status"] == "allowed":
+        return AuthorizeResponse(decision="allow", refusal=None,
+                                 reason=f"human approval ({scope})")
+    # 'denied' (or any non-allowed terminal state) — default-deny
+    return AuthorizeResponse(decision="deny", refusal="policy",
+                             reason=f"human rejection ({scope})")
+
+
 @router.post("/authorize", response_model=AuthorizeResponse)
 def authorize(req: AuthorizeRequest) -> AuthorizeResponse:
     # Every answer, a 500 included, is one the proxy records as a line in its audit
@@ -137,13 +155,23 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
     # them exhaust MAX_WAITERS and fail every sandbox's holds closed. The store write
     # below is the reachable trigger (a full disk, a lock past the busy timeout).
     #
-    # A failed INSERT audits nothing here: the 500 makes the proxy's `_authorize` fail
-    # closed, and the proxy records the denial in its own stream, which is ingested. A
-    # failure after it has also left a card, so the last waiter to go retires that with
-    # a deny row of its own.
+    # A failure to raise the card leaves neither it nor its `hold` row, and audits
+    # nothing here: the 500 makes the proxy's `_authorize` fail closed, and the proxy
+    # records the denial in its own stream, which is ingested. A failure after it has
+    # left a card, so the last waiter to go retires that with a deny row of its own.
     settled = False
     try:
-        if not slot.joined:
+        # Audited PER REQUEST, joined or not, with this request's own method and url:
+        # grouping belongs to the screen and the worker pool, never to the record. A
+        # joiner's reason names the card, so the log shows why four requests got one
+        # decision. A joiner changes nothing, so its row stands alone.
+        if slot.joined:
+            store._audit("hold", stage=req.stage, host=req.host, port=req.port,
+                         proto=req.proto, client=req.client, client_class=client_class,
+                         method=req.method, url=req.url, approval_id=approval_id,
+                         reason=f"joined hold {approval_id} — duplicate of a request "
+                                "already awaiting approval")
+        else:
             now = time.time()
             with store._connect() as conn:
                 conn.execute(
@@ -152,17 +180,11 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
                     "VALUES (?,?,?,?,?,?,?,?,?, 'pending')",
                     (approval_id, now, req.host, req.port, req.proto, req.client,
                      client_class, req.method, req.url))
+                store._audit("hold", conn=conn, stage=req.stage, host=req.host,
+                             port=req.port, proto=req.proto, client=req.client,
+                             client_class=client_class, method=req.method, url=req.url,
+                             approval_id=approval_id, reason="held for approval")
                 conn.commit()
-        # Audited PER REQUEST, joined or not, with this request's own method and url:
-        # grouping belongs to the screen and the worker pool, never to the record. A
-        # joiner's reason names the card, so the log shows why four requests got one
-        # decision.
-        store._audit("hold", stage=req.stage, host=req.host, port=req.port,
-                     proto=req.proto, client=req.client, client_class=client_class,
-                     method=req.method, url=req.url, approval_id=approval_id,
-                     reason=(f"joined hold {approval_id} — duplicate of a request "
-                             "already awaiting approval"
-                             if slot.joined else "held for approval"))
 
         # Block until a human resolves this hold or the window elapses. The wakeup is
         # advisory; the DURABLE approvals row is the outcome. This timeout and
@@ -180,6 +202,18 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
             status_row = None if expired else conn.execute(
                 "SELECT status, mode, resolved_by, pattern FROM approvals WHERE id=?",
                 (approval_id,)).fetchone()
+            answer = _outcome(status_row)
+            # The resolver's provenance (`control-plane/provenance.py`): `peer=` tells a
+            # request through the relay from a direct API call, and `via-ui=` is the
+            # relay's assertion (for a host browser, Docker's bridge gateway rather than
+            # a host user); neither tells a human's click from a host process using the
+            # relay. NULL when nobody resolved it: the hold expired.
+            store._audit(answer.decision, conn=conn, stage=req.stage, host=req.host,
+                         port=req.port, proto=req.proto, client=req.client,
+                         client_class=client_class,
+                         actor=status_row["resolved_by"] if status_row else None,
+                         method=req.method, url=req.url, approval_id=approval_id,
+                         reason=answer.reason)
             conn.commit()
         if expired:
             # Only the waiter that WON the expiry closes the group, and it does so
@@ -194,27 +228,4 @@ def _answer(req: AuthorizeRequest) -> AuthorizeResponse:
                 "approvals", approval_id, stage=req.stage, host=req.host, port=req.port,
                 proto=req.proto, client=req.client, client_class=client_class,
                 method=req.method, url=req.url)
-
-    # The resolver's provenance (`control-plane/provenance.py`): `peer=` tells a
-    # request through the relay from a direct API call, and `via-ui=` is the relay's
-    # assertion (for a host browser, Docker's bridge gateway rather than a host user);
-    # neither tells a human's click from a host process using the relay. NULL when
-    # nobody resolved it: the hold expired.
-    resolved_by = status_row["resolved_by"] if status_row else None
-    scope = _decision_scope(status_row)
-    # The STATUS, not "did I win the expiry UPDATE": grouped waiters wake together and
-    # only one wins it. Testing `expired` alone would tell the losers that a human
-    # rejected their request.
-    status = "expired" if expired or status_row is None else status_row["status"]
-    if status == "expired":
-        final, why, refusal = ("deny", "no decision within hold timeout — default-deny",
-                               "unanswered")
-    elif status == "allowed":
-        final, why, refusal = "allow", f"human approval ({scope})", None
-    else:  # 'denied' (or any non-allowed terminal state) — default-deny
-        final, why, refusal = "deny", f"human rejection ({scope})", "policy"
-    store._audit(final, stage=req.stage, host=req.host, port=req.port,
-                 proto=req.proto, client=req.client, client_class=client_class,
-                 actor=resolved_by, method=req.method, url=req.url,
-                 approval_id=approval_id, reason=why)
-    return AuthorizeResponse(decision=final, reason=why, refusal=refusal)
+    return answer

@@ -28,11 +28,12 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import env_numbers
 import ingest
@@ -376,12 +377,12 @@ def _retire_abandoned_card(table: str, approval_id: str, words: str | None = Non
             f"UPDATE {table} SET status='expired', resolved_at=? "  # noqa: S608
             "WHERE id=? AND status='pending'",
             (time.time(), approval_id)).rowcount
+        if retired:
+            why = ("the control plane failed while this hold was open — default-deny; "
+                   "no request is left waiting on its card")
+            store._audit("deny", conn=conn, **fields, approval_id=approval_id,
+                         reason=why if words is None else f"{words}: {why}")
         conn.commit()
-    if retired:
-        why = ("the control plane failed while this hold was open — default-deny; "
-               "no request is left waiting on its card")
-        store._audit("deny", **fields, approval_id=approval_id,
-                     reason=why if words is None else f"{words}: {why}")
 
 
 def _expire_orphaned_holds() -> int:
@@ -402,6 +403,8 @@ def _expire_orphaned_holds() -> int:
     The class is the row's, settled when the hold was raised, not re-derived: the CIDR
     map is configuration and may have changed across the restart."""
     now = time.time()
+    why = ("left pending by a previous control-plane process — default-deny; nothing "
+           "is left to answer it, and its held requests went down with that process")
     with store._connect() as conn:
         due = conn.execute(
             "UPDATE approvals SET status='expired', resolved_at=? "
@@ -415,26 +418,24 @@ def _expire_orphaned_holds() -> int:
             "UPDATE push_approvals SET status='expired', resolved_at=? "
             "WHERE status='pending' RETURNING id, repo, ref, old_sha, new_sha, force, "
             "client, client_class", (now,)).fetchall()
+        for row in due:
+            store._audit("deny", conn=conn, stage="boot-sweep", host=row["host"],
+                         port=row["port"], proto=row["proto"], client=row["client"],
+                         client_class=row["client_class"], method=row["method"],
+                         url=row["url"], approval_id=row["id"], reason=why)
+        for row in repos:
+            store._audit("deny", conn=conn, stage="boot-sweep", host=policy.REPO_HOST,
+                         repo=row["repo"], client=row["client"],
+                         client_class=row["client_class"], approval_id=row["id"],
+                         reason=why)
+        for row in pushes:
+            words = store._update_words(row["ref"], row["old_sha"], row["new_sha"],
+                                        row["force"])
+            store._audit("deny", conn=conn, stage="boot-sweep", host=policy.REPO_HOST,
+                         repo=row["repo"], client=row["client"],
+                         client_class=row["client_class"], approval_id=row["id"],
+                         reason=f"{words}: {why}")
         conn.commit()
-    why = ("left pending by a previous control-plane process — default-deny; nothing "
-           "is left to answer it, and its held requests went down with that process")
-    for row in due:
-        store._audit("deny", stage="boot-sweep", host=row["host"], port=row["port"],
-                     proto=row["proto"], client=row["client"],
-                     client_class=row["client_class"], method=row["method"],
-                     url=row["url"], approval_id=row["id"], reason=why)
-    for row in repos:
-        store._audit("deny", stage="boot-sweep", host=policy.REPO_HOST,
-                     repo=row["repo"], client=row["client"],
-                     client_class=row["client_class"], approval_id=row["id"],
-                     reason=why)
-    for row in pushes:
-        words = store._update_words(row["ref"], row["old_sha"], row["new_sha"],
-                                    row["force"])
-        store._audit("deny", stage="boot-sweep", host=policy.REPO_HOST,
-                     repo=row["repo"], client=row["client"],
-                     client_class=row["client_class"], approval_id=row["id"],
-                     reason=f"{words}: {why}")
     return len(due) + len(repos) + len(pushes)
 
 
@@ -540,6 +541,17 @@ def _repo_scope_words(row) -> str:
     return "this fetch only"
 
 
+def _repo_outcome(row) -> RepoAnswer:
+    """What a waiter tells the git service, from its card's row; None for a card this
+    waiter expired. The status decides, as ``api_authorize._outcome`` says."""
+    if row is None or row["status"] == "expired":
+        return RepoAnswer("deny", "no decision within hold timeout — default-deny",
+                          "unanswered")
+    if row["status"] == "allowed":
+        return RepoAnswer("allow", f"human approval ({_repo_scope_words(row)})", None)
+    return RepoAnswer("deny", f"human rejection ({_repo_scope_words(row)})", "policy")
+
+
 def _authorize_repo(client: str | None, repo: str, service: str,
                     stage: str) -> RepoAnswer:
     """Decide one request of a git fetch: ``client`` the peer address the git service
@@ -617,17 +629,19 @@ def _authorize_repo(client: str | None, repo: str, service: str,
     # ``api_authorize._answer`` gives at the same point.
     settled = False
     try:
-        if not slot.joined:
+        if slot.joined:
+            store._audit("hold", **where, approval_id=approval_id,
+                         reason=f"joined hold {approval_id} — duplicate of a fetch "
+                                f"already awaiting approval")
+        else:
             with store._connect() as conn:
                 conn.execute(
                     "INSERT INTO repo_approvals(id, ts, repo, client, client_class, "
                     "status) VALUES (?,?,?,?,?, 'pending')",
                     (approval_id, time.time(), normal, client, client_class))
+                store._audit("hold", conn=conn, **where, approval_id=approval_id,
+                             reason="held for approval")
                 conn.commit()
-        store._audit("hold", **where, approval_id=approval_id,
-                     reason=(f"joined hold {approval_id} — duplicate of a fetch "
-                             f"already awaiting approval" if slot.joined
-                             else "held for approval"))
         # The card's remaining window. The durable row is the outcome: this expiry and
         # ``resolve`` each flip it out of 'pending' conditionally, so exactly one of
         # them decides (``api_authorize._answer``).
@@ -639,6 +653,10 @@ def _authorize_repo(client: str | None, repo: str, service: str,
             row = None if expired else conn.execute(
                 "SELECT status, mode, resolved_by, pattern FROM repo_approvals "
                 "WHERE id=?", (approval_id,)).fetchone()
+            answer = _repo_outcome(row)
+            store._audit(answer.decision, conn=conn, **where,
+                         actor=row["resolved_by"] if row else None,
+                         approval_id=approval_id, reason=answer.reason)
             conn.commit()
         if expired:
             _close_group(approval_id)
@@ -647,19 +665,7 @@ def _authorize_repo(client: str | None, repo: str, service: str,
         last = _release_hold(approval_id)
         if last and not settled:
             _retire_abandoned_card("repo_approvals", approval_id, **where)
-
-    status = "expired" if row is None else row["status"]
-    if status == "expired":
-        final, why, refusal = ("deny", "no decision within hold timeout — default-deny",
-                               "unanswered")
-    elif status == "allowed":
-        final, why, refusal = "allow", f"human approval ({_repo_scope_words(row)})", None
-    else:
-        final, why, refusal = ("deny", f"human rejection ({_repo_scope_words(row)})",
-                               "policy")
-    store._audit(final, **where, actor=row["resolved_by"] if row else None,
-                 approval_id=approval_id, reason=why)
-    return RepoAnswer(final, why, refusal)
+    return answer
 
 
 def _list_repo_holds() -> list[dict]:
@@ -869,13 +875,14 @@ _PUSH_INSERT = (
     ":result_token)")
 
 
-def _allow_by_push_rule(push: dict) -> tuple[int, str, str] | None:
+def _allow_by_push_rule(push: dict, words: str, where: dict) -> PushAnswer | None:
     """Allow ``push``, its row's columns, if it creates a task branch and a push rule
-    covers it: (the rule's id, the row's id, its result token). None when it does not.
+    covers it. None when it does not. ``words`` opens the reason, and ``where`` is the
+    rest of the audit row.
 
-    The rule is read and the allow recorded in one write transaction, so a revoke that
-    commits first stops this push, and one that commits later stops the next. No hold
-    slot is drawn: nothing waits."""
+    The rule is read and the allow recorded, its audit row included, in one write
+    transaction, so a revoke that commits first stops this push, and one that commits
+    later stops the next. No hold slot is drawn: nothing waits."""
     if not policy._is_new_task_branch(push["ref"], push["old_sha"], push["force"]):
         return None
     with store._connect() as conn:
@@ -888,8 +895,20 @@ def _allow_by_push_rule(push: dict) -> tuple[int, str, str] | None:
         conn.execute(_PUSH_INSERT, {**push, "id": push_id, "ts": now,
                                     "status": "allowed", "resolved_at": now,
                                     "result_token": token})
+        reason = (f"{words}: allowed by push rule {rule_id} (new task branch of "
+                  f"{push['repo']} for {push['client_class']})")
+        store._audit("allow", conn=conn, **where, approval_id=push_id, reason=reason)
         conn.commit()
-    return rule_id, push_id, token
+    return PushAnswer("allow", reason, None, push_id, token)
+
+
+def _push_outcome(row) -> tuple[str, str, str | None]:
+    """A push's decision, reason and refusal, from its card's row after the wait."""
+    if row["status"] == "allowed":
+        return "allow", "human approval (this push only)", None
+    if row["status"] == "denied":
+        return "deny", "human rejection (this push only)", "policy"
+    return "deny", "no decision within hold timeout — default-deny", "unanswered"
 
 
 def _authorize_push(client: object, repo: object, updates: object,
@@ -947,13 +966,9 @@ def _authorize_push(client: object, repo: object, updates: object,
             "insertions": diffstat["insertions"], "deletions": diffstat["deletions"],
             "paths": json.dumps(diffstat["paths"])}
 
-    ruled = _allow_by_push_rule(push)
+    ruled = _allow_by_push_rule(push, words, where)
     if ruled is not None:
-        rule_id, push_id, token = ruled
-        reason = (f"{words}: allowed by push rule {rule_id} (new task branch of {normal} "
-                  f"for {client_class})")
-        store._audit("allow", **where, approval_id=push_id, reason=reason)
-        return PushAnswer("allow", reason, None, push_id, token)
+        return ruled
 
     slot = _reserve_hold(uuid.uuid4().hex, threading.Event(), peer, normal,
                          kind="push", update=f"{ref} {old} {new}")
@@ -969,9 +984,9 @@ def _authorize_push(client: object, repo: object, updates: object,
             conn.execute(_PUSH_INSERT, {**push, "id": approval_id, "ts": time.time(),
                                         "status": "pending", "resolved_at": None,
                                         "result_token": None})
+            store._audit("hold", conn=conn, **where, approval_id=approval_id,
+                         reason=f"{words}: held for approval")
             conn.commit()
-        store._audit("hold", **where, approval_id=approval_id,
-                     reason=f"{words}: held for approval")
         # As ``_authorize_repo`` waits: exactly one of this expiry and ``resolve``
         # flips the row out of 'pending', and the row is the outcome.
         event.wait(max(0.0, slot.deadline - time.monotonic()))
@@ -982,6 +997,10 @@ def _authorize_push(client: object, repo: object, updates: object,
             row = conn.execute(
                 "SELECT status, resolved_by, result_token FROM push_approvals "
                 "WHERE id=?", (approval_id,)).fetchone()
+            final, why, refusal = _push_outcome(row)
+            reason = f"{words}: {why}"
+            store._audit(final, conn=conn, **where, actor=row["resolved_by"],
+                         approval_id=approval_id, reason=reason)
             conn.commit()
         if expired:
             _close_group(approval_id)
@@ -991,17 +1010,6 @@ def _authorize_push(client: object, repo: object, updates: object,
         _release_hold(approval_id)
         if not settled:
             _retire_abandoned_card("push_approvals", approval_id, words, **where)
-
-    if row["status"] == "allowed":
-        final, why, refusal = "allow", "human approval (this push only)", None
-    elif row["status"] == "denied":
-        final, why, refusal = "deny", "human rejection (this push only)", "policy"
-    else:
-        final, why, refusal = ("deny", "no decision within hold timeout — default-deny",
-                               "unanswered")
-    reason = f"{words}: {why}"
-    store._audit(final, **where, actor=row["resolved_by"], approval_id=approval_id,
-                 reason=reason)
     return PushAnswer(final, reason, refusal, approval_id, row["result_token"])
 
 
@@ -1154,6 +1162,15 @@ def _args_digest(server: str, tool: str, args_json: str) -> str:
         f"{server}\x00{tool}\x00{args_json}".encode()).hexdigest()
 
 
+#: What the caller of a tool-ask write below passes to record it: the write is here, the
+#: audit row's wording in the caller. Called with the write's open connection and what it
+#: wrote, before the commit, so both land or neither does (``store._audit``). Called only
+#: when the write took effect, but for a joined ask and ``_mark_refused``, whose rows are
+#: owed either way. Every caller in this component passes one; where it is optional,
+#: that is for a test of the write alone, and nothing is audited.
+Recorder = Callable[[sqlite3.Connection, Any], None]
+
+
 class ToolAsk(NamedTuple):
     """Outcome of registering an ask. Either ``refused`` is set, or ``approval_id`` and
     ``resume_token`` both are; ``joined`` means an identical ask was already pending
@@ -1174,6 +1191,12 @@ class ToolAsk(NamedTuple):
     resume_token: str | None = None
     run_first: bool = False
     cap: str | None = None
+
+    @property
+    def runs_now(self) -> bool:
+        """Whether this ask's call is to be made now: run first, and not a join, whose
+        call the ask it joined has made."""
+        return self.run_first and not self.joined
 
 
 def _expire_tool_asks() -> int:
@@ -1205,8 +1228,9 @@ def _expire_tool_asks() -> int:
     expired on the next read instead.
 
     Every retired row gets an AUDIT ROW, as the egress expiry does through its
-    released waiter. Retired row by row with the same conditional predicate, so the
-    row audited is exactly the row this call changed."""
+    released waiter, in the transaction that retires it. Retired row by row with the
+    same conditional predicate, so the row audited is exactly the row this call
+    changed."""
     now = time.time()
     grant_cutoff = now - TOOL_GRANT_TIMEOUT
     prepare_cutoff = now - TOOL_PREPARE_TIMEOUT
@@ -1222,7 +1246,7 @@ def _expire_tool_asks() -> int:
             (now, prepare_cutoff, grant_cutoff)).fetchall()
         if not due:
             return 0
-        retired = []
+        retired = 0
         for row in due:
             if row["status"] == "pending":
                 changed = conn.execute(
@@ -1256,22 +1280,22 @@ def _expire_tool_asks() -> int:
                        f"{policy._short_duration(TOOL_GRANT_TIMEOUT)} — grant lapsed; "
                        f"{row['tool']} on {row['server']} will not run")
             if changed:
-                retired.append((row, why))
+                retired += 1
+                store._audit("deny", conn=conn, stage="tool-ask", client=row["client"],
+                             client_class=policy._client_class(row["client"]),
+                             server=row["server"], tool=row["tool"],
+                             approval_id=row["id"], result_bytes=row["result_bytes"],
+                             result_sha256=row["result_sha256"], reason=why)
         conn.commit()
-    for row, why in retired:
-        store._audit("deny", stage="tool-ask", client=row["client"],
-                     client_class=policy._client_class(row["client"]),
-                     server=row["server"], tool=row["tool"], approval_id=row["id"],
-                     result_bytes=row["result_bytes"],
-                     result_sha256=row["result_sha256"], reason=why)
-    return len(retired)
+    return retired
 
 
 def _register_tool_ask(server: str, tool: str, args: object,
                        client: str | None = None,
                        schema_digest: str | None = None,
                        sandbox: str | None = None,
-                       run_first: bool = False) -> ToolAsk:
+                       run_first: bool = False,
+                       record: Recorder | None = None) -> ToolAsk:
     """Raise a card for a tool call, or attach to the identical one already pending.
 
     With ``run_first`` a new ask is `preparing` rather than pending: its call is made
@@ -1296,7 +1320,10 @@ def _register_tool_ask(server: str, tool: str, args: object,
 
     Order is size, then join, then caps — the join goes before the caps because a
     joiner here costs nothing (no card, no row, no attention), so it must not be
-    refused for capacity it does not consume."""
+    refused for capacity it does not consume.
+
+    ``record`` gets the ``ToolAsk`` returned, for a new ask and a joined one alike; a
+    refusal is the caller's to audit."""
     args_json = _canonical_args(args)
     if len(args_json) > TOOL_ARGS_MAX:
         # Not a cap rejection: nothing was contended for, and reporting it in the
@@ -1330,10 +1357,14 @@ def _register_tool_ask(server: str, tool: str, args: object,
                     and row["sandbox"] == sandbox):
                 # The pending row's OWN token, so every agent sharing an ask holds
                 # one handle on it.
-                return ToolAsk(row["id"], True, None, row["deadline"],
-                               row["resume_token"],
-                               row["status"] == "preparing"
-                               or row["result_sha256"] is not None)
+                ask = ToolAsk(row["id"], True, None, row["deadline"],
+                              row["resume_token"],
+                              row["status"] == "preparing"
+                              or row["result_sha256"] is not None)
+                if record is not None:
+                    record(conn, ask)
+                    conn.commit()
+                return ask
 
         if len(pending) >= MAX_TOOL_PENDING:
             return _refuse_tool(server, tool, "global tool asks", MAX_TOOL_PENDING)
@@ -1378,8 +1409,11 @@ def _register_tool_ask(server: str, tool: str, args: object,
             (approval_id, now, server, tool, args_json, digest, client,
              "preparing" if run_first else "pending", deadline,
              schema_digest, resume_token, sandbox))
+        ask = ToolAsk(approval_id, False, None, deadline, resume_token, run_first)
+        if record is not None:
+            record(conn, ask)
         conn.commit()
-        return ToolAsk(approval_id, False, None, deadline, resume_token, run_first)
+        return ask
 
 
 def _refuse_tool(server: str, tool: str, scope: str, limit: int, detail: str = "",
@@ -1413,13 +1447,11 @@ def _refuse_tool(server: str, tool: str, scope: str, limit: int, detail: str = "
                    0.0, cap=cap)
 
 
-# What either ask lookup returns, a withdrawal of the row it retired
-# (``_withdraw_tool_ask``), and an answer of the row it resolved
-# (``_resolve_tool_ask``, ``_resolve_tool_ask_pinned``). Of the sandbox id only whether
-# there is one, which a timed pin needs (``api_approvals._allow_pinned``), so the id is
-# in no dict built from these. Of a held result its size and hash, never its view: what
-# they return reaches audit rows and the gateway's answers, and the view is for the
-# card alone.
+# What either ask lookup returns, and every write hands its caller or its ``Recorder``
+# of the row it changed. Of the sandbox id only whether there is one, which a timed pin
+# needs (``api_approvals._allow_pinned``), so the id is in no dict built from these. Of a
+# held result its size and hash, never its view: what they return reaches audit rows and
+# the gateway's answers, and the view is for the card alone.
 _ASK_COLUMNS = ("id, ts, server, tool, args_json, client, status, deadline, "
                 "resolved_at, claimed_at, schema_digest, "
                 "sandbox IS NOT NULL AS has_sandbox, result_bytes, result_sha256")
@@ -1474,7 +1506,8 @@ def _grant_lapsed(approval_id: str) -> bool:
     return row is not None
 
 
-def _resolve_tool_ask(approval_id: str, decision: str, actor: str) -> dict | None:
+def _resolve_tool_ask(approval_id: str, decision: str, actor: str,
+                      record: Recorder | None = None) -> dict | None:
     """Record the human's answer. Returns the answered ask, or None if the ask was not
     pending — already decided, expired, or never existed.
 
@@ -1491,8 +1524,11 @@ def _resolve_tool_ask(approval_id: str, decision: str, actor: str) -> dict | Non
             "resolved_by=?, result_view=NULL WHERE id=? AND status='pending' "
             f"RETURNING {_ASK_COLUMNS}",
             (decision, time.time(), actor, approval_id)).fetchone()
+        ask = dict(row) if row is not None else None
+        if ask is not None and record is not None:
+            record(conn, ask)
         conn.commit()
-    return dict(row) if row is not None else None
+    return ask
 
 
 class PinnedAnswer(NamedTuple):
@@ -1569,11 +1605,11 @@ def _stale_pins(ask) -> list[dict]:
 
 
 def _resolve_tool_ask_pinned(approval_id: str, actor: str, pins_json: str,
-                             lasts: float | None) -> PinnedAnswer:
+                             lasts: float | None, record: Recorder) -> PinnedAnswer:
     """Allow the ask and write its pin in ONE transaction, or do neither. ``lasts`` is
-    how many seconds the pin answers for, None for good. ``PinnedAnswer.ask`` carries
-    the answered row returned by the UPDATE when the answer landed, so the caller
-    audits from what this write resolved.
+    how many seconds the pin answers for, None for good. ``record`` gets the
+    ``PinnedAnswer`` returned when the answer landed; its ``ask`` is the answered row
+    returned by the UPDATE, so the caller audits from what this write resolved.
 
     The tool's rule is read inside that transaction, and the pin is refused unless it
     is `ask`. A rule moved or revoked while the card was pending would otherwise get a
@@ -1698,19 +1734,23 @@ def _resolve_tool_ask_pinned(approval_id: str, actor: str, pins_json: str,
                 pin_id, expires_at = existing["id"], existing["expires_at"]
                 scope = existing["sandbox"]
                 change = None
+            answer = PinnedAnswer(
+                "allowed", None, pin_id, change, expires_at, replaced,
+                sandbox=scope or None,
+                promoted=existing is not None and existing["sandbox"] != scope,
+                revoked=(None if revoke is None
+                         else {"id": revoke["id"],
+                               "approval_id": revoke["approval_id"]}),
+                ask=dict(answered))
+            record(conn, answer)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
-    return PinnedAnswer(
-        "allowed", None, pin_id, change, expires_at, replaced, sandbox=scope or None,
-        promoted=existing is not None and existing["sandbox"] != scope,
-        revoked=(None if revoke is None
-                 else {"id": revoke["id"], "approval_id": revoke["approval_id"]}),
-        ask=dict(answered))
+    return answer
 
 
-def _claim_tool_ask(approval_id: str) -> dict | None:
+def _claim_tool_ask(approval_id: str, record: Recorder | None = None) -> dict | None:
     """Take single-use ownership of an APPROVED ask, for the gateway about to run it.
     Returns the ask if this caller now owns it, None if it is not claimable.
 
@@ -1726,18 +1766,24 @@ def _claim_tool_ask(approval_id: str) -> dict | None:
     _expire_tool_asks()
     now = time.time()
     with store._connect() as conn:
-        changed = conn.execute(
-            "UPDATE tool_approvals SET claimed_at=? "
+        row = conn.execute(
+            "UPDATE tool_approvals SET claimed_at=? "  # noqa: S608
             "WHERE id=? AND status='allowed' AND claimed_at IS NULL "
-            "AND resolved_at IS NOT NULL AND resolved_at > ?",
-            (now, approval_id, now - TOOL_GRANT_TIMEOUT)).rowcount
+            "AND resolved_at IS NOT NULL AND resolved_at > ? "
+            f"RETURNING {_ASK_COLUMNS}",
+            (now, approval_id, now - TOOL_GRANT_TIMEOUT)).fetchone()
+        ask = dict(row) if row is not None else None
+        if ask is not None and record is not None:
+            record(conn, ask)
         conn.commit()
-    return _get_tool_ask(approval_id) if changed else None
+    return ask
 
 
-def _withdraw_tool_ask(approval_id: str) -> dict | None:
+def _withdraw_tool_ask(approval_id: str,
+                       record: Recorder | None = None) -> dict | None:
     """Retire an ask its own agent no longer wants. Returns the ask as it stood just
-    before this call retired it, None if it was not withdrawable.
+    before this call retired it, which ``record`` gets too, or None if it was not
+    withdrawable.
 
     The row is read and retired under one write lock (BEGIN IMMEDIATE), so an approval
     or a held result's report lands before both or after both, and the status, size and
@@ -1772,11 +1818,13 @@ def _withdraw_tool_ask(approval_id: str) -> dict | None:
             "UPDATE tool_approvals SET status='withdrawn', "  # noqa: S608
             "resolved_at=COALESCE(resolved_at, ?), result_view=NULL "
             f"WHERE {withdrawable}", (now, *ask))
+        if record is not None:
+            record(conn, dict(before))
         conn.commit()
     return dict(before)
 
 
-def _retire_tool_ask(approval_id: str) -> bool:
+def _retire_tool_ask(approval_id: str, record: Recorder | None = None) -> bool:
     """Close a pending or `preparing` ask unanswered, because policy now denies the
     call it asks for or no longer lets it run first, or because its call ran first and
     the gateway holds no result of it. True if this call closed it.
@@ -1791,16 +1839,18 @@ def _retire_tool_ask(approval_id: str) -> bool:
     Conditional on the status inside the UPDATE, as ``_resolve_tool_ask`` is, so a
     human answer landing first is kept and this changes nothing."""
     with store._connect() as conn:
-        changed = conn.execute(
-            "UPDATE tool_approvals SET status='expired', resolved_at=?, "
-            "result_view=NULL WHERE id=? AND status IN ('pending', 'preparing')",
-            (time.time(), approval_id)).rowcount
+        row = conn.execute(
+            "UPDATE tool_approvals SET status='expired', resolved_at=?, "  # noqa: S608
+            "result_view=NULL WHERE id=? AND status IN ('pending', 'preparing') "
+            f"RETURNING {_ASK_COLUMNS}", (time.time(), approval_id)).fetchone()
+        if row is not None and record is not None:
+            record(conn, dict(row))
         conn.commit()
-    return bool(changed)
+    return row is not None
 
 
 def _held_result(approval_id: str, view: str, cut: bool, size: int,
-                 sha256: str) -> bool:
+                 sha256: str, record: Recorder) -> bool:
     """Make a `preparing` ask pending, with what the gateway reported of the result it
     holds: the card appears now, and never before. True if this call did it.
 
@@ -1811,27 +1861,33 @@ def _held_result(approval_id: str, view: str, cut: bool, size: int,
     what this makes pending."""
     now = time.time()
     with store._connect() as conn:
-        changed = conn.execute(
-            "UPDATE tool_approvals SET status='pending', result_view=?, "
+        row = conn.execute(
+            "UPDATE tool_approvals SET status='pending', result_view=?, "  # noqa: S608
             "result_view_cut=?, result_bytes=?, result_sha256=? "
-            "WHERE id=? AND status='preparing' AND ts > ?",
+            "WHERE id=? AND status='preparing' AND ts > ? "
+            f"RETURNING {_ASK_COLUMNS}",
             (view, 1 if cut else 0, size, sha256, approval_id,
-             now - TOOL_PREPARE_TIMEOUT)).rowcount
+             now - TOOL_PREPARE_TIMEOUT)).fetchone()
+        if row is not None:
+            record(conn, dict(row))
         conn.commit()
-    return bool(changed)
+    return row is not None
 
 
-def _mark_refused(approval_id: str) -> None:
+def _mark_refused(approval_id: str, record: Recorder | None = None) -> None:
     """Record that a claim of this approved, unclaimed ask was refused by policy, so
     its agent was told the call will not run (``api_tool._refused_by_policy``). The
     first refusal's time is kept. Conditional on the ask still being approved and
     unclaimed, as the claim's own predicate is, so a claim that has landed since is
-    not overwritten into a refusal on the operator's card."""
+    not overwritten into a refusal on the operator's card. ``record`` is called then
+    too, and always with None: the agent was refused whatever the ask has become."""
     with store._connect() as conn:
         conn.execute(
             "UPDATE tool_approvals SET refused_at=COALESCE(refused_at, ?) "
             "WHERE id=? AND status='allowed' AND claimed_at IS NULL",
             (time.time(), approval_id))
+        if record is not None:
+            record(conn, None)
         conn.commit()
 
 

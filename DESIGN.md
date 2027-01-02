@@ -1257,8 +1257,8 @@ growing without anyone noticing.
 **The proxy and the compose split** (`docker-compose.yml` + `proxies/egress/`). A
 deliberate split the topology relies on: `docker-compose.yml` owns the **shared,
 long-lived infrastructure** — the egress proxy, the control plane and its UI
-frontend, the MCP gateway, the profile-gated inference service and task registry
-(`tasks`, `tasks-ui`), with the MCP servers
+frontend, the MCP gateway, the git service, the profile-gated inference service and
+task registry (`tasks`, `tasks-ui`), with the MCP servers
 beside it in `mcp-servers.yml` and any outside that catalogue in projects of their own
 — and the `run-*-sandbox.sh` launchers launch the **ephemeral sandbox(es)** that attach to it (`docker run -it --rm`, one or many,
 each per-workspace with its own firewall/DNS/git wiring). Sandboxes are

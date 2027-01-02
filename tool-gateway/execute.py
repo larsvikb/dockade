@@ -183,6 +183,13 @@ DECIDE_TIMEOUT = gateway_settings.seconds(
 #: one harness; leaning on it would buy latency at the cost of the property this
 #: design is for.
 #:
+#: The setting bounds the wait, not the request. A call the resume then makes has a
+#: whole ``CALL_TIMEOUT`` of its own in the same request, so after a late approval the
+#: two together can pass the 60 s timer, and the client may drop the answer of a call
+#: that ran. Left so: giving the call only what the wait left could cut it off with its
+#: approval spent, and the ways around that take more code than so rare a case has
+#: earned.
+#:
 #: Nothing about governance depends on any of it. The approval row is the authority,
 #: the wait is latency, and an expired wait returns precisely what a zero wait
 #: returns today.

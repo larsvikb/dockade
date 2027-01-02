@@ -304,6 +304,28 @@ class AllowedPushTests(_PushCase):
         self.assertEqual(question["diffstat"]["paths"],
                          [{"path": "a", "insertions": 2, "deletions": 0}])
 
+    def test_a_large_text_file_is_described_whole(self):
+        # Reading it takes git past the limit its listing of the paths runs under.
+        lines = (12 << 20) // 30
+        sha = self.commit("big", big=("x" * 29 + "\n") * lines)
+        question = self.assertLanded(self.push(), sha)
+        self.assertEqual(question["diffstat"], {
+            "files": 1, "insertions": lines, "deletions": 0,
+            "paths": [{"path": "big", "insertions": lines, "deletions": 0}]})
+
+    def test_a_pack_larger_than_the_listings_limit_is_not_counted_in_it(self):
+        # git maps the mirror's pack to read the trees in it. Of fewer than 100 objects, a
+        # fetch keeps no pack.
+        (self.work / "big").write_bytes(os.urandom(push._LISTING_MEMORY + (1 << 20)))
+        self.commit("big", **{f"f{n}": f"{n}\n" for n in range(100)})
+        self.ok("-C", str(self.work), "push", "-q", str(self.github), "HEAD:trunk")
+        sha = self.commit("one", a="1\n")
+        question = self.assertLanded(self.push(), sha)
+        self.assertGreater(max(p.stat().st_size for p in self.mirrors.rglob("*.pack")),
+                           push._LISTING_MEMORY)
+        self.assertEqual(question["diffstat"]["paths"],
+                         [{"path": "a", "insertions": 1, "deletions": 0}])
+
 
 class QuestionTests(_PushCase):
     """What the hook sends is what ``holds._authorize_push`` takes."""
@@ -588,6 +610,22 @@ class UnaskedRefusalTests(_PushCase):
                 "-C", str(self.work), "rev-parse", "HEAD:README"))).stdout.decode().strip()
         sha = self.ok("-C", str(self.work), "commit-tree", "-m", "bad", bad)
         self.assertAskedAsAPush(self.push(f"{sha}:refs/heads/topic"), "fullPathname")
+
+    def test_a_small_pack_that_names_very_many_paths(self):
+        def tree(entries: str) -> str:
+            made = subprocess.run(  # noqa: S603
+                [base._GIT, "-C", str(self.work), "mktree"], env=self.env, check=True,
+                capture_output=True, text=True, input=entries)
+            return made.stdout.strip()
+        blob = self.ok("-C", str(self.work), "rev-parse", "HEAD:README")
+        files = tree("".join(f"100644 blob {blob}\t{n:03d}\n" for n in range(1000)))
+        top = tree("".join(f"040000 tree {files}\t{n:03d}\n" for n in range(300)))
+        sha = self.ok("-C", str(self.work), "commit-tree", "-m", "many", "-p", "HEAD", top)
+        self.assertAskedAsAPush(
+            self.push(f"{sha}:refs/heads/topic"),
+            "the push touches more files than the service can list for a card, by the "
+            "number changed or the size of a directory; if many files changed, splitting "
+            "it into pushes of smaller commits can help")
 
     def test_a_ref_that_is_not_utf8(self):
         self.commit("one")
@@ -1115,6 +1153,25 @@ class HeldPushTests(_PushCase):
                     mock.patch.object(hook, "git", return_value=ran), \
                     self.assertRaisesRegex(push.Refused, why):
                 hook.facts(update, "trunk")
+
+    def test_a_listing_that_fails_refuses_the_push_before_the_diffstat(self):
+        new = self.commit("one", a="1\n")
+        old = self.ok("-C", str(self.work), "rev-parse", "HEAD^")
+        hook = push._Hook({"cfg": _cfg(self.tmp)._asdict(), "asked_repo": "x", "client": "c",
+                           "repo": "github.com/acme/widgets", "verdict": "x"})
+        real, calls = hook.git, []
+
+        def cut_short(*args, **kwargs):
+            calls.append(args)
+            if "--name-only" in args:
+                return push.Ran(None, b"", "")     # killed at its time limit
+            return real(*args, **kwargs)
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.work / ".git")}), \
+                mock.patch.object(hook, "git", cut_short), \
+                self.assertRaisesRegex(push.Refused, "could not be read"):
+            hook.facts(push.Update("refs/heads/topic", old, new), "trunk")
+        self.assertIn(("diff-tree", "-r", "-z", "--name-only", old, new), calls)
+        self.assertEqual([args for args in calls if "--numstat" in args], [])
 
     def test_a_result_that_cannot_be_written_is_told_and_logged(self):
         sha = self.commit("one")

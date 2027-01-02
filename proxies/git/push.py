@@ -23,6 +23,7 @@ import contextlib
 import fcntl
 import json
 import os
+import resource
 import shlex
 import shutil
 import signal
@@ -55,6 +56,14 @@ _ZERO = "0" * 40
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 #: How long one of the hook's local git reads may take.
 _READ_TIMEOUT = 120.0
+#: How much memory git may take to list the paths a push changes, in bytes. It holds
+#: every one before it prints any, and both versions of each directory it compares: 482
+#: bytes of objects can name 1,000,000 paths, 385 MiB in git. Measured with git 2.47.3,
+#: this admits about 100,000 changed files with 8-character paths, or 47,000 at 208,
+#: and a change in a directory whose tree object is up to about 10 MiB, less in some
+#: pack layouts. Four pushes at the limit are estimated at 450 MiB at most, hooks
+#: included, of the container's 512: a sum of separate peaks, without the server.
+_LISTING_MEMORY = 32 << 20
 
 #: The result stream: rotated past this many bytes, keeping this many old files, which
 #: control-plane/ingest.py drains oldest first.
@@ -112,13 +121,20 @@ def _env(cfg: Config, *, token: str | None = None,
 
 
 def _git(args: list[str], env: dict[str, str], timeout: float,
-         cwd: str | None = None, token: str | None = None) -> Ran:
+         cwd: str | None = None, token: str | None = None,
+         data_limit: int | None = None) -> Ran:
     """One git command, killed with every process it started at ``timeout``. A session
     of its own also leaves it no terminal to prompt on. ``token`` is the one ``env``
-    gives it: GitHub's words are in both streams, so it is hidden in both."""
+    gives it: GitHub's words are in both streams, so it is hidden in both.
+    ``data_limit`` caps git's own memory, in bytes, and not the packs it maps to read, as
+    RLIMIT_AS would. Only the hook may pass it: ``preexec_fn`` can deadlock in a process
+    with other threads, as the server is."""
+    limited = None if data_limit is None else (
+        lambda: resource.setrlimit(resource.RLIMIT_DATA, (data_limit, data_limit)))
     proc = subprocess.Popen(["git", *args], env=env, cwd=cwd,  # noqa: S603, S607
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
+                            stderr=subprocess.PIPE, start_new_session=True,
+                            preexec_fn=limited)
     try:
         out, err = proc.communicate(timeout=timeout)
         code: int | None = proc.returncode
@@ -290,6 +306,7 @@ def verdict(work: str) -> dict | None:
 #: What to try when git cannot read the history of what was pushed.
 _SHALLOW = ("; if yours is a shallow clone, it may lack commits that are on no branch on "
             "GitHub now: run git fetch --unshallow, then push again")
+_UNREADABLE = f"the pushed commits could not be read{_SHALLOW}"
 
 
 class Refused(Exception):
@@ -313,19 +330,33 @@ class _Hook:
         self.owner, _ = _split(self.repo)
 
     def git(self, *args: str, token: str | None = None,
-            timeout: float = _READ_TIMEOUT) -> Ran:
+            timeout: float = _READ_TIMEOUT, data_limit: int | None = None) -> Ran:
         # The hook's environment names the clone and the quarantine. It also names a
         # shallow client's boundary, at which git would cut the history: the card would
         # count too few commits and diff against nothing, and GitHub refuse the push.
         inherited = {k: v for k, v in os.environ.items() if k != "GIT_SHALLOW_FILE"}
         return _git(list(args), {**inherited, **_env(self.cfg, token=token)}, timeout,
-                    token=token)
+                    token=token, data_limit=data_limit)
 
     def read(self, *args: str) -> bytes:
         ran = self.git(*args)
         if ran.code != 0:
-            raise Refused(f"the pushed commits could not be read{_SHALLOW}")
+            raise Refused(_UNREADABLE)
         return ran.out
+
+    def check_listable(self, base: str, new: str) -> None:
+        """Refuse a push whose changed paths do not fit in ``_LISTING_MEMORY``. The
+        numstat cannot run under that limit itself: it reads the files too, and one large
+        text file would pass it."""
+        ran = self.git("diff-tree", "-r", "-z", "--name-only", base, new,
+                       data_limit=_LISTING_MEMORY)
+        if ran.code == 0:
+            return
+        if "out of memory" in ran.err.lower():
+            raise Refused("the push touches more files than the service can list for a card, "
+                          "by the number changed or the size of a directory; if many files "
+                          "changed, splitting it into pushes of smaller commits can help")
+        raise Refused(_UNREADABLE)
 
     def settle(self, event: str, **fields) -> None:
         """Say that no further question is owed for this push, and what to log."""
@@ -397,6 +428,7 @@ class _Hook:
             # With no common commit, everything in the new branch is new.
             found = self.git("merge-base", f"{HEADS}{default}", new)
             base = found.out.decode().strip() if found.code == 0 else _EMPTY_TREE
+        self.check_listable(base, new)
         fresh = (new, "--not", "--branches")    # the clone's branches are GitHub's
         subjects = self.read("log", "-z", "--format=%s", f"--max-count={SUBJECTS_MAX}", *fresh)
         return {"force": force,

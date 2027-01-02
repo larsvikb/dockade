@@ -932,8 +932,8 @@ services:
       start_period: 10s
     # See egress-proxy for the rationale. A fetch's request bodies are held whole, up to
     # GIT_BODY_MAX each and GIT_CONCURRENCY_MAX at once; answers stream. A push's body
-    # goes to disk, and what its git processes may hold is bounded in push.py (`_env`)
-    # and by GIT_PUSH_CONCURRENCY_MAX.
+    # goes to disk, and what its git processes may hold is bounded in push.py (`_env`,
+    # and `_LISTING_MEMORY` for the paths it changes) and by GIT_PUSH_CONCURRENCY_MAX.
     mem_limit: 512m
     memswap_limit: 512m
     pids_limit: 128

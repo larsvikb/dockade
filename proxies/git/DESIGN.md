@@ -24,10 +24,10 @@ HTTP, another host, extra path segments, a percent-escape, a repo the normaliser
 refuses, a wrong method or query, a malformed or oversized body). The control plane
 denies any word but `git-upload-pack` and audits it with the repo, and raises no card
 for it. A push the service refuses before `POST /git/push` could hear of it (no write
-token, a body over the cap, an object that fails its check, a branch that has moved) is
-asked the same way, as `git-receive-pack`. So the control plane is the one auditor of
-decisions. The service's stdout lines are a log, not a record, and its one audit stream
-carries outcomes: how each allowed push ended.
+token, a body over the cap, an object that fails its check, a branch that has moved,
+more changed paths than it can list) is asked the same way, as `git-receive-pack`. So
+the control plane is the one auditor of decisions. The service's stdout lines are a log,
+not a record, and its one audit stream carries outcomes: how each allowed push ended.
 
 Not asked, and why:
 
@@ -128,6 +128,12 @@ repo does not exist, or is private and no token is configured for its owner.
   hook drops the client's shallow boundary, so the card is the one a full clone's push
   would get. If the history cannot be completed, the push is refused before the
   question.
+- **The changed paths are listed under a memory limit first,** and a push past it is
+  refused before the question. The size cap on the body does not bound them, since a few
+  trees that share subtrees can name millions of paths, and git holds every path before
+  it prints one, so a limit on what the hook reads would come too late. The limit is on
+  that listing (`_Hook.check_listable`) and not on the diffstat's own command, which
+  reads file contents too.
 - **A token is in one process's environment.** The read token goes to the refresh and
   the lookup, the write token to the push alone. git takes each as an extra header from
   configuration in its environment, never as an argument, and no redirect is followed,

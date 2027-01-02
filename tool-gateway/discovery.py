@@ -242,10 +242,10 @@ class DiscoveryError(Exception):
 
 
 #: What the control plane can do wrong on a call this module makes: no answer
-#: (``URLError`` is an ``OSError``), a reply that is not HTTP or is cut short, and a
-#: body that will not parse, too deep included (a ``RuntimeError``, not a
-#: ``ValueError``). The same tuple as ``execute._ask_control``'s; anything outside it is
-#: a bug, and raises.
+#: (``URLError`` is an ``OSError``), a reply that is not HTTP or is cut short, one past
+#: ``CONTROL_REPLY_MAX`` (a ``ValueError``), and a body that will not parse, too deep
+#: included (a ``RuntimeError``, not a ``ValueError``). The same tuple as
+#: ``execute._ask_control``'s; anything outside it is a bug, and raises.
 _CONTROL_FAILURES = (OSError, http.client.HTTPException, ValueError, RecursionError)
 
 
@@ -262,8 +262,16 @@ def fetch_roster() -> list[dict]:
     prevent."""
     request = urllib.request.Request(  # noqa: S310 - fixed http:// scheme, not user input
         f"{CONTROL_URL}/tool/roster", headers={"Accept": "application/json"})
-    with CONTROL_OPENER.open(request, timeout=TIMEOUT) as response:
-        roster = json.loads(response.read())
+    # The timeout bounds each wait on the socket, not the whole request, so a peer that
+    # kept sending could hold this thread longer. Accepted for the control plane: it is
+    # the trusted authority, its replies are small, and it has easier ways to stop the
+    # gateway than trickling.
+    try:
+        with CONTROL_OPENER.open(request, timeout=TIMEOUT) as response:
+            roster = json.loads(read_control_reply(response))
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise
     if not isinstance(roster, list):
         raise ValueError(f"a {type(roster).__name__} where a list was expected")
     return roster
@@ -1024,6 +1032,29 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 #: tool servers.
 CONTROL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+#: The most of one control-plane reply read, in bytes. Not ``REPLY_MAX``, which an
+#: operator may set as low as 1 for tool servers: every decision would then be refused.
+#: The roster is the only reply that grows, and this holds over 20,000 rules of the
+#: longest tool name.
+CONTROL_REPLY_MAX = 4 << 20
+
+
+def read_control_reply(response) -> bytes:
+    """The body of a control-plane reply, a refusal's (``HTTPError``) included.
+
+    At most one byte past ``CONTROL_REPLY_MAX`` is asked for, and a body that has it is
+    a ``ValueError``. A body short of its Content-Length is refused as a whole read
+    would refuse it, since a sized read returns it short without a word, and an empty
+    one would then read as an answer nobody sent."""
+    length = getattr(response, "length", None)
+    body = response.read(CONTROL_REPLY_MAX + 1)
+    if len(body) > CONTROL_REPLY_MAX:
+        raise ValueError(f"the reply passed {CONTROL_REPLY_MAX} bytes and was not read "
+                         f"further")
+    if length is not None and len(body) < length:
+        raise http.client.IncompleteRead(body, length - len(body))
+    return body
+
 
 def _body(message: dict) -> bytes:
     """THE ONE PLACE a JSON-RPC message for an upstream server becomes request bytes.
@@ -1641,9 +1672,9 @@ def poll() -> tuple[list[dict] | None, str]:
     """The roster, or None and a reason.
 
     A reason is returned for no answer, a reply that is not HTTP, and a body cut
-    short, that will not parse, or that parses to something other than a list. Any
-    other exception is a bug, and is left to raise into ``_reconcile_forever``'s
-    guard under its own class rather than read as an outage.
+    short, past ``CONTROL_REPLY_MAX``, that will not parse, or that parses to something
+    other than a list. Any other exception is a bug, and is left to raise into
+    ``_reconcile_forever``'s guard under its own class rather than read as an outage.
 
     Split from ``report`` because the two have different costs and therefore
     different cadences. This is one HTTP call to a sibling answering two indexed
@@ -1878,17 +1909,22 @@ def push_inventory(results: list[dict]) -> str:
         f"{CONTROL_URL}/tool/inventory",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"})
+    # The timeout bounds each wait on the socket, not the whole request: accepted for the
+    # control plane, the trusted authority, whose reply here is small and which has
+    # easier ways to stop the gateway than trickling one.
     try:
         with CONTROL_OPENER.open(request, timeout=TIMEOUT) as response:
-            answer = json.loads(response.read() or b"{}")
+            answer = json.loads(read_control_reply(response) or b"{}")
     except urllib.error.HTTPError as exc:
         # The status alone does not say what was wrong with the push; the body's
         # `detail` does. Asked for without `ok: false`, since the control plane's
         # body cap answers with `detail` alone.
         try:
-            refusal = json.loads(exc.read())
+            refusal = json.loads(read_control_reply(exc))
         except _CONTROL_FAILURES:
             refusal = None
+        finally:
+            exc.close()
         if isinstance(refusal, dict) and refusal.get("detail"):
             return f"tool-gateway: inventory refused — {refusal['detail']}"
         return f"tool-gateway: inventory not accepted by {CONTROL_URL} — {exc}"

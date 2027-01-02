@@ -51,10 +51,11 @@
 # session, and either window can be absent, so we render each only when present.
 # agy sends no .rate_limits; it sends a .quota object in their place (NOTES.md,
 # "agy 1.5.17's status line, before and after a turn"), from about 2 s after it
-# starts ("agy 1.5.21's quota, from startup"), whose buckets show when .rate_limits
-# is absent or not an object: `3p 5h`, `3p wk` and `gem wk`. A wrong-typed or
-# out-of-range rate-limit field drops only its segment (or, for resets_at, only the
-# countdown).
+# starts ("agy 1.5.21's quota, from startup"), whose four measured buckets show
+# when .rate_limits is absent or not an object: `3p 5h`, `3p wk`, `gem 5h` and
+# `gem wk` ("agy 1.6.7's quota buckets"). Untouched `3p` buckets
+# (remaining_fraction == 1) are omitted. A wrong-typed or out-of-range
+# rate-limit field drops only its segment (or, for resets_at, only the countdown).
 set -euo pipefail
 
 input="$(cat)"
@@ -107,8 +108,9 @@ lim7d="$(field '.rate_limits.seven_day.used_percentage | numbers | floor | selec
 lim7d_reset="$(field '.rate_limits.seven_day.resets_at | numbers | floor | select(. > 0 and . <= 1e11)')"
 
 # agy's quota buckets, read only without a .rate_limits object so a Claude payload
-# renders as it always has. Only the three measured keys, in this order, each under a
-# label of the script's own, so no text agy chose reaches the terminal. One
+# renders as it always has. Only the four measured keys, in this order, each under a
+# label of the script's own, so no text agy chose reaches the terminal; untouched
+# `3p-5h` and `3p-weekly` buckets (remaining_fraction == 1) are skipped. One
 # tab-separated line per bucket: the label, the percent used, and the seconds to its
 # reset or nothing.
 # remaining_fraction must be a number in [0,1], or the bucket is skipped; the percent
@@ -119,10 +121,12 @@ lim7d_reset="$(field '.rate_limits.seven_day.resets_at | numbers | floor | selec
 # shellcheck disable=SC2016  # jq's variables, not the shell's
 quota="$(field 'if (.rate_limits | type) != "object" then
     (.quota | objects) as $q
-    | (["3p-5h", "3p 5h"], ["3p-weekly", "3p wk"], ["gemini-weekly", "gem wk"])
+    | (["3p-5h", "3p 5h"], ["3p-weekly", "3p wk"],
+       ["gemini-5h", "gem 5h"], ["gemini-weekly", "gem wk"])
     | . as [$key, $label]
     | $q[$key] | objects
     | (.remaining_fraction | numbers | select(. >= 0 and . <= 1)) as $left
+    | select(($key != "3p-5h" and $key != "3p-weekly") or $left < 1)
     | [$label,
        ((100 * (1 - $left) * 1000000 | round) / 1000000 | floor),
        ((.reset_in_seconds | numbers | select(. > 0 and . <= 31536000) | floor) // "")]

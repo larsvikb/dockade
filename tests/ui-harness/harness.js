@@ -12,9 +12,11 @@
 //   node harness.js <served dir> <transcript out> [approval|tasks]
 //
 // The served dir holds the page as its image does: the UI's index.html and modules,
-// and ui-common's modules beside them (`make ui-diff` assembles it). The page picks the
-// fake upstream and the steps: backend.js and scenario.js for the approval page
-// (control-plane-ui), tasks-backend.js and tasks-scenario.js for the tasks page.
+// ui-common's modules beside them, and the guards.py with the CSP the page is served
+// under (`make ui-diff` assembles it). A violation the browser reports is a line in the
+// transcript, and ends nothing here. The page picks the fake upstream and the steps:
+// backend.js and scenario.js for the approval page (control-plane-ui), tasks-backend.js
+// and tasks-scenario.js for the tasks page.
 
 import { writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";

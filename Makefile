@@ -724,7 +724,8 @@ instructions: ## Render each tier's agent instructions from <tier>/instructions.
 # The two browser targets' shared steps, as shell functions. `harness_install` puts the
 # pinned playwright-core in place from the harness's lockfile unless it is there
 # already; `serve_page <ui> <dir>` lays a page out in <dir> as its image serves it, the
-# UI's files and ui-common/'s in one directory.
+# UI's files and ui-common/'s in one directory, with the guards.py that holds the CSP its
+# server sends, which the harness reads (servedPolicy, in page.js).
 define UI_HARNESS_SH
 harness=tests/ui-harness
 harness_install() {
@@ -737,7 +738,7 @@ harness_install() {
 }
 serve_page() {
   for d in "$$1" ui-common; do cp "$$d"/*.js "$$2/"; done
-  cp "$$1/index.html" "$$2/"
+  cp "$$1/index.html" ui-common/guards.py "$$2/"
 }
 endef
 
@@ -766,14 +767,14 @@ ui-diff: ## Run a page's scenario (UI_DIFF_PAGE=approval|tasks) on UI_DIFF_BASE 
 	  || echo "== ui-diff: could not remove every run older than a day from $$tmp; going on =="
 	out=$$(mktemp -d "$$tmp/dockade-ui-diff.XXXXXX")
 	trap 'rm -rf "$$out"' EXIT
-	# Each page as its image serves it. A base from before ui-common/, or before the UI,
-	# has only what it had.
+	# Each page as its image serves it, with its own version's guards.py for the CSP. A
+	# base from before that file has only what it had, and the harness ends naming it.
 	base_dirs=$$(git ls-tree -d --name-only "$(UI_DIFF_BASE)" "$$ui" ui-common)
 	mkdir "$$out/base" "$$out/tree"
 	if [ -n "$$base_dirs" ]; then
 	  git archive "$(UI_DIFF_BASE)" $$base_dirs | tar -x -C "$$out"
 	  for d in $$base_dirs; do cp "$$out/$$d"/*.js "$$out/base/"; done
-	  cp "$$out/$$ui/index.html" "$$out/base/" 2>/dev/null || true
+	  cp "$$out/$$ui/index.html" "$$out/ui-common/guards.py" "$$out/base/" 2>/dev/null || true
 	fi
 	serve_page "$$ui" "$$out/tree"
 	# A run whose step failed still writes its transcript, so the diff runs either way.
@@ -786,6 +787,20 @@ ui-diff: ## Run a page's scenario (UI_DIFF_PAGE=approval|tasks) on UI_DIFF_BASE 
 	node "$$harness/harness.js" "$$out/tree" "$$out/tree.txt" "$(UI_DIFF_PAGE)" \
 	  || failed="$$failed this-tree"
 	[ -s "$$out/tree.txt" ] || exit 1
+	# The steps that differ, by their own headings (harness.js). In the C locale, since
+	# some awks compare strings by collation, where two symbols can be equal.
+	LC_ALL=C awk -v base="$(UI_DIFF_BASE)" '
+	  FNR == 1 { side++ }
+	  /^== step / { step = $$0; has[side, step]; if (!(step in seen)) { seen[step]; order[++n] = step } }
+	  { text[side, step] = text[side, step] $$0 "\n" }
+	  END {
+	    for (i = 1; i <= n; i++) {
+	      step = order[i]
+	      if (!((2, step) in has)) print step " (only on " base ")"
+	      else if (!((1, step) in has)) print step " (only on this tree)"
+	      else if (text[1, step] != text[2, step]) print step
+	    }
+	  }' "$$out/base.txt" "$$out/tree.txt"
 	trap - EXIT   # from here every path names the directory
 	if diff -u --label "$(UI_DIFF_BASE)" --label "this tree" "$$out/base.txt" "$$out/tree.txt" \
 	   && [ -z "$$failed" ]; then

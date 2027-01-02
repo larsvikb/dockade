@@ -6767,11 +6767,14 @@ class UiDiffRecipeTests(_NeedsGit, _MakeRun):
     """``ui-diff`` runs against a stub ``node`` that answers both version reads with
     one string, so nothing is installed, and as the harness writes the transcript a
     test sets, or none. What is checked is which run directories are left in
-    ``TMPDIR``: a run that names its directory keeps it, one that ends before that
-    removes it, and each start prunes this user's runs older than a day.
+    ``TMPDIR`` (a run that names its directory keeps it, one that ends before that
+    removes it, and each start prunes this user's runs older than a day), which steps
+    are named above the diff, and that each side is given its own version's
+    ``guards.py``, which the harness takes the page's CSP from.
 
     The recipe archives ``UI_DIFF_BASE`` with git, so the base is ``HEAD``, which any
-    checkout has, and the class skips without git as the doc guards do."""
+    checkout has, or a tree made from it, and the class skips without git as the doc
+    guards do."""
 
     DEFAULT_TARGET = "ui-diff"
     TWO_DAYS = 2 * 24 * 3600
@@ -6784,11 +6787,13 @@ class UiDiffRecipeTests(_NeedsGit, _MakeRun):
         stub = self.tmp / "bin"
         stub.mkdir()
         # node harness.js <served directory> <transcript> <page>
+        # The guards.py it was given is kept beside the transcript.
         # exec: an interrupt between the marker and a forked sleep's start can be lost to it.
         (stub / "node").write_text("""#!/bin/sh
 if [ "$1" = -p ]; then echo 1.0.0; exit 0; fi
 case "$3" in */base.txt) text=$STUB_BASE;; *) text=$STUB_TREE;; esac
 if [ "${3##*/}" = "$STUB_HANG" ]; then : > "$STUB_MARKER"; exec sleep 30; fi
+if [ -f "$2/guards.py" ]; then cp "$2/guards.py" "$3.guards"; fi
 if [ -n "$text" ]; then printf '%s\\n' "$text" > "$3"; fi
 """)
         (stub / "node").chmod(0o755)
@@ -6800,7 +6805,10 @@ if [ -n "$text" ]; then printf '%s\\n' "$text" > "$3"; fi
                 "STUB_HANG": "", "STUB_MARKER": str(self.marker), **extra}
 
     def run_diff(self, base: str, tree: str, **extra: str) -> subprocess.CompletedProcess[str]:
-        return self.make(path=self.path, env=self.environment(base, tree, **extra))
+        run = self.make(path=self.path, env=self.environment(base, tree, **extra))
+        # bash says "command not found"; the stub's sh can be dash, which says "not found".
+        self.assertNotIn("not found", run.stderr)
+        return run
 
     def runs(self) -> list[Path]:
         return sorted(self.scratch.glob("dockade-ui-diff.*"))
@@ -6837,6 +6845,92 @@ if [ -n "$text" ]; then printf '%s\\n' "$text" > "$3"; fi
         run = self.run_diff("same", "same", UI_DIFF_BASE="no-such-ref-for-ui-diff")
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.runs(), [])
+
+    @staticmethod
+    def transcript(*steps: tuple[str, str]) -> str:
+        # As harness.js writes one: a heading, its sections, and a blank line between.
+        return "\n\n".join(f"== step {i:02}: {name}\n-- events\n-- dom\n{dom}"
+                           for i, (name, dom) in enumerate(steps, 1))
+
+    def summary(self, run: subprocess.CompletedProcess[str]) -> list[str]:
+        """The lines between the runs and the diff, or the verdict when there is none."""
+        said = run.stdout.split("== this tree ==\n", 1)[1]
+        return re.split(r"^(?:--- |== the page behaves)", said, maxsplit=1,
+                        flags=re.MULTILINE)[0].splitlines()
+
+    def test_the_changed_steps_are_named_above_the_diff(self):
+        # A symbol alone differs in one, text below a line that reads as a heading in
+        # the next, and where a line breaks in the last.
+        quoted = '"== step 99: on the page"'
+        base = self.transcript(("load", "row\n✓"), ("approve", "same"),
+                               ("audit", f"{quoted}\none"), ("policy", "same"),
+                               ("tools", "a\nb"), ("egress", "same"))
+        tree = self.transcript(("load", "row\n✕"), ("approve", "same"),
+                               ("audit", f"{quoted}\ntwo"), ("policy", "same"),
+                               ("tools", "ab"), ("egress", "same"))
+        run = self.run_diff(base, tree)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertEqual(self.summary(run), [
+            "== step 01: load", "== step 03: audit", "== step 05: tools"])
+        self.assertIn("\n-one\n+two\n", run.stdout)
+
+    def test_steps_only_one_side_reached_are_named_with_that_side(self):
+        whole = self.transcript(("load", "same"), ("approve", "fine"), ("audit", "same"),
+                                ("policy", "same"))
+        short = self.transcript(("load", "same"), ("approve", "step failed"))
+        for base, tree, side in ((whole, short, "HEAD"), (short, whole, "this tree")):
+            with self.subTest(side=side):
+                run = self.run_diff(base, tree)
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                self.assertEqual(self.summary(run), [
+                    "== step 02: approve", f"== step 03: audit (only on {side})",
+                    f"== step 04: policy (only on {side})"])
+
+    def test_equal_transcripts_name_no_step(self):
+        same = self.transcript(("load", "same"), ("approve", "same"))
+        run = self.run_diff(same, same)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(self.summary(run), [])
+
+    def base_with_guards(self, text: str | None) -> dict[str, str]:
+        """The settings for a base that is ``HEAD`` with another ``guards.py``, or with
+        none. Its objects go to the test's own directory, not the checkout's store."""
+        store = self.tmp / "objects"
+        store.mkdir()
+        where = {"GIT_OBJECT_DIRECTORY": str(store),
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES": self.git(
+                     "rev-parse", "--path-format=absolute", "--git-path", "objects")}
+        index = {**where, "GIT_INDEX_FILE": str(self.tmp / "index")}
+        self.git("read-tree", "HEAD", env=index)
+        if text is None:
+            self.git("rm", "--cached", "--quiet", "ui-common/guards.py", env=index)
+        else:
+            blob = self.git("hash-object", "-w", "--stdin", env=index, stdin=text)
+            self.git("update-index", "--cacheinfo", f"100644,{blob},ui-common/guards.py",
+                     env=index)
+        return {**where, "UI_DIFF_BASE": self.git("write-tree", env=index)}
+
+    def git(self, *args: str, env: dict[str, str] | None = None, stdin: str = "") -> str:
+        return subprocess.run(  # noqa: S603 (absolute path from shutil.which, fixed args)
+            [shutil.which("git"), "-C", str(ROOT), *args], env={**os.environ, **(env or {})},
+            input=stdin, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+
+    def test_each_side_is_given_its_own_versions_guards(self):
+        run = self.run_diff("same", "same", **self.base_with_guards("the base's own\n"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        kept, = self.runs()
+        self.assertEqual((kept / "base.txt.guards").read_text(), "the base's own\n")
+        self.assertEqual((kept / "tree.txt.guards").read_text(),
+                         (ROOT / "ui-common/guards.py").read_text())
+
+    def test_a_base_without_guards_reaches_the_harness_without_them(self):
+        # The harness is what ends the run, naming the file: not the copy, in silence, and
+        # not the tree's policy put in its place.
+        run = self.run_diff("same", "same", **self.base_with_guards(None))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        kept, = self.runs()
+        self.assertFalse((kept / "base.txt.guards").exists())
+        self.assertTrue((kept / "tree.txt.guards").exists())
 
     def age(self, *paths: Path, seconds: int = TWO_DAYS) -> None:
         # After every child is made, since making one updates its parent's mtime.

@@ -983,6 +983,7 @@ let view = "inbox";
 let openTask = null;       // the id whose detail is shown, as the hash names it
 let lastRead = null;       // the id last drawn, whose row stays marked back on the list
 let listScroll = 0;        // the list's scroll offset when a task was opened from it
+let openedIn = null;       // the list whose row was last clicked open: `focusRow`
 let appliedIndex = 0;      // the index stamped on the history entry the page last followed
 let shownTask = null;      // the task drawn on the page
 let shownHeld = null;      // and what the page holds with it: its timeline and plans
@@ -1144,6 +1145,7 @@ function cell(tr, value, cls) {
 }
 
 function renderTasks(rows, total, state) {
+  const focused = focusedRow(tasksBody);
   tasksBody.replaceChildren();
   for (const t of rows) {
     const tr = document.createElement("tr");
@@ -1163,6 +1165,7 @@ function renderTasks(rows, total, state) {
     cell(tr, t.notes_total ? String(t.notes_total) : "");
     tasksBody.appendChild(tr);
   }
+  refocusRow(tasksBody, focused);
   taskCountEl.textContent = !listLoaded ? ""
     : searching && rows.length < total ? `· ${rows.length} of ${total} found, newest first`
     : `· ${total} ${searching ? "found" : "in all"}`;
@@ -1289,7 +1292,9 @@ export async function refreshClaims() {
     lastClaims = read;
     claimsLoaded = true;
   }
+  const focused = focusedRow(claimsSection);
   renderClaims(lastClaims, claimsFailed, claimsLoaded);
+  refocusRow(claimsSection, focused);
   markOpen();
 }
 
@@ -1340,8 +1345,10 @@ async function readFlaggedPast(notes) {
 // The flagged block's rows, as last drawn, with its count line and the last bulk's
 // outcome. Only `readFlagged` calls this, on a draw.
 function renderFlagged() {
+  const focused = focusedRow(flaggedBody);
   flaggedBody.replaceChildren();
   for (const n of flaggedDrawn || []) flaggedBody.appendChild(flaggedRow(n));
+  refocusRow(flaggedBody, focused);
   flaggedEmpty.textContent = flaggedDrawn && !flaggedDrawn.length
     ? "No note is flagged for you." : "";
   flaggedOutcomeEl.className = flaggedOutcome && flaggedOutcome.warn
@@ -1675,6 +1682,7 @@ async function lookAgain() {
 // Each section that has a task in it, highest first, one row per task with every
 // reason it is there.
 function renderInbox(inbox) {
+  const focused = focusedRow(inboxEl);
   inboxEl.replaceChildren();
   let rows = 0;
   for (const [key, heading, about] of INBOX_SECTIONS) {
@@ -1699,6 +1707,7 @@ function renderInbox(inbox) {
     table.appendChild(tbody);
     inboxEl.append(head, line, table);
   }
+  refocusRow(inboxEl, focused);
   const waiting = inbox && inbox.waiting ? inbox.waiting.total : 0;
   inboxCountEl.textContent = countBadge(waiting);
   if (inboxLoaded) document.title = pageTitle(waiting);
@@ -1755,6 +1764,29 @@ function markOpen() {
     if (btn.dataset.task === marked) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
   }
+}
+
+// A redraw of a list removes its focused button. Around one: the task whose `#id` button
+// has the focus in `list`, if one does, and then that task's new button focused.
+function focusedRow(list) {
+  const el = document.activeElement;
+  return list.contains(el) ? el.dataset.task : undefined;
+}
+function refocusRow(list, id) {
+  if (id === undefined) return;
+  list.querySelector(`button[data-task="${id}"]`)?.focus({ preventScroll: true });
+}
+
+// Back on the list, the focus on the `#id` button of the task left, or of the one last
+// read where a stopped registry left no task open. A task can have a row in two lists
+// on screen: the one it was opened in first. With no row, the pressed view button.
+function focusRow(id) {
+  const task = id ?? lastRead;
+  const shown = [...listView.querySelectorAll("tr button[data-task]")]
+    .filter(btn => btn.dataset.task === task && btn.getClientRects().length > 0);
+  const btn = shown.find(b => openedIn?.contains(b)) ?? shown[0]
+    ?? listView.querySelector('.views button[aria-pressed="true"]');
+  btn.focus({ preventScroll: true });
 }
 
 // The task a click on a list row opens: its row's, unless the click was on a control
@@ -2222,7 +2254,9 @@ async function readTask(id) {
 }
 
 // One task in full, read and drawn on the whole page. Another task than the one open
-// starts at the top; the one open read again keeps its scroll.
+// starts at the top, its heading focused unless the focus is already in the task view
+// once it is drawn; the one open read again keeps its scroll, and the focus on its
+// heading if it was there, as when a second press asks for the task while it loads.
 async function showTask(id) {
   if (specEdit && specEdit.task !== id) specEdit = null;
   const another = id !== openTask;
@@ -2259,7 +2293,11 @@ async function showTask(id) {
   }
   if (openTask !== id) return;
   lastRead = id;
+  const onHead = document.activeElement.hasAttribute("data-task-head");
   drawTask(task, held);
+  if (onHead || (another && !taskView.contains(document.activeElement))) {
+    taskDetail.querySelector("[data-task-head]").focus({ preventScroll: true });
+  }
 }
 
 // Under a line kept for what changed since, what an agent reads of a task, its plan,
@@ -2288,6 +2326,9 @@ function drawTask(task, held) {
   }
   const head = document.createElement("h3");
   head.textContent = `#${task.id} ${spellHidden(task.title).text}`;
+  // Where `showTask` puts the focus: no stop of the Tab key's.
+  head.dataset.taskHead = "1";
+  head.tabIndex = -1;
   // After what is always drawn and before what comes and goes, at a width of its own,
   // so neither its own clicks nor opening an edit moves it.
   head.append(" ", sourceToggle());
@@ -3179,6 +3220,8 @@ async function showPage(btn) {
 }
 
 function closeTask() {
+  const left = openTask;
+  const leaving = !taskView.hidden;
   specEdit = null;
   openTask = null;
   shownTask = null;
@@ -3187,6 +3230,8 @@ function closeTask() {
   taskDetail.replaceChildren();
   enterList();
   markOpen();
+  // A view button pressed on the list closes nothing, and keeps the focus.
+  if (leaving) focusRow(left);
 }
 
 // The list or one task, never both. The list stays in the DOM while hidden, so its
@@ -3479,7 +3524,10 @@ export function mountTasks() {
   listView.addEventListener("click", ev => {
     const btn = ev.target.closest("button[data-task]");
     const task = btn ? btn.dataset.task : rowOpens(ev);
-    if (task !== null) goTo(view, task);
+    if (task === null) return;
+    openedIn = [flaggedBody, inboxEl, claimsSection, tasksBody]
+      .find(list => list.contains(ev.target));
+    goTo(view, task);
   });
   taskBack.addEventListener("click", backToList);
   taskMoves.addEventListener("click", goToMoves);

@@ -129,6 +129,9 @@
   #inbox h2 a { color: var(--accent); }
   tr[aria-current] td { background: var(--panel); }
   #task-detail h3 { font-size: 14px; margin: 4px 0 8px; }
+  /* Focused by script on every open, a mouse's too, and no control: a ring would box
+     the page's width each time. */
+  #task-detail h3[data-task-head]:focus { outline: none; }
   /* A plan, part by part, set apart from the body it goes with. */
   .plan { margin: 6px 0 10px; padding: 8px; border: 1px solid var(--line);
     border-radius: 6px; background: var(--bg); }

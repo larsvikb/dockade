@@ -1191,7 +1191,7 @@ mcp-down: ## Stop one catalogue MCP server: make mcp-down SERVER=github
 	$(COMPOSE) stop mcp-$(SERVER)
 	$(COMPOSE) rm -f mcp-$(SERVER)
 
-mcp-ps: ## Who is on mcp-net right now (should be the proxy plus enabled servers)
+mcp-ps: ## List the running containers on mcp-net (no stopped ones): egress proxy, tool gateway, task registry if started, catalogue servers, servers outside the catalogue, unpinned ones in the dynamic pool
 	docker network inspect mcp-net \
 	  -f '{{range .Containers}}{{printf "%-16s %s\n" .Name .IPv4Address}}{{end}}'
 

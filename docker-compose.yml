@@ -830,10 +830,10 @@ services:
     # GATEWAY_REPLY_MAX (discovery.py's REPLY_MAX), and what a reply costs follows
     # its shape, which the servers choose. The default holds one tool call's reply
     # at REPLY_MAX's own default in the costliest shape found (NOTES.md); several large
-    # ones at once, a listing that large, or well over 1,000 connections each holding a
-    # request can pass it. So the cap is the operator's: GATEWAY_MEM_LIMIT, from the
-    # shell's environment or the checkout's .env (compose reads both, through make
-    # too), sets both keys, so swap stays off at any cap.
+    # ones at once, or well over 1,000 connections each holding a request, can pass it.
+    # So the cap is the operator's: GATEWAY_MEM_LIMIT, from the shell's environment or
+    # the checkout's .env (compose reads both, through make too), sets both keys, so
+    # swap stays off at any cap.
     # Compose reads it and the gateway never sees it; the gateway's own GATEWAY_
     # settings reach it only through `environment:` above, so .env cannot set them.
     # A value below what the gateway needs restarts it in a loop (restart: always).

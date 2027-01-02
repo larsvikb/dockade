@@ -316,11 +316,11 @@ and `init-firewall.sh`. The chain, so nobody has to rediscover it:
      itself, which still answers sibling names.)
 
 `sandbox-lib.sh` computes the resolver list **once**, keeping non-loopback IPv4
-addresses from the host (and keeping `SANDBOX_DNS` verbatim with a warning for
-non-IPv4 entries). `run-claude-sandbox.sh` passes `UPSTREAM_DNS` only in standalone
-mode, where the firewall allows those IPv4 addresses on port 53; governed mode keeps
-`--dns`, because on a host with a loopback stub resolver it keeps Docker's embedded
-resolver forwarding from the container's namespace (where the firewall drops it)
+addresses from the host (and keeping the entries of `SANDBOX_DNS`, with a warning for
+non-IPv4 and loopback ones). `run-claude-sandbox.sh` passes `UPSTREAM_DNS` only in
+standalone mode, where the firewall allows those IPv4 addresses on port 53; governed
+mode keeps `--dns`, because on a host with a loopback stub resolver it keeps Docker's
+embedded resolver forwarding from the container's namespace (where the firewall drops it)
 rather than the host's (CVE-2024-29018, and a proxy on a non-internal network where
 current engines refuse nothing). Containment remains filter-table default-deny plus
 the mode's allowlist (ipset in standalone; proxy-only in governed).

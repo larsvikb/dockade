@@ -1018,7 +1018,9 @@ _fn="$(declare -f sc_upstream_dns)"
 _fn="${_fn//\/run\/systemd\/resolve\/resolv.conf/$2}"
 _fn="${_fn//\/etc\/resolv.conf/$3}"
 eval "$_fn"
+_shell="$-|$IFS"
 sc_upstream_dns
+[[ "$-|$IFS" == "$_shell" ]] || { echo "the shell's options or IFS changed" >&2; exit 96; }
 printf 'DNS=%s\n' "$SC_UPSTREAM_DNS"
 for _a in ${SC_DNS_ARGS[@]+"${SC_DNS_ARGS[@]}"}; do
     printf 'ARG=%s\n' "$_a"
@@ -1028,7 +1030,8 @@ done
 
 @unittest.skipUnless(_BASH or _STRICT, "bash is not installed")
 class UpstreamDnsTests(unittest.TestCase):
-    """``sc_upstream_dns`` filtering host resolvers and warning on ``SANDBOX_DNS``."""
+    """``sc_upstream_dns`` filtering host resolvers, and splitting and warning on
+    ``SANDBOX_DNS``."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1123,6 +1126,66 @@ class UpstreamDnsTests(unittest.TestCase):
         self.assertEqual(dns, "192.0.2.53 198.51.100.53")
         self.assertEqual(args, ["--dns", "192.0.2.53", "--dns", "198.51.100.53"])
         self.assertEqual(err, "")
+
+    def test_blank_sandbox_dns_counts_as_unset(self):
+        for blank in ("   ", " \t\n "):
+            with self.subTest(blank=blank):
+                dns, args, err = self.run_dns(
+                    "nameserver 198.51.100.1\n", None, sandbox_dns=blank)
+                self.assertEqual(dns, "198.51.100.1 ")
+                self.assertEqual(args, ["--dns", "198.51.100.1"])
+                self.assertEqual(err, "")
+
+    def test_sandbox_dns_splits_on_any_whitespace_and_joins_with_one_space(self):
+        for given in ("192.0.2.53\t198.51.100.53", "192.0.2.53\n198.51.100.53",
+                      "  192.0.2.53   198.51.100.53  "):
+            with self.subTest(given=given):
+                dns, args, err = self.run_dns(
+                    "nameserver 198.51.100.1\n", None, sandbox_dns=given)
+                self.assertEqual(dns, "192.0.2.53 198.51.100.53")
+                self.assertEqual(args, ["--dns", "192.0.2.53", "--dns", "198.51.100.53"])
+                self.assertEqual(err, "")
+
+    def test_sandbox_dns_glob_and_backslash_are_kept_as_typed(self):
+        pattern = f"{self.root}/systemd-*"
+        backslash = r"192.0.2.53\x"
+        dns, args, err = self.run_dns(
+            "nameserver 198.51.100.1\n", None, sandbox_dns=f"{pattern} {backslash}")
+        self.assertEqual([p.name for p in self.root.glob("systemd-*")],
+                         ["systemd-resolv.conf"], "the pattern must match a file")
+        self.assertEqual(dns, f"{pattern} {backslash}")
+        self.assertEqual(args, ["--dns", pattern, "--dns", backslash])
+        self.assertEqual(
+            err,
+            f"WARNING: SANDBOX_DNS entry '{pattern}' is not IPv4; "
+            "the sandbox firewall never allows DNS to it.\n"
+            f"WARNING: SANDBOX_DNS entry '{backslash}' is not IPv4; "
+            "the sandbox firewall never allows DNS to it.\n")
+
+    def test_sandbox_dns_loopback_is_kept_and_warned_about(self):
+        # `10.127.0.1` and `1270.0.0.1` hold the match's anchor and dot.
+        dns, args, err = self.run_dns(
+            "nameserver 198.51.100.1\n", None,
+            sandbox_dns="127.0.0.53 127.0.1.1 10.127.0.1 1270.0.0.1")
+        self.assertEqual(dns, "127.0.0.53 127.0.1.1 10.127.0.1 1270.0.0.1")
+        self.assertEqual(
+            args, ["--dns", "127.0.0.53", "--dns", "127.0.1.1",
+                   "--dns", "10.127.0.1", "--dns", "1270.0.0.1"])
+        self.assertEqual(
+            err,
+            "WARNING: SANDBOX_DNS entry '127.0.0.53' is loopback; inside the sandbox "
+            "that is the sandbox itself, not the host's resolver.\n"
+            "WARNING: SANDBOX_DNS entry '127.0.1.1' is loopback; inside the sandbox "
+            "that is the sandbox itself, not the host's resolver.\n")
+
+    def test_sandbox_dns_entry_draws_one_warning_at_most(self):
+        _, args, err = self.run_dns(
+            "nameserver 198.51.100.1\n", None, sandbox_dns="127.0.0.53:5353")
+        self.assertEqual(args, ["--dns", "127.0.0.53:5353"])
+        self.assertEqual(
+            err,
+            "WARNING: SANDBOX_DNS entry '127.0.0.53:5353' is not IPv4; "
+            "the sandbox firewall never allows DNS to it.\n")
 
 
 

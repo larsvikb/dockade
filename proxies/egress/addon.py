@@ -1167,7 +1167,8 @@ async def http_connect(flow: http.HTTPFlow) -> None:
     service). Only then ask the control plane about the host."""
     # A-label BEFORE anything reads it: this one name becomes the audit line, the
     # /authorize question, the operator's card, any rule persisted from it, and the
-    # authority the SNI stage compares against. See ``_a_label``.
+    # authority the SNI stage compares against, which alone loses a trailing dot. See
+    # ``_a_label``.
     host = _a_label(flow.request.host)
     port = flow.request.port
     client = flow.client_conn.peername[0] if flow.client_conn.peername else None
@@ -1205,7 +1206,8 @@ async def http_connect(flow: http.HTTPFlow) -> None:
             return
         # Remember the authorized authority for this connection so the SNI stage
         # can verify against it without a second (possibly re-holding) decision.
-        _conn_authority[flow.client_conn.id] = host.lower()
+        # Without the trailing dot, which ``_hello_refusal`` does not count.
+        _conn_authority[flow.client_conn.id] = host.lower().removesuffix(".")
         _audit("allow", stage="connect", proto="connect", host=host, port=port,
                client=client, reason=v.reason, central=v.central)
     else:
@@ -1222,7 +1224,8 @@ def _hello_refusal(hello: tls.ClientHello, authority: str | None) -> str | None:
     """Why ``hello`` may not go through a tunnel to ``authority``, or None if it may. The
     one rule for every ClientHello, a connection's first and any after it.
 
-      - one SNI extension, its name == the authority -> it may.
+      - one SNI extension, its name == the authority -> it may. A trailing dot does not
+        count: it is the same DNS name, and some clients send it in only one of the two.
       - no SNI extension and the authority an IP literal -> it may. RFC 6066 forbids
         an address in SNI, so a client dialling an IP never sends one, and an
         operator who allowed an IP allowed whatever answers there by any name.
@@ -1237,7 +1240,8 @@ def _hello_refusal(hello: tls.ClientHello, authority: str | None) -> str | None:
     sent = sum(kind == SNI_EXTENSION for kind, _ in hello.extensions)
     one_reading = sent == (0 if sni is None else 1)
     if one_reading and authority is not None and (
-            sni.lower() == authority if sni is not None else _is_ip_literal(authority)):
+            sni.lower().removesuffix(".") == authority if sni is not None
+            else _is_ip_literal(authority)):
         return None
     recorded = authority or "none recorded"
     if not one_reading:
@@ -1571,6 +1575,7 @@ async def request(flow: http.HTTPFlow) -> None:
         _deny(flow)
         return
     bad_name, bad_reason, bad_refusal, central = None, "", None, True
+    reasons = {}
     for name in names:
         v = await _authorize(
             name, stage="http", proto=proto, port=port, client=client,
@@ -1580,6 +1585,7 @@ async def request(flow: http.HTTPFlow) -> None:
         # locally leaves this decision partly unrecorded there, and `and` is the
         # fail-safe fold: it ingests a possible duplicate rather than dropping a row.
         central = central and v.central
+        reasons[name] = v.reason
         if not v.allowed:
             bad_name, bad_reason, bad_refusal = name, v.reason, v.refusal
             break
@@ -1594,7 +1600,8 @@ async def request(flow: http.HTTPFlow) -> None:
                 return
         _audit("allow", stage="http", proto=proto, host=asserted_host,
                port=port, method=flow.request.method, client=client,
-               url=flow.request.pretty_url, central=central)
+               url=flow.request.pretty_url, reason=reasons[asserted_host],
+               central=central)
     else:
         _audit("deny", stage="http", proto=proto, host=bad_name, port=port,
                method=flow.request.method, client=client,

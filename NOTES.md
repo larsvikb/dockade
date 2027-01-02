@@ -2174,6 +2174,10 @@ Re-measured 2026-12-28 the same way on mitmproxy 12.3.2 under Python 3.15.3: the
 measured in a running `mitmdump` with the egress addon, on loopback: a client that sent
 the SNI `xn--bcher-kva.de` reached the `tls_clienthello` hook with that ASCII string.
 
+A trailing dot is kept in both `request.host` and `ClientHello.sni`, measured on 12.3.2
+under Python 3.13 in the same kind of run. Clients differ: `curl https://localhost./`
+sends the dot in the CONNECT but not in the SNI, and Python's `ssl` sends it in the SNI.
+
 ## mitmproxy picks a tunnel's next layer from its first bytes
 
 Measured 2027-01-01 on mitmproxy 12.3.2 from PyPI, Python 3.13.5, on loopback, with a

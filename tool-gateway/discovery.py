@@ -172,10 +172,11 @@ TIMEOUT = gateway_settings.seconds(
     "before anything is sent.")
 
 #: The most of one reply read, in bytes: every byte of the body counts, SSE comments,
-#: pings and the server's requests included. A reply is held whole before its outcome
-#: is recorded, so without a cap one large enough would take the gateway down first.
-#: 16 MiB because Claude Code reads no MCP response past 16 MB: a bigger result would
-#: cost the gateway memory and reach nobody.
+#: pings and the server's requests included. Discovery's replies have a lower one
+#: (``LISTING_MAX``). A reply is held whole before its outcome is recorded, so without a
+#: cap one large enough would take the gateway down first. 16 MiB because Claude Code
+#: reads no MCP response past 16 MB: a bigger result would cost the gateway memory and
+#: reach nobody.
 #:
 #: The ceiling is a judgement, below where Python fails: a reply that names no length is
 #: read with this as the read's size, reserved up front, and one that cannot be reserved
@@ -185,6 +186,16 @@ REPLY_MAX = gateway_settings.count(
     "GATEWAY_REPLY_MAX", 16 << 20,
     "It caps the bytes read of one server's reply: at 0 every reply would be refused, "
     "and a read far past 1 GiB cannot be reserved.", low=1, high=1 << 30)
+
+#: The same for each reply of a discovery round, where ``REPLY_MAX`` is not lower. A
+#: listing costs more than a call's reply of its size: it is kept between rounds
+#: (``surface.publish``), read again beside the one kept, and served with text added to
+#: each entry (``surface.curate``). 1 MiB keeps the costliest shape found, served between
+#: rounds, within the quarter of the gateway's default memory limit that the costliest
+#: call's reply leaves free; served during a round it is slightly over the quarter, and
+#: still under the limit beside that call. It is nine times the largest real listing
+#: measured (all in NOTES.md).
+LISTING_MAX = 1 << 20
 
 
 #: Key for the per-process HMAC identifying which auth header opened a session, so
@@ -209,7 +220,7 @@ class DiscoveryError(Exception):
 
     ``kind`` exists for the OUTCOME audit and for nothing else. It separates
     ``timeout`` (no answer in time once connected), ``too-large`` (reply past
-    ``REPLY_MAX``, ``_Reply``: the server answered and the call most likely ran), and
+    its size cap, ``_Reply``: the server answered and the call most likely ran), and
     ``transport-error`` (everything else: pre-dial refusals, refused connects, lost
     connections after the connect, HTTP errors, and unparseable or non-HTTP replies).
     Within ``transport-error``, the message carries which side of the connect the
@@ -721,8 +732,8 @@ def read_reply(stream, content_type: str | None, request_id: int, on_request, *,
     and hides the other (``_response``).
 
     Bounds are the stream's, not this reader's: ``_exchange`` hands it a ``_Reply``,
-    whose reads stop at ``REPLY_MAX`` bytes and at the request's deadline, so each
-    event before the cap is still parsed as it arrives."""
+    whose reads stop at the request's size cap and at its deadline, so each event
+    before the cap is still parsed as it arrives."""
     media = (content_type or "").partition(";")[0].strip().lower()
     if media == "text/event-stream":
         return _response(_events(stream), request_id, on_request, session_id, credential)
@@ -741,8 +752,8 @@ def response_message(raw: bytes, request_id: int, *,
     be framed as SSE, and a bare JSON body is legal for this transport: a reader that
     silently failed on either would be worse than one that kept working. A request in
     such a body goes unanswered, since the server ended the reply before it was read.
-    ``raw`` is already bounded: ``_exchange`` reads it whole only to ``REPLY_MAX`` bytes
-    (``_Reply.read``). On the plain-JSON path, the reference to ``raw`` is dropped
+    ``raw`` is already bounded: ``_exchange`` reads it whole only to the request's size
+    cap (``_Reply.read``). On the plain-JSON path, the reference to ``raw`` is dropped
     after decoding and before ``strip`` and parsing, so only the decoded text and the
     parsed message overlap (``read_reply`` keeps no reference of its own)."""
     if _SSE_DATA_LINE.search(raw):
@@ -762,7 +773,7 @@ def _refusal(reply) -> dict | None:
     Taken whatever id it carries: a request refused unread is answered under none, or
     under one of the server's own (NOTES.md, "The reference SDK's servers and MCP
     revision 2026-07-28"), and one POST has one answer. ``reply`` is a ``_Reply``, so the
-    read stops at ``REPLY_MAX`` and at the deadline."""
+    read stops at the request's size cap and at the deadline."""
     raw = reply.read()
     bodies = (_events(io.BytesIO(raw)) if _SSE_DATA_LINE.search(raw)
               else [raw.decode("utf-8", "replace")])
@@ -942,26 +953,27 @@ class _BoundedHandler(urllib.request.HTTPHandler):
 
 class _Reply:
     """A server's response as ``_dial`` yields it: every byte of the body read through
-    it is counted against ``REPLY_MAX``, a read the watchdog cut short is the
+    it is counted against ``reply_max``, a read the watchdog cut short is the
     overrun, and each read failure is noted on its watch so ``_dial`` can tell it apart
     from an error the caller's own body raised."""
 
-    def __init__(self, response, server: str, watch: _Watch):
+    def __init__(self, response, server: str, watch: _Watch, reply_max: int):
         self._response = response
         self._server = server
         self._watch_of = watch
+        self._max = reply_max
         self._count = 0
         self.headers = response.headers
 
     def _over(self) -> DiscoveryError:
         return DiscoveryError(
-            f"the reply from {self._server} passed {REPLY_MAX} bytes and was not read "
+            f"the reply from {self._server} passed {self._max} bytes and was not read "
             f"further; the request was sent and may have run", kind="too-large")
 
     def _took(self, data: bytes) -> bytes:
         self._watch_of.check()
         self._count += len(data)
-        if self._count > REPLY_MAX:
+        if self._count > self._max:
             raise self._over()
         return data
 
@@ -982,9 +994,9 @@ class _Reply:
         body short of its Content-Length is refused as a whole read would refuse it,
         since a capped read returns it short without a word."""
         length = getattr(self._response, "length", None)
-        if length is not None and length > REPLY_MAX - self._count:
+        if length is not None and length > self._max - self._count:
             raise self._over()
-        data = self._read_with(lambda: self._response.read(REPLY_MAX + 1 - self._count))
+        data = self._read_with(lambda: self._response.read(self._max + 1 - self._count))
         if length is not None and len(data) < length:
             exc = http.client.IncompleteRead(data, length - len(data))
             self._watch_of.read_error = exc
@@ -1085,7 +1097,8 @@ def _next_id() -> int:
 
 
 def post(entry: dict, message: dict, deadline: Deadline | None = None,
-         envelope: dict[str, str] | None = None) -> dict:
+         envelope: dict[str, str] | None = None,
+         reply_max: int | None = None) -> dict:
     """One MCP request to the server a roster entry names, returning the JSON-RPC
     response to it: ``_exchange``, its session id left unread. Enumeration and execution
     both send through here, so both resolve the same derived secret path and get the same
@@ -1096,9 +1109,11 @@ def post(entry: dict, message: dict, deadline: Deadline | None = None,
     ``deadline`` bounds the whole request, its reply read to the response and every
     answer sent on the way included (``_dial``); None is a fresh ``TIMEOUT``. A caller
     with several requests on one path, as ``list_tools`` with a server that needs a
-    session, passes each the same one, so each gets what the others left."""
+    session, passes each the same one, so each gets what the others left.
+
+    ``reply_max`` is the most bytes of the reply read; None is ``REPLY_MAX``."""
     return _exchange(entry, message, deadline, envelope,
-                     enveloped=envelope is not None)[0]
+                     enveloped=envelope is not None, reply_max=reply_max)[0]
 
 
 def _prepare(entry: dict, expected_tag: str | None = None
@@ -1151,7 +1166,8 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
               notification: bool = False,
               expected_tag: str | None = None,
               issued: Callable[[str], None] | None = None,
-              enveloped: bool = False) -> tuple[dict | None, str | None, str]:
+              enveloped: bool = False,
+              reply_max: int | None = None) -> tuple[dict | None, str | None, str]:
     """One MCP message to the server a roster entry names: the JSON-RPC response to it,
     the reply's ``Mcp-Session-Id`` (or None for either), and the per-process HMAC tag
     of the auth header built for it.
@@ -1177,8 +1193,8 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
     unsent: a server names some of those headers and the agent fills them, and one would
     otherwise replace the credential.
 
-    ``deadline`` as ``post``'s. The reply is read to ``REPLY_MAX`` bytes and no further
-    (``_Reply``).
+    ``deadline`` and ``reply_max`` as ``post``'s. The reply is read to that many bytes
+    and no further (``_Reply``).
 
     The id is stamped here, on a copy of ``message``, and is new for every request
     (``_IDS``), so no caller can send a constant or a reused one; the response is the
@@ -1220,7 +1236,7 @@ def _exchange(entry: dict, message: dict, deadline: Deadline | None = None,
                 credential)
 
     with _dial(server, target, data, headers, deadline, credential=credential,
-               read_refusal=enveloped) as response:
+               read_refusal=enveloped, reply_max=reply_max) as response:
         reply_session_id = response.headers.get("Mcp-Session-Id")
         if issued is not None and reply_session_id is not None:
             issued(reply_session_id)
@@ -1324,7 +1340,7 @@ def _redact_session(text: str, session_id: str | None, shown: int,
 def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers: dict,
           deadline: Deadline, method: str = "POST", *,
           credential: re.Pattern | None, session_id: str | None = None,
-          read_refusal: bool = False):
+          read_refusal: bool = False, reply_max: int | None = None):
     """``method`` (default POST) of ``data`` (or no body when None) to ``target``, an
     address, port and path ``_prepare`` checked, through ``_OPENER``, the response
     yielded open as a ``_Reply``, and every failure of the dial, its reading through
@@ -1346,12 +1362,16 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
     end, fails the dial as such a reply does, and the error still has the 4xx as its
     ``status``. One not whole by the deadline is an overrun like any other, with none.
 
+    ``reply_max`` caps the bytes read of either body; None is ``REPLY_MAX``.
+
     Bound by ``deadline`` from the connect until this function exits, below
     http.client: the connect waits only what remains, and the watchdog shuts the
     socket down when the deadline passes, whatever read is under way. A deadline
     already passed dials nothing, and is never sent."""
     if deadline.passed():
         raise deadline.never_sent(server)
+    if reply_max is None:
+        reply_max = REPLY_MAX
     address, port, path = target
     known = headers.get("Mcp-Session-Id") or session_id
     # The URL is assembled here and nowhere else, and the scheme is a literal, so there
@@ -1375,15 +1395,16 @@ def _dial(server: str, target: tuple[str, int, str], data: bytes | None, headers
                         refused = exc.code
                         with contextlib.closing(exc):
                             try:
-                                refusal = _hide(_refusal(_Reply(exc, server, watch)),
-                                                credential)
+                                refusal = _hide(
+                                    _refusal(_Reply(exc, server, watch, reply_max)),
+                                    credential)
                             except DiscoveryError as over:
                                 over.status = refused
                                 raise
                     raise
                 with opened as response:
                     try:
-                        yield _Reply(response, server, watch)
+                        yield _Reply(response, server, watch, reply_max)
                     except Exception as exc:
                         body_error = exc
                         raise
@@ -1520,7 +1541,8 @@ def list_tools(entry: dict) -> tuple[list[dict], dict[str, int]]:
 
     One POST without a session, as to any server, and for one that refuses it with a
     400, the same request in revision 2026-07-28 or under a session
-    (``sessions.request``): every request of the round under one ``TIMEOUT``. The module
+    (``sessions.request``): every request of the round under one ``TIMEOUT``, each
+    reply read to ``LISTING_MAX``, or to ``REPLY_MAX`` if that is lower. The module
     docstring says where each was measured.
 
     TWO READERS, one trim. What comes back is kept to the union of what the reconcile
@@ -1531,11 +1553,13 @@ def list_tools(entry: dict) -> tuple[list[dict], dict[str, int]]:
     served tool list uncallable."""
     message = {"jsonrpc": "2.0", "method": "tools/list", "params": {}}
     deadline = Deadline(TIMEOUT)
+    reply_max = min(LISTING_MAX, REPLY_MAX)
     response = sessions.request(
-        entry.get("server"), entry, message, lambda: post(entry, message, deadline),
+        entry.get("server"), entry, message,
+        lambda: post(entry, message, deadline, reply_max=reply_max),
         lambda sent, headers, notification, expected_tag=None, issued=None,
         enveloped=False: _exchange(entry, sent, deadline, headers, notification,
-                                   expected_tag, issued, enveloped),
+                                   expected_tag, issued, enveloped, reply_max),
         lambda remembered, headers, budget=None: end_session(
             remembered, headers, Deadline(TIMEOUT if budget is None else budget)),
         DiscoveryError)

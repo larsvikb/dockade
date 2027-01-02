@@ -1226,6 +1226,30 @@ and cutting afterwards or not at all:
   DEL byte as four characters. 16 MiB of them and one emoji peaked at **1023 MiB** with
   idle, 934 MiB for the process, before `execute.REJECTION_SHOWN`.
 
+**One server's tool listing, by shape,** at its own 1 MiB cap (`discovery.LISTING_MAX`).
+Measured 2027-01-02 in the container (Python 3.13.5; the image runs 3.14, not measured),
+through the real dial over loopback: three discovery rounds, each with the last one's
+listing still held, then one agent's `tools/list` in revision 2026-07-28, built between
+rounds and encoded. The server's name was 63 characters, the longest allowed, since every
+served entry repeats it, and its tool was ruled `ask`. Columns as above, one run each:
+
+| Shape | `tracemalloc` + idle | process peak |
+|---|---|---|
+| `{"name":"t"}` repeated, one emoji | 329 MiB | 253 MiB |
+| the same with an emoji in each entry | 179 MiB | 163 MiB |
+| a description that is a list of one string, an emoji and then DEL bytes | 156 MiB | 161 MiB |
+| lists nested 200 deep under `items` | 143 MiB | 133 MiB |
+
+The first is the costliest because the gateway puts its approval notice before each
+entry's description: 1 MiB is served as 23 MiB. Without idle it is 282 MiB, within the
+quarter of `1280m` (320 MiB) that the costliest call leaves free. At a 2 MiB cap it is
+563 MiB, 610 MiB with idle, which with that call would pass the limit. A `tools/list`
+built during a round, beside a new listing not yet published, costs somewhat more:
+324 MiB without idle, measured while the cap was being planned, and 325 MiB in a second
+measurement at full size with the session layer stubbed, which gave the same 282 MiB
+between rounds. With the costliest call that adds up to about 1,200 MiB, still under the
+limit.
+
 **`json.loads` alone, by shape,** as a multiple of the reply's size: about **2x** for
 long strings such as base64, **5–9x** for numbers in a list, **21–25x** for small
 objects or empty lists and objects side by side, and **37–44x** for the same nested in

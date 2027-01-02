@@ -3290,13 +3290,15 @@ replies, not dockade, decide what it holds, and a reply under the size cap can c
 many times its size depending on its shape. The default is sized for one tool call's
 reply at the default size cap in the costliest shape found (figures in `NOTES.md`, "What
 one tool reply costs the tool gateway in memory, by shape"), which holds only while text
-made from a reply is bounded as it is built, not cut afterwards. What parsed requests
-hold together is bounded too, by their size cap and the number of worker threads
-(`BODY_MAX` in `tool-gateway/app.py`); how many connections are open is not. So the cap
-can still fire when very many connections each hold a request, when several large replies
-are held at once (registry task 801), when a server's tool listing is that large
-(registry task 812) or when the operator lowers it in `.env`, and when it fires during a
-call, the call may have run and its outcome row is lost.
+made from a reply is bounded as it is built, not cut afterwards. A server's tool listing
+costs more for its size and has a smaller size cap (`LISTING_MAX` in
+`tool-gateway/discovery.py`), sized so that one server's listing fits in what the
+costliest call leaves free. What parsed requests hold together is bounded too, by their
+size cap and the number of worker threads (`BODY_MAX` in `tool-gateway/app.py`); how many
+connections are open is not. So the cap can still fire when very many connections each
+hold a request, when several large replies, or several servers' costliest listings, are
+held at once (registry task 801) or when the operator lowers it in `.env`, and when it
+fires during a call, the call may have run and its outcome row is lost.
 
 A catalogue MCP server's cap is the second exception to never firing: an upstream can
 serve a response larger than the gateway will pass, so a fixed server cap may fire on

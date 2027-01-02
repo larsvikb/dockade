@@ -41,6 +41,7 @@ from typing import ClassVar
 from unittest import mock
 
 from _loader import load_control_plane, load_discovery, load_inventory
+from test_topology import _scalar, _service
 
 #: A roster entry as ``/tool/roster`` serves one, trimmed to what this module reads.
 #: Written out rather than imported from the control plane: these two are separate
@@ -1355,21 +1356,21 @@ def _chunked(body: bytes) -> bytes:
     return b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
 
 
-def _json_of(size: int):
+def _json_of(size: int, result: dict | None = None):
     """A JSON response to the request, padded with spaces to ``size`` bytes."""
     def body(request_id):
         message = json.dumps({"jsonrpc": "2.0", "id": request_id,
-                              "result": _result("done")}).encode()
+                              "result": result or _result("done")}).encode()
         return message + b" " * (size - len(message))
     return body
 
 
-def _sse_of(size: int):
+def _sse_of(size: int, result: dict | None = None):
     """An SSE stream of ``size`` bytes: a comment, then the response, whose blank line
     is the last byte."""
     def body(request_id):
         event = (b"data: " + json.dumps({"jsonrpc": "2.0", "id": request_id,
-                                         "result": _result("done")}).encode()
+                                         "result": result or _result("done")}).encode()
                  + b"\n\n")
         return b": " + b"x" * (size - len(event) - 3) + b"\n" + event
     return body
@@ -1464,6 +1465,168 @@ class ReplyCapTests(_LoopbackCase):
             str(error),
             "not an HTTP reply from mcp-github; the request was sent and may have run: "
             "IncompleteRead(100 bytes read, 400 more expected)")
+
+
+class ListingCapTests(_LoopbackCase):
+    """A listing's reply is read to ``LISTING_MAX``, or to a lower ``REPLY_MAX``, and a
+    call's to ``REPLY_MAX`` alone. The requests a round makes after a refused first one
+    are in tests/test_tool_sessions.py."""
+
+    CAP = 4096
+    TOOLS: ClassVar[dict] = {"tools": [{"name": "get_issue"}]}
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(self.discovery, "LISTING_MAX", self.CAP)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def listed(self, size: int, label: str = "json, to the close") -> dict:
+        """One ``reconcile`` of a server whose listing is ``size`` bytes, sent in the
+        way ``label`` names."""
+        head, body = {
+            "json, sized": (_head("application/json", f"Content-Length: {size}"),
+                            _json_of(size, self.TOOLS)),
+            "json, to the close": (_head(), _json_of(size, self.TOOLS)),
+            "sse, sized": (_head("text/event-stream", f"Content-Length: {size}"),
+                           _sse_of(size, self.TOOLS)),
+            "sse, to the close": (_head("text/event-stream"),
+                                  _sse_of(size, self.TOOLS))}[label]
+        port = _Raw(self, lambda request_id: head + body(request_id)).port
+        return self.discovery.reconcile(self.entry(port))
+
+    def over(self, cap: int) -> dict:
+        """The whole result of a round refused at ``cap``: no ``tools`` in it."""
+        return {"server": "mcp-github", "rules": 2, "status": (
+            f"the reply from mcp-github passed {cap} bytes and was not read further; "
+            f"the request was sent and may have run")}
+
+    def test_a_listing_of_the_cap_is_read_and_one_byte_over_is_refused(self):
+        for label in ("json, sized", "json, to the close", "sse, sized",
+                      "sse, to the close"):
+            with self.subTest(reply=label):
+                read = self.listed(self.CAP, label)
+                self.assertEqual(read["status"], "ok")
+                self.assertEqual([tool["name"] for tool in read["tools"]], ["get_issue"])
+                self.assertEqual(self.listed(self.CAP + 1, label), self.over(self.CAP))
+
+    def test_a_listing_past_the_cap_is_refused_without_waiting_for_its_end(self):
+        for label, head, drip in (
+                # Too few bytes to pass the cap by themselves.
+                ("announced", _head("application/json", f"Content-Length: {self.CAP + 1}")
+                 + b"{ ", b""),
+                # No length, and the bytes past the cap never end.
+                ("unending", _head() + b" " * (self.CAP + 1), b" ")):
+            with self.subTest(label):
+                port = _Raw(self, lambda _id, sent=head: sent, drip=drip).port
+                self.assertEqual(self.discovery.reconcile(self.entry(port)),
+                                 self.over(self.CAP))
+
+    def test_a_refused_listing_leaves_the_last_good_rounds_tools_served(self):
+        surface = self.discovery.surface
+        with mock.patch.multiple(surface, _ENUMERATED={}, _LISTING=[], _SERVERS={}):
+            for size, status in ((self.CAP, "ok"),
+                                 (self.CAP + 1, self.over(self.CAP)["status"])):
+                result = self.listed(size)
+                self.assertEqual(result["status"], status)
+                surface.publish([ENTRY], [result])
+                self.assertEqual([tool["name"] for tool in surface.listing()
+                                  if surface.SEP in tool["name"]],
+                                 ["mcp-github__get_issue"])
+
+    def test_a_calls_reply_is_not_held_to_it(self):
+        port = _Raw(self, lambda ident: _head() + _json_of(self.CAP + 1)(ident)).port
+        self.assertEqual(self.post(port)["result"], _result("done"))
+
+    def test_a_lower_cap_on_every_reply_still_binds_a_listing(self):
+        with mock.patch.object(self.discovery, "REPLY_MAX", 1024):
+            self.assertEqual(self.listed(1024)["status"], "ok")
+            self.assertEqual(self.listed(1025), self.over(1024))
+
+
+class _OneShot:
+    """A reply whose body only the reader holds once read, as off a socket."""
+
+    def __init__(self, make):
+        self._make = make
+
+    def read(self) -> bytes:
+        return self._make()
+
+
+class ListingMemoryTests(unittest.TestCase):
+    """One server's listing at ``LISTING_MAX``, served between rounds, fits in the quarter
+    of the gateway's default memory limit that the costliest call's reply leaves free
+    (``ReplyMemoryTests`` in tests/test_tool_execution.py), in the costliest shape found
+    (NOTES.md, "What one tool reply costs the tool gateway in memory, by shape").
+
+    Measured as that class does, at an eighth of the cap and multiplied. The idle size
+    is not added: it is in the call's share."""
+
+    SCALE = 8
+    #: The longest name a server may have, since each served entry repeats it.
+    SERVER = "s" * 63
+
+    def body(self, size: int) -> bytes:
+        """A listing of exactly ``size`` bytes: the shortest entry, again and again, and
+        one emoji, which has Python keep any text holding it at four bytes a character."""
+        head = ('{"jsonrpc":"2.0","id":1,"result":{"tools":['
+                '{"name":"t","description":"\N{GRINNING FACE}"}').encode()
+        unit, tail = b',{"name":"t"}', b"]}}"
+        count, spare = divmod(size - len(head) - len(tail), len(unit))
+        return b"".join((head, unit * count, b" " * spare, tail))
+
+    def test_the_cap_is_nine_times_the_largest_real_listing_measured(self):
+        # mcp-github's 41 tools (NOTES.md, "55% of the reply is icons").
+        self.assertGreater(load_discovery().LISTING_MAX, 9 * 113_844)
+
+    def test_the_costliest_listing_fits_beside_the_costliest_call(self):
+        discovery = load_discovery()
+        surface, modern = discovery.surface, discovery.sessions.modern
+        import agent_modern  # a sibling of discovery.py, on the path once that loads
+        default = re.fullmatch(r"\$\{GATEWAY_MEM_LIMIT:-(\d+)m\}",
+                               _scalar(_service("tool-gateway"), "mem_limit"))
+        self.assertIsNotNone(default, "the default is no longer a whole number of MiB")
+        size = discovery.LISTING_MAX // self.SCALE
+        self.assertEqual(len(self.body(size)), size)
+        roster = [{**ENTRY, "server": self.SERVER,
+                   "tools": [{"tool": "t", "action": "ask"}]}]
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {
+            "_meta": {modern.META_VERSION: modern.VERSION,
+                      modern.META_CAPABILITIES: {}}}}
+        headers = {modern.HEADER_VERSION: modern.VERSION,
+                   modern.HEADER_METHOD: "tools/list"}
+
+        def post(*_args, **_kwargs):
+            return discovery.read_reply(_OneShot(lambda: self.body(size)),
+                                        "application/json", 1, lambda request: None)
+
+        def accepted(_request, timeout=None):
+            return contextlib.nullcontext(io.BytesIO(b'{"ok": true}'))
+
+        with mock.patch.multiple(surface, _ENUMERATED={}, _LISTING=[], _SERVERS={}), \
+                mock.patch.object(discovery, "post", post), \
+                mock.patch.object(discovery.CONTROL_OPENER, "open", accepted):
+            gc.collect()
+            tracemalloc.start()
+            try:
+                for _round in range(2):     # the second with the first's still held
+                    results = discovery.reconcile_all(roster)
+                    self.assertEqual(results[0]["status"], "ok")
+                    self.assertEqual(surface.publish(roster, results), [])
+                    discovery.format_report(results)
+                    self.assertEqual(discovery.push_inventory(results), "")
+                    del results
+                status, answer = agent_modern.handle(
+                    headers, request, surface.listing(), None, None)
+                sent = len(discovery.sessions.protocol.encode(answer))
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(status, 200)
+            # Every entry was served, each under the longest name with the notice.
+            self.assertGreater(sent, size // 13 * (63 + len(surface.ASK_NOTICE)))
+        self.assertLess(peak * self.SCALE, (int(default[1]) << 20) / 4)
 
 
 class DialConnectionLossTests(_LoopbackCase):
@@ -3909,7 +4072,7 @@ class PushInventoryBoundTests(unittest.TestCase):
     def test_a_large_annotation_stays_out_of_the_push(self):
         big = "a" * (self.inv.MAX_BODY_BYTES + 1)
 
-        def post(entry, _message, _deadline=None):
+        def post(entry, _message, _deadline=None, **_more):
             if entry["server"] == "mcp-acme":
                 return response({"tools": [
                     {"name": "huge_hint",

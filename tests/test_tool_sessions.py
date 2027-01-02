@@ -844,6 +844,8 @@ class SessionTests(unittest.TestCase):
         for name, (knobs, status) in cases.items():
             with self.subTest(name):
                 self.load(timeout="10")
+                # The error is past a listing's cap: it is the quote that is tested.
+                self.discovery.LISTING_MAX = self.discovery.REPLY_MAX
                 self.upstream.sessions.clear()
                 healthy.sessions.clear()
                 pushed = []
@@ -1432,6 +1434,40 @@ class EnvelopeTests(unittest.TestCase):
                 self.upstream.envelope = answer
                 with mock.patch.object(self.discovery, "REPLY_MAX", 4096):
                     self.opens_a_session()
+
+    def test_every_reply_of_the_round_is_held_to_a_listings_cap(self):
+        padded = {"tools": TOOLS, "pad": "x" * 4096}
+        over = ("the reply from mcp-acme passed 4096 bytes and was not read further; "
+                "the request was sent and may have run")
+        whole = json.dumps({"jsonrpc": "2.0", "id": 1, "result": padded}).encode()
+        for name, knobs, status, methods in (
+                ("in the envelope", {"envelope": (200, {"result": padded})},
+                 f"{self.FAILED}failed: {over}", OPENING[:2]),
+                ("initialize", {"init_body": ("application/json", whole)},
+                 f"{REFUSED}; then initialize failed: {over}", OPENING[:3]),
+                ("under a session", {"session_list_body": ("application/json", whole)},
+                 f"{REFUSED}; then {over}", OPENING)):
+            with self.subTest(name):
+                self.load(timeout="3")
+                self.discovery.LISTING_MAX = 4096
+                self.upstream.requests.clear()
+                for knob, value in knobs.items():
+                    setattr(self.upstream, knob, value)
+                try:
+                    result, _lines = self.round()
+                finally:
+                    for knob in knobs:
+                        setattr(self.upstream, knob, DEFAULTS.get(knob))
+                self.assertEqual(result["status"], status)
+                self.assertNotIn("tools", result)
+                self.assertEqual(self.upstream.methods(), methods)
+
+    def test_a_refusal_past_a_listings_cap_goes_on_to_the_handshake(self):
+        # Read whole, this error is the revision's own and ends the round.
+        self.discovery.LISTING_MAX = 4096
+        self.upstream.envelope = (400, {"error": {"code": -32020,
+                                                  "message": "x" * 4096}})
+        self.opens_a_session()
 
     def opens_a_session(self) -> None:
         result, _lines = self.round()

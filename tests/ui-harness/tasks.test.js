@@ -1314,6 +1314,235 @@ for (const [name, viewport] of NARROW_AND_WIDE) {
   });
 }
 
+// ── the control just pressed stays where it was ─────────────────────────────
+
+const SEND_BACK = '#task-detail button[data-verb="send back"]';
+
+// The detail's write control under a point of the window, as "<write> <value>", or null.
+const controlAt = (page, at) => page.evaluate(([x, y]) => {
+  const btn = document.elementFromPoint(x, y)?.closest("#task-detail button[data-write]");
+  return btn ? `${btn.dataset.write} ${btn.dataset.value}`.trim() : null;
+}, at);
+
+// Gone to the moves, the control clicked at its middle, and the page settled: the point,
+// what was there, and the page's offset when it was clicked.
+async function pressAtMoves(p, selector) {
+  await p.page.click("#task-moves");
+  const r = await p.page.locator(selector).boundingBox();
+  const at = [r.x + r.width / 2, r.y + r.height / 2];
+  const was = await controlAt(p.page, at);
+  const { y } = await p.state();
+  await p.page.mouse.click(...at);
+  await p.settle();
+  return { at, was, y };
+}
+
+// The line saying what the last move came to can be read: in the window, below the bands
+// atop it, and behind nothing.
+const outcomeInView = page => page.evaluate(() => {
+  const block = document.querySelector("[data-moves-head]").parentElement;
+  const el = block.querySelector(":scope > .empty:not([hidden])");
+  const r = el.getBoundingClientRect();
+  const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+  return r.top >= 72 && r.bottom <= innerHeight && el.contains(hit);
+});
+
+// The two ways a send back leaves the task refined and the page with more above its
+// buttons: lost before it lands, and refused after another session's edit.
+const NOT_LANDED = {
+  "lost before it lands": () => backend.dropNextWrite(),
+  "refused after an edit elsewhere": id => backend.editElsewhere(id),
+};
+
+for (const [name, viewport] of [...NARROW_AND_WIDE,
+                                ["1280 by 1800", { width: 1280, height: 1800 }]]) {
+  for (const [how, fail] of Object.entries(NOT_LANDED)) {
+    test(`${name} px: a send back ${how} stays under the pointer, and a second click `
+         + "there is another send back", TIMEOUT, async t => {
+      // Task 6's plan already lagged its task, so an edit adds no line to it.
+      for (const id of how.startsWith("lost") ? [6, 11] : [11]) {
+        const p = await tasksPage(t, { viewport, hash: `#task=${id}` });
+        fail(id);
+        const { at, was } = await pressAtMoves(p, SEND_BACK);
+        assert.equal(was, "move proposed");
+        if (how.startsWith("lost")) {
+          assert.equal(await outcomeInView(p.page), true, `task ${id}'s outcome`);
+        }
+        assert.equal(await controlAt(p.page, at), was, `task ${id}`);
+        await p.page.mouse.click(...at);
+        await p.settle();
+        assert.deepEqual(p.writes, [`/api/tasks/${id}/move`, `/api/tasks/${id}/move`]);
+        assert.deepEqual(p.errors, []);
+      }
+    });
+  }
+}
+
+for (const [name, viewport] of NARROW_AND_WIDE) {
+  test(`${name} px: a reparent and a break lost before they land stay under the pointer`,
+       TIMEOUT, async t => {
+    for (const [kind, path] of [["reparent", "reparent"], ["break", "break-claim"]]) {
+      const p = await tasksPage(t, { viewport, hash: "#task=3" });
+      if (kind === "reparent") await p.page.fill("#task-detail input[data-parent]", "#2");
+      backend.dropNextWrite();
+      const { at, was } = await pressAtMoves(p, `#task-detail button[data-write="${kind}"]`);
+      assert.equal(was, kind);
+      assert.equal(await controlAt(p.page, at), kind);
+      await p.page.mouse.click(...at);
+      await p.settle();
+      assert.deepEqual(p.writes, [`/api/tasks/3/${path}`, `/api/tasks/3/${path}`]);
+    }
+  });
+
+  // On task 11, whose plan was current: an edit elsewhere adds a line above its moves.
+  test(`${name} px: an approve is not held: a refused one leaves none under the pointer, `
+       + "a landed one scrolls nothing", TIMEOUT, async t => {
+    const approve = '#task-detail button[data-write="approve"]';
+    let p = await tasksPage(t, { viewport, hash: "#task=11" });
+    backend.editElsewhere(11);
+    const refused = await pressAtMoves(p, approve);
+    assert.equal(refused.was, "approve");
+    assert.notEqual(await controlAt(p.page, refused.at), "approve");
+    assert.equal((await p.state()).y, refused.y);
+    // Short, so that the page does not end first.
+    p = await tasksPage(t, { viewport: { ...viewport, height: 500 }, hash: "#task=6" });
+    const landed = await pressAtMoves(p, approve);
+    assert.equal(await p.page.locator(approve).count(), 0);
+    assert.equal((await p.state()).y, landed.y);
+  });
+}
+
+// A write that lands takes its control away, and no other is held in its place. A note and
+// an edit are outside the moves, left where the redraw puts them.
+test("a move that landed, and a note or an edit that did not, scroll nothing", TIMEOUT,
+     async t => {
+  // Short, so that the page does not end first.
+  const viewport = { width: 1280, height: 500 };
+  for (const [id, which] of [[6, '[data-verb="send back"]'], [6, '[data-verb="defer"]'],
+                             [3, '[data-write="break"]'], [6, '[data-write="reparent"]']]) {
+    const p = await tasksPage(t, { viewport, hash: `#task=${id}` });
+    if (which.includes("reparent")) {
+      await p.page.fill("#task-detail input[data-parent]", "#2");
+    }
+    const { y } = await pressAtMoves(p, `#task-detail button${which}`);
+    assert.ok(y > 0);
+    assert.equal(await p.page.locator(`#task-detail button${which}`).count(), 0);
+    assert.equal((await p.state()).y, y, which);
+  }
+  for (const kind of ["note", "edit"]) {
+    const p = await tasksPage(t, { viewport, hash: "#task=6" });
+    if (kind === "note") await p.page.fill("#task-detail textarea[data-note]", "Seen.");
+    else {
+      await p.click("#task-detail button[data-spec-open]");
+      await p.page.fill('#task-detail input[data-spec="title"]', "Another title");
+    }
+    const send = p.page.locator(`#task-detail button[data-write="${kind}"]`);
+    await send.scrollIntoViewIfNeeded();
+    const { y } = await p.state();
+    // An edit's save is above the moves: a longer body elsewhere is what shifts it.
+    if (kind === "note") backend.dropNextWrite();
+    else backend.editElsewhere(6);
+    await send.click();
+    await p.settle();
+    assert.equal(p.writes.length, 1);
+    assert.equal(await send.count(), 1);
+    assert.equal((await p.state()).y, y, kind);
+  }
+});
+
+test("the height that let a short page scroll goes with the next draw", TIMEOUT,
+     async t => {
+  const p = await tasksPage(t, { viewport: { width: 1280, height: 1800 },
+                                 hash: "#task=11" });
+  const height = () => p.page.locator("#task-detail").evaluate(el => el.offsetHeight);
+  backend.editElsewhere(11);
+  await pressAtMoves(p, SEND_BACK);
+  const kept = await height();
+  const short = await p.page.evaluate(() => innerHeight
+    - document.getElementById("task-detail").getBoundingClientRect().bottom);
+  assert.ok(Math.abs(short) < 1, `the detail ends ${short} px above the window's bottom`);
+  await p.click("#task-detail button[data-show]");
+  const redrawn = await height();
+  assert.ok(redrawn < kept, `${redrawn} px redrawn, ${kept} px before`);
+  await p.helpers.navigate(() => p.page.reload());
+  await p.settle();
+  assert.equal(redrawn, await height());
+});
+
+test("the height goes too when the next task cannot be read", TIMEOUT, async t => {
+  const p = await tasksPage(t, { viewport: NARROW_AND_WIDE[0][1], hash: "#task=6" });
+  const height = () => p.page.locator("#task-detail").evaluate(el => el.offsetHeight);
+  backend.dropNextWrite();
+  await pressAtMoves(p, SEND_BACK);
+  await p.setHash("#task=13");
+  assert.equal(await text(p.page.locator("#task-detail")), "Could not load task #13.");
+  const failed = await height();
+  await p.helpers.navigate(() => p.page.reload());
+  await p.settle();
+  assert.equal(failed, await height());
+});
+
+// The task is then drawn as it was, with its controls: the one pressed is held.
+test("a send back that landed while the read after it failed stays under the pointer",
+     TIMEOUT, async t => {
+  const p = await tasksPage(t, { viewport: NARROW_AND_WIDE[0][1], hash: "#task=6" });
+  backend.failReadsOf(6);
+  const { at, was } = await pressAtMoves(p, SEND_BACK);
+  assert.equal(was, "move proposed");
+  assert.equal(await controlAt(p.page, at), was);
+});
+
+// The registry stopped under a move: the page hides the task, where nothing has a place.
+test("a move not sent leaves the page no higher once the registry answers", TIMEOUT,
+     async t => {
+  const p = await tasksPage(t, { viewport: { width: 1280, height: 1800 },
+                                 hash: "#task=11" });
+  backend.stopRegistry();
+  await pressAtMoves(p, SEND_BACK);
+  backend.startRegistry();
+  await p.poll();
+  assert.equal(await p.page.isVisible(SEND_BACK), true);
+  const bottoms = await p.page.evaluate(() => {
+    const detail = document.getElementById("task-detail");
+    return [detail, detail.lastElementChild].map(el => el.getBoundingClientRect().bottom);
+  });
+  assert.ok(bottoms[0] - bottoms[1] < 40, `blank below the detail: ${bottoms}`);
+});
+
+// Sent on task 6, left for task 11, and back on 6 before its read is answered: the
+// refusal draws 6 while 11 is still drawn, whose send back is not the one pressed.
+test("a move refused while another task is drawn leaves its task at the top", TIMEOUT,
+     async t => {
+  let hold = false;
+  const p = await tasksPage(t, { viewport: NARROW_AND_WIDE[0][1], hash: "#task=6",
+                                 last: (method, path) => hold && (method === "POST"
+                                   || path === "/api/tasks/6") });
+  hold = true;
+  backend.editElsewhere(6);
+  await p.page.evaluate(() => {
+    const detail = document.getElementById("task-detail");
+    window.topsSeen = [];
+    new MutationObserver(() => {
+      const head = detail.querySelector("h3")?.textContent.slice(0, 3);
+      const back = detail.querySelector('button[data-verb="send back"]');
+      window.topsSeen.push([head, back && back.getBoundingClientRect().top]);
+      if (head === "#11") location.hash = "#task=6";
+    }).observe(detail, { childList: true });
+  });
+  // In one turn of the page, so the refusal cannot be let through before task 11's read.
+  await p.page.evaluate(sel => {
+    document.querySelector(sel).click();
+    location.hash = "#task=11";
+  }, SEND_BACK);
+  await p.settle();
+  const seen = await p.page.evaluate(() => window.topsSeen);
+  assert.deepEqual(seen.map(([head]) => head), ["#11", "#6 ", "#6 "]);
+  assert.ok(seen[1][1] > seen[0][1], "the send back drawn next is the lower one");
+  assert.deepEqual(await p.state(), { hash: "#task=6", list: false, task: true, y: 0 });
+});
+
+// ── the way to the moves: its double-click ──────────────────────────────────
+
 // The second click by its `detail`, on a button the detail's handler works, on a fold the
 // browser does, and on the strip's back control. A click of its own, and a double-click after one, work as ever.
 test("a double-click on the control works nothing on the page with its second click",

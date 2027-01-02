@@ -131,12 +131,18 @@ control of their own, as a refined task's two answers. Approve says when what it
 approves hides a character. One write is out at a time, page-wide: a repo write goes
 through the same gate (`beginRepoWrite` in `tasks.js`), and every control is off until
 its outcome is drawn, the flagged list's, the create form's and the Repos view's too,
-and the poll never redraws the detail, so no button moves under the pointer between two
-clicks. Opening a task from another replaces what is under the pointer, so the second
-click of a double-click is neither a move nor an open of a related task. No move asks to
-be confirmed: its label, which names the outcome before it is pressed, is the
-confirmation, as approve's names the revision and plan, a reparent's the parent and
-revision, a create's the repo and state, since a task can be closed but never removed,
+and the poll never redraws the detail. A write's own redraw can add lines above the
+buttons, what it came to or that the task moved on since its plan, so after a move, a
+break or a reparent that did not land the page scrolls by what was added (`keepPressed`):
+the control pressed stays under the pointer, and a second click there is the same move
+again. So it does after one that landed while the read after it failed, since the task is
+then drawn as it was. Approve is not held, since after a refusal it is the approve of a
+revision nobody has read; it can still be there when nothing was added above it. Opening
+a task from another replaces what is under the pointer, so the second click of a
+double-click is neither a move nor an open of a related task. No move asks to be
+confirmed: its label, which names the outcome before it is pressed, is the confirmation,
+as approve's names the revision and plan, a reparent's the parent and revision, a
+create's the repo and state, since a task can be closed but never removed,
 and each repo write's what it does to which repo. Most moves are recorded and undone by
 another move, but not all: a new task or repo stays, since neither is ever removed,
 though a task can be closed and a repo renamed or retired; a note or a reply can be
@@ -286,14 +292,14 @@ hash (`parseHash`, `hashFor`), and the page follows the hash, so a reload, a lin
 the browser's back agree with what was clicked. A task's parent, children and blockers
 open through the hash too, so the browser's back returns to the task they were opened
 from. The task it names is read once the registry answers, never before. The page places
-every scroll itself (`enterTask` in `tasks.js` says how, and `goToMoves` for the way to
-the moves), since a browser restoring the list's offset on back would apply it to a task
-first; so a reload of a scrolled list opens at its top, the price of placing scroll by
-hand. A hash naming no task the registry could have, or one it has not got, shows the
-list with a line saying so, under the list's URL, so back and a reload pass over it. The
-back control sets the list's hash rather than going back in history, since the entry
-before a linked or reloaded task is not the list; so the browser's back after it reopens
-the task, as after following any link.
+every scroll itself (`enterTask` in `tasks.js` says how, `goToMoves` for the way to the
+moves, and `keepPressed` for the redraw after one), since a browser restoring the list's
+offset on back would apply it to a task first; so a reload of a scrolled list opens at
+its top, the price of placing scroll by hand. A hash naming no task the registry could
+have, or one it has not got, shows the list with a line saying so, under the list's URL,
+so back and a reload pass over it. The back control sets the list's hash rather than
+going back in history, since the entry before a linked or reloaded task is not the list;
+so the browser's back after it reopens the task, as after following any link.
 
 **The count is in the title, and quiet.** The page's title carries the number of tasks
 waiting on the operator, the inbox's first section, ahead of its name, as the approval
@@ -442,11 +448,12 @@ reads is worth a line. Either fills one line atop the detail whose space is kept
 it says anything or not, so filling it shifts nothing; it stays in view under the strip
 as the page scrolls, and "read it again" reads the task through the hash, keeping the
 scroll. A refused move's "the task changed" notice is drawn in the same line, since the
-task it draws is the refusal's and the timeline is the one held; every other outcome
-stays under the moves, beside the controls it is about. A redraw of the read already
-drawn, as opening or discarding an edit makes, keeps what the line says. When the poll
-may fill or replace the line, and why it never empties it, is `refreshOpenTask`'s
-comment. A move from a stale view still meets the revision's refusal.
+task it draws is the refusal's and the timeline is the one held; every other outcome is
+at the head of the moves, above their buttons, but a note move's, said above the
+timeline. A redraw of the read already drawn, as opening or discarding an edit makes,
+keeps what the line says. When the poll may fill or replace the line, and why it never
+empties it, is `refreshOpenTask`'s comment. A move from a stale
+view still meets the revision's refusal.
 
 **Its tests.** `tests/test_tasks_ui.py` holds the server: the relay's table, the guard
 in front of its writes, which errors are not running and which an unknown outcome,
@@ -473,7 +480,8 @@ desktop width and a phone's, and the spec editor: its field's height against its
 mirror's, the mirror drawn as text, the caret kept out from under the bands atop the
 page, and the save row; and the way to the moves: every move in the window from any
 scroll, focus on their heading, no control under the pointer that went there, a
-double-click's second click dropped, and no focused control behind the bands. Unlike the
-approval page's, these read layout boxes and scroll offsets, since where the list and
+double-click's second click dropped, and no focused control behind the bands; and the
+control of a move that did not land still under the pointer, approve's excepted. Unlike
+the approval page's, these read layout boxes and scroll offsets, since where the list and
 the task are is what they hold; still never pixels. `make ui-diff UI_DIFF_PAGE=tasks`
 runs `tests/ui-harness/tasks-scenario.js` on the base and on the branch.

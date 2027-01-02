@@ -519,6 +519,12 @@ export function replanElsewhere(id, plan) {
 // A step loses the next write's answer after the write lands: the relay's 504.
 let loseNext = false;
 export function loseNextAnswer() { loseNext = true; }
+// A test loses the next write itself: the same 504, and nothing applied.
+let dropNext = false;
+export function dropNextWrite() { dropNext = true; }
+const NO_ANSWER = { status: 504, json: { ok: false, current: null,
+  detail: "the task registry did not answer a write it was sent (ReadTimeout): "
+          + "it may have landed" } };
 
 function changed(t) {
   return { status: 409, json: { ok: false, current: t,
@@ -702,9 +708,7 @@ function createWrite(body) {
   if (holdNext) {
     holdNext = false;
     heldCreate = body;
-    return { status: 504, json: { ok: false, current: null,
-      detail: "the task registry did not answer a write it was sent (ReadTimeout): "
-              + "it may have landed" } };
+    return NO_ANSWER;
   }
   return lost(create(body));
 }
@@ -785,6 +789,10 @@ function repoWrite(path, body) {
 }
 
 function write(path, body) {
+  if (dropNext) {
+    dropNext = false;
+    return NO_ANSWER;
+  }
   if (path.startsWith("/api/repos")) return repoWrite(path, body);
   if (path.startsWith("/api/notes/")) return lost(noteWrite(path, body));
   if (path === "/api/tasks") return createWrite(body);
@@ -839,9 +847,7 @@ function write(path, body) {
 function lost(answer) {
   if (!loseNext || answer.status !== 200) return answer;
   loseNext = false;
-  return { status: 504, json: { ok: false, current: null,
-    detail: "the task registry did not answer a write it was sent (ReadTimeout): "
-            + "it may have landed" } };
+  return NO_ANSWER;
 }
 
 let READ = { 1: SENT_BACK, 2: UNPLANNED, 7: PARKED, 14: CLOSED_ANSWERED,
@@ -851,6 +857,9 @@ let READ = { 1: SENT_BACK, 2: UNPLANNED, 7: PARKED, 14: CLOSED_ANSWERED,
                19: { ...UNPLANNED, id: 19, repo: "old-repo", title: "Elsewhere" } };
 // A task whose read the registry fails, as an error it did not mean would.
 const FAILING = "13";
+// A test makes another task's read the one that fails.
+let failingRead = FAILING;
+export function failReadsOf(id) { failingRead = String(id); }
 
 // The claims, as `operator_moves.all_claims` reads them: task 3's claim live, task 1's
 // a claim to refine that ran out, and task 6's, in another repo, broken. A path and a
@@ -976,7 +985,7 @@ export function respond(method, path, body, params) {
   if (method === "POST") return write(path, body);
   if (method !== "GET") return null;
   const [, id, what] = path.match(/^\/api\/tasks\/(\d+)(?:\/(history|plans))?$/) || [];
-  if (id === FAILING && !what) {
+  if (id === failingRead && !what) {
     return { status: 500, json: { ok: false, current: null, detail: "internal error" } };
   }
   if (id && !what && (WRITTEN[id] || READ[id])) {
@@ -1032,6 +1041,8 @@ export function reset() {
   extraOpen = [];
   registryUp = true;
   loseNext = false;
+  dropNext = false;
+  failingRead = FAILING;
   holdNext = false;
   heldCreate = null;
 }
